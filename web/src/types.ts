@@ -397,6 +397,9 @@ export interface AgentMessage {
   text: string | null;
   reply: string | null;
   replied_at: number | null;
+  /** Where the turn's final message went. Older daemons omit this. */
+  final_delivery?: "pending" | "returned" | { agent: { msg: number } } |
+    { session: { quiet_id: number } } | { log: { reason: string } } | null;
   /** Why the agent's policy refused it (never delivered). */
   refused: string | null;
   /** Typed in after the agent's prompt cache had likely expired: how long it had been idle
@@ -437,8 +440,7 @@ export interface LateAnswer {
   msg?: number | null;
   /** The session it was typed into (or, sent quietly, the one it waits for). */
   session?: SessionId | null;
-  /** Sent with wake=false: unless a waiting ask takes it, the asker gets it at the start of its
-   * next turn that can take it. */
+  /** A quiet reply, either requested with wake=false or forced at the end of the chain. */
   quiet?: boolean;
   /** Sent quietly and kept for the asker: where the carrying message stands now (src/agents.rs
    * `quiet_state`), whatever page of the log holds it. Missing from an older daemon. */

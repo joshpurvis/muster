@@ -601,8 +601,8 @@ async fn hook(State(hub): State<Arc<Hub>>, Path(event): Path<String>, headers: H
 /// `POST /quiet/take` with the run's session token, body `{"msg": <id> | null,
 /// "permission_mode": <mode> | null}` (the message id of the prompt's envelope, and the mode
 /// Claude Code says the process runs in): the quiet messages waiting for the turn its
-/// `UserPromptSubmit` hook is starting, marked offered to that run with the session's provenance
-/// raised to theirs (src/quiet.rs). Only that session's own, and only while the token's run is its
+/// `UserPromptSubmit` hook is starting, marked offered to that run under the turn's origin and
+/// depth rules (src/quiet.rs). Only that session's own, and only while the token's run is its
 /// current one.
 async fn quiet_take(State(hub): State<Arc<Hub>>, headers: HeaderMap, body: Bytes) -> Response {
     let Some((id, run)) = bearer(&headers).and_then(|token| hub.session_run_by_token(token)) else {

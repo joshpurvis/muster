@@ -403,7 +403,7 @@ const INPUT_INTERRUPTED_KEY: &str = "input-interrupted";
 /// arrived from input that came after (`Hub::handle_hook`).
 #[derive(Default)]
 pub(crate) struct HumanInputQueue {
-    /// The last sequence number handed out (0: none yet).
+    /// Last sequence number handed to a keystroke or a prompt delivery (0: none yet).
     seq: std::sync::atomic::AtomicU64,
     /// Per session, the first and last sequence number of its uncommitted keystrokes.
     pending: Mutex<BTreeMap<SessionId, (u64, u64)>>,
@@ -416,10 +416,12 @@ pub(crate) struct HumanInputQueue {
 }
 
 impl HumanInputQueue {
+    fn next_seq(&self) -> u64 { self.seq.fetch_add(1, Ordering::SeqCst) + 1 }
+
     fn note(&self, id: SessionId) {
         let mut pending = self.pending.lock();
         // Numbered under the lock, so a later number is never recorded before an earlier one.
-        let seq = self.seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let seq = self.next_seq();
         self.latest.lock().insert(id, (seq, std::time::Instant::now()));
         match pending.entry(id) {
             std::collections::btree_map::Entry::Vacant(entry) => {
@@ -1698,7 +1700,7 @@ impl Hub {
             let g = self.inner.lock();
             anyhow::ensure!(g.sessions.get(&id).is_some_and(|entry| Some(entry.generation) == generation),
                 "terminal generation changed before prompt attribution");
-            self.agents.on_delivered(id, source, now)?;
+            self.agents.on_delivered_at(id, source, now, self.human_input.next_seq())?;
         }
         // Evidence that the agent received it, so it may `reply` to it later (src/agent_reply.rs).
         if let crate::agents::Source::Chain(crate::agents::Prov { msg_id: Some(msg), .. }) = source
@@ -3543,6 +3545,7 @@ impl Hub {
                     let _ = self.agents.link_session(&self.store, agent, None);
                 }
                 if self.inner.lock().sessions.remove(&id).is_some() { self.input_handles.lock().remove(&id); }
+                self.agents.forget_session(id);
                 let _ = self.store.delete_session(id);
                 let _ = std::fs::remove_dir_all(paths::session_dir(id));
                 self.emit(ServerEvent::SessionRemoved { id });
@@ -3807,6 +3810,12 @@ impl Hub {
             info.background = 0;
             info.title = None;
             info.queued = 0;
+            // A human first prompt on the command line bypasses the injector. Persist its
+            // marker before the launch becomes recoverable or its first hook can arrive.
+            if spec.consumed_initial_prompt && source == Some(crate::agents::Source::Human) {
+                let seq = self.human_input.next_seq();
+                self.agents.note_human_input_all(&BTreeMap::from([(id, (seq, seq))]))?;
+            }
             self.store.update_session(&info)?;
             // Queue first: a crash before the launch record leaves only a queue for a run
             // that never started, which recovery discards.
@@ -5027,6 +5036,13 @@ impl Hub {
         if let Some(m) = fx.replied {
             crate::agents::publish_message(self, m);
             crate::schedules::on_reply(self, m);
+            if let (Some(hub), Some(rt)) = (self.arc(), self.rt.as_ref()) {
+                rt.spawn(async move {
+                    if let Err(e) = crate::agent_reply::finish_final(&hub, m).await {
+                        tracing::warn!(msg = m, "delivering its turn's final message: {e:#}");
+                    }
+                });
+            }
         }
         if let Some(a) = fx.agent.and_then(|a| self.agents.by_id(a)) { crate::agents::publish(self, &a); }
         // Quiet messages this turn showed: their log entries and the tab's count (src/quiet.rs).
@@ -5703,6 +5719,7 @@ pub fn derive_name(
 mod tests {
     mod agy_messaging;
     mod quiet_depth;
+    mod reply_loss;
     use super::*;
 
     #[test]
@@ -6374,7 +6391,7 @@ mod tests {
         hub.inner.lock().sessions.get_mut(&2).unwrap().generation = 42;
         let message = || hub.store.insert_agent_message(&AgentMessage { id: 0, from: "fixture".into(),
             from_session: None, to_agent: 1, to_session: Some(2), origin: Origin::Schedule, hop: 1,
-            reply_to: None, created_at: 1, reply: None, replied_at: None, text: None, refused: None, to_name: None, cold_idle_ms: None, answer: None, quiet: false, shown_at: None, expired_at: None }).unwrap();
+            reply_to: None, created_at: 1, reply: None, replied_at: None, final_delivery: None, text: None, refused: None, to_name: None, cold_idle_ms: None, answer: None, quiet: false, shown_at: None, expired_at: None }).unwrap();
         let first = message();
         let next = message();
         let source = |msg| Source::Chain(Prov { origin: Origin::Schedule, hop: 1, msg_id: Some(msg) });
@@ -6506,6 +6523,15 @@ mod tests {
         hub.agents.set_prov(2, Some(scheduled)).unwrap();
         hub.handle_hook("legacy-token", "UserPromptSubmit", prompt("no human input")).unwrap();
         assert_eq!(hub.agents.prov(2), Some(scheduled));
+
+        // A prompt from the composer also has an arrival order. An older callback
+        // cannot consume its marker while waiting for the delivery boundary.
+        let arrival = hub.human_input_seq();
+        hub.note_prompt_delivery(2, Some(0), crate::agents::Source::Human, now_ms()).unwrap();
+        hub.handle_hook_at("legacy-token", "UserPromptSubmit", prompt("earlier turn"), arrival).unwrap();
+        hub.agents.set_prov(2, Some(scheduled)).unwrap();
+        hub.handle_hook("legacy-token", "UserPromptSubmit", prompt("from the composer")).unwrap();
+        assert_eq!(hub.agents.prov(2), None);
     }
 
     #[test]
@@ -7877,7 +7903,7 @@ mod tests {
         assert_eq!(idle, 90 * 60_000);
         let msg = hub.store.insert_agent_message(&AgentMessage { id: 0, from: "schedule:1".into(),
             from_session: None, to_agent: 1, to_session: Some(2), origin: Origin::Schedule, hop: 0,
-            reply_to: None, created_at: 1, reply: None, replied_at: None, text: Some("digest".into()),
+            reply_to: None, created_at: 1, reply: None, replied_at: None, final_delivery: None, text: Some("digest".into()),
             refused: None, to_name: None, cold_idle_ms: None, answer: None, quiet: false, shown_at: None, expired_at: None }).unwrap();
         let mut events = hub.subscribe();
         let prov = Prov { origin: Origin::Schedule, hop: 0, msg_id: Some(msg) };

@@ -211,18 +211,19 @@ type AgentMessage = { id: number; from: string /* agent name, "session:<id>", "h
              to: string /* recipient name, "#<id>" once removed */; to_agent: number; to_session: number | null;
              origin: Origin; hop: number; reply_to: number | null; created_at: number;
              text: string | null /* null: sent before text was kept */; reply: string | null; replied_at: number | null;
+             final_delivery: null | "pending" | "returned" | {agent: {msg: number}} | {session: {quiet_id: number}} | {log: {reason: string}};
              refused: string | null /* why the policy refused it: never delivered */;
              cold_idle_ms: number | null;
              answer: LateAnswer | null /* the agent's later `reply`, docs/MCP.md "Late replies" */;
              quiet: boolean /* sent with wake=false: waits for a later turn of the agent that can take it (docs/MCP.md "Quiet messages") */;
              shown_at: number | null /* unix ms: a turn's start showed it (quiet only; also sets delivery) */;
              expired_at: number | null /* unix ms: never shown within 7 days (quiet only) */ };
-type LateAnswer = { text: string; at: number; from_session: number; origin: Origin; hop: number /* its route */;
+type LateAnswer = { text: string; at: number; from_session: number; origin: Origin; hop: number /* question hop + 1 */;
              origins?: Origin[] /* every non-human origin it is rooted in: the question's chain and the replier's work */;
              status: "pending" | "delivering" | "returned" | "delivered" | "shown" | "refused" | "undelivered";
              note?: string /* how it went, in words */; msg?: number /* the message that carried it to an agent */;
              session?: number /* the session it was typed into (or, quiet, waits for) */;
-             quiet?: boolean /* sent with wake=false */;
+             quiet?: boolean /* sent with wake=false or delivered at hop 9 as an end-of-chain note */;
              quiet_state?: QuietState /* sent quietly and kept for the asker (status "delivered"): where the
                                          carrying message stands now, whatever page of the log holds it */ };
 type QuietState = { state: "waiting" | "shown" | "expired" | "dropped";
@@ -259,7 +260,8 @@ changes which model runs the agent; Codex agents can't switch, and can't be swit
   messages at its first Antigravity start, since Antigravity has no hook to take them (each
   through every check a message gets; one whose send fails waits for the next start). Only those
   its sender could still send: one checked against a narrower mode than the Antigravity tab now
-  gives, or from an origin the agent no longer accepts, keeps waiting.
+  gives, or from an origin the agent no longer accepts, keeps waiting. Final-message carriers
+  and end-of-chain notes always stay quiet, including after a switch.
 - Until its next start, a message to it is checked against both kinds' modes (the saved kind and
   the kind its tab still runs), and a schedule keeps a Claude subscription's rules while its
   Claude run lasts. The switch applies at a restart even when its old Claude profile is disabled,
@@ -1525,7 +1527,12 @@ source?, reason?, type?}}` (string fields, 120 chars max), never the full payloa
 For agents (PLAN.md §10) the daemon also reads, before summarizing: SessionStart's `session_id`
 and Codex notify's `thread-id` (the agent's conversation id), UserPromptSubmit's `prompt` (only its
 `[muster msg …]` envelope) and the turn's final message (Stop `last_assistant_message`, Codex
-notify `last-assistant-message`), which is stored as the reply in `agent_messages`. `muster hook`
+notify `last-assistant-message`). The full text is `agent_messages.reply`. Migration v36
+adds `final_delivery` to track its return to a waiting ask, its quiet carrier or its log-only
+outcome. NULL covers historical replies and messages without a session sender. A new final
+message and its pending state are saved together. Inserting its quiet note settles that
+state in the same transaction. Restart resumes pending rows. The explicit `answer` remains
+independent. `muster hook`
 cuts payload strings at 4000 bytes, those final-message fields at 64 KiB.
 
 `muster hook` prints nothing, with one exception: Claude's `UserPromptSubmit` with quiet
@@ -1535,13 +1542,13 @@ starts with a Muster envelope, else `{"msg": null}`, and the payload's `permissi
 `agent_id`), prints `{"hookSpecificOutput": {"hookEventName": "UserPromptSubmit",
 "additionalContext": <context>}}` on stdout, and adds `muster_quiet: {agent: [ids], session:
 [ids]}` to the payload it saves. `/quiet/take` marks the messages it returns offered to the
-session's current run and raises the session's provenance to theirs in one transaction, while
+session's current run and updates provenance in one transaction, while
 that run is the session's current one; it judges the turn by the `msg` it is given (a message
 delivered to this session and not answered yet: that message's route; anything else: the
 human's), holds messages checked for a narrower permission mode than the process's, and returns
 only messages that turn may take (docs/MCP.md "Quiet messages"). Every main-agent
-`UserPromptSubmit` callback of the run raises the provenance again to what was offered to the
-run and not shown yet (a subagent's changes neither the provenance nor the pending ones). Replaying the saved payload keeps those ids pending for that run (the
+`UserPromptSubmit` callback checks the offers still awaiting confirmation. A human-typed turn
+keeps hop 0. A hand-back counts ordinary offers. End-of-chain notes never raise provenance. Replaying the saved payload keeps those ids pending for that run (the
 backend checks they were offered to it), and the run's next `PreToolUse`, `PostToolUse` or
 `Stop` hook from its main agent (one with no `agent_id`: a subagent's never counts) marks them
 shown (and the agent messages delivered), in the transaction that records that hook; a message

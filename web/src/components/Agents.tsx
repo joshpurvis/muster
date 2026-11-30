@@ -2133,6 +2133,7 @@ export function MessageDialog({ id, Modal, close }: { id: number; Modal: ModalT;
   // The message that carried its later reply, when that went quietly: where it stands now.
   const carrier = m.answer?.msg != null ? agentMessages.value.find((x) => x.id === m.answer!.msg) : undefined;
   const late = m.answer ? lateStatus(m.answer, carrier) : null;
+  const final = m.final_delivery;
   return (
     <Modal class="dialog dialog-scroll dlg-calm msg-dlg" label={`Message ${m.id}`}>
       <div class="dlg-head">
@@ -2172,8 +2173,17 @@ export function MessageDialog({ id, Modal, close }: { id: number; Modal: ModalT;
               : m.answer
               ? <span class="muted">None in that turn; the agent answered later (below).</span>
               : quiet
-              ? <span class="muted">None: a quiet message gets no reply of its own. The agent can answer it with its reply tool.</span>
+              ? <span class="muted">A quiet note is shown during another turn and has no final message of its own.</span>
               : <span class="muted">No reply yet. Replies arrive when the agent's turn ends.</span>}
+            {final && (
+              <span class="muted">
+                {final === "pending" ? "Waiting to deliver the final message."
+                  : final === "returned" ? "Returned to the waiting ask."
+                  : "agent" in final ? `Kept for the sender as quiet message ${final.agent.msg}.`
+                  : "session" in final ? "Kept as a quiet note for the sending session."
+                  : `In the message log. ${final.log.reason}`}
+              </span>
+            )}
           </div>
         )}
         {m.answer && (

@@ -2046,6 +2046,7 @@ async fn daemon_main(openrouter_key: Option<openrouter::ApiKey>, launch: Option<
         // Late replies a previous backend stored but didn't deliver (src/agent_reply.rs), read
         // now, before the server takes requests: this backend's own deliveries are never among them.
         let unfinished = agent_reply::unfinished(&hub);
+        let finals = hub.store().pending_final_messages()?;
         // Answers to questions for the human likewise (src/questions.rs).
         let (answers_first, answers) = questions::started_first(&hub, questions::unfinished(&hub));
         // Pull request cards likewise: a merge a restart cut off, results on their way (src/prs.rs).
@@ -2063,6 +2064,7 @@ async fn daemon_main(openrouter_key: Option<openrouter::ApiKey>, launch: Option<
             // first message; the other answers come after late replies (src/questions.rs).
             questions::resume(&hub, answers_first).await;
             agent_reply::resume(&hub, unfinished).await;
+            agent_reply::resume_finals(&hub, finals).await;
             // The tabs count what still waits for a later turn.
             quiet::refresh_all(&hub);
             questions::resume(&hub, answers).await;

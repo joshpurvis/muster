@@ -112,9 +112,9 @@ and targets in them are refused.
 | `post_to_channel` | `text`, `channel_id?` (default: caller's) | Logs an `agent_post` event (`{session_id, text}`) on the human-visible timeline. |
 | `get_diff` | `channel_id?` (default: caller's), `max_bytes? = 60000` (max 400000) | `worktree::diff(channel.cwd, channel.base_branch)`. Past `max_bytes` it is cut at a line boundary with a note listing the changed files (first 200). |
 | `list_agents` | — | `{agents: [{id, name, kind, model, effort, persona, permissions, accepts_origins, autostart, home_dir, channel_id, session_id, state, detail, resumable, created_at, sleep_after_min, asleep, asleep_at, self_handoff, self_handoff_at, tools_up_front, lead, spawn_workspaces, is_me}], your_origin: {origin, hop}}`. `spawn_workspaces`: ids of the workspaces besides its own the agent may start sessions in ("Starting sessions in another workspace"). `lead`: a lead agent (see "Lead agents" under Agents); a lead's `your_origin` is then `lead` in a scheduled turn. All agents, whatever the caller's workspace. `asleep`: its process was stopped while idle (state `exited`, detail `asleep`); asking it wakes it, which re-reads its whole conversation unless a pending account move starts it in a new one (docs/PROTOCOL.md "Sleep and wake"). Listing never wakes anyone. |
-| `ask_agent` | `agent` (name, case-insensitive), `text`, `timeout_seconds? = 600` (max 1800) | `{agent, msg_id, session_id, reply, state, detail, timed_out, ended, origin, hop, sent_at_ms, started, woke, woke_note?, waited_ms, note?, unattributed_output?}`. Starts the agent if it has no live session (`woke: true` when it was asleep: it restarted into its conversation first), sends `[muster msg <id> from <sender> origin=<o> hop=<n>]` plus the text through the injection queue (`from = "session:<caller>"`), then waits for **this message's** turn: until the agent reports a final message attributed to it (Stop hook, Codex notify), or, after the message was typed in, stops on a prompt, question or error (`reply: null` and a `note`), or exits. If the agent goes idle after it with no attributed final message (3 s grace), `reply` is null and `unattributed_output` holds its last 60 terminal lines, with a `note` that they may belong to another prompt. The agent's `reply` to this message while the ask waits ends it with that text as `reply`. On timeout a `note` says a later answer comes as a new message (or, sent with wake=false, at the start of the next turn). See "Agents" below. |
-| `tell_agent` | `agent`, `text`, `wake` (required) | A message nobody waits for an answer to. `wake: true`: delivered now as `ask_agent`'s message is (the agent starts or wakes if needed), without waiting for the turn: `{agent, msg_id, wake, status: "delivered"\|"queued", session_id, woke, started, origin, hop, sent_at_ms, note}`. `wake: false`: kept for the agent's next turn that can take it (`{agent, msg_id, wake, status: "waiting", waiting, origin, hop, sent_at_ms, note}`); see "Quiet messages" below. Same checks as `ask_agent` either way. |
-| `reply` | `msg_id`, `text`, `wake? = true` | `{msg_id, status, delivered, note, delivered_as, session_id, origin, hop}`. Answers a message delivered to the caller's agent after the turn that received it; see "Late replies" below. A waiting ask returns it only when it brings no origin the question's chain didn't have and is at most one hop past the question; otherwise it goes as a new message. A schedule's run whose turn left no final message takes it as its reply under the same rule (`status: "returned"`). With `wake: false`, unless a waiting ask takes it, the asker gets it at the start of its next turn that can take it instead of a new turn (refused, nothing stored, when the reply is rooted in two kinds of unattended work, or on `lead` work when an existing agent or a live session asked: send it with `wake: true`). Errors (nothing stored, no rate-limit slot used): the caller isn't a named agent, the message wasn't delivered to it (unknown, another agent's, refused, still queued), it already has a reply, empty or over 100 000 chars, starts with `!` (unless shell commands are allowed), or, with `wake: false`, over 6,000 characters (an emoji such as 😀 counts as two) or 150 lines. |
+| `ask_agent` | `agent` (name, case-insensitive), `text`, `timeout_seconds? = 600` (max 1800) | `{agent, msg_id, session_id, reply, state, detail, timed_out, ended, origin, hop, sent_at_ms, started, woke, woke_note?, waited_ms, note?, unattributed_output?}`. Starts the agent if it has no live session (`woke: true` when it was asleep: it restarted into its conversation first), sends `[muster msg <id> from <sender> origin=<o> hop=<n>]` plus the text through the injection queue (`from = "session:<caller>"`), then waits for **this message's** turn: until the agent reports a final message attributed to it (Stop hook, Codex notify), or, after the message was typed in, stops on a prompt, question or error (`reply: null` and a `note`), or exits. If the agent goes idle after it with no attributed final message (3 s grace), `reply` is null and `unattributed_output` holds its last 60 terminal lines, with a `note` that they may belong to another prompt. The agent's `reply` to this message while the ask waits ends it with that text as `reply`. After a timeout, a later final message can reach a Claude sender as a quiet note. Every sender can find the full text in the message log. See "Agents" below. |
+| `tell_agent` | `agent`, `text`, `wake` (required) | Returns without waiting. The final message of a waking tell can reach a Claude sender as a quiet note. Codex and Antigravity senders see it in the message log. `wake: true`: delivered now as `ask_agent`'s message is (the agent starts or wakes if needed), without waiting for the turn: `{agent, msg_id, wake, status: "delivered"\|"queued", session_id, woke, started, origin, hop, sent_at_ms, note}`. `wake: false`: kept for the agent's next turn that can take it (`{agent, msg_id, wake, status: "waiting", waiting, origin, hop, sent_at_ms, note}`); see "Quiet messages" below. Same checks as `ask_agent` either way. |
+| `reply` | `msg_id`, `text`, `wake? = true` | `{msg_id, status, delivered, note, delivered_as, session_id, origin, hop}`. Answers a message delivered to the caller's agent after the turn that received it; see "Late replies" below. A waiting ask returns it only when it brings no origin the question's chain didn't have. The reply travels one hop beyond the question. At hop 9 the carrier is a quiet end-of-chain note. A schedule's run whose turn left no final message takes it as its reply under the same rule (`status: "returned"`). With `wake: false`, unless a waiting ask takes it, the asker gets it at the start of its next turn that can take it instead of a new turn (refused, nothing stored, when the reply is rooted in two kinds of unattended work, or on `lead` work when an existing agent or a live session asked: send it with `wake: true`). Errors (nothing stored, no rate-limit slot used): the caller isn't a named agent, the message wasn't delivered to it (unknown, another agent's, refused, still queued), it already has a reply, empty or over 100 000 chars, starts with `!` (unless shell commands are allowed), or, with `wake: false`, over 6,000 characters (an emoji such as 😀 counts as two) or 150 lines. |
 | `start_fresh` | `file` (absolute, or relative to the caller's working directory; at most 4096 bytes) | `{status: "waiting", file, note}`. A named Claude agent the human promoted asks for its own fresh start; see "Self handoff" below. Only ever for the caller itself (no target argument). Refused (and recorded in its tab's timeline) when the caller isn't a named agent, isn't promoted (the error says how the human grants it), is a Codex agent (not supported yet), already has a request waiting, started fresh less than 30 minutes ago, or the file doesn't exist, isn't a regular file, or lies outside its home folder and working directory once symlinks are resolved. Counts toward the per-minute post rate limit. |
 
 `whoami` also returns `agent` (the caller's agent name, or null) and `origin: {origin, hop}`.
@@ -829,17 +829,17 @@ A named agent (PLAN.md §10) is a persistent agent session with a home dir, its 
 resumed conversation (the first pass called them bots). The envelope's sender label is the caller's agent name, else `session:<id>`.
 
 **Provenance.** Every session has the origin and hop of the message it is handling
-(`src/agents.rs`, runtime only). Anything it sends or spawns carries that origin one hop on (no
-provenance: `human`, hop 0):
+(`src/agents.rs`, runtime only). New work it sends or spawns carries that origin one hop on (no
+provenance: `human`, hop 0). An answer takes its hop from its question:
 
 | Event | Effect on the target's provenance |
 |---|---|
 | A prompt from an agent is submitted (`send_message`, a `spawn_session` prompt, `ask_agent`, or the agent's `muster send/ask`) | Set to the sender's origin and hop, when the injector actually presses Enter, so a queued message never relabels the turn that is still running. |
 | `spawn_session` (or `muster new` run by an agent) | The new session starts with the spawner's provenance and keeps it until it receives another attributed prompt (a parent moving on to human work doesn't make its helper human-rooted). |
 | A prompt from the human through a client (UI, phone, `muster send` outside a session) is submitted | Cleared (human-rooted). |
-| UserPromptSubmit without an envelope | Cleared only if the daemon saw human input for that session through a client connection (keystrokes, paste, `session.input` without `from_session`) since its last attributed delivery; otherwise kept. An Agent-tool subagent can report back with work from the preceding turn, so the session keeps that turn's hop and origin. Any quiet notes the hand-back itself shows count as usual. |
+| UserPromptSubmit without an envelope | Starts at hop 0 when the human typed or pasted into the terminal, submitted the prompt through `session.send`, or supplied it when starting the session. An automated delivery clears any earlier human-input marker. An Agent-tool hand-back keeps the preceding turn's hop and origin and counts any ordinary quiet notes it shows. |
 | UserPromptSubmit with an envelope | Counts only for an unanswered message muster delivered to that session; unknown, foreign or answered ids are ignored. The envelope is the prompt's first line, or the first line inside one `<pasted_content …>` tag that wraps the whole prompt (how Claude Code hands its hook a long typed-in message); one deeper in the text never counts. |
-| UserPromptSubmit that showed quiet messages | Raised to the stricter of the turn's and every shown message's (a non-human origin wins, then the higher hop), in the same transaction as the turn's attribution. A hop-3 message read during a turn the human started keeps the turn at hop 3. |
+| UserPromptSubmit that showed quiet messages | A prompt with confirmed human input stays at hop 0. A hand-back without human input keeps its route and counts the depth of ordinary notes shown. End-of-chain notes never deepen a turn. |
 
 **Lead agents.** The human can make a Claude or Antigravity agent a lead agent (`lead`; Edit agent > More
 options > "Lead agent", or `muster agent edit <name> --lead on` from a terminal outside Muster).
@@ -884,6 +884,13 @@ An agent's reply is attributed per message: the message whose prompt was submitt
 envelope in UserPromptSubmit) owns the next final message; a prompt without an envelope in between
 takes the turn, and its final message belongs to no agent message.
 
+A waiting ask takes the attributed final message. Otherwise Muster offers a Claude sender a
+quiet note headed `Answer to your message N (its turn’s final message)`, one hop beyond that
+message. It never starts a turn or spends the question’s one explicit `reply`. The message
+log keeps the complete answer, including when the sender uses Codex or Antigravity, or a
+delivery guard prevents the note. An automatic answer over the quiet size limit includes an
+excerpt and the message number for the full text. A backend restart resumes pending deliveries.
+
 **CLI calls.** `muster send/keys/ask/new` pass `$MUSTER_SESSION_ID` as `from_session`. For an
 agent session, `muster ask` runs this server's `ask_agent` and `muster send` its `send_message` as
 that session (same guards, rate limits and audit event, with `via: "cli"` in the args); `muster
@@ -904,9 +911,8 @@ long job finishes: it says so in that turn's reply, then calls `reply {msg_id, t
   restart interrupted is delivered at the next start (an interrupted delivery to an agent is
   matched to the message that already carried it, never sent twice; one being typed into a
   plain session is marked "may not have arrived" rather than typed again).
-- *Route:* the stricter of the message's chain and the replier's current provenance (a
-  non-human origin wins, then the higher hop), one hop on. So a reply written while handling a
-  scheduled job is unattended work, and a reply chain ends at hop 8 like any other. A lead agent's
+- *Route:* the question's hop plus one, with the stricter origin from the question and the
+  replier's current turn. A reply written during a scheduled job still carries unattended work. A lead agent's
   reply passes scheduled work on as `lead` (also in `origins`), its hop counted the same way. The reply
   also keeps every non-human origin it is rooted in (`origins`: a webhook-rooted question
   answered during scheduled work is both), and an asking agent must accept each of them; a
@@ -923,12 +929,18 @@ long job finishes: it says so in that turn's reply, then calls `reply {msg_id, t
 
   | Asker | What happens | Status |
   |---|---|---|
-  | An ask still waiting for that message (`ask_agent`, `muster ask`, `agent.ask`) | It returns the text as its `reply` (it re-checks every second; after 30 s untaken, e.g. the ask was cancelled, the next row applies: `WAITER_MAX`). Only a reply that brings no origin the question's chain didn't have, and is no deeper in the chain than an answer in the question's own turn (one hop past it); any other goes as the next row says. | `returned` |
+  | An ask still waiting for that message (`ask_agent`, `muster ask`, `agent.ask`) | It returns the text as its `reply` (it re-checks every second; after 30 s untaken, e.g. the ask was cancelled, the next row applies: `WAITER_MAX`). For agent or session askers this applies through hop 8, when the reply brings no new unattended origin. A hop-9 answer takes the quiet end-of-chain path. | `returned` |
   | A named agent | A new agent message: `[muster msg <new id> from <replier> origin=<o> hop=<n>]`, then `Late reply to your message <id> ("<first line of the question>"):` and the text, with `reply_to` = the message answered. Through `agents::send_checked`: the asker's accepted origins, the hop limit, the daily and unattended caps, the OpenRouter spend caps, the injection queue; a stopped agent is started as for any message. A refusal is logged like any refused message. | `delivered` (`delivered_as`), else `refused` |
   | Another Claude, Codex or Antigravity session (live) | Typed in through its injection queue after `[muster reply to msg <id> from <replier> origin=<o> hop=<n>]` (no message row of its own, so not an envelope the agents' attribution acts on); the session takes the reply's origin and hop. A Claude session takes only `human`-origin replies (`send_message`'s rule). | `delivered` (`session_id`), else `refused` |
   | A schedule's, trigger's or "Then…" step's run, when the turn left no final message for it | The run's reply, under the first row's rule: in its wait it ends the run `replied`; after the run stopped waiting it is the run's late reply (a run that ended `no_reply`, `timed_out` or `blocked` shows `replied` with a `late reply` chip in its history; a schedule's own run, not a step, puts it in its note once). Any other reply goes as the next row says. | `returned` |
   | The human (a client, `muster ask` outside a session or in a shell tab), or a schedule | Shown in the sidebar's message log (the message's entry gets a `late reply` chip; its overlay shows the text and how it was delivered); a desktop notification when the human asked. | `shown` |
   | An agent since removed, a session that ended | Kept in the log only. | `undelivered` |
+
+  At hop 9, even a waking reply to an agent or session goes as a quiet **end-of-chain note**.
+  Its origin and caps still apply. Any turn eligible for that origin can show it at any depth.
+  It never raises that turn’s route and has no further `reply`. The replier sees “delivered as
+  an end-of-chain note” when the note is kept. The full answer and any delivery refusal remain
+  in the question’s message log.
 
   With `wake: false` (`reply {msg_id, text, wake: false}`, `muster reply --no-wake`), the two
   rows that start a turn change: an asking named agent gets it as a quiet message (the same
@@ -936,8 +948,8 @@ long job finishes: it says so in that turn's reply, then calls `reply {msg_id, t
   <name>'s next turn that can take it, as message <n>"), and another Claude session gets it at
   the start of its next turn that can take it (a Codex session is not delivered to:
   `undelivered`). An ask still waiting takes it either way, under the first row's rule (no new
-  origin, at most one hop past the question; `agent_reply::returnable`), and the human's and a schedule's rows
-  are unchanged. On `lead` work a quiet reply to an existing agent or a live session is refused before it is
+  origin, within the waking hop limit for agent or session askers; `agent_reply::returnable`), and the human's and a schedule's rows
+  are unchanged. Within the waking hop limit, on `lead` work a quiet reply to an existing agent or a live session is refused before it is
   stored, even while an ask waits for it (rare: the retry with `wake: true` still reaches that
   ask); one the human or a schedule asked is shown (or taken as the run's reply) as usual, and one whose asker is gone is kept
   as usual. Same checks as the waking way: for an asking agent, its accepted origins for the
@@ -1001,14 +1013,13 @@ for what can wait. Code: `src/quiet.rs`.
   and the prompt's message id when the prompt starts with a Muster envelope, at most 1 s) and
   prints them as the hook's JSON output. `take` judges the turn itself (below), picks the
   messages, marks them offered to the session's current run, and raises the session's
-  provenance to their routes (the higher hop, their origin), all in one transaction and only
+  provenance for ordinary notes on turns without confirmed human input, all in one transaction and only
   while the token's run is still the session's current one: the turn never acts on them under
   its old route, two overlapping takes never offer one message twice, and a take from a run a
   restart replaced gets nothing. The payload the hook saves for the backend names them
   (`muster_quiet: {agent: [ids], session: [ids]}`); replaying it keeps them pending for that
-  run. Every prompt callback of the run raises the provenance again to everything offered to the
-  run and not shown yet (in case the prompt was the human's, or its callback arrived in another
-  order). The run's next hook from the main agent (`PreToolUse`, `PostToolUse` or `Stop`: the
+  run. A hand-back counts ordinary offers still awaiting confirmation. A prompt with
+  confirmed human input keeps hop zero. The run's next hook from the main agent (`PreToolUse`, `PostToolUse` or `Stop`: the
   turn ran; never a subagent's, whose hooks carry an `agent_id`) marks them shown. A new prompt
   with no such hook in between means the earlier one never ran (another `UserPromptSubmit` hook
   blocked it, and Claude Code discarded its context): its messages stay offered. Only a hook of
@@ -1020,7 +1031,7 @@ for what can wait. Code: `src/quiet.rs`.
   prompt starts with that message's envelope) and not answered yet has that message's route;
   any other turn is the human's. A human's turn takes messages of the human's origin. A
   message's turn takes those and messages of its own origin, and only messages no deeper in a
-  chain than it (hop no higher): its answer goes straight back to the asker with the message's
+  chain than it (hop no higher), except for end-of-chain notes, which can be shown at any depth. Its answer goes straight back to the asker with the message's
   route, so it never carries scheduled or triggered material into a human-rooted answer, or a
   deeper note into a shallower chain. One turn never mixes a schedule's and a webhook's work. A
   named agent takes only origins it still accepts (an origin taken away after a note was sent

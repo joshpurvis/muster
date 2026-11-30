@@ -11,15 +11,18 @@
 //! src/inject.rs refuses at its one delivery point too (`automated`), so a path missed there still
 //! can't type. Turning it off takes back what already waits in a queue (`inject::refuse_antigravity`).
 //!
-//! Still allowed: the owner's own typing in the tab, `session.send` from the owner (the window's or
-//! phone's prompt box, `muster send` in a terminal outside Muster), approvals, interrupts, and
-//! Muster's own startup commands for agy (`/mcp`, `/clear`: client commands, never a message to the
-//! model, src/inject.rs `prepare_antigravity_mcp`).
+//! Still allowed: the owner's own typing in the tab, `session.send`, `session.input` and a first
+//! prompt from the owner (the window's or phone's prompt box, `muster send` in a terminal outside
+//! Muster), approvals, interrupts, and Muster's own startup commands for agy (`/mcp`, `/clear`:
+//! client commands, never a message to the model, src/inject.rs `prepare_antigravity_mcp`). "From
+//! the owner" is shown by the connection (`rpc::human_into_antigravity`), never by a call leaving
+//! out `from_session`, which any program inside a session can do.
 //!
 //! The value is kept with the shared window preferences (`UiPrefs::antigravity_messaging`, so a
 //! change reaches every window as `prefs_changed`). Only the owner turns it on: a click in Muster's
-//! window, or `muster config antigravity-messaging on` in a terminal outside every Muster session;
-//! never a paired device, the CLI inside a session, or an agent (there is no MCP tool). Off works
+//! window, or `muster config antigravity-messaging on` in a terminal outside every Muster session,
+//! both shown by the connection (`rpc::owner_proof`); never a paired device, the CLI inside a
+//! session (with or without `$MUSTER_SESSION_ID`), or an agent (there is no MCP tool). Off works
 //! from anywhere that can reach it.
 
 use std::sync::Arc;
@@ -65,8 +68,8 @@ pub fn check_agent(hub: &Hub, a: &crate::agents::Agent) -> Result<(), String> {
 }
 
 /// Turn it on or off. `by_owner`: a click in Muster's window, or the CLI in a terminal outside
-/// every Muster session, on this computer (the caller decides, as for `--lead on`). Returns the
-/// value now.
+/// every Muster session, on this computer, shown by the call's connection (the caller decides, as
+/// for `--lead on`: `rpc::owner_proof`). Returns the value now.
 pub fn set(hub: &Arc<Hub>, on_now: bool, by_owner: bool) -> anyhow::Result<bool> {
     anyhow::ensure!(!on_now || by_owner, ON_BY_OWNER);
     let before = on(hub);

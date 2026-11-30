@@ -805,13 +805,17 @@ its own check still can't type; turning the setting off takes back what already 
 Antigravity session, refused to its sender, so it never lands later.
 
 Still allowed: the owner typing in the tab, the owner's own prompt box (the window, a phone,
-`muster send` in a terminal outside Muster), approvals, interrupts, and Muster's own startup
-commands for agy (`/mcp`, `/clear`: commands to the CLI, not messages to the model). Claude and
-Codex agents and sessions are unaffected.
+`muster send`, `keys` and `new` in a terminal outside Muster), approvals, interrupts, and Muster's
+own startup commands for agy (`/mcp`, `/clear`: commands to the CLI, not messages to the model).
+Muster checks that such a call really is the owner's by its connection (the window's, a paired
+phone's, or a program outside every session), not by the CLI leaving out `$MUSTER_SESSION_ID`: a
+command run inside a Muster tab with that variable removed is refused too. Claude and Codex agents
+and sessions are unaffected.
 
 Only the owner turns it on: `muster config antigravity-messaging on` in a terminal outside Muster,
-or the ⋯ menu's "Automated messages to Antigravity" in Muster's window. No MCP tool changes it, and
-the CLI inside a session and paired devices are refused; turning it off works from anywhere
+or the ⋯ menu's "Automated messages to Antigravity" in Muster's window, both checked by their
+connection (as for `--lead on`). No MCP tool changes it, and the CLI inside a session (with or
+without `$MUSTER_SESSION_ID`) and paired devices are refused; turning it off works from anywhere
 (docs/CLI.md, docs/PROTOCOL.md "Preferences").
 
 ### Agents

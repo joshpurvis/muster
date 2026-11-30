@@ -730,7 +730,8 @@ triggers, question answers and panel events are refused with a reason their send
 asleep Antigravity agent stays asleep (docs/MCP.md "Messages to Antigravity"). What you type into
 an Antigravity tab, or send from its prompt box, still goes. A click here counts as yours: it turns
 the setting on or off (a toast says which), and every window follows. From a terminal outside
-Muster, `muster config antigravity-messaging on|off` does the same; agents can't turn it on.
+Muster, `muster config antigravity-messaging on|off` does the same; agents can't turn it on, and
+neither can a command run inside a Muster tab (Muster checks the program behind the connection).
 
 ![Automated messages to Antigravity, turned on in the ⋯ menu](screenshots/agy-messaging-menu-on.webp)
 

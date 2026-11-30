@@ -530,7 +530,8 @@ async fn dispatch_inner(hub: &Arc<Hub>, who: &Principal, method: &str, params: V
         }
         "prefs.get" => to_value(hub.ui_prefs()),
         // `muster config antigravity-messaging [on|off]` (src/agy_switch.rs). No device scope, no
-        // MCP tool; on takes the owner: this computer, outside every Muster session.
+        // MCP tool; on takes the owner, shown by the connection (`owner_proof`: a terminal outside
+        // every Muster session, or Muster's window), never just a missing `from_session`.
         "antigravity_messaging.get" => Ok(json!({ "on": crate::agy_switch::on(hub) })),
         "antigravity_messaging.set" => {
             #[derive(Deserialize)]
@@ -542,8 +543,14 @@ async fn dispatch_inner(hub: &Arc<Hub>, who: &Principal, method: &str, params: V
                 from_session: Option<SessionId>,
             }
             let p: P = parse(params)?;
-            let by_owner = matches!(who, Principal::Local) && p.from_session.is_none();
-            Ok(json!({ "on": crate::agy_switch::set(hub, p.on, by_owner)? }))
+            if p.on {
+                let proof = match p.from_session {
+                    Some(_) => Err("it was made on a session's behalf".to_string()),
+                    None => owner_proof(hub, who, via).await,
+                };
+                proof.map_err(|why| RpcError(format!("{} ({why})", crate::agy_switch::ON_BY_OWNER)))?;
+            }
+            Ok(json!({ "on": crate::agy_switch::set(hub, p.on, true)? }))
         }
         "prefs.set" => {
             if params.get("shell").is_some() {
@@ -555,10 +562,16 @@ async fn dispatch_inner(hub: &Arc<Hub>, who: &Principal, method: &str, params: V
             if p.auto_reset.is_some() && via != Via::Window {
                 return Err(RpcError(crate::auto_reset::BY_WINDOW.into()));
             }
-            // Turning it on: only a click in the window counts as the owner here (the CLI has
-            // `antigravity_messaging.set`); off from anywhere (src/agy_switch.rs).
+            // Turning it on: only the owner, shown by the connection (`owner_proof`: a click in
+            // the window, which the WebSocket checks first, `by_window`); off from anywhere
+            // (src/agy_switch.rs).
             if let Some(on) = p.antigravity_messaging.take() {
-                crate::agy_switch::set(hub, on, via == Via::Window)?;
+                if on {
+                    owner_proof(hub, who, via)
+                        .await
+                        .map_err(|why| RpcError(format!("{} ({why})", crate::agy_switch::ON_BY_OWNER)))?;
+                }
+                crate::agy_switch::set(hub, on, true)?;
             }
             to_value(hub.set_ui_prefs(p)?)
         }
@@ -641,6 +654,13 @@ async fn dispatch_inner(hub: &Arc<Hub>, who: &Principal, method: &str, params: V
             }
             let mut p: CreateChannel = parse(params)?;
             p.prov = spawn_prov(hub, p.from_session, p.agent)?;
+            // As `session.spawn`: a first prompt that names no session, the owner's only when shown.
+            if let Some(kind) = p.agent
+                && p.from_session.is_none()
+                && has_prompt(p.prompt.as_deref())
+            {
+                human_into_antigravity(hub, who, via, kind).await?;
+            }
             to_value(hub.create_channel(p).await?)
         }
         "channel.rename" => {
@@ -734,6 +754,11 @@ async fn dispatch_inner(hub: &Arc<Hub>, who: &Principal, method: &str, params: V
             }
             let mut p: SpawnSession = parse(params)?;
             p.prov = spawn_prov(hub, p.from_session, Some(p.kind))?;
+            // A first prompt that names no session: the owner's only when shown (Hub::spawn_session
+            // refuses the rest for Antigravity while the setting is off).
+            if p.from_session.is_none() && has_prompt(p.prompt.as_deref()) {
+                human_into_antigravity(hub, who, via, p.kind).await?;
+            }
             to_value(hub.spawn_session(p).await?)
         }
         "session.resize" => {
@@ -865,6 +890,8 @@ async fn dispatch_inner(hub: &Arc<Hub>, who: &Principal, method: &str, params: V
                     to_value(inject::send(hub, id, p.text, mode, format!("session:{s}"), source).await?)
                 }
                 Caller::Human => {
+                    // Into Antigravity while the setting is off: only the owner's, shown, before any wake.
+                    human_into_antigravity(hub, who, via, target.kind).await?;
                     let (id, _delivering) = crate::sleep::for_send(hub, p.id).await?;
                     to_value(inject::send(hub, id, p.text, mode, who.label(), crate::agents::Source::Human).await?)
                 }
@@ -1082,11 +1109,13 @@ async fn dispatch_inner(hub: &Arc<Hub>, who: &Principal, method: &str, params: V
             // count as the human's input; keys from the human (or a human-rooted shell) do.
             let caller = caller(hub, p.from_session)?;
             // Keys from inside a Muster session (`muster keys` there) are automated input: never
-            // into Antigravity while `antigravity-messaging` is off (src/agy_switch.rs).
-            if !matches!(caller, Caller::Human)
-                && let Some(target) = hub.session(p.id)
-            {
-                crate::agy_switch::check(hub, target.kind).map_err(RpcError)?;
+            // into Antigravity while `antigravity-messaging` is off (src/agy_switch.rs); keys that
+            // name no session, only when the call is shown to be the owner's.
+            if let Some(target) = hub.session(p.id) {
+                match caller {
+                    Caller::Human => human_into_antigravity(hub, who, via, target.kind).await?,
+                    _ => crate::agy_switch::check(hub, target.kind).map_err(RpcError)?,
+                }
             }
             let chain = match caller {
                 // Keys stay on the turn's own origin, a lead's too: a lead's lifted origin is for
@@ -1732,6 +1761,16 @@ fn widening(method: &str) -> bool {
     )
 }
 
+/// The WebSocket calls the router checks the window for before they run (`from_window`): those
+/// that make or widen unattended work (`widening`), and the settings only a click there changes
+/// as asked: idle agent resets (`prefs.set {auto_reset}`) and automated messages to Antigravity
+/// (`prefs.set {antigravity_messaging}`, what the ⋯ menu sends, and `antigravity_messaging.set`).
+fn by_window(method: &str, params: &Value) -> bool {
+    widening(method)
+        || method == "antigravity_messaging.set"
+        || (method == "prefs.set" && ["auto_reset", "antigravity_messaging"].iter().any(|k| params.get(*k).is_some()))
+}
+
 /// Is this call a click in the owner's window? Only a WebSocket that came in with the client
 /// token and an `Origin` of Muster's own UI (`server::ws_upgrade`), that has claimed a window
 /// (`window.claim`, what the desktop window and the UI in a browser do when they load), names no
@@ -2031,7 +2070,9 @@ fn require_local(who: &Principal, method: &str) -> Result<(), RpcError> {
 /// for `send` and `ask` the MCP guards. A shell session is a human typing in a shell tab (with
 /// that shell's provenance, if an agent ever typed into it). Without `from_session` the caller
 /// is the human. Limit: an agent that drops the variable and calls the API with the client
-/// token directly is the human as far as the daemon can tell (docs/PROTOCOL.md "Limits").
+/// token directly is the human as far as the daemon can tell (docs/PROTOCOL.md "Limits"),
+/// except into an Antigravity session while `antigravity-messaging` is off, where the
+/// connection must show it (`human_into_antigravity`).
 enum Caller {
     Human,
     Shell(SessionId),
@@ -2045,6 +2086,11 @@ fn caller(hub: &Hub, from: Option<SessionId>) -> Result<Caller, RpcError> {
         Some(i) if i.kind == SessionKind::Shell => Ok(Caller::Shell(s)),
         Some(_) => Ok(Caller::Agent(s)),
     }
+}
+
+/// A first prompt with text in it (`Hub::spawn_session` starts without one either way).
+fn has_prompt(prompt: Option<&str>) -> bool {
+    prompt.is_some_and(|p| !p.trim().is_empty())
 }
 
 /// What a shell session's prompt carries: its provenance one hop on, else the human's.
@@ -2246,6 +2292,49 @@ tokio::task_local! {
     /// outside every Muster session. Read only by `agent.update` (granting self handoff, turning
     /// on tools up front, making a lead agent).
     static OWNER_TERMINAL: bool;
+    /// The connection this client call came in on (`http_call`, `handle_request`), for
+    /// `owner_proof`: looked up only when a call needs it.
+    static LINK: Link;
+}
+
+/// Where a client call came from: `/api/rpc` from this TCP peer, or a WebSocket.
+#[derive(Clone)]
+enum Link {
+    Http(Option<std::net::SocketAddr>),
+    Ws { conn: u64, link: WsLink },
+}
+
+/// Is this call the owner's own, shown by its connection: a click in Muster's window
+/// (`from_window`), or the CLI in a terminal outside every Muster session (`owner_terminal`)?
+/// Leaving out `from_session` shows nothing: any program inside a session can leave it out.
+/// Err: why not, in words. A paired device is never the owner here.
+async fn owner_proof(hub: &Arc<Hub>, who: &Principal, via: Via) -> Result<(), String> {
+    if !matches!(who, Principal::Local) {
+        return Err("it comes from a paired device".into());
+    }
+    if via == Via::Window || OWNER_TERMINAL.try_with(|ok| *ok).unwrap_or(false) {
+        return Ok(());
+    }
+    match LINK.try_with(Link::clone) {
+        Ok(Link::Http(peer)) => owner_terminal(hub, who, peer, &Value::Null).await,
+        Ok(Link::Ws { conn, link }) => from_window(hub, who, conn, &link, None).await,
+        Err(_) => Err("Muster can't tell which program it comes from".into()),
+    }
+}
+
+/// While `antigravity-messaging` is off, a call that names no session (`Caller::Human`) types into
+/// an Antigravity session of `kind` (a prompt, keys, a first prompt) only as the owner: a paired
+/// device (the owner's phone), or a call `owner_proof` places in Muster's window or a terminal
+/// outside Muster. Anything else, a program in a session that left out `from_session` included, is
+/// refused with `agy_switch::REFUSAL` and why. Other kinds, and the setting on: as before.
+async fn human_into_antigravity(hub: &Arc<Hub>, who: &Principal, via: Via, kind: SessionKind) -> Result<(), RpcError> {
+    if crate::agy_switch::check(hub, kind).is_ok() || matches!(who, Principal::Device { .. }) {
+        return Ok(());
+    }
+    owner_proof(hub, who, via).await.map_err(|why| {
+        tracing::info!("input for an Antigravity session refused while antigravity-messaging is off: {why}");
+        RpcError(format!("{}. Muster can't confirm this call is the owner's: {why}", crate::agy_switch::REFUSAL))
+    })
 }
 
 /// Does this call turn on something only the human may (`owner_terminal`): an agent's self
@@ -2293,15 +2382,16 @@ pub async fn owner_terminal(hub: &Arc<Hub>, who: &Principal, peer: Option<std::n
 pub async fn http_call(hub: &Arc<Hub>, who: &Principal, body: &[u8], peer: Option<std::net::SocketAddr>) -> Value {
     match serde_json::from_slice::<Request>(body) {
         Ok(req) => {
+            let link = Link::Http(peer);
             let r = match authorize(hub, who, &req.method, &req.params) {
                 Ok(()) if grants_owner_switch(&req.method, &req.params) => {
                     let owner = owner_terminal(hub, who, peer, &req.params).await;
                     if let Err(why) = &owner {
                         tracing::info!("agent.update: an owner-only switch is not granted from here: {why}");
                     }
-                    OWNER_TERMINAL.scope(owner.is_ok(), dispatch(hub, who, &req.method, req.params)).await
+                    LINK.scope(link, OWNER_TERMINAL.scope(owner.is_ok(), dispatch(hub, who, &req.method, req.params))).await
                 }
-                Ok(()) => dispatch(hub, who, &req.method, req.params).await,
+                Ok(()) => LINK.scope(link, dispatch(hub, who, &req.method, req.params)).await,
                 Err(e) => Err(e),
             };
             response(&req.id, r)
@@ -2674,9 +2764,10 @@ async fn handle_request(
             });
             let _ = resp.send(Message::Text(response(&req.id, r).to_string().into())).await;
         }
-        // Making or widening unattended work: as asked only from a click in the owner's
-        // window (`from_window`); anywhere else it is held for one, or refused.
-        m if widening(m) || (m == "prefs.set" && req.params.get("auto_reset").is_some()) => {
+        // Making or widening unattended work, and the window-only settings (`by_window`): as
+        // asked only from a click in the owner's window (`from_window`); anywhere else it is held
+        // for one, or refused.
+        m if by_window(m, &req.params) => {
             let (hub, who, resp, link) = (hub.clone(), who.clone(), resp.clone(), link.clone());
             tokio::spawn(async move {
                 let from = req.params.get("from_session").and_then(|v| v.as_u64()).map(|v| v as SessionId);
@@ -2684,7 +2775,7 @@ async fn handle_request(
                     Ok(()) => Via::Window,
                     Err(_) => Via::Outside,
                 };
-                let r = dispatch_via(&hub, &who, &req.method, req.params, via).await;
+                let r = LINK.scope(Link::Ws { conn, link }, dispatch_via(&hub, &who, &req.method, req.params, via)).await;
                 let _ = resp.send(Message::Text(response(&req.id, r).to_string().into())).await;
             });
         }
@@ -2733,6 +2824,7 @@ async fn handle_request(
             let hub = hub.clone();
             let who = who.clone();
             let resp = resp.clone();
+            let link = Link::Ws { conn, link: link.clone() };
             tokio::spawn(async move {
                 // A `session.wait` stops once the connection is gone. Other methods run to
                 // completion (cancelling one halfway could leave state behind).
@@ -2742,7 +2834,7 @@ async fn handle_request(
                         _ = resp.closed() => return,
                     }
                 } else {
-                    dispatch(&hub, &who, &req.method, req.params).await
+                    LINK.scope(link, dispatch(&hub, &who, &req.method, req.params)).await
                 };
                 let _ = resp.send(Message::Text(response(&req.id, r).to_string().into())).await;
             });
@@ -2945,6 +3037,15 @@ mod tests {
     }
 
     fn fixture_keyed(openrouter_key: Option<crate::openrouter::ApiKey>) -> (Arc<Hub>, Arc<McpState<HubBackend>>) {
+        fixture_full(openrouter_key, 0)
+    }
+
+    /// `fixture` whose Muster listens on `port` as far as `owner_terminal` is concerned.
+    fn fixture_on_port(port: u16) -> (Arc<Hub>, Arc<McpState<HubBackend>>) {
+        fixture_full(None, port)
+    }
+
+    fn fixture_full(openrouter_key: Option<crate::openrouter::ApiKey>, port: u16) -> (Arc<Hub>, Arc<McpState<HubBackend>>) {
         let store = Store::open_memory().unwrap();
         let ws = store.insert_workspace("repo", "/w/repo", false, 0).unwrap();
         let mut ch = crate::mcp::guard::test_channel(0);
@@ -2959,7 +3060,7 @@ mod tests {
             store.insert_session(&StoredSession { info, extra_args: vec![] }).unwrap();
         }
         let cfg = crate::hub::HubConfig {
-            port: 0,
+            port,
             client_token: "t".into(),
             muster_bin: std::path::PathBuf::from("/bin/true"),
             terminal_host: None,
@@ -4208,9 +4309,14 @@ mod tests {
         let e = call(&hub, "prefs.set", json!({"antigravity_messaging": true})).await.unwrap_err();
         assert!(e.contains(ON_BY_OWNER), "{e}");
         assert_eq!(get().await, false);
-        // The owner, in a terminal outside Muster: on, and every window hears it.
+        // Naming no session shows nothing: a call whose program Muster can't place is refused.
+        let e = call(&hub, "antigravity_messaging.set", json!({"on": true})).await.unwrap_err();
+        assert!(e.contains(ON_BY_OWNER) && e.contains("can't tell which program"), "{e}");
+        assert_eq!(get().await, false);
+        // The owner, in a terminal outside Muster (what `http_call` checked): on, and every window hears it.
         let mut rx = hub.subscribe();
-        assert_eq!(call(&hub, "antigravity_messaging.set", json!({"on": true})).await.unwrap()["on"], true);
+        let owner = OWNER_TERMINAL.scope(true, call(&hub, "antigravity_messaging.set", json!({"on": true}))).await;
+        assert_eq!(owner.unwrap()["on"], true);
         assert_eq!(drain(&mut rx, "prefs_changed").last().unwrap()["antigravity_messaging"], true);
         assert_eq!(get().await, true);
         // Off works from a session too.
@@ -4221,7 +4327,7 @@ mod tests {
         assert_eq!(r["antigravity_messaging"], true);
         assert_eq!(call(&hub, "prefs.set", json!({"antigravity_messaging": false})).await.unwrap()["antigravity_messaging"], false);
         // Other preferences leave it as it is.
-        call(&hub, "antigravity_messaging.set", json!({"on": true})).await.unwrap();
+        OWNER_TERMINAL.scope(true, call(&hub, "antigravity_messaging.set", json!({"on": true}))).await.unwrap();
         assert_eq!(call(&hub, "prefs.set", json!({"cache_warn": false})).await.unwrap()["antigravity_messaging"], true);
     }
 
@@ -4249,9 +4355,11 @@ mod tests {
         assert!(refused(call(&hub, "agent.ask", json!({"agent": "rpc-agy", "text": "status?"})).await));
         let log = hub.store().agent_messages(Some(hub.agents().get("rpc-agy").unwrap().id), None, 10).unwrap();
         assert!(log.len() >= 2 && log.iter().all(|m| m.refused.as_deref() == Some(REFUSAL)), "{log:?}");
-        // The owner's own send and keys pass the switch (session 3 isn't running here, so they stop there).
+        // The owner's own send and keys (from a terminal outside Muster, what `http_call` checked) pass the
+        // switch (session 3 isn't running here, so they stop there).
         for (method, p) in [("session.send", json!({"id": 3, "text": "go"})), ("session.input", json!({"id": 3, "data": "go"}))] {
-            assert!(!call(&hub, method, p).await.is_err_and(|e| e.contains(REFUSAL)), "{method}");
+            let r = OWNER_TERMINAL.scope(true, call(&hub, method, p)).await;
+            assert!(!r.is_err_and(|e| e.contains(REFUSAL)), "{method}");
         }
         // Claude sessions are unaffected.
         assert!(!refused(call(&hub, "session.send", json!({"id": 2, "text": "go", "from_session": 1})).await));
@@ -4263,5 +4371,141 @@ mod tests {
             let spawn = json!({"channel_id": 1, "kind": "antigravity", "prompt": "build it", "from_session": from});
             assert!(!refused(call(&hub, "session.spawn", spawn).await), "new from {from}");
         }
+    }
+
+    /// One call over Muster's WebSocket as `ws_session` routes it (`handle_request`), from
+    /// connection `conn` on `link`: its response.
+    async fn ws_call(hub: &Arc<Hub>, conn: u64, link: &WsLink, method: &str, params: Value) -> Value {
+        let (out, mut out_rx) = mpsc::channel(16);
+        let (resp, mut resp_rx) = mpsc::channel(16);
+        let attachments = Arc::default();
+        let req = Request { id: json!(1), method: method.into(), params };
+        handle_request(hub, &Principal::Local, conn, link, req, &out, &resp, &attachments).await;
+        let m = tokio::time::timeout(Duration::from_secs(20), async {
+            tokio::select! { Some(m) = resp_rx.recv() => m, Some(m) = out_rx.recv() => m }
+        })
+        .await
+        .expect("a response");
+        let Message::Text(t) = m else { panic!("not text: {m:?}") };
+        serde_json::from_str(t.as_str()).unwrap()
+    }
+
+    /// One `POST /api/rpc` call from TCP peer `peer`: its response.
+    async fn http(hub: &Arc<Hub>, peer: Option<std::net::SocketAddr>, method: &str, params: Value) -> Value {
+        let body = serde_json::to_vec(&json!({"id": 1, "method": method, "params": params})).unwrap();
+        http_call(hub, &Principal::Local, &body, peer).await
+    }
+
+    fn error_text(r: &Value) -> &str {
+        r["error"]["message"].as_str().unwrap_or_default()
+    }
+
+    /// Both ends of a loopback connection and its listener, kept alive while the connection is used.
+    type Streams = (std::net::TcpStream, std::net::TcpStream, std::net::TcpListener);
+
+    /// A hub whose Muster port is a real loopback listener, and a connection to it held by this
+    /// test process: what the CLI's `/api/rpc` call looks like to `owner_terminal`. Keep the
+    /// streams alive while it is used.
+    fn hub_with_cli_connection() -> (Arc<Hub>, Arc<McpState<HubBackend>>, Option<std::net::SocketAddr>, Streams) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let (hub, st) = fixture_on_port(listener.local_addr().unwrap().port());
+        let client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server_end, _) = listener.accept().unwrap();
+        let peer = Some(client.local_addr().unwrap());
+        (hub, st, peer, (client, server_end, listener))
+    }
+
+    /// Turning `antigravity-messaging` on takes a connection shown to be the owner's, on every
+    /// transport: a program inside a Muster session that leaves out `from_session` (here this test
+    /// process stands for session 2's process) is refused over `/api/rpc` and over a WebSocket,
+    /// the dedicated setter and `prefs.set` alike. From outside every session, the owner's terminal
+    /// and the ⋯ menu's own request (web/src/actions.ts `setAntigravityMessaging`) turn it on.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn turning_antigravity_messaging_on_takes_a_connection_shown_to_be_the_owners() {
+        use crate::agy_switch::ON_BY_OWNER;
+        let (hub, _st, peer, _cli) = hub_with_cli_connection();
+        let (window, _w) = window_link();
+        hub.claim_window(31, None).unwrap();
+        let (script, _s) = window_link();
+        let turn_on = [("antigravity_messaging.set", json!({"on": true})), ("prefs.set", json!({"antigravity_messaging": true}))];
+        hub.set_pid_for_test(2, Some(std::process::id()));
+        for (method, params) in &turn_on {
+            let r = http(&hub, peer, method, params.clone()).await;
+            assert!(error_text(&r).contains(ON_BY_OWNER) && error_text(&r).contains("inside a Muster session"), "{method}: {r}");
+            let r = ws_call(&hub, 31, &window, method, params.clone()).await;
+            assert!(error_text(&r).contains(ON_BY_OWNER) && error_text(&r).contains("started in one of Muster's sessions"), "{method}: {r}");
+        }
+        assert!(!crate::agy_switch::on(&hub));
+        // Off works from there.
+        assert_eq!(http(&hub, peer, "antigravity_messaging.set", json!({"on": false})).await["result"]["on"], false);
+        // From outside every session: the menu's click turns it on, and so does the owner's terminal.
+        hub.set_pid_for_test(2, None);
+        let r = ws_call(&hub, 31, &window, "prefs.set", json!({"antigravity_messaging": true})).await;
+        assert_eq!(r["result"]["antigravity_messaging"], true, "{r}");
+        assert!(crate::agy_switch::on(&hub));
+        assert_eq!(http(&hub, peer, "prefs.set", json!({"antigravity_messaging": false})).await["result"]["antigravity_messaging"], false);
+        assert_eq!(http(&hub, peer, "antigravity_messaging.set", json!({"on": true})).await["result"]["on"], true);
+        crate::agy_switch::set(&hub, false, true).unwrap();
+        // A script's WebSocket (it holds no window), outside every session too: refused.
+        for (method, params) in &turn_on {
+            let r = ws_call(&hub, 32, &script, method, params.clone()).await;
+            assert!(error_text(&r).contains(ON_BY_OWNER), "{method}: {r}");
+        }
+        assert!(!crate::agy_switch::on(&hub));
+    }
+
+    /// While `antigravity-messaging` is off, a call that names no session types into Antigravity
+    /// (a prompt, keys, a first prompt for `muster new` or a new channel) only when its connection
+    /// shows it is the owner's: a program inside a session that leaves out `from_session` is refused
+    /// over `/api/rpc` and over a WebSocket, and a call Muster can't place is refused too. A paired
+    /// device keeps the owner's way in; Claude targets, and the setting on, are as before.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn while_off_input_that_names_no_session_reaches_antigravity_only_from_the_owner() {
+        use crate::agy_switch::REFUSAL;
+        let (hub, _st, peer, _cli) = hub_with_cli_connection();
+        hub.edit_session_for_test(3, |s| s.kind = SessionKind::Antigravity);
+        let (window, _w) = window_link();
+        hub.claim_window(41, None).unwrap();
+        let ws_id = hub.channel(1).unwrap().workspace_id;
+        let into_agy = [
+            ("session.send", json!({"id": 3, "text": "go"})),
+            ("session.input", json!({"id": 3, "data": "go\r"})),
+            ("session.spawn", json!({"channel_id": 1, "kind": "antigravity", "prompt": "build it"})),
+            ("channel.create", json!({"workspace_id": ws_id, "agent": "antigravity", "prompt": "build it"})),
+        ];
+        let refused = |r: &Value| error_text(r).contains(REFUSAL);
+        hub.set_pid_for_test(2, Some(std::process::id()));
+        for (method, params) in &into_agy {
+            let r = http(&hub, peer, method, params.clone()).await;
+            assert!(refused(&r) && error_text(&r).contains("inside a Muster session"), "{method} over /api/rpc: {r}");
+            let r = ws_call(&hub, 41, &window, method, params.clone()).await;
+            assert!(refused(&r) && error_text(&r).contains("started in one of Muster's sessions"), "{method} over the WebSocket: {r}");
+            assert!(call(&hub, method, params.clone()).await.is_err_and(|e| e.contains(REFUSAL)), "{method} with no connection known");
+            let r = dispatch(&hub, &Principal::Device { id: 1 }, method, params.clone()).await;
+            assert!(!r.is_err_and(|e| e.0.contains(REFUSAL)), "{method} from a paired device");
+        }
+        // Claude targets: as before.
+        let r = http(&hub, peer, "session.send", json!({"id": 2, "text": "go"})).await;
+        assert!(!refused(&r), "{r}");
+        let r = http(&hub, peer, "session.spawn", json!({"channel_id": 1, "kind": "claude", "prompt": "build it"})).await;
+        assert!(!refused(&r), "{r}");
+        // From outside every session: the owner's terminal and window pass the switch.
+        hub.set_pid_for_test(2, None);
+        for (method, params) in &into_agy {
+            let r = http(&hub, peer, method, params.clone()).await;
+            assert!(!refused(&r), "{method} from the owner's terminal: {r}");
+            let r = ws_call(&hub, 41, &window, method, params.clone()).await;
+            assert!(!refused(&r), "{method} from the owner's window: {r}");
+        }
+        // On: the program inside a session passes the switch too.
+        crate::agy_switch::set(&hub, true, true).unwrap();
+        hub.set_pid_for_test(2, Some(std::process::id()));
+        for (method, params) in &into_agy {
+            let r = http(&hub, peer, method, params.clone()).await;
+            assert!(!refused(&r), "{method} while on: {r}");
+        }
+        hub.set_pid_for_test(2, None);
     }
 }

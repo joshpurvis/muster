@@ -4,7 +4,7 @@
 //! While it is off, every automated way into an Antigravity terminal is refused with one reason
 //! (`refusal`): an agent's or session's message (ask_agent, tell_agent, send_message, reply,
 //! request_session, the CLI's `send`, `ask`, `keys` and `new` run inside a Muster session), a
-//! spawn's first prompt, a schedule's, reminder's or trigger's run, the answer to a question or the
+//! spawn of an Antigravity session (prompt or not), a schedule's, reminder's or trigger's run, the answer to a question or the
 //! result of a pull request card, a waiting message handed over at a start, panel events, and a
 //! wake of an asleep agent for any of these (refused before it wakes). The checks sit at each entry
 //! (`check`, `check_agent`), so the sender hears why before anything is stored, queued or woken;

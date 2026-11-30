@@ -1296,8 +1296,8 @@ whether Muster types automated prompts into Antigravity agents and sessions (src
 it is off, Muster refuses each of them with one reason, at its entry, before anything is stored,
 queued, spawned or woken: agent messages (`agent.ask` and the MCP message tools, whoever sends them),
 `session.send` and `session.input` with a `from_session` (the CLI inside a Muster session),
-`session.spawn` and `channel.create` of an Antigravity session with a `prompt` and a provenance or
-`from_session`, schedule, reminder and trigger runs (refused when they fire), answers to questions and
+`session.spawn` and `channel.create` of an Antigravity session (with or without a `prompt`) with a
+provenance or `from_session`, `agent.start` of an Antigravity agent (or one switching to it), schedule, reminder and trigger runs (refused when they fire), answers to questions and
 pull request card results, replies typed into an asker, waiting messages handed over at a kind switch
 (marked expired and refused, so they never land later), panel event batches (left with their panels),
 and wakes of an asleep Antigravity agent for any of these (and for a panel click). The prompt queue
@@ -1306,8 +1306,8 @@ when its queue is kicked, before it is typed, and right before Enter; turning th
 back every automated item already waiting. Untouched: the owner's keys in the tab, approvals,
 interrupts, and Muster's own `/mcp` and `/clear` startup commands for agy (commands to the CLI, not
 messages to the model). A call without `from_session` (`session.send`, `session.input`, and
-`session.spawn` or `channel.create` of an Antigravity session with a `prompt`) still goes while it
-is off, but only from the owner, shown by its connection, since any program inside a session can
+`session.spawn` or `channel.create` of an Antigravity session, `agent.start` of an Antigravity agent)
+still goes while it is off, but only from the owner, shown by its connection, since any program inside a session can
 leave `from_session` out: a paired device (the phone), a WebSocket of Muster's window (the checks
 `schedule.approve` makes), or `/api/rpc` from a program outside every session's process tree and
 control group (`rpc::owner_terminal`, as for `--lead on`). Anything else, and a connection Muster

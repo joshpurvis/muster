@@ -794,8 +794,8 @@ off, every tool that would put a prompt into an Antigravity terminal is refused 
 antigravity-messaging setting is off. …"), before anything is stored, queued, spawned or woken:
 `ask_agent`, `tell_agent` (with either `wake`), `send_message` (either `wake`), `request_session`,
 `reply` to an Antigravity asker (agent or session: the reply's status is `refused`), `spawn_session`
-of `kind: "antigravity"` with a `prompt` (without one it still starts), and the CLI's `send`, `ask`,
-`keys` and `new` run inside a Muster session. Refusals of agent messages are kept in the agent's
+of `kind: "antigravity"` (with or without a `prompt`: agents start no Antigravity session), and the
+CLI's `send`, `ask`, `keys`, `new` and `agent start` of an Antigravity agent run inside a Muster session. Refusals of agent messages are kept in the agent's
 message log, as other refusals are. Schedules, reminders and triggers for an Antigravity agent are
 refused when they fire (the run is `refused` with that reason), an answer to a question or a pull
 request card's result is refused to its poster, panel events stay with their panels (read them with

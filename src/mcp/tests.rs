@@ -2772,7 +2772,8 @@ fn with_antigravity(m: &Mock) {
 /// `antigravity-messaging` off (src/agy_switch.rs): every MCP tool that would type into an
 /// Antigravity agent or session is refused with one reason, before anything is delivered, kept,
 /// spawned or woken; the agent refusals are kept for the sender's log. Claude and Codex agents
-/// are unaffected, a spawn without a prompt still starts, and with the setting on it all goes.
+/// are unaffected, an agent starts no Antigravity session even without a prompt, and with the
+/// setting on it all goes.
 #[tokio::test]
 async fn antigravity_messaging_off_refuses_every_tool_that_types_into_antigravity() {
     use crate::agy_switch::REFUSAL;
@@ -2788,6 +2789,7 @@ async fn antigravity_messaging_off_refuses_every_tool_that_types_into_antigravit
         ("send_message", json!({"session_id": 6, "text": "fyi", "wake": false})),
         ("request_session", json!({"session_id": 6, "text": "go"})),
         ("spawn_session", json!({"kind": "antigravity", "prompt": "build it"})),
+        ("spawn_session", json!({"kind": "antigravity"})),
     ];
     for (tool, args) in &refused {
         let (t, err) = call(&st, tool, args.clone()).await;
@@ -2799,9 +2801,6 @@ async fn antigravity_messaging_off_refuses_every_tool_that_types_into_antigravit
         assert_eq!(d.sessions.len(), sessions, "nothing spawned");
         assert_eq!(d.refused, vec![(5, REFUSAL.to_string()), (5, REFUSAL.to_string())], "ask and tell are in agy's log");
     }
-    // Without a prompt, an Antigravity session still starts.
-    let (t, err) = call(&st, "spawn_session", json!({"kind": "antigravity"})).await;
-    assert!(!err, "{t}");
     // Claude and Codex agents are unaffected.
     let (t, err) = call(&st, "tell_agent", json!({"agent": "ada", "text": "go", "wake": true})).await;
     assert!(!err, "{t}");

@@ -654,10 +654,9 @@ async fn dispatch_inner(hub: &Arc<Hub>, who: &Principal, method: &str, params: V
             }
             let mut p: CreateChannel = parse(params)?;
             p.prov = spawn_prov(hub, p.from_session, p.agent)?;
-            // As `session.spawn`: a first prompt that names no session, the owner's only when shown.
+            // As `session.spawn`: a start that names no session, the owner's only when shown.
             if let Some(kind) = p.agent
                 && p.from_session.is_none()
-                && has_prompt(p.prompt.as_deref())
             {
                 human_into_antigravity(hub, who, via, kind).await?;
             }
@@ -754,9 +753,9 @@ async fn dispatch_inner(hub: &Arc<Hub>, who: &Principal, method: &str, params: V
             }
             let mut p: SpawnSession = parse(params)?;
             p.prov = spawn_prov(hub, p.from_session, Some(p.kind))?;
-            // A first prompt that names no session: the owner's only when shown (Hub::spawn_session
-            // refuses the rest for Antigravity while the setting is off).
-            if p.from_session.is_none() && has_prompt(p.prompt.as_deref()) {
+            // A start that names no session: the owner's only when shown (Hub::spawn_session refuses
+            // the rest for Antigravity while the setting is off), with or without a first prompt.
+            if p.from_session.is_none() {
                 human_into_antigravity(hub, who, via, p.kind).await?;
             }
             to_value(hub.spawn_session(p).await?)
@@ -1368,6 +1367,14 @@ async fn dispatch_inner(hub: &Arc<Hub>, who: &Principal, method: &str, params: V
                 window_id: Option<WindowId>,
             }
             let p: P = parse(params)?;
+            // While `antigravity-messaging` is off, an Antigravity agent (or one switching to it)
+            // starts only for the owner, shown by the call's connection: a click in Muster's window,
+            // the CLI in a terminal outside Muster, or the phone. Never for a program in a session.
+            if let Some(a) = hub.agents().get(&p.name)
+                && crate::agy_switch::check_agent(hub, &a).is_err()
+            {
+                human_into_antigravity(hub, who, via, SessionKind::Antigravity).await?;
+            }
             let bs = crate::agents::start(hub, &p.name, p.fresh, p.window_id).await?;
             if let Some(at) = bs.woke {
                 let cause = if p.fresh { "you chose Start fresh" } else { "you chose Wake" };
@@ -2086,11 +2093,6 @@ fn caller(hub: &Hub, from: Option<SessionId>) -> Result<Caller, RpcError> {
         Some(i) if i.kind == SessionKind::Shell => Ok(Caller::Shell(s)),
         Some(_) => Ok(Caller::Agent(s)),
     }
-}
-
-/// A first prompt with text in it (`Hub::spawn_session` starts without one either way).
-fn has_prompt(prompt: Option<&str>) -> bool {
-    prompt.is_some_and(|p| !p.trim().is_empty())
 }
 
 /// What a shell session's prompt carries: its provenance one hop on, else the human's.
@@ -4332,7 +4334,7 @@ mod tests {
     }
 
     /// While `antigravity-messaging` is off, the CLI inside a Muster session (an agent's session or a
-    /// shell tab) can't send, ask, type keys into or start with a prompt an Antigravity agent or
+    /// shell tab) can't send, ask, type keys into or start (prompt or not) an Antigravity agent or
     /// session; the owner's CLI outside Muster passes the switch (`session.send`, `keys`).
     #[tokio::test]
     async fn the_cli_inside_a_session_cant_type_into_antigravity_while_off() {
@@ -4350,7 +4352,15 @@ mod tests {
             assert!(refused(call(&hub, "agent.ask", json!({"agent": "rpc-agy", "text": "status?", "from_session": from})).await), "ask from {from}");
             let spawn = json!({"channel_id": 1, "kind": "antigravity", "prompt": "build it", "from_session": from});
             assert!(refused(call(&hub, "session.spawn", spawn).await), "new from {from}");
+            // No prompt either: an agent or a shell tab starts no Antigravity session.
+            let spawn = json!({"channel_id": 1, "kind": "antigravity", "from_session": from});
+            assert!(refused(call(&hub, "session.spawn", spawn).await), "new without a prompt from {from}");
         }
+        // `muster agent start` of an Antigravity agent: only the owner, shown by the connection (none
+        // is known here, so it is refused); from the owner's terminal it passes the switch.
+        assert!(refused(call(&hub, "agent.start", json!({"name": "rpc-agy"})).await), "agent start");
+        let r = OWNER_TERMINAL.scope(true, call(&hub, "agent.start", json!({"name": "rpc-agy"}))).await;
+        assert!(!r.is_err_and(|e| e.contains(REFUSAL)), "agent start from the owner's terminal");
         // An agent message is typed in by Muster whoever asks, the owner's `muster ask` too.
         assert!(refused(call(&hub, "agent.ask", json!({"agent": "rpc-agy", "text": "status?"})).await));
         let log = hub.store().agent_messages(Some(hub.agents().get("rpc-agy").unwrap().id), None, 10).unwrap();
@@ -4456,7 +4466,7 @@ mod tests {
     }
 
     /// While `antigravity-messaging` is off, a call that names no session types into Antigravity
-    /// (a prompt, keys, a first prompt for `muster new` or a new channel) only when its connection
+    /// (a prompt, keys, `muster new` or a new channel, with or without a first prompt) only when its connection
     /// shows it is the owner's: a program inside a session that leaves out `from_session` is refused
     /// over `/api/rpc` and over a WebSocket, and a call Muster can't place is refused too. A paired
     /// device keeps the owner's way in; Claude targets, and the setting on, are as before.
@@ -4474,6 +4484,8 @@ mod tests {
             ("session.input", json!({"id": 3, "data": "go\r"})),
             ("session.spawn", json!({"channel_id": 1, "kind": "antigravity", "prompt": "build it"})),
             ("channel.create", json!({"workspace_id": ws_id, "agent": "antigravity", "prompt": "build it"})),
+            ("session.spawn", json!({"channel_id": 1, "kind": "antigravity"})),
+            ("channel.create", json!({"workspace_id": ws_id, "agent": "antigravity"})),
         ];
         let refused = |r: &Value| error_text(r).contains(REFUSAL);
         hub.set_pid_for_test(2, Some(std::process::id()));

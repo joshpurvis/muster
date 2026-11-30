@@ -213,11 +213,12 @@ impl std::fmt::Display for SpawnRetained {
     }
 }
 
-/// A session of `kind` started with `prompt` may be: a first prompt typed for another session or
-/// agent (`automated`: a provenance, or the CLI inside a Muster session) is refused for Antigravity
-/// while `antigravity-messaging` is off (src/agy_switch.rs). Without a prompt it starts either way.
-fn spawn_prompt_allowed(hub: &Hub, kind: SessionKind, prompt: Option<&str>, automated: bool) -> anyhow::Result<()> {
-    if automated && prompt.is_some_and(|p| !p.trim().is_empty()) {
+/// May a session of `kind` be started? One started for another session or agent (`automated`: a
+/// provenance, or the CLI inside a Muster session) is refused for Antigravity while
+/// `antigravity-messaging` is off (src/agy_switch.rs), with or without a first prompt. The owner's
+/// own starts (Muster's window, a terminal outside Muster) are not automated.
+fn spawn_allowed(hub: &Hub, kind: SessionKind, automated: bool) -> anyhow::Result<()> {
+    if automated {
         crate::agy_switch::check(hub, kind).map_err(anyhow::Error::msg)?;
     }
     Ok(())
@@ -2413,7 +2414,7 @@ impl Hub {
         self.ensure_not_shutting_down()?;
         // Before any channel or worktree is made (src/agy_switch.rs).
         if let Some(kind) = req.agent {
-            spawn_prompt_allowed(self, kind, req.prompt.as_deref(), req.prov.is_some() || req.from_session.is_some())?;
+            spawn_allowed(self, kind, req.prov.is_some() || req.from_session.is_some())?;
         }
         let ws = self
             .workspace(req.workspace_id)
@@ -3353,7 +3354,7 @@ impl Hub {
 
     pub async fn spawn_session(self: &Arc<Self>, req: SpawnSession) -> anyhow::Result<SessionInfo> {
         self.ensure_not_shutting_down()?;
-        spawn_prompt_allowed(self, req.kind, req.prompt.as_deref(), req.prov.is_some() || req.from_session.is_some())?;
+        spawn_allowed(self, req.kind, req.prov.is_some() || req.from_session.is_some())?;
         let ch = self
             .channel(req.channel_id)
             .ok_or_else(|| anyhow::anyhow!("no such channel: {}", req.channel_id))?;

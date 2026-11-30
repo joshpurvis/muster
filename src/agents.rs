@@ -11,13 +11,13 @@
 //!
 //! Provenance: every session has the origin (`human`, `schedule`, `webhook`) and hop of the
 //! message it is handling ("prov", runtime only). It is set when muster actually types an
-//! attributed prompt into the session (`on_delivered`, called by the injector right before it
+//! attributed prompt into the session (`on_delivered_at`, called by the injector right before it
 //! presses Enter): a prompt from an agent carries that agent's origin at hop+1, a prompt from
 //! the human through a client clears it. A session spawned by an agent starts with the
 //! spawner's provenance (`set_prov`), and keeps it until it receives another attributed
 //! prompt. A hook can never lower it on its own: a prompt without an envelope counts as the
-//! human's only if the daemon saw human input for that session through a client connection
-//! since the last attributed delivery (`note_human_input`). No entry = human-rooted, hop 0.
+//! human's when the daemon recorded the human's keystrokes, submitted their prompt, or started
+//! the session with their prompt on its command line. No entry = human-rooted, hop 0.
 //!
 //! Lead agents (`Agent::lead`, set only by the human): what a lead agent's session sends or spawns
 //! starts from `sending_prov`, origin `human` with the session's own hop, whatever started its
@@ -1171,7 +1171,7 @@ struct Attributions {
     antigravity_cursors: HashMap<SessionId, crate::store::HookCursor>,
     /// When the human last had a prompt of their own taken in by each named agent (agent id ->
     /// Unix ms), whichever tab it ran in: typed at its input box, or sent from a terminal or the
-    /// window as the human's (`on_delivered` with `Source::Human`). Messages from agents,
+    /// window as the human's (`on_delivered_at` with `Source::Human`). Messages from agents,
     /// schedules and answers are not. Read by the cold-answer rule (src/relay.rs
     /// `fresh_verdict`): an agent the human worked with in the last day keeps its conversation.
     #[serde(default)]
@@ -1378,8 +1378,7 @@ impl Registry {
 
     /// Persist before publishing attribution or allowing the corresponding input.
     /// Failed writes cannot turn a non-human chain into a human-rooted one on restart.
-    fn edit_runtime<T>(&self, edit: impl FnOnce(&mut Attributions) -> T) -> anyhow::Result<T> {
-        let mut inner = self.inner.lock();
+    fn edit_runtime<T>(&self, inner: &mut RegInner, edit: impl FnOnce(&mut Attributions) -> T) -> anyhow::Result<T> {
         let mut next = inner.runtime.clone();
         let result = edit(&mut next);
         if next != inner.runtime {
@@ -1388,7 +1387,7 @@ impl Registry {
             inner.runtime = next;
         }
         // Stamps describe only sessions still marked.
-        let RegInner { runtime, human_stamps, .. } = &mut *inner;
+        let RegInner { runtime, human_stamps, .. } = inner;
         human_stamps.retain(|id, _| runtime.human_seen.contains(id));
         Ok(result)
     }
@@ -1601,7 +1600,7 @@ impl Registry {
 
     /// A session spawned by an agent starts with the spawner's provenance.
     pub fn set_prov(&self, id: SessionId, prov: Option<Prov>) -> anyhow::Result<()> {
-        self.edit_runtime(|state| {
+        self.edit_runtime(&mut self.inner.lock(), |state| {
             match prov {
                 Some(prov) => { state.prov.insert(id, prov); }
                 None => { state.prov.remove(&id); }
@@ -1609,13 +1608,20 @@ impl Registry {
         })
     }
 
-    /// Persist attribution before the injector submits the prompt.
+    #[cfg(test)]
     pub fn on_delivered(&self, id: SessionId, source: Source, now: i64) -> anyhow::Result<()> {
-        let agent = self.by_session(id).map(|a| a.id);
-        self.edit_runtime(|state| {
-            state.human_seen.remove(&id);
+        self.on_delivered_at(id, source, now, 0)
+    }
+
+    /// Persist attribution before the injector submits the prompt. A human submission
+    /// supersedes earlier keystrokes and marks its own prompt hook.
+    pub(crate) fn on_delivered_at(&self, id: SessionId, source: Source, now: i64, seq: u64) -> anyhow::Result<()> {
+        let mut inner = self.inner.lock();
+        let agent = inner.agents.values().find(|a| a.session_id == Some(id)).map(|a| a.id);
+        self.edit_runtime(&mut inner, |state| {
             match source {
                 Source::Human => {
+                    state.human_seen.insert(id);
                     state.prov.remove(&id);
                     state.active.remove(&id);
                     if let Some(a) = agent {
@@ -1623,6 +1629,7 @@ impl Registry {
                     }
                 }
                 Source::Chain(prov) => {
+                    state.human_seen.remove(&id);
                     state.prov.insert(id, prov);
                     match prov.msg_id {
                         Some(msg) => {
@@ -1633,7 +1640,11 @@ impl Registry {
                     }
                 }
             }
-        })
+        })?;
+        if source == Source::Human {
+            inner.human_stamps.insert(id, (seq, seq));
+        }
+        Ok(())
     }
 
     /// May a refusal from `sender` be stored now? `Some(n)`: yes, and `n` earlier ones were
@@ -1664,7 +1675,7 @@ impl Registry {
     /// Keystrokes or a prompt from the human, through a client or device connection.
     #[cfg(test)]
     pub fn note_human_input(&self, id: SessionId) -> anyhow::Result<()> {
-        self.edit_runtime(|state| { state.human_seen.insert(id); })
+        self.edit_runtime(&mut self.inner.lock(), |state| { state.human_seen.insert(id); })
     }
 
     /// Several sessions' markers in one save (the hub's attribution boundary), each with
@@ -1764,7 +1775,7 @@ impl Registry {
     }
 
     pub fn forget_session(&self, id: SessionId) {
-        if let Err(error) = self.edit_runtime(|state| {
+        if let Err(error) = self.edit_runtime(&mut self.inner.lock(), |state| {
             state.prov.remove(&id);
             state.active.remove(&id);
             state.human_seen.remove(&id);

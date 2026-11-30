@@ -30,6 +30,79 @@ impl Replay {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_human_session_send_shows_a_deep_note_and_wakes_the_next_agent_at_hop_one() {
+    let replay = Replay::new().await;
+    let [alpha, beta] = ["alpha", "beta"].map(|name| replay.hub.agents.get(name).unwrap());
+    replay.note(&beta, &alpha, "Earlier report", 8).await;
+
+    let send = crate::rpc::dispatch(&replay.hub, &crate::devices::Principal::Local, "session.send",
+        json!({"id": alpha.session_id, "text": "Continue"}));
+    let (sent, context) = tokio::join!(send, replay.submitted_turn(&alpha));
+    assert_eq!(sent.map_err(|e| e.0).unwrap()["delivered"], true);
+    assert!(String::from_utf8_lossy(&context).contains("Earlier report"));
+    assert_eq!(replay.hub.agents.prov(alpha.session_id.unwrap()).unwrap().hop, 0);
+
+    let (sent, _) = tokio::join!(replay.send(&alpha, &beta), replay.submitted_turn(&beta));
+    assert_eq!(sent.unwrap().1.hop, 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_chain_prompt_still_takes_the_depth_of_the_note_it_shows() {
+    let replay = Replay::new().await;
+    let [alpha, beta] = ["alpha", "beta"].map(|name| replay.hub.agents.get(name).unwrap());
+    let id = alpha.session_id.unwrap();
+    replay.note(&beta, &alpha, "Earlier report", 8).await;
+    replay.hub.note_human_input(id);
+    let source = agents::Source::Chain(agents::Prov { origin: Origin::Human, hop: 1, msg_id: None });
+    let send = crate::inject::send(&replay.hub, id, "Continue".into(), Default::default(), beta.name.clone(), source);
+    let (sent, context) = tokio::join!(send, replay.submitted_turn(&alpha));
+    assert!(sent.unwrap().delivered);
+    assert!(String::from_utf8_lossy(&context).contains("Earlier report"));
+    assert_eq!(replay.hub.agents.prov(id).unwrap().hop, 8);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_human_first_prompt_passed_on_the_command_line_keeps_hop_zero() {
+    use muster_terminal_protocol::{Command, Request, Response, TerminalStatus, wire::{self, Frame}};
+    let (host, directory, server) = crate::terminal::testing::fake_host("first-prompt", |listener| {
+        let mut subscriptions = Vec::new();
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let request: Request = wire::read(&mut stream).unwrap().decode().unwrap();
+            let response = match request.command {
+                Command::Inventory => Response::Inventory(vec![]),
+                Command::Events | Command::InputStream => {
+                    wire::write(&mut stream, &Frame::json(&Response::Attached).unwrap()).unwrap();
+                    subscriptions.push(stream);
+                    continue;
+                }
+                Command::Spawn(spec) => {
+                    assert_eq!(spec.args.last().unwrap(), "Continue");
+                    let status = TerminalStatus { run: spec.run, pid: Some(1), alive: true, drained: false,
+                        has_processes: true, exit_code: None, title: None, cols: spec.cols, rows: spec.rows,
+                        output_seq: 0, last_output_at: 0, application_cursor: false, log_persisted: true, cwd: spec.cwd };
+                    wire::write(&mut stream, &Frame::json(&Response::Status(status)).unwrap()).unwrap();
+                    return spec.env["MUSTER_TOKEN"].clone();
+                }
+                _ => panic!("unexpected terminal request"),
+            };
+            wire::write(&mut stream, &Frame::json(&response).unwrap()).unwrap();
+        }
+        unreachable!()
+    });
+    let hub = fixture(Some(host));
+    let req = json!({"channel_id": 1, "kind": "claude", "cwd": directory, "prompt": "Continue"});
+    let session = hub.spawn_session(serde_json::from_value(req).unwrap()).await.unwrap();
+    let token = server.join().unwrap();
+    let route = Route { origin: Origin::Human, hop: 8, reply_to: None };
+    crate::quiet::send_session(&hub, &session, "alpha".into(), None, route, "Earlier report".into(), None, None).unwrap();
+    let offered = crate::quiet::take(&hub, session.id, None).await.unwrap();
+    assert!(offered["context"].as_str().unwrap().contains("Earlier report"));
+    hub.handle_hook(&token, "UserPromptSubmit", json!({"prompt": "Continue"})).unwrap();
+    assert_eq!(hub.agents.prov(session.id).unwrap().hop, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn proof_b_a_final_message_answering_a_waking_tell_reaches_the_sender() {
     let replay = Replay::new().await;
     let hub = &replay.hub;

@@ -688,13 +688,17 @@ pub struct UiPrefs {
     /// Muster starts a resting named agent with a very large conversation in a new one by itself
     /// (src/auto_reset.rs). Off by default; changed only by a click in Muster's window.
     pub auto_reset: bool,
+    /// Muster types automated messages into Antigravity agents and sessions (src/agy_switch.rs).
+    /// Off by default, also for preferences saved before it existed; turned on only by the owner.
+    pub antigravity_messaging: bool,
     /// Raised by every `prefs.set`, so a client can tell a stale reply from a newer change.
     pub revision: u64,
 }
 
 impl Default for UiPrefs {
     fn default() -> Self {
-        Self { decorations: true, shell: None, cache_warn: true, cache_ttl: Default::default(), auto_reset: false, revision: 0 }
+        Self { decorations: true, shell: None, cache_warn: true, cache_ttl: Default::default(), auto_reset: false,
+            antigravity_messaging: false, revision: 0 }
     }
 }
 
@@ -709,6 +713,8 @@ pub struct UiPrefsChange {
     pub cache_ttl: Option<crate::cache::CacheTtlChange>,
     /// Only from a click in Muster's window (`rpc::dispatch_via`, `Via::Window`).
     pub auto_reset: Option<bool>,
+    /// Only through `agy_switch::set`: on takes the owner (`rpc::dispatch_via`).
+    pub antigravity_messaging: Option<bool>,
 }
 
 pub fn now_ms() -> i64 {

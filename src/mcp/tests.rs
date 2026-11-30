@@ -53,6 +53,8 @@ struct Data {
     replies: HashMap<SessionId, String>,
     /// Refused messages kept for the log: (to agent, reason).
     refused: Vec<(i64, String)>,
+    /// `antigravity-messaging` is off (on in the mock unless a test turns it off).
+    agy_off: bool,
 }
 
 struct Mock {
@@ -143,6 +145,7 @@ impl Mock {
 
 impl Backend for Arc<Mock> {
     fn guard_store(&self) -> Option<crate::store::Store> { Some(self.store.clone()) }
+    fn antigravity_messaging(&self) -> bool { !self.d.lock().agy_off }
     fn session_by_token(&self, token: &str) -> Option<SessionId> {
         self.d.lock().tokens.get(token).copied()
     }
@@ -2748,4 +2751,75 @@ async fn a_sender_of_another_kind_is_compared_by_its_own_mode() {
     m.d.lock().channels.get_mut(&20).unwrap().permissions.claude_mode = ClaudeMode::Bypass;
     let r = call_as(&st, "tok9", "ask_agent", json!({"agent": "ada", "text": "x"})).await;
     assert!(!wider(&r), "{}", r.0);
+}
+
+/// Agent `agy` (Antigravity, session 5, in the agents' channel) and an ordinary Antigravity
+/// session 6 in the caller's channel, besides `with_agents`.
+fn with_antigravity(m: &Mock) {
+    with_agents(m);
+    let mut d = m.d.lock();
+    let mut agy = d.agents[0].clone();
+    (agy.id, agy.name, agy.kind, agy.session_id) = (5, "agy".into(), SessionKind::Antigravity, Some(5));
+    agy.accepts_origins = crate::agents::default_accepts(SessionKind::Antigravity);
+    agy.home_dir = "/data/agents/agy".into();
+    d.agents.push(agy);
+    d.sessions.insert(5, session(5, 20, SessionKind::Antigravity, None));
+    d.sessions.insert(6, session(6, 10, SessionKind::Antigravity, None));
+    d.live.extend([5, 6]);
+    d.replies.insert(5, "agy says hi".into());
+}
+
+/// `antigravity-messaging` off (src/agy_switch.rs): every MCP tool that would type into an
+/// Antigravity agent or session is refused with one reason, before anything is delivered, kept,
+/// spawned or woken; the agent refusals are kept for the sender's log. Claude and Codex agents
+/// are unaffected, an agent starts no Antigravity session even without a prompt, and with the
+/// setting on it all goes.
+#[tokio::test]
+async fn antigravity_messaging_off_refuses_every_tool_that_types_into_antigravity() {
+    use crate::agy_switch::REFUSAL;
+    let (m, st) = state();
+    with_antigravity(&m);
+    m.d.lock().agy_off = true;
+    let sessions = m.d.lock().sessions.len();
+    let refused = [
+        ("ask_agent", json!({"agent": "agy", "text": "status?", "timeout_seconds": 1})),
+        ("tell_agent", json!({"agent": "agy", "text": "go", "wake": true})),
+        ("tell_agent", json!({"agent": "agy", "text": "fyi", "wake": false})),
+        ("send_message", json!({"session_id": 6, "text": "go"})),
+        ("send_message", json!({"session_id": 6, "text": "fyi", "wake": false})),
+        ("request_session", json!({"session_id": 6, "text": "go"})),
+        ("spawn_session", json!({"kind": "antigravity", "prompt": "build it"})),
+        ("spawn_session", json!({"kind": "antigravity"})),
+    ];
+    for (tool, args) in &refused {
+        let (t, err) = call(&st, tool, args.clone()).await;
+        assert!(err && t.contains(REFUSAL), "{tool} {args}: {t}");
+    }
+    {
+        let d = m.d.lock();
+        assert!(d.deliveries.is_empty() && d.sends.is_empty() && d.quiet.is_empty() && d.quiet_sessions.is_empty());
+        assert_eq!(d.sessions.len(), sessions, "nothing spawned");
+        assert_eq!(d.refused, vec![(5, REFUSAL.to_string()), (5, REFUSAL.to_string())], "ask and tell are in agy's log");
+    }
+    // Claude and Codex agents are unaffected.
+    let (t, err) = call(&st, "tell_agent", json!({"agent": "ada", "text": "go", "wake": true})).await;
+    assert!(!err, "{t}");
+    let (t, err) = call(&st, "ask_agent", json!({"agent": "cody", "text": "status?", "timeout_seconds": 1})).await;
+    assert!(!err, "{t}");
+    assert_eq!(m.d.lock().deliveries.len(), 2);
+
+    // On: the same tools go (wake=false still can't reach an Antigravity turn, for its own reason).
+    m.d.lock().agy_off = false;
+    for (tool, args) in &refused {
+        let (t, err) = call(&st, tool, args.clone()).await;
+        assert!(!t.contains(REFUSAL), "{tool} {args}: {t}");
+        let waits = args["wake"] == false;
+        assert_eq!(err, waits, "{tool} {args}: {t}");
+        if waits {
+            assert!(t.contains("antigravity session, which can't take a message that waits"), "{t}");
+        }
+    }
+    let d = m.d.lock();
+    assert_eq!(d.deliveries.iter().filter(|o| o.agent == "agy").count(), 2);
+    assert_eq!(d.sends.iter().filter(|s| s.0 == 6).count(), 2, "send_message and request_session");
 }

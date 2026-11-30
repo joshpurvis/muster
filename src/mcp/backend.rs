@@ -33,6 +33,9 @@ pub trait Backend: Send + Sync + 'static {
     /// Persistent application guard state; absent in pure protocol fixtures.
     fn guard_store(&self) -> Option<crate::store::Store> { None }
     fn session_by_token(&self, token: &str) -> Option<SessionId>;
+    /// The `antigravity-messaging` setting (src/agy_switch.rs): automated messages to Antigravity
+    /// agents and sessions may go.
+    fn antigravity_messaging(&self) -> bool;
     fn session(&self, id: SessionId) -> Option<SessionInfo>;
     fn sessions(&self) -> Vec<SessionInfo>;
     /// Why session `id`'s queued prompts wait, when they do (src/inject.rs `wait_reason`).
@@ -151,6 +154,9 @@ impl Backend for HubBackend {
         crate::prs::tool(&self.0, caller, name, args)
     }
     fn guard_store(&self) -> Option<crate::store::Store> { Some(self.0.store().clone()) }
+    fn antigravity_messaging(&self) -> bool {
+        crate::agy_switch::on(&self.0)
+    }
     fn session_by_token(&self, token: &str) -> Option<SessionId> {
         self.0.session_by_token(token)
     }

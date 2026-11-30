@@ -213,6 +213,17 @@ impl std::fmt::Display for SpawnRetained {
     }
 }
 
+/// May a session of `kind` be started? One started for another session or agent (`automated`: a
+/// provenance, or the CLI inside a Muster session) is refused for Antigravity while
+/// `antigravity-messaging` is off (src/agy_switch.rs), with or without a first prompt. The owner's
+/// own starts (Muster's window, a terminal outside Muster) are not automated.
+fn spawn_allowed(hub: &Hub, kind: SessionKind, automated: bool) -> anyhow::Result<()> {
+    if automated {
+        crate::agy_switch::check(hub, kind).map_err(anyhow::Error::msg)?;
+    }
+    Ok(())
+}
+
 pub fn default_cols() -> u16 {
     120
 }
@@ -669,6 +680,9 @@ impl Hub {
         }
         if let Some(on) = change.auto_reset {
             p.auto_reset = on;
+        }
+        if let Some(on) = change.antigravity_messaging {
+            p.antigravity_messaging = on;
         }
         p.revision += 1;
         self.store.save_runtime(UI_PREFS_KEY, &p)?;
@@ -2398,6 +2412,10 @@ impl Hub {
 
     async fn create_channel_with_origin(self: &Arc<Self>, req: CreateChannel, mcp: bool) -> anyhow::Result<Channel> {
         self.ensure_not_shutting_down()?;
+        // Before any channel or worktree is made (src/agy_switch.rs).
+        if let Some(kind) = req.agent {
+            spawn_allowed(self, kind, req.prov.is_some() || req.from_session.is_some())?;
+        }
         let ws = self
             .workspace(req.workspace_id)
             .ok_or_else(|| anyhow::anyhow!("no such workspace: {}", req.workspace_id))?;
@@ -3336,6 +3354,7 @@ impl Hub {
 
     pub async fn spawn_session(self: &Arc<Self>, req: SpawnSession) -> anyhow::Result<SessionInfo> {
         self.ensure_not_shutting_down()?;
+        spawn_allowed(self, req.kind, req.prov.is_some() || req.from_session.is_some())?;
         let ch = self
             .channel(req.channel_id)
             .ok_or_else(|| anyhow::anyhow!("no such channel: {}", req.channel_id))?;
@@ -3696,6 +3715,13 @@ impl Hub {
             }
             crate::openrouter::Provider::Subscription => None,
         };
+        // The backstop for a first prompt (src/agy_switch.rs): agy may take it on its command line,
+        // past the prompt queue's own check.
+        if prompt.as_deref().is_some_and(|p| !p.trim().is_empty())
+            && source.is_some_and(|s| s != crate::agents::Source::Human)
+        {
+            crate::agy_switch::check(self, info.kind).map_err(anyhow::Error::msg)?;
+        }
         let queued_prompt = prompt.filter(|_| !spec.consumed_initial_prompt).zip(source);
         let mut env: BTreeMap<String, String> = BTreeMap::new();
         env.insert("MUSTER".into(), "1".into());
@@ -5675,6 +5701,7 @@ pub fn derive_name(
 
 #[cfg(test)]
 mod tests {
+    mod agy_messaging;
     mod quiet_depth;
     use super::*;
 

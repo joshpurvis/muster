@@ -116,6 +116,20 @@ pub(crate) enum HandoffPart {
     Prompt { held: bool },
 }
 
+/// A prompt Muster types on its own (src/agy_switch.rs): anything but the human's own, or
+/// Antigravity's startup commands (`new_conversation`, client commands rather than a message).
+/// A panel batch or a self handoff is Muster's whatever its provenance says.
+fn automated(item: &Item) -> bool {
+    !item.new_conversation
+        && (item.source != crate::agents::Source::Human || item.panel.is_some() || item.handoff.is_some())
+}
+
+/// The `antigravity-messaging` setting is off and `item` is automated: it may not be typed into a
+/// session of `kind`.
+fn switched_off(hub: &Hub, kind: SessionKind, item: &Item) -> bool {
+    automated(item) && crate::agy_switch::check(hub, kind).is_err()
+}
+
 fn held(item: &Item) -> bool {
     matches!(item.handoff, Some(HandoffPart::Prompt { held: true }))
 }
@@ -421,6 +435,38 @@ pub fn drop_message(hub: &Hub, msg: i64) -> anyhow::Result<bool> {
     Ok(dropped)
 }
 
+/// `antigravity-messaging` was turned off (src/agy_switch.rs): take every automated prompt still
+/// waiting for an Antigravity session out of its queue (`refuse_queued`), so none of them is
+/// typed once the setting is on again.
+pub(crate) fn refuse_antigravity(hub: &Arc<Hub>) {
+    let sessions: Vec<SessionId> = hub.injection.inner.lock().iter()
+        .filter(|(_, q)| q.items.iter().any(automated)).map(|(id, _)| *id).collect();
+    for id in sessions { refuse_queued(hub, id); }
+}
+
+/// While `antigravity-messaging` is off and session `id` runs Antigravity: take its automated
+/// prompts out of its queue, whatever the screen shows (one being typed is checked again before
+/// Enter). Panel events go back to their panels; every other prompt is refused to its sender.
+fn refuse_queued(hub: &Arc<Hub>, id: SessionId) {
+    if !hub.injection.inner.lock().get(&id).is_some_and(|q| q.items.iter().any(automated)) { return }
+    let Some(info) = hub.session(id) else { return };
+    if crate::agy_switch::check(hub, info.kind).is_ok() { return }
+    let taken = hub.injection.edit_with(id, Unsent::Release, |q| {
+        let (taken, kept): (VecDeque<Item>, VecDeque<Item>) = std::mem::take(&mut q.items).into_iter().partition(automated);
+        q.items = kept;
+        taken
+    });
+    match taken {
+        Ok(taken) => {
+            for item in taken.iter().filter(|i| i.panel.is_none()) {
+                crate::agy_switch::not_typed(hub, &item.source);
+            }
+        }
+        Err(error) => hub.notice("error", format!("Could not take back the prompts queued for session {id}: {error:#}")),
+    }
+    sync_queued(hub, id);
+}
+
 /// Queue a self handoff for session `id` in run `generation`: `/clear`, then `prompt` held at
 /// the head of the queue until `release_handoff` (src/self_handoff.rs). Refused when the run
 /// changed or another handoff is queued.
@@ -428,6 +474,9 @@ pub(crate) fn enqueue_handoff(hub: &Arc<Hub>, id: SessionId, generation: Option<
     source: crate::agents::Source, from: &str) -> anyhow::Result<()> {
     anyhow::ensure!(!hub.is_shutting_down(), "application backend is stopping");
     anyhow::ensure!(is_live(hub, id), "session {id} is not running");
+    if let Some(info) = hub.session(id) {
+        crate::agy_switch::check(hub, info.kind).map_err(anyhow::Error::msg)?;
+    }
     let item = |text: &str, part| Item { generation, text: text.into(), clear_first: false, attempts: 0,
         draft_noticed: false, source, panel: None, handoff: Some(part), new_conversation: false };
     let current = hub.pty_generation(id);
@@ -960,6 +1009,10 @@ pub async fn send(
     if text.trim().is_empty() {
         anyhow::bail!("empty prompt");
     }
+    // Automated prompts for Antigravity while `antigravity-messaging` is off (src/agy_switch.rs).
+    if source != crate::agents::Source::Human {
+        crate::agy_switch::check(hub, info.kind).map_err(anyhow::Error::msg)?;
+    }
     // The first prompt to an auto-named channel names it.
     hub.note_prompt(id, &text);
     let adapter = adapter_for(info.kind);
@@ -1159,6 +1212,9 @@ fn panel_prompt(panels: &[(crate::model::Panel, Vec<crate::model::PanelEvent>)],
 pub fn enqueue_panels(hub: &Arc<Hub>, id: SessionId, panels: &[(crate::model::Panel, Vec<crate::model::PanelEvent>)]) -> anyhow::Result<()> {
     let info = hub.session(id).ok_or_else(|| anyhow::anyhow!("session disappeared"))?;
     if info.kind == crate::model::SessionKind::Shell || info.state != AgentState::Idle || !is_live(hub, id) { return Ok(()) }
+    // An Antigravity session's events stay with their panels while `antigravity-messaging` is off
+    // (src/agy_switch.rs): the agent can still read them (`list_panels`, `wait_for_panel_event`).
+    if crate::agy_switch::check(hub, info.kind).is_err() { return Ok(()) }
     let Some((first, _)) = panels.first() else { return Ok(()) };
     anyhow::ensure!(panels.iter().all(|(p, _)| p.channel_id == info.channel_id && p.session_id == id),
         "panel batch does not belong to session {id}'s task");
@@ -1366,6 +1422,8 @@ fn kick(hub: Arc<Hub>, id: SessionId) {
         if !hub.may_deliver(id) && let Some(run) = seen { drop_queue_of_run(&hub, id, Some(run)); }
         return;
     }
+    // The backstop of `antigravity-messaging`, before any readiness or screen check.
+    refuse_queued(&hub, id);
     note_other_view(&hub, id);
     if !ready(&hub, id) || hub.injection.backing_off(id) { return }
     let generation = hub.pty_generation(id);
@@ -1788,6 +1846,17 @@ async fn deliver(hub: &Arc<Hub>, id: SessionId, mut item: Item) -> anyhow::Resul
         hub.injection.requeue(id, item)?;
         Ok(false)
     };
+    // The backstop of `antigravity-messaging` (src/agy_switch.rs): whatever queued it, an automated
+    // prompt is never typed into an Antigravity session while the setting is off. A panel batch's
+    // events go back to their panel; anything else is refused to its sender.
+    if switched_off(hub, info.kind, &item) {
+        if item.panel.is_some() {
+            mark_stage(hub, id, generation, Stage::Selected)?;
+            return Ok(false);
+        }
+        crate::agy_switch::not_typed(hub, &item.source);
+        return Ok(true);
+    }
     if let Some(why) = unsafe_to_type(hub, id, adapter, generation) {
         tracing::debug!(session = id, "not typing: {why}");
         return requeue(item);
@@ -1891,6 +1960,15 @@ async fn deliver(hub: &Arc<Hub>, id: SessionId, mut item: Item) -> anyhow::Resul
             return Ok(false);
         }
         // Checked again right before Enter (the rules may have changed while it was typed).
+        if switched_off(hub, info.kind, &item) {
+            if let Some(clear) = adapter.clear_input_bytes() { hub.write_input_generation(id, generation, &clear)?; }
+            if item.panel.is_some() {
+                mark_stage(hub, id, generation, Stage::Selected)?;
+                return Ok(false);
+            }
+            crate::agy_switch::not_typed(hub, &item.source);
+            return Ok(true);
+        }
         if let Some(no) = crate::schedules::submit_gate(hub, &item.source, true) {
             if let Some(clear) = adapter.clear_input_bytes() { hub.write_input_generation(id, generation, &clear)?; }
             crate::schedules::not_submitted(hub, &item.source, no);

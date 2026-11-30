@@ -102,6 +102,7 @@ fn message_check<B: Backend>(
     if s.kind == SessionKind::Shell && !st.limits.allow_shell {
         return Err("shell messaging is disabled".into());
     }
+    check_antigravity(st, s.kind)?;
     if st
         .backend
         .agents()

@@ -3824,6 +3824,13 @@ async fn deliver_inner(hub: &Arc<Hub>, mut out: Outgoing, held: Option<&StartHel
     // Plain text only, whoever built it (a schedule's prompt quotes stored replies): no control
     // character, such as the end of a bracketed paste, reaches the agent's input.
     out.text = crate::mcp::tools::clean_text(&out.text);
+    // `antigravity-messaging` (src/agy_switch.rs), before the agent is started or woken.
+    if let Some(a) = hub.agents().get(&out.agent)
+        && let Err(why) = crate::agy_switch::check_agent(hub, &a)
+    {
+        record_refused(hub, &message_record(&a, &out.from, out.from_session, out.route, &out.text), &why);
+        return Err(Refused(why).into());
+    }
     // The OpenRouter spend caps, for every unattended path (an agent's ask_agent included),
     // before the agent is started for a message that would be refused.
     if let Some(a) = hub.agents().get(&out.agent)
@@ -3951,6 +3958,9 @@ pub async fn quiet_checked(hub: &Hub, out: Outgoing, width: Option<i64>) -> anyh
         record_refused(hub, &message_record(&a, &out.from, out.from_session, out.route, &text), &why);
         Refused(why).into()
     };
+    if let Err(why) = crate::agy_switch::check_agent(hub, &a) {
+        return Err(refuse(why));
+    }
     if let Err(why) = crate::quiet::check_receiver(a.kind, &a.name) {
         return Err(refuse(why));
     }
@@ -4065,7 +4075,8 @@ pub fn precheck(
     let since = now_ms() - guard::AGENT_CAP_WINDOW_MS;
     let recent = hub.store().count_agent_messages_since(agent.id, since)?;
     let proposed = proposed_route(prov, forced);
-    let mut checked = route(agent, prov, forced, recent);
+    // `antigravity-messaging` first (src/agy_switch.rs): the reason the sender needs then.
+    let mut checked = crate::agy_switch::check_agent(hub, agent).and_then(|()| route(agent, prov, forced, recent));
     // The unattended cap, before the agent is started for a message that would be refused
     // (`deliver` checks it again with the insert).
     if checked.is_ok()
@@ -6623,5 +6634,35 @@ mod tests {
         let cut = truncate_bytes(&long, REFUSAL_TEXT_MAX);
         assert!(cut.len() <= REFUSAL_TEXT_MAX + "…".len() && cut.ends_with('…'));
         assert_eq!(truncate_bytes("short", 10), "short");
+    }
+
+    /// A message that waited for a Claude agent's next turn is handed over as an ordinary one when
+    /// the agent runs Antigravity (`hand_over_quiet`). While `antigravity-messaging` is off it is
+    /// never typed in: it stops waiting and is refused to its sender, so turning the setting on
+    /// later doesn't send it after all.
+    #[tokio::test]
+    async fn a_waiting_message_is_not_handed_to_antigravity_while_off() {
+        let store = Store::open_memory().unwrap();
+        let hub = Hub::new(crate::hub::HubConfig { port: 0, client_token: "test".into(), muster_bin: "/bin/true".into(), terminal_host: None, openrouter_key: None }, store).unwrap();
+        let a = create(&hub, serde_json::from_value(json!({"name": "switch-beta"})).unwrap()).unwrap();
+        let route = Route { origin: Origin::Human, hop: 1, reply_to: None };
+        let out = Outgoing { agent: a.name.clone(), agent_id: Some(a.id), text: "PR 31 is open".into(), from: "alpha".into(), from_session: None, route };
+        let waiting = quiet(&hub, out).await.unwrap().msg_id;
+        hub.agents().update(hub.store(), a.id, |a| a.kind = SessionKind::Antigravity).unwrap();
+        hand_over_quiet(&hub, &hub.agents().by_id(a.id).unwrap());
+        let row = |id| hub.store().agent_message(id).unwrap().unwrap();
+        for _ in 0..400 {
+            if row(waiting).expired_at.is_some() && hub.store().agent_messages(Some(a.id), None, 10).unwrap().len() == 2 { break }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let log = hub.store().agent_messages(Some(a.id), None, 10).unwrap();
+        assert!(row(waiting).expired_at.is_some() && row(waiting).shown_at.is_none(), "it no longer waits");
+        let refused: Vec<_> = log.iter().filter(|m| m.id != waiting).collect();
+        assert_eq!(refused.len(), 1, "{log:?}");
+        assert_eq!((refused[0].refused.as_deref(), refused[0].text.as_deref(), refused[0].from.as_str()),
+            (Some(crate::agy_switch::REFUSAL), Some("PR 31 is open"), "alpha"));
+        // Turned on, a later start finds it no longer waiting.
+        crate::agy_switch::set(&hub, true, true).unwrap();
+        assert!(hub.store().waiting_quiet_for_agent(a.id, crate::quiet::width(ClaudeMode::Bypass)).unwrap().is_empty());
     }
 }

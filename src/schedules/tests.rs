@@ -570,6 +570,10 @@ mod mcp_reply;
 #[path = "tests_failing.rs"]
 mod failing;
 
+// Runs for an Antigravity agent and the antigravity-messaging setting.
+#[path = "tests_agy_switch.rs"]
+mod agy_switch;
+
 /// A schedule made before its agent switched from Claude to Antigravity still runs for that agent
 /// afterwards (same id), now by Antigravity's rules: no 7-day expiry.
 #[test]

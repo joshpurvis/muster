@@ -785,6 +785,39 @@ updates), also when an agent runs `muster note` from its session (those calls ru
 never lost to an agent's write: the editor merges it onto the newer revision (docs/PROTOCOL.md
 "Notes"). The same calls from the shell: `muster note …` (docs/CLI.md).
 
+### Messages to Antigravity
+
+The setting `antigravity-messaging` decides whether Muster types automated messages into
+Antigravity (agy) agents and sessions. It is **off by default**, also after an upgrade. While it is
+off, every tool that would put a prompt into an Antigravity terminal is refused with one reason
+("Muster is not sending automated messages to Antigravity agents or sessions: the
+antigravity-messaging setting is off. …"), before anything is stored, queued, spawned or woken:
+`ask_agent`, `tell_agent` (with either `wake`), `send_message` (either `wake`), `request_session`,
+`reply` to an Antigravity asker (agent or session: the reply's status is `refused`), `spawn_session`
+of `kind: "antigravity"` (with or without a `prompt`: agents start no Antigravity session), and the
+CLI's `send`, `ask`, `keys`, `new` and `agent start` of an Antigravity agent run inside a Muster session. Refusals of agent messages are kept in the agent's
+message log, as other refusals are. Schedules, reminders and triggers for an Antigravity agent are
+refused when they fire (the run is `refused` with that reason), an answer to a question or a pull
+request card's result is refused to its poster, panel events stay with their panels (read them with
+`list_panels` or `wait_for_panel_event`), and an asleep Antigravity agent stays asleep: the
+refusal comes before any wake. The prompt queue refuses too (src/inject.rs), so a path that missed
+its own check still can't type; turning the setting off takes back what already waits for an
+Antigravity session, refused to its sender, so it never lands later.
+
+Still allowed: the owner typing in the tab, the owner's own prompt box (the window, a phone,
+`muster send`, `keys` and `new` in a terminal outside Muster), approvals, interrupts, and Muster's
+own startup commands for agy (`/mcp`, `/clear`: commands to the CLI, not messages to the model).
+Muster checks that such a call really is the owner's by its connection (the window's, a paired
+phone's, or a program outside every session), not by the CLI leaving out `$MUSTER_SESSION_ID`: a
+command run inside a Muster tab with that variable removed is refused too. Claude and Codex agents
+and sessions are unaffected.
+
+Only the owner turns it on: `muster config antigravity-messaging on` in a terminal outside Muster,
+or the ⋯ menu's "Automated messages to Antigravity" in Muster's window, both checked by their
+connection (as for `--lead on`). No MCP tool changes it, and the CLI inside a session (with or
+without `$MUSTER_SESSION_ID`) and paired devices are refused; turning it off works from anywhere
+(docs/CLI.md, docs/PROTOCOL.md "Preferences").
+
 ### Agents
 
 An Antigravity agent answers an `ask_agent` message with the `reply` tool and the
@@ -1474,6 +1507,7 @@ Default `states`: `idle, needs_approval, asking_question, error, stuck, exited`,
 | Other workspaces | Off by default, see below. |
 | `post_to_channel` rate | **30 per 60 s** per caller |
 | Self-messaging | Refused (`session_id` == caller; `ask_agent` of the caller's own agent) |
+| Antigravity | While `antigravity-messaging` is off (the default), every automated message to an Antigravity agent or session is refused (see "Messages to Antigravity"). |
 | Agent origins | `ask_agent` is refused unless the agent's `accepts_origins` contains the message's origin. Defaults: Claude and Antigravity agents `human`; Codex agents `human`, `schedule`, `webhook`. A Claude session that isn't a named agent takes `human` only: `send_message` to one, or `spawn_session` of `kind: claude`, from a non-human chain is refused. `lead` (scheduled work a lead agent passed on) is taken like `human` in both, but never as keys or as a message that waits for a later turn (see "Lead agents"). |
 | Agent hops | Max hop **8** (`guard::MAX_AGENT_HOPS`); a message from the human or a trigger is hop 0. A lead agent's messages count too, and the limit also holds for what reaches a plain session (`send_message`, a spawned session's start, keys, a reply typed in: `guard::check_hop`). |
 | Agent daily cap | **200** messages delivered to one agent per rolling 24 hours, any origin (`guard::AGENT_DAILY_PROMPT_CAP`; counted from `agent_messages`, so it survives restarts, and re-checked in the same transaction as the insert, so concurrent asks over MCP and the CLI can't overshoot). |

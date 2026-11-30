@@ -133,7 +133,7 @@ pub fn tool_definitions() -> Vec<Value> {
         tool(
             "spawn_session",
             "Spawn session",
-            "Start a new agent (claude, codex or antigravity) or shell session, recorded as your child. By default it starts in YOUR channel (same working directory). Pass channel_id to use another existing channel of your workspace (or, in a workspace you may start sessions in, one holding a session you started there), or new_channel to create a fresh channel (a new tab in your channel's window; by default with its own git worktree + branch, so parallel work doesn't collide; without a name it is named after the agent's task). A new_channel is in your workspace unless you name another with new_channel.workspace: only a named agent the human allowed to start sessions there may (whoami shows them as may_start_sessions_in); the child then starts in that repository, so its CLAUDE.md, AGENTS.md and hooks load; you can wait for it, read it and message it as one of your own workspace, and it reaches what your other children reach, not the human's sessions there. A sharing rule doesn't let you start sessions in another workspace. A Claude child inherits the calling Claude session's account profile, including Default; otherwise the workspace default applies. The agent runs with the target channel's permission profile (Codex sandbox, Claude permission mode, Antigravity mode; see whoami/list_channels), which only the human can change; a new_channel gets your channel's profile. There is no way to request more: a channel_id whose profile would give this kind of agent more than your channel has is refused. The prompt, if given, is delivered once the agent is ready. A shell can't be given a prompt unless the human allowed it. A Claude session can't be started while you handle scheduled or triggered work (origin schedule or webhook), unless you are a lead agent handling scheduled work (not a trigger's). Returns immediately; use wait_for_state to wait for it. Limits: spawn depth 3, 32 live children per caller, 32 agent-spawned sessions in total, 10 spawns per 10 minutes per caller, 10 open agent-created channels.",
+            "Start a new agent (claude, codex or antigravity) or shell session, recorded as your child. By default it starts in YOUR channel (same working directory). Pass channel_id to use another existing channel of your workspace (or, in a workspace you may start sessions in, one holding a session you started there), or new_channel to create a fresh channel (a new tab in your channel's window; by default with its own git worktree + branch, so parallel work doesn't collide; without a name it is named after the agent's task). A new_channel is in your workspace unless you name another with new_channel.workspace: only a named agent the human allowed to start sessions there may (whoami shows them as may_start_sessions_in); the child then starts in that repository, so its CLAUDE.md, AGENTS.md and hooks load; you can wait for it, read it and message it as one of your own workspace, and it reaches what your other children reach, not the human's sessions there. A sharing rule doesn't let you start sessions in another workspace. A Claude child inherits the calling Claude session's account profile, including Default; otherwise the workspace default applies. The agent runs with the target channel's permission profile (Codex sandbox, Claude permission mode, Antigravity mode; see whoami/list_channels), which only the human can change; a new_channel gets your channel's profile. There is no way to request more: a channel_id whose profile would give this kind of agent more than your channel has is refused. The prompt, if given, is delivered once the agent is ready (an antigravity session can't be started at all while the human has automated messages to Antigravity turned off, the default). A shell can't be given a prompt unless the human allowed it. A Claude session can't be started while you handle scheduled or triggered work (origin schedule or webhook), unless you are a lead agent handling scheduled work (not a trigger's). Returns immediately; use wait_for_state to wait for it. Limits: spawn depth 3, 32 live children per caller, 32 agent-spawned sessions in total, 10 spawns per 10 minutes per caller, 10 open agent-created channels.",
             json!({
                 "type": "object",
                 "properties": {
@@ -164,7 +164,7 @@ pub fn tool_definitions() -> Vec<Value> {
         tool(
             "send_message",
             "Send message",
-            "Send a prompt to another agent session in your workspace, or one your agent started in a workspace the human lets it start sessions in (a named agent's session takes messages through ask_agent, or tell_agent for a note that needs no answer). It goes through the injection queue: if the agent is busy it is delivered when the agent becomes ready (set interrupt=true to interrupt its current turn first). Returns delivered/queued and sent_at_ms (pass it as after_ms to wait_for_state if you want to be explicit). With wake=false it is kept instead, unseen, for that session's next turn that can take it, and arrives as context at the start of that turn: nothing is typed in and the session isn't woken. It waits while the session runs with wider permissions than when you sent it, and is dropped if the session's process ends first, so choose wake=false only for what can wait (Claude sessions only; not with interrupt; at most 6,000 characters (an emoji such as 😀 counts as two) and 150 lines). Then it returns status \"waiting\", quiet_id and sent_at_ms. Cannot target yourself or (unless the human allowed it) shell sessions, and cannot answer permission prompts: only the human approves those. Rate limited to 20 per minute per caller.",
+            "Send a prompt to another agent session in your workspace, or one your agent started in a workspace the human lets it start sessions in (a named agent's session takes messages through ask_agent, or tell_agent for a note that needs no answer). It goes through the injection queue: if the agent is busy it is delivered when the agent becomes ready (set interrupt=true to interrupt its current turn first). Returns delivered/queued and sent_at_ms (pass it as after_ms to wait_for_state if you want to be explicit). With wake=false it is kept instead, unseen, for that session's next turn that can take it, and arrives as context at the start of that turn: nothing is typed in and the session isn't woken. It waits while the session runs with wider permissions than when you sent it, and is dropped if the session's process ends first, so choose wake=false only for what can wait (Claude sessions only; not with interrupt; at most 6,000 characters (an emoji such as 😀 counts as two) and 150 lines). Then it returns status \"waiting\", quiet_id and sent_at_ms. Cannot target yourself or (unless the human allowed it) shell sessions, and cannot answer permission prompts: only the human approves those. Rate limited to 20 per minute per caller. While the human has automated messages to Antigravity turned off (the default), messages to Antigravity agents and sessions are refused.",
             json!({
                 "type": "object",
                 "properties": {
@@ -261,7 +261,7 @@ pub fn tool_definitions() -> Vec<Value> {
         tool(
             "ask_agent",
             "Ask agent",
-            "Ask an agent something and wait for its answer. Starts the agent if it isn't running (or wakes it if asleep: woke is true), delivers the text (after a one-line [muster msg ...] header naming you, the origin and the hop) through its input queue, waits until its turn ends, and returns {reply, state, timed_out, msg_id}. reply is the agent's final message for that turn (null if it stopped on a permission prompt or question: check state). Refused when the agent doesn't accept your origin (a chain started by a schedule or webhook can't reach a Claude agent by default; scheduled work a lead agent passes on goes as origin=lead, which is taken like the human's), when the chain is more than 8 hops deep, or past the agent's 200 messages a day. Rate limited with send_message (20 per minute).",
+            "Ask an agent something and wait for its answer. Starts the agent if it isn't running (or wakes it if asleep: woke is true), delivers the text (after a one-line [muster msg ...] header naming you, the origin and the hop) through its input queue, waits until its turn ends, and returns {reply, state, timed_out, msg_id}. reply is the agent's final message for that turn (null if it stopped on a permission prompt or question: check state). Refused when the agent doesn't accept your origin (a chain started by a schedule or webhook can't reach a Claude agent by default; scheduled work a lead agent passes on goes as origin=lead, which is taken like the human's), when the chain is more than 8 hops deep, or past the agent's 200 messages a day. Rate limited with send_message (20 per minute). While the human has automated messages to Antigravity turned off (the default), messages to Antigravity agents and sessions are refused.",
             json!({
                 "type": "object",
                 "properties": {
@@ -277,7 +277,7 @@ pub fn tool_definitions() -> Vec<Value> {
         tool(
             "tell_agent",
             "Tell agent",
-            "Send a named agent a report or a note without waiting for an answer. With wake=false it waits, unseen, for the agent's next turn that can take it (whoever starts that turn: the human, another message, a schedule), and arrives as context at the start of that turn, after the prompt: nothing is typed in, and an asleep or stopped agent stays that way. A turn takes it only where the message itself could have gone: a scheduled or webhook note waits for a turn of its own kind, a note from deeper in a chain than the message a turn answers waits for another turn, and a note waits while the agent runs with wider permissions than when you sent it or its OpenRouter spend caps are reached. So it can wait several turns, or expire unseen after 7 days: choose wake=false only for what can wait. With wake=true it is delivered now like ask_agent's message (the agent starts or wakes if needed), but you don't wait for the turn. Use ask_agent when you need the answer. Same origin rule, hop limit, daily caps and rate limit as ask_agent. A message with wake=false is at most 6,000 characters (an emoji such as 😀 counts as two) and 150 lines, and at most 20 wait for one agent; Claude agents only.",
+            "Send a named agent a report or a note without waiting for an answer. With wake=false it waits, unseen, for the agent's next turn that can take it (whoever starts that turn: the human, another message, a schedule), and arrives as context at the start of that turn, after the prompt: nothing is typed in, and an asleep or stopped agent stays that way. A turn takes it only where the message itself could have gone: a scheduled or webhook note waits for a turn of its own kind, a note from deeper in a chain than the message a turn answers waits for another turn, and a note waits while the agent runs with wider permissions than when you sent it or its OpenRouter spend caps are reached. So it can wait several turns, or expire unseen after 7 days: choose wake=false only for what can wait. With wake=true it is delivered now like ask_agent's message (the agent starts or wakes if needed), but you don't wait for the turn. Use ask_agent when you need the answer. Same origin rule, hop limit, daily caps and rate limit as ask_agent. A message with wake=false is at most 6,000 characters (an emoji such as 😀 counts as two) and 150 lines, and at most 20 wait for one agent; Claude agents only. While the human has automated messages to Antigravity turned off (the default), messages to Antigravity agents and sessions are refused.",
             json!({
                 "type": "object",
                 "properties": {
@@ -680,6 +680,11 @@ pub async fn call_tool<B: Backend>(
             is_error: true,
         },
     })
+}
+
+/// `antigravity-messaging` (src/agy_switch.rs): an automated message may go to a session of `kind`.
+pub(super) fn check_antigravity<B: Backend>(st: &McpState<B>, kind: SessionKind) -> Result<(), String> {
+    if crate::agy_switch::blocks(st.backend.antigravity_messaging(), kind) { Err(crate::agy_switch::REFUSAL.into()) } else { Ok(()) }
 }
 
 pub(super) fn caller_session<B: Backend>(st: &McpState<B>, caller: SessionId) -> Result<SessionInfo, String> {
@@ -1162,6 +1167,8 @@ async fn spawn_session<B: Backend>(st: &McpState<B>, caller: SessionId, a: &Args
         .str("prompt")?
         .map(clean_text)
         .filter(|p| !p.trim().is_empty());
+    // An agent starts no Antigravity session while `antigravity-messaging` is off, prompt or not.
+    check_antigravity(st, kind)?;
     let name = a
         .str("name")?
         .filter(|n| !n.trim().is_empty())
@@ -1403,6 +1410,7 @@ async fn send_message<B: Backend>(st: &McpState<B>, caller: SessionId, a: &Args<
         ));
     }
     let info = reachable_session(st, caller, target)?;
+    check_antigravity(st, info.kind)?;
     // The run these checks are about: a message kept for a later turn is for this run only.
     let run = st.backend.session_run(target);
     super::communication::check(st, caller, &info, false)?;
@@ -1719,9 +1727,13 @@ fn agent_send<B: Backend>(st: &McpState<B>, caller: SessionId, name: &str, text:
             .agent_refused(crate::agents::message_record(&agent, &from, Some(caller), proposed, &text), &why);
         why
     };
+    // `antigravity-messaging`, for either kind it may reach (`agents::reach_kinds`).
+    let session = agent.session_id.and_then(|s| st.backend.session(s));
+    for kind in crate::agents::reach_kinds(&agent, session.as_ref()) {
+        check_antigravity(st, kind).map_err(refused)?;
+    }
     // The widest profile the message could reach: the agent session's current tab and the agent's
     // own tab (what its next restart gets), else the profile its tab will get.
-    let session = agent.session_id.and_then(|s| st.backend.session(s));
     let session_ch = session.as_ref().and_then(|s| st.backend.channel(s.channel_id));
     let own_ch = agent.channel_id.and_then(|c| st.backend.channel(c));
     let (_, perms) = crate::agents::reach_profile(&agent, session_ch.as_ref(), own_ch.as_ref());
@@ -1810,6 +1822,7 @@ async fn tell_agent<B: Backend>(st: &McpState<B>, caller: SessionId, a: &Args<'_
     if !wake {
         // Refused before the rate limit's slot is taken.
         if let Some(agent) = st.backend.agents().into_iter().find(|b| b.name.eq_ignore_ascii_case(name.trim())) {
+            check_antigravity(st, agent.kind)?;
             crate::quiet::check_receiver(agent.kind, &agent.name)?;
         }
         crate::quiet::check_text(&clean_text(text))?;

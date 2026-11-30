@@ -63,6 +63,14 @@ function moreMenu(): MenuItem[] {
         run: () => (overlay.value = { kind: "auto_reset" }),
       }]
       : []),
+    // Backends with the antigravity-messaging setting (src/agy_switch.rs); off by default.
+    ...(shared?.antigravity_messaging !== undefined
+      ? [{
+        label: "Automated messages to Antigravity",
+        checked: shared.antigravity_messaging,
+        run: () => void A.setAntigravityMessaging(!shared.antigravity_messaging),
+      }]
+      : []),
     {
       label: "Terminal gets Alt keys",
       checked: p.altToTerminal,

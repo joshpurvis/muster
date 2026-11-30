@@ -1581,6 +1581,26 @@ export async function setAutoReset(on: boolean): Promise<boolean> {
   }
 }
 
+/** Automated messages to Antigravity on or off (`prefs.set {antigravity_messaging}`, a click in
+ * this window counts as the owner's). False if refused. */
+export async function setAntigravityMessaging(on: boolean): Promise<boolean> {
+  try {
+    const p = await rpc.call<WindowPrefs>("prefs.set", { antigravity_messaging: on });
+    if (newerPrefs(windowPrefs.value, p)) windowPrefs.value = p;
+    toast(
+      "success",
+      on
+        ? "Muster sends automated messages to Antigravity agents and sessions again."
+        : "Muster no longer sends automated messages to Antigravity agents and sessions.",
+      3000,
+    );
+    return true;
+  } catch (e) {
+    toast("error", `Couldn't change automated messages to Antigravity: ${errText(e)}`);
+    return false;
+  }
+}
+
 /** A backend restart is under way (from the update banner), until the new backend answers. */
 export const restartingBackend = signal(false);
 let restartTimer = 0;

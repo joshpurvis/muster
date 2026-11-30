@@ -683,6 +683,12 @@ const MIGRATIONS: &[&str] = &[
     ALTER TABLE agents ADD COLUMN spawn_workspaces TEXT NOT NULL DEFAULT '[]';
     ALTER TABLE sessions ADD COLUMN delegated_by INTEGER;
     "#,
+    // v36: only newly attributed final messages enter delivery. NULL keeps old log entries
+    // historical. A waiting ask or the transaction inserting a carrier settles a pending row.
+    r#"
+    ALTER TABLE agent_messages ADD COLUMN final_delivery TEXT;
+    CREATE INDEX agent_messages_pending_final ON agent_messages(id) WHERE final_delivery = '"pending"';
+    "#,
 ];
 
 /// The first non-blank line of `head`, trimmed, at most 120 characters (a note's preview).
@@ -734,7 +740,7 @@ fn enum_to_str<T: serde::Serialize>(v: &T) -> String {
 /// `row_agent_message`'s columns (the recipient's name, while the agent exists).
 const AGENT_MESSAGE_SELECT: &str = "SELECT m.id, m.from_label, m.from_session, m.to_agent, m.to_session, m.origin,
     m.hop, m.reply_to, m.created_at, m.reply, m.replied_at, m.text, m.refused, a.name, m.cold_idle_ms,
-    m.answer, m.quiet, m.shown_at, m.expired_at
+    m.answer, m.quiet, m.shown_at, m.expired_at, m.final_delivery
     FROM agent_messages m LEFT JOIN agents a ON a.id = m.to_agent";
 
 /// `row_session_quiet`'s columns.
@@ -1744,6 +1750,7 @@ impl Store {
             quiet: r.get::<_, Option<i64>>(16)?.is_some_and(|q| q != 0),
             shown_at: r.get(17)?,
             expired_at: r.get(18)?,
+            final_delivery: r.get::<_, Option<String>>(19)?.and_then(|raw| serde_json::from_str(&raw).ok()),
         })
     }
 
@@ -1862,6 +1869,10 @@ impl Store {
         let id = tx.last_insert_rowid();
         if let Some(k) = keep {
             tx.execute("UPDATE agent_messages SET width = ?2 WHERE id = ?1", params![id, k.width])?;
+            if let crate::quiet::Carrier::Final(question) = k.carrier {
+                anyhow::ensure!(Self::settle_final_on(&tx, question, &crate::agent_reply::FinalDelivery::Agent { msg: id })?,
+                    "the final message for {question} was already handled");
+            }
         }
         tx.commit()?;
         Ok(Ok(id))
@@ -1881,14 +1892,18 @@ impl Store {
 
     /// Agent `agent`'s quiet messages still waiting (never shown, expired or refused) whose send
     /// was checked against a permission mode at least `width` wide (`quiet::width`), oldest
-    /// first: what a switch to Antigravity hands over (`agents::hand_over_quiet`).
+    /// first: what a switch to Antigravity may hand over as waking messages. A final-message
+    /// carrier and an end-of-chain note must never start a turn.
     pub fn waiting_quiet_for_agent(&self, agent: i64, width: i64) -> anyhow::Result<Vec<crate::agents::AgentMessage>> {
         let conn = self.conn.lock();
         let mut st = conn.prepare(&format!(
             "{AGENT_MESSAGE_SELECT} WHERE m.to_agent = ?1 AND m.quiet = 1 AND m.shown_at IS NULL
-             AND m.expired_at IS NULL AND m.refused IS NULL AND m.width >= ?2 ORDER BY m.id"
+             AND m.expired_at IS NULL AND m.refused IS NULL AND m.width >= ?2
+             AND m.hop <= ?3 AND NOT EXISTS (SELECT 1 FROM agent_messages question
+                WHERE question.id=m.reply_to AND json_extract(question.final_delivery, '$.agent.msg')=m.id)
+             ORDER BY m.id"
         ))?;
-        let rows = st.query_map(params![agent, width], Self::row_agent_message)?;
+        let rows = st.query_map(params![agent, width, crate::mcp::guard::MAX_AGENT_HOPS], Self::row_agent_message)?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
@@ -2138,7 +2153,8 @@ impl Store {
     /// for that run (counted from `after`): then `Err(count)`. A late reply (`q.late_reply_to`)
     /// is kept once per session: if it is there already, that row's id. Ordinary sends never
     /// match an earlier row.
-    pub fn insert_quiet_session_capped(&self, q: &crate::quiet::SessionQuiet, after: i64, cap: usize) -> anyhow::Result<Result<i64, usize>> {
+    pub fn insert_quiet_session_capped(&self, q: &crate::quiet::SessionQuiet, after: i64, cap: usize,
+        final_for: Option<i64>) -> anyhow::Result<Result<i64, usize>> {
         let mut conn = self.conn.lock();
         let tx = conn.transaction()?;
         if let Some(late) = q.late_reply_to
@@ -2158,6 +2174,10 @@ impl Store {
                 q.to_run as i64, q.width, q.reply_to, q.late_reply_to],
         )?;
         let id = tx.last_insert_rowid();
+        if let Some(question) = final_for {
+            anyhow::ensure!(Self::settle_final_on(&tx, question, &crate::agent_reply::FinalDelivery::Session { quiet_id: id })?,
+                "the final message for {question} was already handled");
+        }
         tx.commit()?;
         Ok(Ok(id))
     }
@@ -2254,7 +2274,8 @@ impl Store {
             Self::mark_quiet_shown_on(&tx, shown, now_ms())?;
         }
         if let Some((id, reply)) = reply {
-            tx.execute("UPDATE agent_messages SET reply=?2, replied_at=?3 WHERE id=?1",
+            tx.execute("UPDATE agent_messages SET reply=?2, replied_at=?3,
+                final_delivery=CASE WHEN from_session IS NOT NULL THEN '\"pending\"' END WHERE id=?1 AND reply IS NULL",
                 params![id, reply, now_ms()])?;
         }
         if let Some(agent) = agent {
@@ -2351,6 +2372,16 @@ impl Store {
         Ok(())
     }
 
+    /// Settle the final message once. For a quiet note this runs inside its insert transaction.
+    fn settle_final_on(conn: &Connection, id: i64, delivery: &crate::agent_reply::FinalDelivery) -> anyhow::Result<bool> {
+        Ok(conn.execute("UPDATE agent_messages SET final_delivery=?2 WHERE id=?1 AND final_delivery='\"pending\"'",
+            params![id, serde_json::to_string(delivery)?])? == 1)
+    }
+
+    pub fn settle_final(&self, id: i64, delivery: &crate::agent_reply::FinalDelivery) -> anyhow::Result<bool> {
+        Self::settle_final_on(&self.conn.lock(), id, delivery)
+    }
+
     /// Message `id` was typed into its agent at `at` (the first time counts).
     pub fn set_agent_message_delivered(&self, id: i64, at: i64) -> anyhow::Result<()> {
         self.conn.lock().execute(
@@ -2414,6 +2445,15 @@ impl Store {
             "SELECT id FROM agent_messages WHERE answer IS NOT NULL
              AND json_extract(answer, '$.status') IN ('pending', 'delivering') ORDER BY id",
         )?;
+        let rows = st.query_map([], |r| r.get(0))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Snapshot final-message work independently: the same question may acquire a new
+    /// explicit reply after startup, while its final delivery is being resumed.
+    pub fn pending_final_messages(&self) -> anyhow::Result<Vec<i64>> {
+        let conn = self.conn.lock();
+        let mut st = conn.prepare("SELECT id FROM agent_messages WHERE final_delivery='\"pending\"' ORDER BY id")?;
         let rows = st.query_map([], |r| r.get(0))?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
@@ -3665,6 +3705,33 @@ mod tests {
     }
 
     #[test]
+    fn migration_v36_recovers_new_finals_without_resending_historical_ones() {
+        use crate::agent_reply::FinalDelivery;
+        let dir = std::env::temp_dir().join(format!("muster-final-migration-{:x}", rand::random::<u64>()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("muster.db");
+        let conn = Connection::open(&path).unwrap();
+        for sql in &MIGRATIONS[..35] { conn.execute_batch(sql).unwrap(); }
+        conn.pragma_update(None, "user_version", 35).unwrap();
+        conn.execute_batch("INSERT INTO agent_messages(id,from_label,from_session,to_agent,origin,hop,created_at,reply)
+            VALUES(1,'alpha',1,2,'human',1,0,'old answer'), (2,'alpha',1,2,'human',1,1,NULL)").unwrap();
+        drop(conn);
+        let store = Store::open(&path).unwrap();
+        assert!(store.pending_final_messages().unwrap().is_empty());
+        let old = store.agent_message(1).unwrap().unwrap();
+        assert_eq!((old.reply.as_deref(), old.final_delivery), (Some("old answer"), None));
+        store.commit_hook(&(), Some((2, "new answer")), None, None, None, None).unwrap();
+        drop(store);
+        let store = Store::open(&path).unwrap();
+        assert_eq!(store.pending_final_messages().unwrap(), vec![2]);
+        assert!(store.settle_final(2, &FinalDelivery::Returned).unwrap());
+        assert!(!store.settle_final(2, &FinalDelivery::Pending).unwrap());
+        assert!(store.pending_final_messages().unwrap().is_empty());
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn profile_migration_keeps_legacy_sessions_on_default() {
         let conn = Connection::open_in_memory().unwrap();
         for sql in &MIGRATIONS[..12] { conn.execute_batch(sql).unwrap(); }
@@ -4044,6 +4111,7 @@ mod tests {
             created_at: 1_000,
             reply: None,
             replied_at: None,
+            final_delivery: None,
             text: None,
             refused: None,
             to_name: None,
@@ -4154,6 +4222,7 @@ mod tests {
             created_at: 100,
             reply: None,
             replied_at: None,
+            final_delivery: None,
             text: Some("x".into()),
             refused: None,
             to_name: None,
@@ -4186,6 +4255,7 @@ mod tests {
             created_at: 100,
             reply: None,
             replied_at: None,
+            final_delivery: None,
             text: None,
             refused: None,
             to_name: None,

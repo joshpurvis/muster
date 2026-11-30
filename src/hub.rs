@@ -5027,6 +5027,13 @@ impl Hub {
         if let Some(m) = fx.replied {
             crate::agents::publish_message(self, m);
             crate::schedules::on_reply(self, m);
+            if let (Some(hub), Some(rt)) = (self.arc(), self.rt.as_ref()) {
+                rt.spawn(async move {
+                    if let Err(e) = crate::agent_reply::finish_final(&hub, m).await {
+                        tracing::warn!(msg = m, "delivering its turn's final message: {e:#}");
+                    }
+                });
+            }
         }
         if let Some(a) = fx.agent.and_then(|a| self.agents.by_id(a)) { crate::agents::publish(self, &a); }
         // Quiet messages this turn showed: their log entries and the tab's count (src/quiet.rs).
@@ -5703,6 +5710,7 @@ pub fn derive_name(
 mod tests {
     mod agy_messaging;
     mod quiet_depth;
+    mod reply_loss;
     use super::*;
 
     #[test]
@@ -6374,7 +6382,7 @@ mod tests {
         hub.inner.lock().sessions.get_mut(&2).unwrap().generation = 42;
         let message = || hub.store.insert_agent_message(&AgentMessage { id: 0, from: "fixture".into(),
             from_session: None, to_agent: 1, to_session: Some(2), origin: Origin::Schedule, hop: 1,
-            reply_to: None, created_at: 1, reply: None, replied_at: None, text: None, refused: None, to_name: None, cold_idle_ms: None, answer: None, quiet: false, shown_at: None, expired_at: None }).unwrap();
+            reply_to: None, created_at: 1, reply: None, replied_at: None, final_delivery: None, text: None, refused: None, to_name: None, cold_idle_ms: None, answer: None, quiet: false, shown_at: None, expired_at: None }).unwrap();
         let first = message();
         let next = message();
         let source = |msg| Source::Chain(Prov { origin: Origin::Schedule, hop: 1, msg_id: Some(msg) });
@@ -7877,7 +7885,7 @@ mod tests {
         assert_eq!(idle, 90 * 60_000);
         let msg = hub.store.insert_agent_message(&AgentMessage { id: 0, from: "schedule:1".into(),
             from_session: None, to_agent: 1, to_session: Some(2), origin: Origin::Schedule, hop: 0,
-            reply_to: None, created_at: 1, reply: None, replied_at: None, text: Some("digest".into()),
+            reply_to: None, created_at: 1, reply: None, replied_at: None, final_delivery: None, text: Some("digest".into()),
             refused: None, to_name: None, cold_idle_ms: None, answer: None, quiet: false, shown_at: None, expired_at: None }).unwrap();
         let mut events = hub.subscribe();
         let prov = Prov { origin: Origin::Schedule, hop: 0, msg_id: Some(msg) };

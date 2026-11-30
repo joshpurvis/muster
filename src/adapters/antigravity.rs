@@ -75,8 +75,9 @@ This session runs in a Muster tab. Muster's tools (`reply`, `ask_agent`, `tell_a
 Call them with `call_mcp_tool`: ServerName `muster`, ToolName the tool's name, Arguments its arguments (read the \
 tool's schema file first, as your MCP instructions describe).\n\n\
 A prompt that starts with `[muster msg <id> from <sender> origin=<origin> hop=<n>]` came from another agent or \
-session through Muster, not from the human typing. Antigravity doesn't pass your final message back to the sender, \
-so answer it with the `reply` tool (`msg_id` from the header) once you have the answer: one reply per message.\n";
+session through Muster, not from the human typing. Antigravity's callbacks omit your final text. Answer with the `reply` tool \
+and the `msg_id` from the header. Each message takes one reply. When you send a waking tell, or your ask stops waiting, \
+read the other agent's final answer in the message log.\n";
 
 /// agy's own settings file, whose `permissions.allow` rules a session keeps.
 pub fn user_settings_file() -> std::path::PathBuf {

@@ -6,24 +6,29 @@ use crate::agents::{self, Agent, Origin, Route};
 use crate::terminal::testing::{Received, serving_host};
 use serde_json::{Value, json};
 
-struct Replay {
-    hub: Arc<Hub>,
-    input: Arc<Received>,
+pub(super) struct Replay {
+    pub(super) hub: Arc<Hub>,
+    pub(super) input: Arc<Received>,
     url: String,
 }
 
 impl Replay {
-    async fn new() -> Self {
+    pub(super) async fn new() -> Self {
+        Self::with_sender_kind(SessionKind::Claude).await
+    }
+
+    pub(super) async fn with_sender_kind(sender: SessionKind) -> Self {
         let (host, directory, input) = serving_host("quiet-depth");
         let hub = fixture_with(Some(host.clone()), |store| {
             let info = crate::mcp::guard::test_session(0, None);
             store.insert_session(&StoredSession { info, extra_args: vec![] }).unwrap();
         });
         for (id, name) in [(1, "alpha"), (2, "beta"), (3, "gamma")] {
-            hub.edit_session_for_test(id, |s| { s.kind = SessionKind::Claude; s.state = AgentState::Idle; });
+            let kind = if id == 1 { sender } else { SessionKind::Claude };
+            hub.edit_session_for_test(id, |s| { s.kind = kind; s.state = AgentState::Idle; });
             install_terminal(&hub, &host, id, 1, &directory);
             hub.inner.lock().tokens.insert(name.into(), id);
-            let agent = agents::create(&hub, serde_json::from_value(json!({"name": name})).unwrap()).unwrap();
+            let agent = agents::create(&hub, serde_json::from_value(json!({"name": name, "kind": kind})).unwrap()).unwrap();
             hub.agents.link_session(&hub.store, agent.id, Some(id)).unwrap();
         }
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -35,7 +40,7 @@ impl Replay {
         Self { hub, input, url }
     }
 
-    async fn hook(&self, name: &str, event: &'static str, payload: Value) -> Vec<u8> {
+    pub(super) async fn hook(&self, name: &str, event: &'static str, payload: Value) -> Vec<u8> {
         let (url, token) = (self.url.clone(), name.to_owned());
         tokio::task::spawn_blocking(move || {
             let mut printed = Vec::new();
@@ -45,15 +50,20 @@ impl Replay {
     }
 
     /// Only supply the Claude callback after the production injector actually submitted.
-    async fn submitted_turn(&self, to: &Agent) -> Vec<u8> {
+    pub(super) async fn submitted_turn(&self, to: &Agent) -> Vec<u8> {
         let id = to.session_id.unwrap();
         let paste = tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 {
                     let mut inputs = self.input.inputs.lock();
-                    if inputs.last().is_some_and(|(run, bytes)| run.id == id && bytes == b"\r") {
-                        assert!(inputs.iter().all(|(run, _)| run.id == id));
-                        let bytes: Vec<u8> = inputs.drain(..).flat_map(|(_, bytes)| bytes).collect();
+                    // A retry Enter from the preceding turn can arrive before this paste.
+                    // Confirm a complete paste and a subsequent Enter on this particular run.
+                    if let Some(start) = inputs.iter().position(|(run, bytes)| run.id == id && bytes.starts_with(b"\x1b[200~"))
+                        && let Some(enter) = inputs.iter().enumerate().skip(start + 1)
+                            .find_map(|(i, (run, bytes))| (run.id == id && bytes == b"\r").then_some(i))
+                    {
+                        let bytes: Vec<u8> = inputs.drain(..=enter).skip(start)
+                            .filter(|(run, _)| run.id == id).flat_map(|(_, bytes)| bytes).collect();
                         let text = String::from_utf8(bytes).unwrap();
                         break text.strip_prefix("\x1b[200~").unwrap().strip_suffix("\x1b[201~\r").unwrap().to_owned();
                     }
@@ -73,7 +83,7 @@ impl Replay {
         id
     }
 
-    async fn send(&self, from: &Agent, to: &Agent) -> anyhow::Result<(agents::Delivery, Route)> {
+    pub(super) async fn send(&self, from: &Agent, to: &Agent) -> anyhow::Result<(agents::Delivery, Route)> {
         let prov = self.hub.agents.send_prov(from.session_id.unwrap());
         agents::send_checked(&self.hub, to, "Next step".into(), from.name.clone(), from.session_id, prov, None).await
     }
@@ -112,7 +122,7 @@ async fn a_deep_quiet_reply_waits_through_a_long_waking_reply() {
         replay.submitted_turn(&gamma),
     );
     let followup = row(reply.unwrap()["delivered_as"].as_i64().unwrap());
-    assert_eq!((followup.hop, followup.reply_to), (3, Some(other)));
+    assert_eq!((followup.hop, followup.reply_to), (2, Some(other)));
 
     let mut parent = first.id;
     for depth in 4..=8 {
@@ -123,7 +133,7 @@ async fn a_deep_quiet_reply_waits_through_a_long_waking_reply() {
         assert_eq!((m.hop, m.reply_to), (depth, Some(parent)));
         parent = m.id;
         if depth < 8 {
-            assert!(context.is_empty() && row(note).shown_at.is_none());
+            assert!(!String::from_utf8_lossy(&context).contains("Deep note") && row(note).shown_at.is_none());
         } else {
             let context: Value = serde_json::from_slice(&context).unwrap();
             assert!(context["hookSpecificOutput"]["additionalContext"].as_str().unwrap().contains("Deep note"));

@@ -26,7 +26,10 @@
 //!
 //! Messages to agents also get a one-line envelope
 //! (`[muster msg <id> from <sender> origin=<origin> hop=<n>]`) and an `agent_messages` row; the
-//! agent's final message for the turn that ran it (Stop hook, Codex notify) is that row's reply.
+//! attributed final message (Stop hook, Codex notify) is stored on that row. A waiting ask
+//! returns it. Otherwise a Claude sender can receive it as quiet context on the question's
+//! next hop. A typed human turn stays at its root when it reads quiet context. A hand-back
+//! keeps its route and counts ordinary notes it sees. End-of-chain notes never raise a route.
 //! An answer given later with the `reply` tool is src/agent_reply.rs.
 //! Delivery is refused when the agent doesn't accept the origin, past `guard::MAX_AGENT_HOPS`, or
 //! past the agent's daily cap (`guard::check_agent_delivery`; the cap is re-checked atomically
@@ -258,6 +261,7 @@ pub struct AgentMessage {
     /// The agent's final message for the turn that ran it.
     pub reply: Option<String>,
     pub replied_at: Option<i64>,
+    pub final_delivery: Option<crate::agent_reply::FinalDelivery>,
     /// What was sent (without the envelope). None for messages from before it was kept.
     pub text: Option<String>,
     /// Why the agent's policy refused it (never delivered, not counted toward the cap).
@@ -417,19 +421,28 @@ pub const LEAD_SECTION: &str = "\n## Lead agent\n\n\
      (origin=webhook) keeps the usual rules, and no scheduled work, yours or what it reaches, can set \
      reminders or schedules.\n";
 
-/// How a Claude or Codex agent answers a muster message: its final message is the reply.
-const ANSWER_FINAL_MESSAGE: &str = "Answer it in your reply: your final message for that turn goes back to the \
+/// How a Claude or Codex agent answers a Muster message and follows up later.
+const ANSWER_FINAL_MESSAGE: &str = "Answer in your final message for this turn. A waiting ask returns it. Otherwise a Claude sender \
+can receive it as a quiet note on its next eligible turn. The full answer is in the message log, including for Codex and \
+Antigravity senders. If the job takes longer, say so now and call the muster MCP tool `reply` with the header's `msg_id` \
+when you finish. Each message takes one tool reply, in addition to your final message.";
+
+const OLD_ANSWER_FINAL_MESSAGE: &str = "Answer it in your reply: your final message for that turn goes back to the \
 sender. If the answer needs longer (a long job), say so in that reply, and once you have it answer with the muster \
 MCP tool `reply` (`msg_id` from the header): one reply per message, delivered to the sender.";
 
 /// Antigravity's callbacks carry no final message, so only the `reply` tool answers, and agy
 /// 1.5.13 reaches Muster's tools through its generic `call_mcp_tool` (src/adapters/antigravity.rs).
-pub(crate) const ANSWER_ANTIGRAVITY: &str = "Antigravity doesn't pass your final message back, so answer it \
+pub(crate) const ANSWER_ANTIGRAVITY: &str = "Answer with the muster tool `reply` and the header's `msg_id`, using \
+`call_mcp_tool` with ServerName `muster`. Each message takes one tool reply. Antigravity's callbacks omit your final text. \
+When you send a waking tell or your ask stops waiting, read the other agent's final answer in the message log.";
+
+const PREVIOUS_ANSWER_ANTIGRAVITY: &str = "Antigravity doesn't pass your final message back, so answer it \
 with the muster tool `reply` (`msg_id` from the header), called through `call_mcp_tool` with ServerName `muster`, \
 once you have the answer: one reply per message, delivered to the sender.";
 
 /// What an Antigravity agent's generated persona said before Muster's tools worked there
-/// (`update_antigravity_answer`).
+/// (`update_answer_sentence`).
 const OLD_ANSWER_ANTIGRAVITY: &str = "Answer it in your reply: If the muster MCP tools are available to you, \
 answer such a prompt with the muster tool `reply`. If the answer needs longer (a long job), say so in that reply, \
 and once you have it answer with the muster MCP tool `reply` (`msg_id` from the header): one reply per message, \
@@ -695,20 +708,23 @@ fn add_quiet_sentence(path: &Path) {
     }
 }
 
-/// An Antigravity agent made before Muster's tools worked there was told to use `reply` only
-/// "if the muster MCP tools are available". At its next start Muster replaces that answer with
-/// `ANSWER_ANTIGRAVITY` once, in the "## Messages" section of a file it generated
-/// (`add_quiet_sentence`'s rules); a file changed there by hand is left alone. Best effort.
-fn update_antigravity_answer(path: &Path) {
+/// Upgrade the generated answer instructions at the next start. Match the previous text
+/// only inside Muster's Messages section, preserving the owner's persona and hand edits.
+fn update_answer_sentence(path: &Path, kind: SessionKind) {
+    let (previous, new): (&[&str], _) = if kind == SessionKind::Antigravity {
+        (&[OLD_ANSWER_ANTIGRAVITY, PREVIOUS_ANSWER_ANTIGRAVITY], ANSWER_ANTIGRAVITY)
+    } else {
+        (&[OLD_ANSWER_FINAL_MESSAGE], ANSWER_FINAL_MESSAGE)
+    };
     let Ok(text) = std::fs::read_to_string(path) else { return };
     if !text.contains("a persistent muster agent") {
         return;
     }
     let Some(start) = text.rfind("\n## Messages\n").map(|i| i + 1) else { return };
     let end = text[start + 1..].find("\n## ").map_or(text.len(), |i| start + 1 + i);
-    let Some(i) = text[start..end].find(OLD_ANSWER_ANTIGRAVITY) else { return };
+    let Some((i, old)) = previous.iter().find_map(|&old| text[start..end].find(old).map(|i| (i, old))) else { return };
     let at = start + i;
-    let next = format!("{}{ANSWER_ANTIGRAVITY}{}", &text[..at], &text[at + OLD_ANSWER_ANTIGRAVITY.len()..]);
+    let next = format!("{}{new}{}", &text[..at], &text[at + old.len()..]);
     if let Err(e) = refuse_symlink(path).and_then(|()| Ok(paths::write_private(path, next.as_bytes())?)) {
         tracing::warn!("updating the reply sentence in {}: {e:#}", path.display());
     }
@@ -769,9 +785,7 @@ fn prepare_persona(home: &Path, agent: &Agent) -> anyhow::Result<()> {
             if agent.kind == SessionKind::Claude {
                 add_quiet_sentence(&persona);
             }
-            if agent.kind == SessionKind::Antigravity {
-                update_antigravity_answer(&persona);
-            }
+            update_answer_sentence(&persona, agent.kind);
         }
         Err(e) => anyhow::bail!("can't read {}: {e}", persona.display()),
     }
@@ -1714,6 +1728,7 @@ impl Registry {
         id: SessionId,
         run: u64,
         msg: Option<i64>,
+        arrival: u64,
         width: i64,
         after: i64,
         offered_before: i64,
@@ -1725,10 +1740,12 @@ impl Registry {
         let cur = g.runtime.prov.get(&id).copied();
         let delivered = msg.filter(|m| g.runtime.delivered.get(m).is_some_and(|(s, _)| *s == id));
         let turn = turn_route(store, id, delivered);
+        let typed = msg.is_none() && g.runtime.human_seen.contains(&id)
+            && g.human_stamps.get(&id).is_none_or(|(first, _)| *first <= arrival);
         let mut next = g.runtime.clone();
         let out = store.take_quiet(named.as_ref().map(|a| a.id), id, after, offered_before, run, width, now, |a, s| {
             let (shown, r) = pick(turn, named.as_ref(), a, s)?;
-            if let Some(p) = shown.raise(cur) {
+            if let Some(p) = shown.raise(cur, typed) {
                 next.prov.insert(id, p);
             }
             let save = (next != g.runtime).then(|| serde_json::to_string(&next).ok()).flatten();
@@ -1806,6 +1823,7 @@ impl Registry {
         let mut fx = HookEffects::default();
         if event == "UserPromptSubmit" {
             let prompt = payload.get("prompt").and_then(|v| v.as_str()).unwrap_or("");
+            let mut typed = false;
             match parse_envelope(prompt) {
                 Some(msg) if next.active.get(&info.id) != Some(&msg)
                     && next.delivered.get(&msg).is_some_and(|(session, _)| *session == info.id) => {
@@ -1822,6 +1840,7 @@ impl Registry {
                         let (first, last) = stamp.unwrap_or((0, 0));
                         if first <= arrival {
                             // The human typed before this prompt: it is theirs.
+                            typed = true;
                             next.prov.remove(&info.id);
                             if let Some(a) = named {
                                 next.human_prompt_at.insert(a, now_ms());
@@ -1844,11 +1863,11 @@ impl Registry {
             // (the human typing while viewing one) took none, so it leaves the provenance and
             // the pending set alone. `take` raised the provenance to their routes
             // already; the prompt above may have set it again (a human's lowers it), and this
-            // callback may arrive in any order with the offers, so every prompt of the run is
-            // raised to everything offered to the run and not shown yet, whichever prompt had it.
+            // callback may arrive in any order with the offers. Hand-backs count offered
+            // work, whereas a prompt with confirmed human input keeps its own hop.
             if !crate::quiet::subagent_hook(payload) {
                 let offered_run = store.quiet_offered_run(named, info.id, run)?;
-                if let Some(p) = offered_run.raise(next.prov.get(&info.id).copied()) {
+                if let Some(p) = offered_run.raise(next.prov.get(&info.id).copied(), typed) {
                     next.prov.insert(info.id, p);
                 }
                 // Those the hook put in front of this turn (only those offered to this run, never
@@ -3747,6 +3766,7 @@ pub fn message_record(agent: &Agent, from: &str, from_session: Option<SessionId>
         created_at: now_ms(),
         reply: None,
         replied_at: None,
+        final_delivery: None,
         text: Some(text.to_string()),
         refused: None,
         to_name: None,
@@ -3949,30 +3969,42 @@ pub async fn quiet(hub: &Hub, out: Outgoing) -> anyhow::Result<QuietSent> {
 /// permission check ran against (`agent_send`), so the row never records a width that check
 /// didn't see (the agent's tab changed meanwhile). None: the width it reaches now.
 pub async fn quiet_checked(hub: &Hub, out: Outgoing, width: Option<i64>) -> anyhow::Result<QuietSent> {
+    quiet_carrier(hub, out, width, crate::quiet::Carrier::Message).await
+}
+
+pub(crate) async fn quiet_carrier(hub: &Hub, out: Outgoing, width: Option<i64>, carrier: crate::quiet::Carrier) -> anyhow::Result<QuietSent> {
     let text = crate::mcp::tools::clean_text(&out.text);
     let a = hub.agents().get(&out.agent).ok_or_else(|| no_agent(hub, &out.agent))?;
     if out.agent_id.is_some_and(|id| id != a.id) {
         return Err(Refused(format!("the agent {} this was for was removed, and the name now belongs to another agent", out.agent)).into());
     }
     let refuse = |why: String| -> anyhow::Error {
-        record_refused(hub, &message_record(&a, &out.from, out.from_session, out.route, &text), &why);
+        // A final message already has a log entry on its question, including this reason.
+        if !matches!(carrier, crate::quiet::Carrier::Final(_)) {
+            record_refused(hub, &message_record(&a, &out.from, out.from_session, out.route, &text), &why);
+        }
         Refused(why).into()
     };
     if let Err(why) = crate::agy_switch::check_agent(hub, &a) {
         return Err(refuse(why));
     }
+    if matches!(carrier, crate::quiet::Carrier::Final(_))
+        && let Some(session) = a.session_id.and_then(|s| hub.session(s))
+        && let Err(why) = crate::quiet::check_receiver(session.kind, &a.name)
+    {
+        return Err(refuse(why));
+    }
     if let Err(why) = crate::quiet::check_receiver(a.kind, &a.name) {
         return Err(refuse(why));
     }
-    if let Err(why) = crate::quiet::check_quiet_origin(out.route.origin) {
+    if !crate::quiet::end_of_chain(out.route.hop) && let Err(why) = crate::quiet::check_quiet_origin(out.route.origin) {
         return Err(refuse(why));
     }
-    // A late reply starts with its one-line "Late reply to your message" header
-    // (src/agent_reply.rs), which gets room of its own; any other message has the plain rule.
-    let late = out.route.reply_to.is_some() && text.starts_with("Late reply to your message ");
+    // Give a generated answer header its own line of room in the quiet size limit.
+    let late = carrier != crate::quiet::Carrier::Message;
     crate::quiet::check_message(&text, late).map_err(|e| anyhow::anyhow!(e))?;
     // The origin rule and hop limit of the waking path (`route`); the daily cap is counted below.
-    if let Err(why) = guard::check_agent_delivery(&a.name, &a.accepts_origins, out.route.origin, out.route.hop, 0) {
+    if let Err(why) = guard::check_agent_delivery(&a.name, &a.accepts_origins, out.route.origin, carrier.guard_hop(out.route.hop), 0) {
         return Err(refuse(why));
     }
     if crate::spend::applies(hub, &a, out.route.origin) {
@@ -3991,7 +4023,7 @@ pub async fn quiet_checked(hub: &Hub, out: Outgoing, width: Option<i64>) -> anyh
         let own_ch = a.channel_id.and_then(|c| hub.channel(c));
         crate::quiet::width(reach_profile(&a, session_ch.as_ref(), own_ch.as_ref()).1.claude_mode)
     });
-    let keep = crate::quiet::Keep { after: waiting_after, max: crate::quiet::WAITING_MAX, width };
+    let keep = crate::quiet::Keep { carrier, after: waiting_after, max: crate::quiet::WAITING_MAX, width };
     let id = match hub.store().insert_agent_message_capped_waiting(
         &msg,
         now - guard::AGENT_CAP_WINDOW_MS,
@@ -4002,7 +4034,7 @@ pub async fn quiet_checked(hub: &Hub, out: Outgoing, width: Option<i64>) -> anyh
         Ok(id) => id,
         Err(hit) => {
             let why = match hit {
-                crate::store::CapHit::All(n) => guard::check_agent_delivery(&a.name, &a.accepts_origins, out.route.origin, out.route.hop, n)
+                crate::store::CapHit::All(n) => guard::check_agent_delivery(&a.name, &a.accepts_origins, out.route.origin, carrier.guard_hop(out.route.hop), n)
                     .err()
                     .unwrap_or_else(|| "daily cap reached".into()),
                 crate::store::CapHit::Unattended(n) => guard::unattended_cap_refusal(&a.name, n, ucap.unwrap_or(0)),
@@ -4307,6 +4339,7 @@ fn message_fields(m: &AgentMessage) -> Value {
         "text": m.text,
         "reply": m.reply,
         "replied_at": m.replied_at,
+        "final_delivery": m.final_delivery,
         "refused": m.refused,
         "cold_idle_ms": m.cold_idle_ms,
         "answer": m.answer,
@@ -5121,6 +5154,7 @@ mod tests {
                 created_at: 0,
                 reply: None,
                 replied_at: None,
+                final_delivery: None,
                 text: None,
                 refused: None,
                 to_name: None,
@@ -5670,7 +5704,8 @@ mod tests {
         let p = dir.join("AGENTS.md");
         prepare_persona(&dir, &a).unwrap();
         assert_eq!(std::fs::read_to_string(&p).unwrap(), persona_text_for(&a));
-        let old = persona_text_for(&a).replace(MEMORY_INSTRUCTION, OLD_MEMORY_INSTRUCTION);
+        let old = persona_text_for(&a).replace(MEMORY_INSTRUCTION, OLD_MEMORY_INSTRUCTION)
+            .replace(ANSWER_FINAL_MESSAGE, OLD_ANSWER_FINAL_MESSAGE);
         std::fs::write(&p, &old).unwrap();
         prepare_persona(&dir, &a).unwrap();
         assert_eq!(std::fs::read_to_string(&p).unwrap(), persona_text_for(&a));
@@ -5696,23 +5731,27 @@ mod tests {
         assert!(codex.contains(ANSWER_FINAL_MESSAGE) && !codex.contains("call_mcp_tool"), "{codex}");
         let dir = scratch("agy-answer");
         let p = dir.join("AGENTS.md");
+        let previous = now.replace(ANSWER_ANTIGRAVITY, PREVIOUS_ANSWER_ANTIGRAVITY);
+        std::fs::write(&p, &previous).unwrap();
+        update_answer_sentence(&p, SessionKind::Antigravity);
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), now);
         let old = now.replace(ANSWER_ANTIGRAVITY, OLD_ANSWER_ANTIGRAVITY);
         assert_ne!(old, now);
         std::fs::write(&p, &old).unwrap();
-        update_antigravity_answer(&p);
+        update_answer_sentence(&p, SessionKind::Antigravity);
         let once = std::fs::read_to_string(&p).unwrap();
         assert_eq!(once, now, "back to what Muster writes now");
-        update_antigravity_answer(&p);
+        update_answer_sentence(&p, SessionKind::Antigravity);
         assert_eq!(std::fs::read_to_string(&p).unwrap(), once, "only once");
         // The old sentence quoted in the human's persona, or a hand-written file, is left alone.
         let quoted = old.replace("## Persona\n\nWrites.", &format!("## Persona\n\nWrites. Quote: {OLD_ANSWER_ANTIGRAVITY}"));
         std::fs::write(&p, &quoted).unwrap();
-        update_antigravity_answer(&p);
+        update_answer_sentence(&p, SessionKind::Antigravity);
         let got = std::fs::read_to_string(&p).unwrap();
         assert!(got.contains(&format!("Quote: {OLD_ANSWER_ANTIGRAVITY}")) && got.contains(ANSWER_ANTIGRAVITY), "{got}");
         let hand = format!("# Mine\n\n## Messages\n\n{OLD_ANSWER_ANTIGRAVITY}\n");
         std::fs::write(&p, &hand).unwrap();
-        update_antigravity_answer(&p);
+        update_answer_sentence(&p, SessionKind::Antigravity);
         assert_eq!(std::fs::read_to_string(&p).unwrap(), hand);
     }
 

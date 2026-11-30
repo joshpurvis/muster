@@ -10,12 +10,12 @@
 //! for that turn. `take` judges the turn itself: one answering a message delivered to this session
 //! and not answered yet has that message's route; any other is the human's. A human's turn gets
 //! only messages of the human's origin; a message's turn also those of its own origin, and only
-//! messages whose route wouldn't raise its route (hop no higher), so an answer never carries a
-//! note deeper in a chain than the question was. One turn never mixes a schedule's and a
-//! webhook's work. `take` picks them, marks them offered to that run and raises the session's
-//! provenance to their routes in one transaction (`Registry::offer_quiet`), while the run is
+//! ordinary notes no deeper than that turn. End-of-chain notes can be shown at any depth and
+//! never deepen the turn. Human-typed turns keep hop zero even with deep notes in view.
+//! One turn never mixes a schedule's and a webhook's work. `take` marks its selections
+//! offered and updates the session's provenance in one transaction (`Registry::offer_quiet`), while the run is
 //! still the session's current one (`Hub::with_run`). The hook names them in the payload it
-//! saves for the backend (`PAYLOAD_KEY`); every prompt callback of the run raises the provenance
+//! saves for the backend (`PAYLOAD_KEY`). Except on a human-typed turn, callbacks raise provenance
 //! again to what was offered to the run and not yet shown, and the run's next top-level hook
 //! (`PreToolUse`, `PostToolUse`, `Stop`; never a subagent's: the turn ran) marks the named ones
 //! shown. A prompt that never ran (another hook blocked it) leaves them offered, and an offer
@@ -95,11 +95,31 @@ pub struct SessionQuiet {
     pub late_reply_to: Option<i64>,
 }
 
+/// Only a daemon-generated answer can occupy the terminal hop. The question id comes from
+/// attribution or the authenticated reply tool, never from the text of a message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Carrier {
+    Message,
+    Reply(i64),
+    Final(i64),
+}
+
+impl Carrier {
+    pub fn guard_hop(self, hop: u32) -> u32 {
+        if self != Self::Message && end_of_chain(hop) { hop - 1 } else { hop }
+    }
+}
+
+pub fn end_of_chain(hop: u32) -> bool {
+    hop == crate::mcp::guard::MAX_AGENT_HOPS + 1
+}
+
 /// What a quiet message to an agent is kept with (`Store::insert_agent_message_capped_waiting`):
 /// refused while `max` created at or after `after` wait; `width`: the receiver's permission mode
 /// the send was checked against.
 #[derive(Debug, Clone, Copy)]
 pub struct Keep {
+    pub carrier: Carrier,
     pub after: i64,
     pub max: usize,
     pub width: i64,
@@ -183,20 +203,21 @@ impl Shown {
         Shown { agent: ids("agent"), session: ids("session"), routes: Vec::new() }
     }
 
-    /// `prov` raised to every shown message's route: the higher hop, and a non-human origin
-    /// wins (`Origin`'s order), as for a late reply. Unchanged when it is already as strict.
+    /// Ordinary offers raise the hop of an untyped turn. Typed turns keep their own hop,
+    /// and a terminal note contributes nothing to the route.
     /// `take` offers one turn messages of a single non-human origin at most (the turn's own), so
     /// no origin is lost here.
-    pub fn raise(&self, prov: Option<Prov>) -> Option<Prov> {
+    pub fn raise(&self, prov: Option<Prov>, typed: bool) -> Option<Prov> {
         let base = prov.unwrap_or(Prov { origin: Origin::Human, hop: 0, msg_id: None });
         let mut next = base;
         for (origin, hop) in &self.routes {
+            if end_of_chain(*hop) { continue; }
             next.origin = next.origin.max(*origin);
-            next.hop = next.hop.max(*hop);
+            if !typed { next.hop = next.hop.max(*hop); }
         }
         match prov {
             Some(p) if p == next => prov,
-            None if self.routes.is_empty() => None,
+            None if self.routes.iter().all(|(_, hop)| end_of_chain(*hop)) => None,
             _ => Some(next),
         }
     }
@@ -228,6 +249,23 @@ pub fn check_receiver(kind: SessionKind, who: &str) -> Result<(), String> {
 /// The length rule for a quiet message (already cleaned).
 pub fn check_text(text: &str) -> Result<(), String> {
     check_size(text, 0, 0)
+}
+
+/// Automatic answers can exceed the hook's per-message limit. Keep a readable excerpt and
+/// point to the complete text on the question. Count the same UTF-16 units and lines as Claude.
+pub(crate) fn answer_body(text: &str, question: i64) -> String {
+    let text = crate::mcp::tools::clean_text(text);
+    if check_text(&text).is_ok() { return text; }
+    let suffix = format!("\n… Full answer in the message log, message {question}.");
+    let mut room = TEXT_MAX - units(&suffix);
+    let mut lines = 1;
+    let excerpt: String = normalize(&text).chars().take_while(|c| {
+        if *c == '\n' { lines += 1; }
+        if lines >= LINES_MAX || c.len_utf16() > room { return false; }
+        room -= c.len_utf16();
+        true
+    }).collect();
+    format!("{excerpt}{suffix}")
 }
 
 /// The length rule for a stored message: `check_text` for its text, where a late reply
@@ -328,8 +366,11 @@ pub fn context(agent: &[AgentMessage], session: &[SessionQuiet], named: bool, no
         .collect();
     items.sort_by_key(|(at, _)| *at);
     let mut out = String::from(HEAD);
-    if named && !agent.is_empty() {
+    if named && agent.iter().any(|m| !end_of_chain(m.hop)) {
         out.push_str(HEAD_REPLY);
+    }
+    if agent.iter().any(|m| end_of_chain(m.hop)) || session.iter().any(|q| end_of_chain(q.hop)) {
+        out.push_str(" End-of-chain notes cannot be answered with reply.");
     }
     let empty = out.clone();
     let mut shown = Shown::default();
@@ -402,7 +443,7 @@ fn nothing() -> Value {
 /// `POST /quiet/take`: the waiting messages for the turn run `run` of session `id` is starting
 /// (`msg`: the message id in the prompt's envelope, if it has one; `width`: the permission mode
 /// the process runs in, `mode_width` of the prompt's `permission_mode`), marked offered to that run,
-/// with the session's provenance raised to theirs in the same transaction.
+/// with that turn's quiet-message attribution recorded in the same transaction.
 /// `{context, quiet: {agent, session}, left}`; `context` is null when none wait for this turn.
 ///
 /// The turn is judged here (`Registry::offer_quiet`): one answering a message delivered to this
@@ -416,6 +457,11 @@ pub async fn take_run(hub: &Hub, id: SessionId, run: u64, msg: Option<i64>, widt
     let Some(info) = hub.session(id) else { return Ok(nothing()) };
     if info.kind != SessionKind::Claude {
         return Ok(nothing());
+    }
+    let arrival = hub.human_input_seq();
+    if msg.is_none() {
+        // The hook can ask for context before the attribution worker commits a keystroke.
+        hub.flush_human_input()?;
     }
     let now = now_ms();
     expire(hub, now);
@@ -443,10 +489,10 @@ pub async fn take_run(hub: &Hub, id: SessionId, run: u64, msg: Option<i64>, widt
         if let Err(e) = hub.store().drop_quiet_session(id, Some(run), "the session restarted before its next turn") {
             tracing::warn!(session = id, "dropping quiet messages of an earlier run: {e:#}");
         }
-        hub.agents().offer_quiet(hub.store(), id, run, msg, width, after(now), now - REOFFER_MS, now, |turn, named, a, s| {
+        hub.agents().offer_quiet(hub.store(), id, run, msg, arrival, width, after(now), now - REOFFER_MS, now, |turn, named, a, s| {
             let fits = |o: Origin, hop: u32| match turn {
                 None => o == Origin::Human,
-                Some(t) => hop <= t.hop && (o == Origin::Human || (o == t.origin && (!bills || cleared == Some(o)))),
+                Some(t) => (hop <= t.hop || end_of_chain(hop)) && (o == Origin::Human || (o == t.origin && (!bills || cleared == Some(o)))),
             };
             let a: Vec<AgentMessage> = a.iter()
                 .filter(|m| fits(m.origin, m.hop) && named.is_none_or(|ag| ag.accepts_origins.contains(&m.origin.accepted_as())))
@@ -557,16 +603,24 @@ pub fn refresh_all(hub: &Hub) {
 #[allow(clippy::too_many_arguments)]
 pub fn send_session(hub: &Hub, to: &SessionInfo, from: String, from_session: Option<SessionId>, route: Route,
     text: String, bind: Option<Bind>, late_reply_to: Option<i64>) -> anyhow::Result<Value> {
+    let carrier = late_reply_to.map_or(Carrier::Message, Carrier::Reply);
+    send_session_carrier(hub, to, from, from_session, route, text, bind, carrier)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn send_session_carrier(hub: &Hub, to: &SessionInfo, from: String, from_session: Option<SessionId>, route: Route,
+    text: String, bind: Option<Bind>, carrier: Carrier) -> anyhow::Result<Value> {
+    crate::agy_switch::check(hub, to.kind).map_err(|e| anyhow::anyhow!(e))?;
     check_receiver(to.kind, &format!("session {}", to.id)).map_err(|e| anyhow::anyhow!(e))?;
     check_quiet_origin(route.origin).map_err(|e| anyhow::anyhow!(e))?;
-    if route.hop > crate::mcp::guard::MAX_AGENT_HOPS {
+    if carrier.guard_hop(route.hop) > crate::mcp::guard::MAX_AGENT_HOPS {
         anyhow::bail!(
             "agent message chain too deep: this would be hop {} and the maximum is {}. Answer with what you have, or ask the human.",
             route.hop, crate::mcp::guard::MAX_AGENT_HOPS
         );
     }
     crate::mcp::guard::check_claude_origin(to.kind, route.origin).map_err(|e| anyhow::anyhow!(e))?;
-    check_message(&text, late_reply_to.is_some()).map_err(|e| anyhow::anyhow!(e))?;
+    check_message(&text, carrier != Carrier::Message).map_err(|e| anyhow::anyhow!(e))?;
     // What waits for a session goes when its process ends: one that ended takes none.
     if to.state == AgentState::Exited {
         anyhow::bail!("session {} has exited", to.id);
@@ -591,9 +645,10 @@ pub fn send_session(hub: &Hub, to: &SessionInfo, from: String, from_session: Opt
         reply_to: route.reply_to,
         to_run: bind.run,
         width: bind.width,
-        late_reply_to,
+        late_reply_to: match carrier { Carrier::Reply(id) => Some(id), _ => None },
     };
-    let id = match hub.store().insert_quiet_session_capped(&q, after(now), WAITING_MAX)? {
+    let final_for = match carrier { Carrier::Final(id) => Some(id), _ => None };
+    let id = match hub.store().insert_quiet_session_capped(&q, after(now), WAITING_MAX, final_for)? {
         Ok(id) => id,
         Err(n) => anyhow::bail!(
             "session {} has {n} messages waiting already; send with wake=true if it must act now",
@@ -648,7 +703,7 @@ mod tests {
     fn agent_msg(id: i64, at: i64, text: &str, origin: Origin, hop: u32) -> AgentMessage {
         AgentMessage {
             id, from: "alpha".into(), from_session: Some(3), to_agent: 1, to_session: Some(5), origin, hop,
-            reply_to: None, created_at: at, reply: None, replied_at: None, text: Some(text.into()), refused: None,
+            reply_to: None, created_at: at, reply: None, replied_at: None, final_delivery: None, text: Some(text.into()), refused: None,
             to_name: Some("beta".into()), cold_idle_ms: None, answer: None, quiet: true, shown_at: None, expired_at: None,
         }
     }
@@ -657,6 +712,19 @@ mod tests {
         SessionQuiet { id, to_session: 5, from: "session:3".into(), from_session: Some(3), origin: Origin::Human,
             hop: 1, text: text.into(), created_at: at, shown_at: None, dropped: None, reply_to: None, to_run: 0,
             width: width(ClaudeMode::Default), late_reply_to: None }
+    }
+
+    #[test]
+    fn oversized_final_text_points_to_the_full_answer_within_the_quiet_budget() {
+        let short = "One line\nSecond line";
+        assert_eq!(answer_body(short, 7), short);
+        for full in ["😀".repeat(TEXT_MAX), "line\n".repeat(LINES_MAX + 5)] {
+            let excerpt = answer_body(&full, 7);
+            assert!(excerpt.ends_with("Full answer in the message log, message 7."));
+            assert!(check_text(&excerpt).is_ok());
+            let msg = agent_msg(8, 0, &format!("Answer to your message 7 (its turn's final message):\n{excerpt}"), Origin::Human, 1);
+            assert!(context(&[msg], &[], true, 0).0.is_some());
+        }
     }
 
     #[test]
@@ -768,15 +836,15 @@ mod tests {
     #[test]
     fn raise_takes_the_stricter_route() {
         let shown = |routes: Vec<(Origin, u32)>| Shown { agent: vec![1], session: vec![], routes };
-        // The human typed (no provenance): a hop-3 message makes the turn hop 3.
-        assert_eq!(shown(vec![(Origin::Human, 3)]).raise(None), Some(Prov { origin: Origin::Human, hop: 3, msg_id: None }));
+        // An envelope-less hand-back with no evidence of human typing takes the note’s hop.
+        assert_eq!(shown(vec![(Origin::Human, 3)]).raise(None, false), Some(Prov { origin: Origin::Human, hop: 3, msg_id: None }));
         // A schedule-rooted message keeps the turn schedule-rooted; the prompt's message id stays.
         let p = Prov { origin: Origin::Human, hop: 4, msg_id: Some(9) };
-        assert_eq!(shown(vec![(Origin::Schedule, 1)]).raise(Some(p)), Some(Prov { origin: Origin::Schedule, hop: 4, msg_id: Some(9) }));
+        assert_eq!(shown(vec![(Origin::Schedule, 1)]).raise(Some(p), false), Some(Prov { origin: Origin::Schedule, hop: 4, msg_id: Some(9) }));
         // Never lowered.
         let w = Prov { origin: Origin::Webhook, hop: 2, msg_id: None };
-        assert_eq!(shown(vec![(Origin::Human, 0)]).raise(Some(w)), Some(w));
-        assert_eq!(Shown::default().raise(None), None);
+        assert_eq!(shown(vec![(Origin::Human, 0)]).raise(Some(w), false), Some(w));
+        assert_eq!(Shown::default().raise(None, false), None);
     }
 
     #[test]
@@ -846,7 +914,7 @@ mod tests {
         let mut m = agents::message_record(to, "alpha", Some(1), Route { origin, hop: 1, reply_to: None }, "kept");
         m.quiet = true;
         m.created_at = created_at;
-        hub.store().insert_agent_message_capped_waiting(&m, 0, 200, None, Some(&Keep { after: 0, max: WAITING_MAX, width: width(to.permissions.claude_mode) })).unwrap().unwrap()
+        hub.store().insert_agent_message_capped_waiting(&m, 0, 200, None, Some(&Keep { carrier: Carrier::Message, after: 0, max: WAITING_MAX, width: width(to.permissions.claude_mode) })).unwrap().unwrap()
     }
 
     fn hook(hub: &Hub, session: SessionId, event: &str, payload: Value) -> crate::agents::HookEffects {
@@ -999,17 +1067,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_humans_prompt_keeps_the_route_its_quiet_messages_raised() {
+    async fn a_humans_prompt_shows_deep_notes_at_hop_zero() {
         let (hub, _, beta, _) = hub();
         let q = agents::quiet(&hub, out(&beta, "deep", 3)).await.unwrap();
+        hub.note_human_input(2);
         let t = take(&hub, 2, None).await.unwrap();
-        assert_eq!(hub.agents().prov(2).map(|p| p.hop), Some(3));
-        // The human typed this prompt: its callback lowers the provenance, then raises it again
-        // to the quiet message's route.
-        hub.agents().note_human_input(2).unwrap();
+        assert_eq!(t["quiet"]["agent"], json!([q.msg_id]));
+        assert_eq!(hub.agents().prov(2).unwrap().hop, 0);
         prompt(&hub, 2, json!({"prompt": "typed", PAYLOAD_KEY: t["quiet"]}));
-        assert_eq!(hub.agents().prov(2), Some(Prov { origin: Origin::Human, hop: 3, msg_id: None }));
-        let _ = q;
+        assert_eq!(hub.agents().prov(2), Some(Prov { origin: Origin::Human, hop: 0, msg_id: None }));
     }
 
     #[tokio::test]
@@ -1060,16 +1126,14 @@ mod tests {
         assert_eq!(take(&hub, 2, Some(next)).await.unwrap()["quiet"]["agent"], json!([s]));
     }
 
-    /// Any prompt callback of the run raises the provenance to what was offered to the run and
-    /// isn't shown yet: an older callback replayed after the offer can't lower it.
+    /// A replayed callback without human input preserves the route of prior offers.
     #[tokio::test]
     async fn an_older_prompt_callback_after_the_offer_keeps_the_raised_route() {
         let (hub, _, beta, _) = hub();
         agents::quiet(&hub, out(&beta, "deep", 3)).await.unwrap();
         let t = take(&hub, 2, None).await.unwrap();
         assert!(!t["context"].is_null());
-        // The callback of an earlier human prompt arrives only now, naming nothing.
-        hub.agents().note_human_input(2).unwrap();
+        // An older callback arrives without evidence of human input, naming nothing.
         prompt(&hub, 2, json!({"prompt": "earlier"}));
         assert_eq!(hub.agents().prov(2), Some(Prov { origin: Origin::Human, hop: 3, msg_id: None }));
     }
@@ -1232,7 +1296,7 @@ mod tests {
         // A plain session's too, with its tab's count.
         hub.set_state_for_test(3, AgentState::Idle);
         let old = SessionQuiet { created_at: now_ms() - EXPIRE_MS - 1000, to_session: 3, ..session_msg(0, 0, "stale") };
-        hub.store().insert_quiet_session_capped(&old, 0, WAITING_MAX).unwrap().unwrap();
+        hub.store().insert_quiet_session_capped(&old, 0, WAITING_MAX, None).unwrap().unwrap();
         // Both tabs still show the counts from before they aged out.
         hub.set_quiet_waiting(2, 1);
         hub.set_quiet_waiting(3, 1);
@@ -1299,7 +1363,7 @@ mod tests {
         hub.set_state_for_test(3, AgentState::Idle);
         let to = hub.session(3).unwrap();
         let deep = Route { origin: Origin::Human, hop: crate::mcp::guard::MAX_AGENT_HOPS + 1, reply_to: None };
-        let e = send_session(&hub, &to, "beta".into(), Some(2), deep, "late".into(), None, Some(9)).unwrap_err();
+        let e = send_session(&hub, &to, "beta".into(), Some(2), deep, "late".into(), None, None).unwrap_err();
         assert!(e.to_string().contains("too deep"), "{e}");
         let sched = Route { origin: Origin::Schedule, hop: 1, reply_to: None };
         let e = send_session(&hub, &to, "beta".into(), Some(2), sched, "x".into(), None, None).unwrap_err();
@@ -1415,9 +1479,19 @@ mod tests {
         let upd: agents::AgentUpdate = serde_json::from_value(json!({"name": "alpha", "accepts": ["human"]})).unwrap();
         agents::update_switch(&hub, upd, false).unwrap();
         let v = crate::agent_reply::reply(&hub, 2, ask(crate::mcp::guard::MAX_AGENT_HOPS), "deep".into(), false).await.unwrap();
-        assert_eq!(v["status"], "refused", "{v}");
-        assert!(v["note"].as_str().unwrap().contains("too deep"), "{v}");
-        assert_eq!(hub.store().quiet_count_agent(alpha.id, 0).unwrap(), 0);
+        assert_eq!(v["status"], "delivered", "{v}");
+        assert!(v["note"].as_str().unwrap().contains("delivered as an end-of-chain note"), "{v}");
+        let note = v["delivered_as"].as_i64().unwrap();
+        let shallow = delivered(&hub, &alpha, Origin::Human, 1);
+        let t = take(&hub, 1, Some(shallow)).await.unwrap();
+        assert_eq!(t["quiet"]["agent"], json!([note]));
+        assert!(t["context"].as_str().unwrap().contains("(end of chain)"));
+        prompt(&hub, 1, json!({"prompt": agents::envelope(shallow, "beta", Origin::Human, 1), PAYLOAD_KEY: t["quiet"]}));
+        hook(&hub, 1, "PreToolUse", json!({}));
+        assert!(hub.store().agent_message(note).unwrap().unwrap().shown_at.is_some());
+        assert_eq!(hub.agents().send_prov(1).unwrap().hop, 1);
+        let err = crate::agent_reply::reply(&hub, 1, note, "again".into(), true).await.unwrap_err();
+        assert!(err.to_string().contains("end-of-chain"));
     }
 
     #[tokio::test]

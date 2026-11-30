@@ -194,6 +194,7 @@ const windowPrefs = {
   cache_warn: true,
   cache_ttl: { claude: 60, claude_openrouter: 5, codex_chatgpt: 0, codex_openrouter: 30 } as Record<string, number>,
   auto_reset: false,
+  antigravity_messaging: false,
   revision: 0,
 };
 
@@ -1946,6 +1947,7 @@ async function handle(method: string, p: any, ws?: WebSocket): Promise<unknown> 
       if (typeof p.decorations === "boolean") windowPrefs.decorations = p.decorations;
       if (typeof p.cache_warn === "boolean") windowPrefs.cache_warn = p.cache_warn;
       if (typeof p.auto_reset === "boolean") windowPrefs.auto_reset = p.auto_reset;
+      if (typeof p.antigravity_messaging === "boolean") windowPrefs.antigravity_messaging = p.antigravity_messaging;
       Object.assign(windowPrefs.cache_ttl, p.cache_ttl ?? {});
       for (const s of sessions.values()) {
         const ttlBefore = s.cache_ttl_min ?? null;

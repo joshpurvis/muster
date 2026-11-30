@@ -529,15 +529,36 @@ async fn dispatch_inner(hub: &Arc<Hub>, who: &Principal, method: &str, params: V
             Ok(json!({ "exe": exe.to_string_lossy() }))
         }
         "prefs.get" => to_value(hub.ui_prefs()),
+        // `muster config antigravity-messaging [on|off]` (src/agy_switch.rs). No device scope, no
+        // MCP tool; on takes the owner: this computer, outside every Muster session.
+        "antigravity_messaging.get" => Ok(json!({ "on": crate::agy_switch::on(hub) })),
+        "antigravity_messaging.set" => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct P {
+                on: bool,
+                /// The session running `muster config` (`$MUSTER_SESSION_ID`).
+                #[serde(default)]
+                from_session: Option<SessionId>,
+            }
+            let p: P = parse(params)?;
+            let by_owner = matches!(who, Principal::Local) && p.from_session.is_none();
+            Ok(json!({ "on": crate::agy_switch::set(hub, p.on, by_owner)? }))
+        }
         "prefs.set" => {
             if params.get("shell").is_some() {
                 // It names a program the backend runs: chosen on this computer only.
                 human_only(who, "prefs.set shell", &params)?;
             }
-            let p: UiPrefsChange = parse(params)?;
+            let mut p: UiPrefsChange = parse(params)?;
             // Muster restarting agents on its own: the owner's click in the window, either way.
             if p.auto_reset.is_some() && via != Via::Window {
                 return Err(RpcError(crate::auto_reset::BY_WINDOW.into()));
+            }
+            // Turning it on: only a click in the window counts as the owner here (the CLI has
+            // `antigravity_messaging.set`); off from anywhere (src/agy_switch.rs).
+            if let Some(on) = p.antigravity_messaging.take() {
+                crate::agy_switch::set(hub, on, via == Via::Window)?;
             }
             to_value(hub.set_ui_prefs(p)?)
         }
@@ -829,6 +850,9 @@ async fn dispatch_inner(hub: &Arc<Hub>, who: &Principal, method: &str, params: V
                     mcp_json(crate::mcp::call_as(hub, s, "send_message", args).await)
                 }
                 Caller::Shell(s) => {
+                    // From inside a Muster session: never into Antigravity while
+                    // `antigravity-messaging` is off (src/agy_switch.rs), before any wake.
+                    crate::agy_switch::check(hub, target.kind).map_err(RpcError)?;
                     let source = shell_source(hub, s);
                     if let crate::agents::Source::Chain(prov) = source {
                         crate::mcp::guard::check_session_route(target.kind, prov.origin, prov.hop).map_err(RpcError)?;
@@ -1057,6 +1081,13 @@ async fn dispatch_inner(hub: &Arc<Hub>, who: &Principal, method: &str, params: V
             // Keys typed for an agent on a non-human chain can't drive a Claude agent, and never
             // count as the human's input; keys from the human (or a human-rooted shell) do.
             let caller = caller(hub, p.from_session)?;
+            // Keys from inside a Muster session (`muster keys` there) are automated input: never
+            // into Antigravity while `antigravity-messaging` is off (src/agy_switch.rs).
+            if !matches!(caller, Caller::Human)
+                && let Some(target) = hub.session(p.id)
+            {
+                crate::agy_switch::check(hub, target.kind).map_err(RpcError)?;
+            }
             let chain = match caller {
                 // Keys stay on the turn's own origin, a lead's too: a lead's lifted origin is for
                 // its messages and spawns, not raw input (which skips the receiver's accept list).
@@ -3530,7 +3561,8 @@ mod tests {
         let (hub, _st) = fixture();
         let mut rx = hub.subscribe();
         let ttl = json!({"claude": 60, "claude_openrouter": 5, "codex_chatgpt": 0, "codex_openrouter": 30});
-        let prefs = |d: bool, r: u64| json!({"decorations": d, "cache_warn": true, "cache_ttl": ttl, "auto_reset": false, "revision": r});
+        let prefs = |d: bool, r: u64| json!({"decorations": d, "cache_warn": true, "cache_ttl": ttl, "auto_reset": false,
+            "antigravity_messaging": false, "revision": r});
         assert_eq!(call(&hub, "prefs.get", json!({})).await.unwrap(), prefs(true, 0));
         let set = prefs(false, 1);
         assert_eq!(call(&hub, "prefs.set", json!({"decorations": false})).await.unwrap(), set);
@@ -4148,5 +4180,88 @@ mod tests {
         assert_eq!(hub.agents().get("rpc-otto").unwrap().self_handoff_at, None, "nothing was typed: no rate limit used");
         // Nothing waits any more: it may ask again.
         assert!(ask(2, &file).await.is_ok());
+    }
+
+    /// `muster config antigravity-messaging` (src/agy_switch.rs): off by default; on only from the
+    /// owner (this computer, outside every session, or a click in the window), never from a
+    /// session or a paired device; off from anywhere. Each change reaches every window.
+    #[tokio::test]
+    async fn antigravity_messaging_is_off_by_default_and_only_the_owner_turns_it_on() {
+        use crate::agy_switch::ON_BY_OWNER;
+        let (hub, _st) = fixture();
+        let get = || async { call(&hub, "antigravity_messaging.get", json!({})).await.unwrap()["on"].clone() };
+        assert_eq!(get().await, false);
+        assert_eq!(hello(&hub)["prefs"]["antigravity_messaging"], false);
+        // From inside a session (the CLI sends $MUSTER_SESSION_ID), an agent's or a shell tab's.
+        agent(&hub, "rpc-beta");
+        let b = hub.agents().get("rpc-beta").unwrap();
+        hub.agents().link_session(hub.store(), b.id, Some(2)).unwrap();
+        for from in [1, 2] {
+            let e = call(&hub, "antigravity_messaging.set", json!({"on": true, "from_session": from})).await.unwrap_err();
+            assert!(e.contains(ON_BY_OWNER), "{e}");
+        }
+        // A paired device can't reach it at all, nor turn it on if it did.
+        let device = Principal::Device { id: 1 };
+        assert!(authorize(&hub, &device, "antigravity_messaging.set", &json!({"on": true})).is_err());
+        assert!(dispatch(&hub, &device, "antigravity_messaging.set", json!({"on": true})).await.unwrap_err().0.contains(ON_BY_OWNER));
+        // The window's preferences take it on only from a click in the window.
+        let e = call(&hub, "prefs.set", json!({"antigravity_messaging": true})).await.unwrap_err();
+        assert!(e.contains(ON_BY_OWNER), "{e}");
+        assert_eq!(get().await, false);
+        // The owner, in a terminal outside Muster: on, and every window hears it.
+        let mut rx = hub.subscribe();
+        assert_eq!(call(&hub, "antigravity_messaging.set", json!({"on": true})).await.unwrap()["on"], true);
+        assert_eq!(drain(&mut rx, "prefs_changed").last().unwrap()["antigravity_messaging"], true);
+        assert_eq!(get().await, true);
+        // Off works from a session too.
+        assert_eq!(call(&hub, "antigravity_messaging.set", json!({"on": false, "from_session": 2})).await.unwrap()["on"], false);
+        assert_eq!(drain(&mut rx, "prefs_changed").last().unwrap()["antigravity_messaging"], false);
+        // A click in the window turns it on; prefs.set from outside turns it off.
+        let r = dispatch_via(&hub, &Principal::Local, "prefs.set", json!({"antigravity_messaging": true}), Via::Window).await.map_err(|e| e.0).unwrap();
+        assert_eq!(r["antigravity_messaging"], true);
+        assert_eq!(call(&hub, "prefs.set", json!({"antigravity_messaging": false})).await.unwrap()["antigravity_messaging"], false);
+        // Other preferences leave it as it is.
+        call(&hub, "antigravity_messaging.set", json!({"on": true})).await.unwrap();
+        assert_eq!(call(&hub, "prefs.set", json!({"cache_warn": false})).await.unwrap()["antigravity_messaging"], true);
+    }
+
+    /// While `antigravity-messaging` is off, the CLI inside a Muster session (an agent's session or a
+    /// shell tab) can't send, ask, type keys into or start with a prompt an Antigravity agent or
+    /// session; the owner's CLI outside Muster passes the switch (`session.send`, `keys`).
+    #[tokio::test]
+    async fn the_cli_inside_a_session_cant_type_into_antigravity_while_off() {
+        use crate::agy_switch::REFUSAL;
+        let (hub, _st) = fixture();
+        hub.edit_session_for_test(3, |s| s.kind = SessionKind::Antigravity);
+        agent(&hub, "rpc-beta");
+        let b = hub.agents().get("rpc-beta").unwrap();
+        hub.agents().link_session(hub.store(), b.id, Some(2)).unwrap();
+        crate::agents::create(&hub, serde_json::from_value(json!({"name": "rpc-agy", "kind": "antigravity"})).unwrap()).unwrap();
+        let refused = |r: Result<Value, String>| r.is_err_and(|e| e.contains(REFUSAL));
+        for from in [1, 2] {
+            assert!(refused(call(&hub, "session.send", json!({"id": 3, "text": "go", "from_session": from})).await), "send from {from}");
+            assert!(refused(call(&hub, "session.input", json!({"id": 3, "data": "go\r", "from_session": from})).await), "keys from {from}");
+            assert!(refused(call(&hub, "agent.ask", json!({"agent": "rpc-agy", "text": "status?", "from_session": from})).await), "ask from {from}");
+            let spawn = json!({"channel_id": 1, "kind": "antigravity", "prompt": "build it", "from_session": from});
+            assert!(refused(call(&hub, "session.spawn", spawn).await), "new from {from}");
+        }
+        // An agent message is typed in by Muster whoever asks, the owner's `muster ask` too.
+        assert!(refused(call(&hub, "agent.ask", json!({"agent": "rpc-agy", "text": "status?"})).await));
+        let log = hub.store().agent_messages(Some(hub.agents().get("rpc-agy").unwrap().id), None, 10).unwrap();
+        assert!(log.len() >= 2 && log.iter().all(|m| m.refused.as_deref() == Some(REFUSAL)), "{log:?}");
+        // The owner's own send and keys pass the switch (session 3 isn't running here, so they stop there).
+        for (method, p) in [("session.send", json!({"id": 3, "text": "go"})), ("session.input", json!({"id": 3, "data": "go"}))] {
+            assert!(!call(&hub, method, p).await.is_err_and(|e| e.contains(REFUSAL)), "{method}");
+        }
+        // Claude sessions are unaffected.
+        assert!(!refused(call(&hub, "session.send", json!({"id": 2, "text": "go", "from_session": 1})).await));
+        // On: the same calls pass the switch.
+        crate::agy_switch::set(&hub, true, true).unwrap();
+        for from in [1, 2] {
+            assert!(!refused(call(&hub, "session.send", json!({"id": 3, "text": "go", "from_session": from})).await), "send from {from}");
+            assert!(!refused(call(&hub, "session.input", json!({"id": 3, "data": "go\r", "from_session": from})).await), "keys from {from}");
+            let spawn = json!({"channel_id": 1, "kind": "antigravity", "prompt": "build it", "from_session": from});
+            assert!(!refused(call(&hub, "session.spawn", spawn).await), "new from {from}");
+        }
     }
 }

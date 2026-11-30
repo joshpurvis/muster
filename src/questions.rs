@@ -2272,4 +2272,28 @@ mod tests {
         assert_eq!(hub.store().agent_messages(Some(a.id), None, 10).unwrap().len(), 1);
         assert_eq!(resume_of(&hub, &a).as_deref(), Some("conv-new"));
     }
+
+    /// The answer a lead records for an Antigravity agent is typed in by Muster, so while
+    /// `antigravity-messaging` is off it is refused, with the reason on the delivery (and kept, so
+    /// it can be sent again); with the setting on it goes on to delivery (here it then fails: this
+    /// fixture has no terminals).
+    #[tokio::test]
+    async fn an_answer_for_an_antigravity_agent_is_refused_while_off() {
+        use crate::agy_switch::REFUSAL;
+        let hub = fixture();
+        agent(&hub, "alpha", SessionKind::Antigravity, 3);
+        agent(&hub, "beta", SessionKind::Claude, 2);
+        post(&hub, 3, good()).unwrap();
+        let mut other = good();
+        other["question"] = json!("Should the sign-up card show what the paid plan costs?");
+        post(&hub, 3, other).unwrap();
+        let rec = |n: i64| -> Record { serde_json::from_value(json!({"number": n, "words": "a", "pick": "a"})).unwrap() };
+        let v = record(&hub, 2, rec(1)).await.unwrap();
+        assert_eq!((v["delivery"]["status"].as_str(), v["delivery"]["to"].as_str()), (Some("refused"), Some("alpha")), "{v}");
+        assert!(v["delivery"]["note"].as_str().unwrap().contains(REFUSAL), "{v}");
+        crate::agy_switch::set(&hub, true, true).unwrap();
+        let v = record(&hub, 2, rec(2)).await.unwrap();
+        assert!(!v["delivery"]["note"].as_str().unwrap_or("").contains(REFUSAL), "{v}");
+        assert_ne!(v["delivery"]["status"], "refused", "{v}");
+    }
 }

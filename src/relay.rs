@@ -682,9 +682,13 @@ pub async fn deliver(hub: &Arc<Hub>, l: &Letter<'_>) -> Delivery {
     // from). A recorder Muster can no longer find refuses: it can't be checked.
     let recorder = l.recorder.map(|r| r.agent_id
         .and_then(|id| agent_then(hub, id, r.agent_created_at)).and_then(|ag| ag.session_id).unwrap_or(r.session_id));
-    if let Some(r) = recorder
-        && let Err(why) = check_reach(hub, r, &t)
-    {
+    // `antigravity-messaging` (src/agy_switch.rs), before a fresh start or a wake.
+    let target_kind = match &t {
+        Target::Agent(to, _) => crate::agy_switch::check_agent(hub, to).err(),
+        Target::Session(s, _) => crate::agy_switch::check(hub, s.kind).err(),
+        Target::NotNeeded(_) | Target::Gone(_) => None,
+    };
+    if let Some(why) = recorder.and_then(|r| check_reach(hub, r, &t).err()).or(target_kind) {
         let mut d = outcome(DeliveryStatus::Refused, format!("not delivered: {why}"));
         if let Target::Agent(to, _) = &t {
             d.to = Some(to.name.clone());

@@ -723,6 +723,17 @@ says only "Sending a message wakes it."
 
 ![Idle agent resets](screenshots/auto-reset-dialog.webp)
 
+**Automated messages to Antigravity** (`⋯` "Settings and more", a checkbox; backends with
+`prefs.antigravity_messaging` only): off by default. While it is off, Muster doesn't type an automated
+message into an Antigravity agent or session: agents' and sessions' messages, schedules, reminders,
+triggers, question answers and panel events are refused with a reason their sender sees, and an
+asleep Antigravity agent stays asleep (docs/MCP.md "Messages to Antigravity"). What you type into
+an Antigravity tab, or send from its prompt box, still goes. A click here counts as yours: it turns
+the setting on or off (a toast says which), and every window follows. From a terminal outside
+Muster, `muster config antigravity-messaging on|off` does the same; agents can't turn it on.
+
+![Automated messages to Antigravity, turned on in the ⋯ menu](screenshots/agy-messaging-menu-on.webp)
+
 Muster's own sends are noted too: an agent message, a scheduled run's message or panel events
 typed into a cold agent are still delivered, and recorded as a **cold start**: a `cold start`
 chip on the message in the sidebar's message log, in its message overlay, and on the

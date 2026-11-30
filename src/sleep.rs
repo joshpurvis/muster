@@ -1500,6 +1500,13 @@ pub(crate) enum Cause {
 /// Wake agent `agent` in the background (keys typed into `tab`, a panel click): once, however
 /// often it is asked before the start returns.
 pub(crate) fn wake_soon(hub: &Arc<Hub>, agent: i64, tab: Option<SessionId>, cause: Cause) {
+    // A panel click would wake an Antigravity agent for events it can't be sent while
+    // `antigravity-messaging` is off (src/agy_switch.rs): it stays asleep. Typing wakes it.
+    if cause == Cause::Panel
+        && hub.agents().by_id(agent).is_some_and(|a| crate::agy_switch::check_agent(hub, &a).is_err())
+    {
+        return;
+    }
     {
         let mut g = hub.agents().sleep.inner.lock();
         if cause == Cause::Panel && g.panel_retry.get(&agent).is_some_and(|t| *t > tokio::time::Instant::now()) {

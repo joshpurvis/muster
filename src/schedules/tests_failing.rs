@@ -30,6 +30,8 @@ fn with_alpha(now: i64) -> Fixture {
         openrouter_key: None,
     };
     let hub = Hub::new(config, store).unwrap();
+    // These runs are about failing and expiring, not about `antigravity-messaging` (src/agy_switch.rs).
+    hub.set_ui_prefs(crate::model::UiPrefsChange { antigravity_messaging: Some(true), ..Default::default() }).unwrap();
     let clock = Arc::new(FakeClock(AtomicI64::new(now)));
     hub.schedules.set_clock(clock.clone());
     Fixture { hub, clock }

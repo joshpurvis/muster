@@ -1001,6 +1001,10 @@ export interface WindowPrefs {
   /** Muster starts resting agents with very large conversations in new ones (src/auto_reset.rs).
    * Changed only from the window. Missing from older backends. */
   auto_reset?: boolean;
+  /** Muster types automated messages into Antigravity agents and sessions (src/agy_switch.rs).
+   * Off by default; on only from the owner (this window, or the CLI outside Muster). Missing
+   * from older backends. */
+  antigravity_messaging?: boolean;
   /** Raised by every `prefs.set` (missing from the first builds that had prefs). */
   revision?: number;
 }

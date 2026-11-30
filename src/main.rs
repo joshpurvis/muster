@@ -3,6 +3,7 @@ mod adapters;
 mod agent_reply;
 mod agents;
 mod agy_guard;
+mod agy_switch;
 mod antigravity_usage;
 mod assets;
 mod auto_reset;
@@ -177,6 +178,19 @@ records an answer you typed in chat with `record_answer` (docs/MCP.md, \"Questio
     #[command(hide = true)]
     Statusline {
         agent: String,
+    },
+    /// Show or change a Muster-wide setting. `antigravity-messaging` (off by default): whether
+    /// Muster types automated messages (agents' and sessions' messages, schedules, reminders,
+    /// triggers, answers, panel events) into Antigravity agents and sessions. Turning it on works
+    /// only in a terminal outside Muster (or in Muster's window); off works from anywhere.
+    #[command(after_help = "Examples:\n  muster config antigravity-messaging\n  muster config antigravity-messaging off\n  \
+muster config antigravity-messaging on    (in a terminal outside Muster)")]
+    Config {
+        #[arg(value_parser = ["antigravity-messaging"])]
+        setting: String,
+        /// `on` or `off`; leave it out to print the current value.
+        #[arg(value_parser = ["on", "off"])]
+        value: Option<String>,
     },
     /// Show whether the daemon is running.
     Status,
@@ -756,6 +770,7 @@ fn main() -> ExitCode {
         Some(Cmd::Daemon { foreground: false, .. }) => start_daemon_detached().map(|d| println!("{}", d.ui_url())),
         Some(Cmd::Hook { .. } | Cmd::Statusline { .. }) => unreachable!("handled above"),
         Some(Cmd::Status) => status(),
+        Some(Cmd::Config { setting, value }) => running().and_then(|d| cli::config(&d, &setting, value.as_deref())),
         Some(Cmd::Metrics { action }) => running().and_then(|d| metrics::cli(&d, action)),
         Some(Cmd::Stop) => stop(),
         Some(Cmd::Reload) => reload(),

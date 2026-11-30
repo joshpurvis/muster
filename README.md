@@ -177,6 +177,11 @@ prefix, or `tab/name`. Exit codes: 0 ok, 1 error, 2 bad or ambiguous target, 124
 See [docs/CLI.md](docs/CLI.md) for every command and [docs/MCP.md](docs/MCP.md) for the MCP
 tools agents get.
 
+Muster doesn't type automated messages into Antigravity agents and sessions (other agents' messages,
+schedules, reminders, triggers, answers, panel events) unless you turn that on from a terminal
+outside Muster with `muster config antigravity-messaging on`, or in the window's `⋯` menu; what you
+type into an Antigravity tab yourself always goes (docs/MCP.md, "Messages to Antigravity").
+
 Named agents are persistent agent sessions with their own folder, memory and resumed
 conversation (PLAN.md §10): `muster agent new reviewer --persona "Reviews diffs"`, then
 `muster ask reviewer "is fix-auth safe to merge?"` (or the `ask_agent` MCP tool from an agent).

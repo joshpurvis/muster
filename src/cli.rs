@@ -487,6 +487,17 @@ fn env_session() -> Option<u32> {
     std::env::var("MUSTER_SESSION_ID").ok().and_then(|v| v.trim().parse().ok())
 }
 
+/// `muster config <setting> [on|off]`: print the setting, or change it (src/agy_switch.rs).
+pub fn config(d: &Discovery, setting: &str, value: Option<&str>) -> anyhow::Result<()> {
+    anyhow::ensure!(setting == crate::agy_switch::SETTING, "unknown setting `{setting}` (expected antigravity-messaging)");
+    let r = match value {
+        None => client::rpc(d, "antigravity_messaging.get", json!({}))?,
+        Some(v) => client::rpc(d, "antigravity_messaging.set", json!({"on": v == "on", "from_session": env_session()}))?,
+    };
+    println!("{setting} {}", if r["on"].as_bool().unwrap_or(false) { "on" } else { "off" });
+    Ok(())
+}
+
 fn print_json(v: &Value) -> anyhow::Result<()> {
     println!("{}", serde_json::to_string_pretty(v)?);
     Ok(())

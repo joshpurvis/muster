@@ -1,0 +1,10 @@
+[
+  {"until": "globalThis.__muster?.windowId?.value != null", "settle": 0.8},
+  {"js": "const M = globalThis.__muster; const w = await M.rpc.call('workspace.add', {path: '/tmp', name: 'demo-app'}); await M.rpc.call('channel.create', {workspace_id: w.id, name: 'demo-app', agent: 'shell', window_id: M.windowId.value}); return 'channel';", "until": "globalThis.__muster.activeChannelId.value != null && document.querySelector('.pane .tab')", "settle": 1.0},
+  {"js": "document.querySelector('[aria-label=\"Settings and more\"]').click();", "until": "document.querySelector('[role=menu]')", "settle": 0.6},
+  {"shot": "menu", "crop": "[role=menu]", "pad": 16},
+  {"js": "const it = [...document.querySelectorAll('[role=menuitemcheckbox]')].find((b) => b.textContent.includes('Automated messages to Antigravity')); if (!it) return 'no item'; it.click(); return 'clicked';", "settle": 1.0},
+  {"js": "document.querySelectorAll('.toast .toast-x').forEach((b) => b.click()); document.querySelector('[aria-label=\"Settings and more\"]').click();", "until": "document.querySelector('[role=menu]')", "settle": 0.6},
+  {"shot": "menu-after-click", "crop": "[role=menu]", "pad": 16},
+  {"js": "return {theme: document.documentElement.dataset.theme, antigravity_messaging: (await globalThis.__muster.rpc.call('prefs.get', {})).antigravity_messaging};"}
+]

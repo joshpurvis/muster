@@ -514,6 +514,10 @@ async fn deliver(hub: &Arc<Hub>, m: &AgentMessage, mut a: Answer) -> Answer {
             }
         }
         Asker::Session(s) => {
+            if let Err(why) = crate::agy_switch::check(hub, s.kind) {
+                set(&mut a, AnswerStatus::Refused, format!("not delivered to session {}: {why}", s.id));
+                return a;
+            }
             let claude = std::iter::once(a.origin).chain(a.origins.iter().copied());
             if let Some(why) = claude.map(|o| crate::mcp::guard::check_session_route(s.kind, o, a.hop)).find_map(Result::err) {
                 set(&mut a, AnswerStatus::Refused, format!("not delivered to session {}: {why}", s.id));

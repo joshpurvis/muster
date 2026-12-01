@@ -640,6 +640,10 @@ enum AgentCmd {
         /// Reasoning effort (empty: the CLI's default).
         #[arg(long, value_name = "E")]
         effort: Option<String>,
+        /// Keep a hand-edited persona file as <file>.before-edit-<ms> before rewriting it.
+        /// By default Muster shows the differences and refuses. Revoking a right preserves hand edits.
+        #[arg(long)]
+        overwrite_hand_edits: bool,
         /// New persona (rewrites its CLAUDE.md / AGENTS.md; memory/ is untouched).
         #[arg(long, value_name = "TEXT", conflicts_with = "persona_file")]
         persona: Option<String>,
@@ -936,6 +940,7 @@ fn agent_cmd(d: &Discovery, cmd: Cmd) -> anyhow::Result<()> {
                 effort,
                 persona,
                 persona_file,
+                overwrite_hand_edits,
                 accepts,
                 autostart,
                 sleep_after,
@@ -945,6 +950,7 @@ fn agent_cmd(d: &Discovery, cmd: Cmd) -> anyhow::Result<()> {
                 perms,
             } => cli::agent_edit(
                 d,
+                overwrite_hand_edits,
                 cli::AgentOpts {
                     name,
                     kind,

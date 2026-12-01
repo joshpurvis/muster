@@ -841,6 +841,13 @@ provenance: `human`, hop 0). An answer takes its hop from its question:
 | UserPromptSubmit with an envelope | Counts only for an unanswered message muster delivered to that session; unknown, foreign or answered ids are ignored. The envelope is the prompt's first line, or the first line inside one `<pasted_content …>` tag that wraps the whole prompt (how Claude Code hands its hook a long typed-in message); one deeper in the text never counts. |
 | UserPromptSubmit that showed quiet messages | A prompt with confirmed human input stays at hop 0. A hand-back without human input keeps its route and counts the depth of ordinary notes shown. End-of-chain notes never deepen a turn. |
 
+**Persona files.** Editing the persona, granting lead or self-handoff, or switching kind checks
+the current file against the stored persona with Muster’s generated sections and upgrades.
+For a hand edit, Muster shows the file name, changed-line count and a short diff. Repeat the edit
+with `muster agent edit NAME ... --overwrite-hand-edits` to keep the old file as
+`<file>.before-edit-<ms>`. Use `--persona-file PATH` with that flag to use the file’s text
+as the new persona. Revoking a right alone saves the flag and leaves a hand-edited file intact.
+
 **Lead agents.** The human can make a Claude or Antigravity agent a lead agent (`lead`; Edit agent > More
 options > "Lead agent", or `muster agent edit <name> --lead on` from a terminal outside Muster).
 In a turn a reminder or a schedule started (origin `schedule`, or `lead` below), what a lead

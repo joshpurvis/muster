@@ -386,7 +386,11 @@ pub fn check_name(name: &str) -> anyhow::Result<()> {
 }
 
 pub fn home_dir_for(name: &str) -> PathBuf {
-    paths::agents_dir().join(name.to_ascii_lowercase())
+    let base = paths::agents_dir();
+    // Unit tests have independent stores. Give their agents independent on-disk homes too.
+    #[cfg(test)]
+    let base = base.join(std::thread::current().name().unwrap_or("test"));
+    base.join(name.to_ascii_lowercase())
 }
 
 /// The instructions file the agent CLI reads from its cwd.
@@ -652,8 +656,8 @@ const OLD_TOOL_NAMES: [(&str, &str); 4] = [
 ];
 
 /// `text` with exact occurrences of the old tool names replaced (a whole identifier: never part
-/// of a longer word); everything else untouched. None when nothing changed.
-pub fn rename_old_tools(text: &str) -> Option<String> {
+/// of a longer word); everything else untouched.
+fn rename_old_tools(text: &str) -> String {
     let word = |c: Option<char>| c.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
     let mut out = text.to_string();
     for (old, new) in OLD_TOOL_NAMES {
@@ -669,7 +673,7 @@ pub fn rename_old_tools(text: &str) -> Option<String> {
         res.push_str(rest);
         out = res;
     }
-    (out != text).then_some(out)
+    out
 }
 
 /// The persona's sentence on messages that wait for the next turn (src/quiet.rs), in a Claude
@@ -687,47 +691,39 @@ const MESSAGES_END: &str = "To ask other agents, use the muster MCP tools `list_
 /// section's last sentence, in a file it generated (`add_links_section`'s rule); a file changed
 /// there by hand is left alone, and only that section is read (a quote of its sentence elsewhere
 /// in the file is no match). Best effort.
-fn add_quiet_sentence(path: &Path) {
-    let Ok(text) = std::fs::read_to_string(path) else { return };
+fn add_quiet_sentence(text: &str) -> String {
     if !text.contains("a persistent muster agent") {
-        return;
+        return text.to_owned();
     }
     // The generated section, from its heading to the next one: the last "## Messages" heading
     // (the persona, written by the human, comes before it).
-    let Some(start) = text.rfind("\n## Messages\n").map(|i| i + 1) else { return };
+    let Some(start) = text.rfind("\n## Messages\n").map(|i| i + 1) else { return text.to_owned() };
     let end = text[start + 1..].find("\n## ").map_or(text.len(), |i| start + 1 + i);
     let section = &text[start..end];
     if section.contains("`tell_agent`") {
-        return;
+        return text.to_owned();
     }
-    let Some(i) = section.find(MESSAGES_END) else { return };
+    let Some(i) = section.find(MESSAGES_END) else { return text.to_owned() };
     let at = start + i + MESSAGES_END.len();
-    let next = format!("{} {QUIET_INSTRUCTION}{}", &text[..at], &text[at..]);
-    if let Err(e) = refuse_symlink(path).and_then(|()| Ok(paths::write_private(path, next.as_bytes())?)) {
-        tracing::warn!("adding the quiet message sentence to {}: {e:#}", path.display());
-    }
+    format!("{} {QUIET_INSTRUCTION}{}", &text[..at], &text[at..])
 }
 
 /// Upgrade the generated answer instructions at the next start. Match the previous text
 /// only inside Muster's Messages section, preserving the owner's persona and hand edits.
-fn update_answer_sentence(path: &Path, kind: SessionKind) {
+fn update_answer_sentence(text: &str, kind: SessionKind) -> String {
     let (previous, new): (&[&str], _) = if kind == SessionKind::Antigravity {
         (&[OLD_ANSWER_ANTIGRAVITY, PREVIOUS_ANSWER_ANTIGRAVITY], ANSWER_ANTIGRAVITY)
     } else {
         (&[OLD_ANSWER_FINAL_MESSAGE], ANSWER_FINAL_MESSAGE)
     };
-    let Ok(text) = std::fs::read_to_string(path) else { return };
     if !text.contains("a persistent muster agent") {
-        return;
+        return text.to_owned();
     }
-    let Some(start) = text.rfind("\n## Messages\n").map(|i| i + 1) else { return };
+    let Some(start) = text.rfind("\n## Messages\n").map(|i| i + 1) else { return text.to_owned() };
     let end = text[start + 1..].find("\n## ").map_or(text.len(), |i| start + 1 + i);
-    let Some((i, old)) = previous.iter().find_map(|&old| text[start..end].find(old).map(|i| (i, old))) else { return };
+    let Some((i, old)) = previous.iter().find_map(|&old| text[start..end].find(old).map(|i| (i, old))) else { return text.to_owned() };
     let at = start + i;
-    let next = format!("{}{new}{}", &text[..at], &text[at + old.len()..]);
-    if let Err(e) = refuse_symlink(path).and_then(|()| Ok(paths::write_private(path, next.as_bytes())?)) {
-        tracing::warn!("updating the reply sentence in {}: {e:#}", path.display());
-    }
+    format!("{}{new}{}", &text[..at], &text[at + old.len()..])
 }
 
 /// An agent made before named memory files was told to read all of `memory/` at every start. At
@@ -735,79 +731,71 @@ fn update_answer_sentence(path: &Path, kind: SessionKind) {
 /// "## Memory" section of a file it generated (`add_quiet_sentence`'s rules, a "bot" file too: the last such
 /// heading, since the human's persona comes before it); a file changed there by hand is left
 /// alone. Best effort.
-fn update_memory_sentence(path: &Path) {
-    let Ok(text) = std::fs::read_to_string(path) else { return };
+fn update_memory_sentence(text: &str) -> String {
     // Files generated before agents were called agents say "bot" and carry the same paragraph.
     if !text.contains("a persistent muster agent") && !text.contains("a persistent muster bot") {
-        return;
+        return text.to_owned();
     }
-    let Some(start) = text.rfind("\n## Memory\n").map(|i| i + 1) else { return };
+    let Some(start) = text.rfind("\n## Memory\n").map(|i| i + 1) else { return text.to_owned() };
     let end = text[start + 1..].find("\n## ").map_or(text.len(), |i| start + 1 + i);
-    let Some(i) = text[start..end].find(OLD_MEMORY_INSTRUCTION) else { return };
+    let Some(i) = text[start..end].find(OLD_MEMORY_INSTRUCTION) else { return text.to_owned() };
     let at = start + i;
-    let next = format!("{}{MEMORY_INSTRUCTION}{}", &text[..at], &text[at + OLD_MEMORY_INSTRUCTION.len()..]);
-    if let Err(e) = refuse_symlink(path).and_then(|()| Ok(paths::write_private(path, next.as_bytes())?)) {
-        tracing::warn!("updating the memory sentence in {}: {e:#}", path.display());
-    }
+    format!("{}{MEMORY_INSTRUCTION}{}", &text[..at], &text[at + OLD_MEMORY_INSTRUCTION.len()..])
 }
 
 /// An agent made before links (src/links.rs) has a persona file without "## Links". At its next
 /// start Muster adds the section once, before "## Messages" (else at the end), to a file it
 /// generated (one that still calls the agent "a persistent muster agent"); a file replaced by hand
 /// is left alone. Best effort.
-fn add_links_section(path: &Path) {
-    let Ok(text) = std::fs::read_to_string(path) else { return };
+fn add_links_section(text: &str) -> String {
     if text.contains("\n## Links\n") || !text.contains("a persistent muster agent") {
-        return;
+        return text.to_owned();
     }
     let section = format!("## Links\n\n{}\n\n", crate::links::INSTRUCTION);
-    let next = match text.find("\n## Messages\n") {
+    match text.find("\n## Messages\n") {
         Some(i) => format!("{}{section}{}", &text[..i + 1], &text[i + 1..]),
         None => format!("{}\n\n{}\n", text.trim_end(), section.trim_end()),
-    };
-    // A fresh temporary file renamed over it (`paths::write_private`), so a failed write never
-    // leaves it cut short and a planted file can't be truncated.
-    if let Err(e) = refuse_symlink(path).and_then(|()| Ok(paths::write_private(path, next.as_bytes())?)) {
-        tracing::warn!("adding the Links section to {}: {e:#}", path.display());
     }
 }
 
-/// The agent's persona file before a start or a restart of its tab: written when missing (one that
-/// can't be read is an error), else brought up to date once by the upgrades below.
-fn prepare_persona(home: &Path, agent: &Agent) -> anyhow::Result<()> {
-    let persona = home.join(persona_file(agent.kind));
-    match lstat(&persona) {
-        Ok(None) => write_persona(&persona, &persona_text_for(agent))?,
-        Ok(Some(_)) => {
-            refuse_symlink(&persona)?;
-            add_links_section(&persona);
-            update_memory_sentence(&persona);
-            if agent.kind == SessionKind::Claude {
-                add_quiet_sentence(&persona);
-            }
-            update_answer_sentence(&persona, agent.kind);
-        }
-        Err(e) => anyhow::bail!("can't read {}: {e}", persona.display()),
+fn upgraded_persona(text: &str, kind: SessionKind) -> String {
+    let mut text = update_memory_sentence(&add_links_section(text));
+    if kind == SessionKind::Claude {
+        text = add_quiet_sentence(&text);
+    }
+    update_answer_sentence(&text, kind)
+}
+
+fn upgrade_file(path: &Path, upgrade: impl FnOnce(&str) -> String) -> anyhow::Result<()> {
+    refuse_symlink(path)?;
+    let text = std::fs::read_to_string(path)?;
+    let next = upgrade(&text);
+    if next != text {
+        paths::write_private(path, next.as_bytes())?;
     }
     Ok(())
 }
 
-/// The persona files in `home` name the current tools (`rename_old_tools`). Best effort.
+/// Apply upgrades to the file the agent actually reads, preserving its other text.
+fn prepare_persona(home: &Path, agent: &Agent) -> anyhow::Result<()> {
+    let path = home.join(persona_file(agent.kind));
+    if lstat(&path)?.is_none() {
+        return write_persona(&path, &persona_text_for(agent));
+    }
+    refuse_symlink(&path)?;
+    if let Err(e) = upgrade_file(&path, |text| upgraded_persona(text, agent.kind)) {
+        tracing::warn!("upgrading {}: {e:#}", path.display());
+    }
+    Ok(())
+}
+
 fn rename_tools_in_persona(home: &Path) {
-    for f in ["CLAUDE.md", "AGENTS.md"] {
-        let p = home.join(f);
-        let Ok(Some(m)) = lstat(&p) else { continue };
-        if !m.is_file() {
-            continue;
-        }
-        match std::fs::read_to_string(&p).map(|t| rename_old_tools(&t)) {
-            Ok(Some(t)) => {
-                if let Err(e) = write_persona(&p, &t) {
-                    tracing::warn!("updating tool names in {}: {e:#}", p.display());
-                }
-            }
-            Ok(None) => {}
-            Err(e) => tracing::warn!("reading {}: {e}", p.display()),
+    for name in ["CLAUDE.md", "AGENTS.md"] {
+        let path = home.join(name);
+        if lstat(&path).ok().flatten().is_some_and(|m| m.is_file())
+            && let Err(e) = upgrade_file(&path, rename_old_tools)
+        {
+            tracing::warn!("updating tool names in {}: {e:#}", path.display());
         }
     }
 }
@@ -2070,6 +2058,7 @@ pub fn create(hub: &Hub, req: NewAgent) -> anyhow::Result<Agent> {
         Some(a) => clean_accepts(a)?,
         None => default_accepts(kind),
     };
+    let _one = hub.agents().config_lock.lock();
     if hub.agents().get(&name).is_some() {
         anyhow::bail!("an agent named {name} already exists");
     }
@@ -2079,8 +2068,16 @@ pub fn create(hub: &Hub, req: NewAgent) -> anyhow::Result<Agent> {
     let persona = req.persona.unwrap_or_default();
     let home = home_dir_for(&name);
     ensure_home(&home)?;
-    // Ours to write: regenerated from the persona (memory/ is never touched).
-    write_persona(&home.join(persona_file(kind)), &persona_text(&name, kind, &persona))?;
+    // Removal leaves the home on disk. A newly created record must respect its prior file.
+    let file = home.join(persona_file(kind));
+    let text = persona_text(&name, kind, &persona);
+    if let Some(expected) = differing_persona(&file, &text, kind)? {
+        let diff = persona_diff(&file, &expected)?;
+        anyhow::bail!("{diff}\nMove the existing file aside before creating {name}, or choose another name.");
+    }
+    if lstat(&file)?.is_none() {
+        write_persona(&file, &text)?;
+    }
     let a = hub.agents().insert(
         hub.store(),
         Agent {
@@ -2138,10 +2135,12 @@ impl AgentPermissionsPatch {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AgentUpdate {
+    #[serde(default)]
+    pub overwrite_hand_edits: bool,
     /// Switch it to this kind (Claude <-> Antigravity; `check_kind_switch`). It keeps its id, name,
     /// tab, home with memory/, schedules, reminders, triggers, waiting messages and lead flag; its
     /// next start is a new conversation in the new CLI, settings only the old one understands are
-    /// cleared (`switch_kind`), and its persona file is written for the new CLI (`switch_persona`).
+    /// cleared (`switch_kind`), and its persona file is written for the new CLI (`rewrite_persona`).
     /// Needs `by_owner`. With `now`, a running, idle agent restarts into it at once.
     #[serde(default)]
     pub kind: Option<SessionKind>,
@@ -2235,14 +2234,22 @@ pub struct KindSwitch {
     pub from: SessionKind,
     pub to: SessionKind,
     pub now: bool,
-    /// Persona files moved aside (`switch_persona`).
+    /// Persona files moved aside (`rewrite_persona`).
     pub kept_aside: Vec<String>,
+}
+
+#[derive(Debug)]
+pub struct UpdateResult {
+    pub agent: Agent,
+    pub switch: Option<Switch>,
+    pub kind_switch: Option<KindSwitch>,
+    pub persona_note: Option<String>,
 }
 
 /// `update_full` without the kind switch.
 #[cfg(test)]
 pub fn update_switch(hub: &Hub, req: AgentUpdate, outside: bool) -> anyhow::Result<(Agent, Option<Switch>)> {
-    update_full(hub, req, outside).map(|(a, sw, _)| (a, sw))
+    update_full(hub, req, outside).map(|r| (r.agent, r.switch))
 }
 
 /// `update_switch` without the account move.
@@ -2390,34 +2397,103 @@ fn switch_kind(next: &mut Agent, to: SessionKind) {
     }
 }
 
-/// A switch's persona files in `home`: the old kind's file is moved aside (so neither CLI reads a
-/// stale copy: Claude Code also reads AGENTS.md when a folder has no CLAUDE.md, or beside it when
-/// set to), and so is a file already at the new kind's name, then the new one is written from the
-/// record (`text`). Moved aside, never deleted: a persona file the human edited by hand stays, as
-/// `<file>.before-<new kind>` (`.<ms>` added when taken). The names kept aside.
-fn switch_persona(home: &Path, from: SessionKind, to: SessionKind, text: &str) -> anyhow::Result<Vec<String>> {
+/// Compare only against text Muster could have written. Never normalize the on-disk bytes:
+/// doing so could hide a hand edit. Tool renames also ran during the old bots/ relocation.
+fn differing_persona(path: &Path, generated: &str, kind: SessionKind) -> anyhow::Result<Option<String>> {
+    refuse_symlink(path)?;
+    if let Some(meta) = lstat(path)? {
+        anyhow::ensure!(meta.is_file(), "{} is not a regular persona file", path.display());
+    }
+    let actual = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => anyhow::bail!("reading {}: {e}", path.display()),
+    };
+    let expected = upgraded_persona(generated, kind);
+    if actual == generated.as_bytes() || actual == expected.as_bytes()
+        || actual == upgraded_persona(&rename_old_tools(generated), kind).as_bytes() {
+        return Ok(None);
+    }
+    Ok(Some(expected))
+}
+
+fn persona_diff(path: &Path, expected: &str) -> anyhow::Result<String> {
+    use std::io::{Seek, Write};
+    // Count inserted and removed lines even for a completely restructured file.
+    let mut input = tempfile::tempfile()?;
+    input.write_all(expected.as_bytes())?;
+    input.rewind()?;
+    let diff = std::process::Command::new("diff").args(["-a", "-U1", "--", "-"]).arg(path)
+        .stdin(input).output()?;
+    anyhow::ensure!(diff.status.code() == Some(1), "could not compare {}: {}", path.display(),
+        String::from_utf8_lossy(&diff.stderr));
+    let text = String::from_utf8_lossy(&diff.stdout);
+    let hunks = text.lines().skip(2);
+    let count = hunks.clone().filter(|line| line.starts_with(['+', '-'])).count();
+    let excerpt = hunks.take(12).map(|line| truncate_bytes(line, 240)).collect::<Vec<_>>().join("\n");
+    Ok(format!("{} has hand edits ({count} differing lines, additions and removals).\n{excerpt}", path.display()))
+}
+
+/// Reserve each backup name exclusively. A same-millisecond retry must keep the earlier copy.
+fn keep_persona(path: &Path, suffix: &str, timestamp: bool) -> anyhow::Result<String> {
+    let file = path.file_name().unwrap().to_string_lossy();
+    let base = format!("{file}.before-{suffix}");
+    let mut at = now_ms();
+    let mut name = if timestamp { format!("{base}-{at}") } else { base.clone() };
+    loop {
+        match std::fs::hard_link(path, path.with_file_name(&name)) {
+            Ok(()) => return Ok(name),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                at += 1;
+                name = if timestamp { format!("{base}-{at}") } else { format!("{base}.{at}") };
+            }
+            Err(e) => anyhow::bail!("keeping {} as {name}: {e}", path.display()),
+        }
+    }
+}
+
+/// Check both paths before a switch moves either one. An existing destination has no
+/// current record of its own, so preserve it as a hand edit, too.
+fn rewrite_persona(cur: &Agent, next: &Agent, overwrite: bool, revoke: bool)
+    -> anyhow::Result<(Vec<String>, Option<String>)> {
+    let home = Path::new(&cur.home_dir);
     ensure_home(home)?;
+    let from = home.join(persona_file(cur.kind));
+    let to = home.join(persona_file(next.kind));
+    let mut files = vec![(&from, persona_text_for(cur))];
+    if to != from {
+        files.push((&to, String::new()));
+    }
+    let mut backups = Vec::new();
+    for (path, expected) in files {
+        if lstat(path)?.is_none() { continue }
+        let diff = differing_persona(path, &expected, cur.kind)?;
+        if let Some(expected) = &diff {
+            if revoke {
+                return Ok((vec![], Some(format!("Right revoked. {} still mentions the right and was not rewritten because it has hand edits.", path.display()))));
+            }
+            if !overwrite {
+                let detail = persona_diff(path, expected)?;
+                anyhow::bail!("{detail}\nRepeat the edit with --overwrite-hand-edits to keep a backup and rewrite it. \
+                To use the file's own text as the persona, run `muster agent edit {} --persona-file '{}' --overwrite-hand-edits`.",
+                    cur.name, path.display());
+            }
+        }
+        if diff.is_some() || from != to {
+            backups.push((path, diff.is_some()));
+        }
+    }
     let mut kept = Vec::new();
-    let mut names = vec![persona_file(from)];
-    if persona_file(to) != persona_file(from) {
-        names.push(persona_file(to));
+    for (path, edited) in backups {
+        kept.push(keep_persona(path, if edited { "edit" } else { next.kind.as_str() }, edited)?);
     }
-    for name in names {
-        let path = home.join(name);
-        match lstat(&path)? {
-            None => continue,
-            Some(m) if m.file_type().is_symlink() => anyhow::bail!("{} is a symbolic link; muster doesn't write through links", path.display()),
-            Some(_) => {}
-        }
-        let mut aside = format!("{name}.before-{}", to.as_str());
-        if lstat(&home.join(&aside))?.is_some() {
-            aside = format!("{aside}.{}", now_ms());
-        }
-        std::fs::rename(&path, home.join(&aside)).map_err(|e| anyhow::anyhow!("moving {} aside: {e}", path.display()))?;
-        kept.push(aside);
+    // Atomic replacement detaches the active name from the inode kept by each backup.
+    paths::write_private(&to, persona_text_for(next).as_bytes())?;
+    if to != from && lstat(&from)?.is_some() {
+        std::fs::remove_file(&from)?;
     }
-    write_persona(&home.join(persona_file(to)), text)?;
-    Ok(kept)
+    let note = (to == from && !kept.is_empty()).then(|| format!("Kept the hand-edited file as {}.", kept.join(", ")));
+    Ok((kept, note))
 }
 
 /// `agent.update`. Model, effort and permissions apply from the agent's next start; the persona
@@ -2427,7 +2503,7 @@ fn switch_persona(home: &Path, from: SessionKind, to: SessionKind, text: &str) -
 /// Muster's window (`rpc::Via::Outside`): a change that widens unattended work
 /// (`widens_unattended`) is refused. Read, checked and written under `Registry::config_lock`,
 /// one update at a time. Returns the account move and the kind switch it saved, to carry out.
-pub fn update_full(hub: &Hub, req: AgentUpdate, outside: bool) -> anyhow::Result<(Agent, Option<Switch>, Option<KindSwitch>)> {
+pub fn update_full(hub: &Hub, req: AgentUpdate, outside: bool) -> anyhow::Result<UpdateResult> {
     let _one = hub.agents().config_lock.lock();
     let cur = hub.agents().get(&req.name).ok_or_else(|| no_agent(hub, &req.name))?;
     let mut next = cur.clone();
@@ -2574,20 +2650,18 @@ pub fn update_full(hub: &Hub, req: AgentUpdate, outside: bool) -> anyhow::Result
     }
     // The persona file tells a promoted agent about its fresh start or its lead role, so it
     // follows the right.
-    let mut kept_aside = Vec::new();
-    if next.kind != cur.kind {
-        kept_aside = switch_persona(Path::new(&next.home_dir), cur.kind, next.kind, &persona_text_for(&next))?;
-    } else if next.persona != cur.persona || next.self_handoff != cur.self_handoff || next.lead != cur.lead {
-        let home = PathBuf::from(&next.home_dir);
-        let written = ensure_home(&home).and_then(|()| write_persona(&home.join(persona_file(next.kind)), &persona_text_for(&next)));
-        // Taking a right back (lead or self handoff off, nothing else in the file changed) is saved
-        // even when the file can't be written: the stored flag is what Muster checks.
-        let only_revokes = next.persona == cur.persona && !(next.lead && !cur.lead) && !(next.self_handoff && !cur.self_handoff);
-        match written {
-            Err(e) if only_revokes => tracing::warn!(agent = %next.name, "rewriting the persona file after taking a right back: {e:#}"),
-            r => r?,
+    let changed = next.kind != cur.kind || next.persona != cur.persona || next.self_handoff != cur.self_handoff || next.lead != cur.lead;
+    let only_revokes = (next.lead != cur.lead || next.self_handoff != cur.self_handoff)
+        && next.kind == cur.kind && next.persona == cur.persona
+        && !(next.lead && !cur.lead) && !(next.self_handoff && !cur.self_handoff);
+    let (kept_aside, persona_note) = if changed || req.overwrite_hand_edits {
+        match rewrite_persona(&cur, &next, req.overwrite_hand_edits, only_revokes) {
+            Err(e) if only_revokes => (vec![], Some(format!("Right revoked. Could not rewrite the persona file: {e:#}"))),
+            result => result?,
         }
-    }
+    } else {
+        (vec![], None)
+    };
     // With a switch, the call's permissions apply after the tab's mapped modes (below), so they
     // are never skipped as matching the tab's modes before the switch.
     let channel_patch = req.permissions.and_then(|patch| {
@@ -2599,7 +2673,7 @@ pub fn update_full(hub: &Hub, req: AgentUpdate, outside: bool) -> anyhow::Result
     if channel_patch.is_none() && serde_json::to_value(&next)? == serde_json::to_value(&cur)? {
         let save_notes = req.save_notes.unwrap_or(false);
         let switch = waiting.map(|h| Switch { name: cur.name.clone(), from: h.from, to: cur.account_profile_id, at: h.at, now: true, save_notes });
-        return Ok((cur, switch, pending));
+        return Ok(UpdateResult { agent: cur, switch, kind_switch: pending, persona_note });
     }
     // Its own tab's modes follow a switch as the record's did (`switch_permissions`), before the
     // new kind is saved: a start (or a daemon restart) between the two never finds the new kind
@@ -2635,7 +2709,7 @@ pub fn update_full(hub: &Hub, req: AgentUpdate, outside: bool) -> anyhow::Result
     if next.provider != cur.provider || next.accepts_origins != cur.accepts_origins || next.kind != cur.kind {
         crate::schedules::agent_changed(hub, next.id);
     }
-    Ok((next, switch, kind_switch))
+    Ok(UpdateResult { agent: next, switch, kind_switch, persona_note })
 }
 
 /// Does changing `cur` to `next` widen unattended work, which takes a click in Muster's window?
@@ -5657,14 +5731,14 @@ mod tests {
             &format!("## Links\n\n{}\n\n", crate::links::INSTRUCTION), "");
         assert!(!old.contains("## Links"));
         std::fs::write(&p, &old).unwrap();
-        add_links_section(&p);
+        upgrade_file(&p, add_links_section).unwrap();
         let once = std::fs::read_to_string(&p).unwrap();
         assert_eq!(once, persona_text("ada", SessionKind::Claude, "Reviews diffs."), "back to what Muster writes now");
-        add_links_section(&p);
+        upgrade_file(&p, add_links_section).unwrap();
         assert_eq!(std::fs::read_to_string(&p).unwrap(), once, "only once");
         // A file the human wrote by hand is left as it is.
         std::fs::write(&p, "# Mine\n\nMy own rules.\n").unwrap();
-        add_links_section(&p);
+        upgrade_file(&p, add_links_section).unwrap();
         assert_eq!(std::fs::read_to_string(&p).unwrap(), "# Mine\n\nMy own rules.\n");
     }
 
@@ -5683,10 +5757,10 @@ mod tests {
             let old = current.replacen(&format!("## Memory\n\n{MEMORY_INSTRUCTION}"), &format!("## Memory\n\n{OLD_MEMORY_INSTRUCTION}"), 1);
             assert_ne!(old, current);
             std::fs::write(&p, &old).unwrap();
-            update_memory_sentence(&p);
+            upgrade_file(&p, update_memory_sentence).unwrap();
             let once = std::fs::read_to_string(&p).unwrap();
             assert_eq!(once, current, "{kind:?}: back to what Muster writes now, the persona's quote kept");
-            update_memory_sentence(&p);
+            upgrade_file(&p, update_memory_sentence).unwrap();
             assert_eq!(std::fs::read_to_string(&p).unwrap(), once, "{kind:?}: only once");
         }
         // A section changed by hand, or a file the human wrote, is left as it is.
@@ -5694,17 +5768,17 @@ mod tests {
         let edited = persona_text("ada", SessionKind::Claude, "x")
             .replace(MEMORY_INSTRUCTION, "Read every file in `memory/`, always.");
         std::fs::write(&p, &edited).unwrap();
-        update_memory_sentence(&p);
+        upgrade_file(&p, update_memory_sentence).unwrap();
         assert_eq!(std::fs::read_to_string(&p).unwrap(), edited);
         // A persona from before agents were called agents gets it too.
         let bot = format!("# tess\n\nYou are tess, a persistent muster bot (claude). This folder is your home.\n\n\
             ## Persona\n\nTests.\n\n## Memory\n\n{OLD_MEMORY_INSTRUCTION}\n\n## Messages\n\nAnswer.\n");
         std::fs::write(&p, &bot).unwrap();
-        update_memory_sentence(&p);
+        upgrade_file(&p, update_memory_sentence).unwrap();
         assert_eq!(std::fs::read_to_string(&p).unwrap(), bot.replace(OLD_MEMORY_INSTRUCTION, MEMORY_INSTRUCTION));
         let mine = format!("# Mine\n\n## Memory\n\n{OLD_MEMORY_INSTRUCTION}\n");
         std::fs::write(&p, &mine).unwrap();
-        update_memory_sentence(&p);
+        upgrade_file(&p, update_memory_sentence).unwrap();
         assert_eq!(std::fs::read_to_string(&p).unwrap(), mine);
     }
 
@@ -5721,6 +5795,10 @@ mod tests {
         std::fs::write(&p, &old).unwrap();
         prepare_persona(&dir, &a).unwrap();
         assert_eq!(std::fs::read_to_string(&p).unwrap(), persona_text_for(&a));
+        assert_eq!(differing_persona(&p, &persona_text_for(&a), a.kind).unwrap(), None);
+        let next = Agent { persona: "Updated.".into(), home_dir: dir.to_string_lossy().into_owned(), ..a.clone() };
+        rewrite_persona(&Agent { home_dir: next.home_dir.clone(), ..a }, &next, false, false).unwrap();
+        assert_eq!(std::fs::read_to_string(p).unwrap(), persona_text_for(&next));
     }
 
     #[test]
@@ -5745,25 +5823,25 @@ mod tests {
         let p = dir.join("AGENTS.md");
         let previous = now.replace(ANSWER_ANTIGRAVITY, PREVIOUS_ANSWER_ANTIGRAVITY);
         std::fs::write(&p, &previous).unwrap();
-        update_answer_sentence(&p, SessionKind::Antigravity);
+        upgrade_file(&p, |t| update_answer_sentence(t, SessionKind::Antigravity)).unwrap();
         assert_eq!(std::fs::read_to_string(&p).unwrap(), now);
         let old = now.replace(ANSWER_ANTIGRAVITY, OLD_ANSWER_ANTIGRAVITY);
         assert_ne!(old, now);
         std::fs::write(&p, &old).unwrap();
-        update_answer_sentence(&p, SessionKind::Antigravity);
+        upgrade_file(&p, |t| update_answer_sentence(t, SessionKind::Antigravity)).unwrap();
         let once = std::fs::read_to_string(&p).unwrap();
         assert_eq!(once, now, "back to what Muster writes now");
-        update_answer_sentence(&p, SessionKind::Antigravity);
+        upgrade_file(&p, |t| update_answer_sentence(t, SessionKind::Antigravity)).unwrap();
         assert_eq!(std::fs::read_to_string(&p).unwrap(), once, "only once");
         // The old sentence quoted in the human's persona, or a hand-written file, is left alone.
         let quoted = old.replace("## Persona\n\nWrites.", &format!("## Persona\n\nWrites. Quote: {OLD_ANSWER_ANTIGRAVITY}"));
         std::fs::write(&p, &quoted).unwrap();
-        update_answer_sentence(&p, SessionKind::Antigravity);
+        upgrade_file(&p, |t| update_answer_sentence(t, SessionKind::Antigravity)).unwrap();
         let got = std::fs::read_to_string(&p).unwrap();
         assert!(got.contains(&format!("Quote: {OLD_ANSWER_ANTIGRAVITY}")) && got.contains(ANSWER_ANTIGRAVITY), "{got}");
         let hand = format!("# Mine\n\n## Messages\n\n{OLD_ANSWER_ANTIGRAVITY}\n");
         std::fs::write(&p, &hand).unwrap();
-        update_answer_sentence(&p, SessionKind::Antigravity);
+        upgrade_file(&p, |t| update_answer_sentence(t, SessionKind::Antigravity)).unwrap();
         assert_eq!(std::fs::read_to_string(&p).unwrap(), hand);
     }
 
@@ -5775,15 +5853,15 @@ mod tests {
         let old = now.replace(&format!(" {QUIET_INSTRUCTION}"), "");
         assert!(!old.contains("tell_agent"));
         std::fs::write(&p, &old).unwrap();
-        add_quiet_sentence(&p);
+        upgrade_file(&p, add_quiet_sentence).unwrap();
         let once = std::fs::read_to_string(&p).unwrap();
         assert_eq!(once, now, "back to what Muster writes now");
-        add_quiet_sentence(&p);
+        upgrade_file(&p, add_quiet_sentence).unwrap();
         assert_eq!(std::fs::read_to_string(&p).unwrap(), once, "only once");
         // A persona that quotes the section's last sentence earlier: only the section changes.
         let quoted = old.replace("## Persona\n\nReviews diffs.", &format!("## Persona\n\nReviews diffs. Never say \"{MESSAGES_END}\""));
         std::fs::write(&p, &quoted).unwrap();
-        add_quiet_sentence(&p);
+        upgrade_file(&p, add_quiet_sentence).unwrap();
         let got = std::fs::read_to_string(&p).unwrap();
         assert_eq!(got.matches(QUIET_INSTRUCTION).count(), 1, "{got}");
         let messages = got.find("## Messages").unwrap();
@@ -5792,7 +5870,7 @@ mod tests {
         // The section changed by hand (its sentence gone): left alone.
         let hand = old.replace(MESSAGES_END, "Ask me first.");
         std::fs::write(&p, &hand).unwrap();
-        add_quiet_sentence(&p);
+        upgrade_file(&p, add_quiet_sentence).unwrap();
         assert_eq!(std::fs::read_to_string(&p).unwrap(), hand);
     }
 
@@ -6572,10 +6650,10 @@ mod tests {
 
     #[test]
     fn old_tool_names_are_renamed_exactly() {
-        assert_eq!(rename_old_tools("nothing here"), None);
-        assert_eq!(rename_old_tools("ask_bot").as_deref(), Some("ask_agent"));
-        assert_eq!(rename_old_tools("mcp__muster__list_bots, list_bots.").as_deref(), Some("mcp__muster__list_agents, list_agents."));
-        assert_eq!(rename_old_tools("xask_bot list_botsy"), None);
+        assert_eq!(rename_old_tools("nothing here"), "nothing here");
+        assert_eq!(rename_old_tools("ask_bot"), "ask_agent");
+        assert_eq!(rename_old_tools("mcp__muster__list_bots, list_bots."), "mcp__muster__list_agents, list_agents.");
+        assert_eq!(rename_old_tools("xask_bot list_botsy"), "xask_bot list_botsy");
     }
 
     #[test]

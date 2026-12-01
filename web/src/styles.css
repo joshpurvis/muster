@@ -992,6 +992,11 @@ button.sl-item:hover {
   background: var(--hover-strong);
 }
 
+/* Another pane's selected tab: the shield keeps its place but doesn't show (layout/Pane.tsx). */
+.tab-perm.tab-perm-hidden {
+  visibility: hidden;
+}
+
 /* Renaming: the tab keeps room for its fields instead of shrinking with its neighbours (the strip
    scrolls around it), but stays narrower than its strip; its badges and close button make way.
    Two fields (`[task] · [session]`) get more room. */

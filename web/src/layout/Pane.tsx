@@ -884,8 +884,10 @@ function GroupTab(
       {asleep && (
         <span class="tab-asleep" data-tip="Asleep: a message sent with wake on, or typing here, wakes it">asleep</span>
       )}
-      {/* The channel's permissions are the same on each of its tabs: shown once, on the focused tab. */}
-      {c && active && groupFocused && <PermBadge c={c} />}
+      {/* The channel's permissions are the same on each of its tabs: shown once, on the focused tab.
+          Another pane's selected tab keeps its place (hidden), so focusing that pane by clicking
+          its close button never moves the button from under the pointer. */}
+      {c && active && <PermBadge c={c} hidden={!groupFocused} />}
       {s.queued > 0 && <span class="tab-queued" data-tip={`${s.queued} queued`}>{s.queued}</span>}
       {!!s.quiet_waiting && (
         <span class="tab-quiet" data-tip={quietWaitingText(s.quiet_waiting)} aria-label={quietWaitingText(s.quiet_waiting)}>

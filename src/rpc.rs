@@ -4026,6 +4026,38 @@ mod tests {
         assert!(e.contains("only Claude agents support self handoff"), "{e}");
     }
 
+    async fn check_hand_edit_refused(name: &str, patch: Value) {
+        let (hub, _st) = fixture();
+        agent(&hub, name);
+        let home = crate::agents::home_dir_for(name);
+        let file = home.join("CLAUDE.md");
+        let hand = std::fs::read_to_string(&file).unwrap() + "A hand-written instruction.\n";
+        std::fs::write(&file, &hand).unwrap();
+        let mut params = patch;
+        params["name"] = json!(name);
+        let result = dispatch_via(&hub, &Principal::Local, "agent.update", params, Via::Window).await;
+        assert!(result.is_err(), "update succeeded and the active persona lost its hand edit");
+        let error = result.unwrap_err().0;
+        assert!(error.contains("CLAUDE.md") && error.contains("+A hand-written instruction.")
+            && error.contains("--overwrite-hand-edits"), "{error}");
+        assert_eq!(std::fs::read_to_string(file).unwrap(), hand);
+    }
+
+    #[tokio::test]
+    async fn fresh_persona_edit_preserves_hand_edits() {
+        check_hand_edit_refused("guard-persona", json!({"persona":"Organize notes."})).await;
+    }
+
+    #[tokio::test]
+    async fn fresh_persona_lead_grant_preserves_hand_edits() {
+        check_hand_edit_refused("guard-lead", json!({"lead":true})).await;
+    }
+
+    #[tokio::test]
+    async fn fresh_persona_kind_switch_preserves_hand_edits() {
+        check_hand_edit_refused("guard-kind", json!({"kind":"antigravity"})).await;
+    }
+
     /// Tools up front: `http_call` runs the owner check for it alone too (the CLI's
     /// `muster agent edit NAME --tools-up-front on` from the owner's terminal turns it on), and a
     /// session's CLI is refused.

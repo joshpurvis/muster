@@ -6007,6 +6007,43 @@ mod tests {
         Hub::new(cfg, store).unwrap()
     }
 
+    #[tokio::test]
+    async fn fresh_chain_at_the_hop_limit_can_send_again() {
+        use crate::agents::{Origin, Prov, Source};
+        let (service, dir, _received) = crate::terminal::testing::serving_host("fresh-chain");
+        let hub = agent_fixture_with(Some(service.clone()));
+        let _terminal = install_terminal(&hub, &service, 2, 42, &dir);
+        let a = hub.agents.by_session(2).unwrap();
+        hub.agents.update(&hub.store, a.id, |a| {
+            a.self_handoff = true;
+            a.home_dir = dir.to_string_lossy().into_owned();
+        }).unwrap();
+        hub.edit_session_for_test(2, |s| s.state = AgentState::Idle);
+        let old = Prov { origin: Origin::Human, hop: crate::mcp::guard::MAX_AGENT_HOPS, msg_id: Some(8) };
+        hub.agents.set_prov(2, Some(old)).unwrap();
+        let file = dir.join("handoff.md");
+        std::fs::write(&file, "carry on").unwrap();
+        crate::self_handoff::request(&hub, 2, file.to_str().unwrap()).unwrap();
+        let item = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let queues = hub.store.load_runtime::<serde_json::Value>("prompt-queues").unwrap().unwrap();
+                if let Some(prompt) = queues["2"]["items"].as_array().and_then(|items| items.iter()
+                    .find(|i| i["handoff"].get("prompt").is_some())) {
+                    break prompt.clone();
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        }).await.expect("queued first prompt");
+        hub.shutdown().await;
+        let source: Source = serde_json::from_value(item["source"].clone()).unwrap();
+        hub.agents.on_delivered(2, source, now_ms()).unwrap();
+        let prov = hub.agents.prov(2);
+        let send = crate::agents::route(&a, prov, None, 0);
+        assert!(send.is_ok(), "first prompt {:?}, source {prov:?}, send {send:?}", item["text"]);
+        assert_eq!(prov, Some(Prov { origin: Origin::Human, hop: 0, msg_id: None }));
+        assert!(item["text"].as_str().unwrap().contains("origin=human hop=0]"));
+    }
+
     /// A status-line report's conversation size goes to the named agent on that run (by its
     /// token), for the conversation it names; a plain session's is not kept.
     #[test]

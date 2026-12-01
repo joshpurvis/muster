@@ -337,6 +337,15 @@ fn composer_rules(lines: &[String], mut bottom: usize) -> Option<(usize, usize, 
     Some((top, bottom, walked))
 }
 
+/// agy's footer says it works: `esc to cancel` (or `esc to interrupt`) heads a line, in column 0,
+/// below the last solid rule (under the input box and any status rows), within the last 15 lines.
+/// Only there: a prompt in the box that mentions it ("The UI says esc to cancel") is indented
+/// under its `> ` and above that rule, and read as working it took itself back out forever.
+fn working_footer(lines: &[String]) -> bool {
+    let below = tui::rfind(lines, tui::is_solid_rule).map_or(0, |i| i + 1);
+    lines[below..].iter().rev().take(15).any(|l| WORKING.iter().any(|hint| l.starts_with(hint)))
+}
+
 // The composer and modal content are separated from past turns by a solid rule.
 fn active_dialog_lines(lines: &[String]) -> &[String] {
     tui::rfind(lines, |l| !l.starts_with(char::is_whitespace) && tui::is_solid_rule(l)).map_or(lines, |i| &lines[i + 1..])
@@ -488,7 +497,7 @@ impl Adapter for AntigravityAdapter {
                 .take(n)
                 .any(|l| hints.iter().any(|h| l.contains(h)))
         };
-        if tail_has(15, WORKING) {
+        if working_footer(lines) {
             Some(StateUpdate::new(AgentState::Working))
         } else if current != AgentState::Error && tail_has(8, IDLE_HINTS) {
             Some(StateUpdate::new(AgentState::Idle))
@@ -898,6 +907,16 @@ mod tests {
             (include_str!("fixtures/antigravity_working_task_empty.txt"), ""),
         ] {
             assert_eq!(read(fixture).as_deref(), Some(expected));
+        }
+        // Review finding 2: a prompt in the box that mentions the working hint is no working footer.
+        let idle_typed = include_str!("fixtures/antigravity_typed_prompt.txt")
+            .replace("What is 17 plus 25? Answer with the number.", "The UI says esc to cancel. Explain it.");
+        for screen in [idle_typed.clone(), idle_typed.replace("[muster msg 1 from human origin=human hop=0]\n  ", "")] {
+            let screen = snap(&screen);
+            assert_eq!(AntigravityAdapter.detect_from_screen(&screen, AgentState::Idle).map(|u| u.state), None, "{:?}", screen.lines);
+        }
+        for working in [include_str!("fixtures/antigravity_working_typed_task.txt"), include_str!("fixtures/antigravity_working.txt")] {
+            assert_eq!(AntigravityAdapter.detect_from_screen(&snap(working), AgentState::Idle).map(|u| u.state), Some(AgentState::Working));
         }
         // A footer status line with no room left before it (wider than the terminal) is not one.
         let typed = include_str!("fixtures/antigravity_typed_prompt.txt");

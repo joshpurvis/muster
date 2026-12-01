@@ -829,6 +829,42 @@ fn untouched_since_typed(hub: &Hub, id: SessionId) -> bool {
     hub.injection.typed.lock().get(&id).is_some_and(|at| *at == now)
 }
 
+/// Asked after Muster's clearing keys were written, never before: no key of the human's was
+/// deleted with Muster's text. The human's keys are noted before they are queued for the terminal
+/// (`Hub::note_human_keys`, then the input queue, at every call site), and all input goes through
+/// one ordered queue; so any key queued ahead of the clearing keys was noted by the time they were
+/// written, and an unchanged sequence now proves none was. (Asked before the write, a key noted in
+/// between could still land first and be deleted.)
+fn cleared_cleanly(hub: &Hub, id: SessionId) -> bool {
+    untouched_since_typed(hub, id)
+}
+
+/// The same, against the human-input sequence `before` read ahead of the clearing decision (for a
+/// clear whose ownership check isn't `untouched_since_typed`, such as Claude's leftover).
+fn no_key_since(hub: &Hub, id: SessionId, before: Option<u64>) -> bool {
+    hub.human_input_of(id).map(|(seq, _)| seq) == before
+}
+
+fn tell_key_may_be_cleared(hub: &Hub, id: SessionId) {
+    hub.notice("warn", format!("Session {id}: a key of yours reached the terminal while Muster was clearing its own text from \
+        the input box, so what you typed may have been cleared with it. Check the input box."));
+}
+
+/// Take back out text Muster typed (Enter not pressed) for a prompt that may not go after all.
+/// Keys go only while no key of the human's came since it was typed, and the human is told if one
+/// came while they went (`cleared_cleanly`). Antigravity's box, which no key clears whole, is
+/// cleared only while it shows exactly that text; else it stays for the next prompt's check
+/// (`clearing_keys`) or the human.
+fn clear_typed(hub: &Hub, id: SessionId, generation: Option<u64>, adapter: &dyn Adapter, item: &Item) -> anyhow::Result<()> {
+    if !untouched_since_typed(hub, id) { return Ok(()) }
+    let keys = adapter.clear_input_bytes().or_else(|| composer(hub, id, adapter)
+        .filter(|c| same_text(c, &item.text)).and_then(|_| adapter.take_back_bytes(&item.text)));
+    let Some(keys) = keys else { return Ok(()) };
+    hub.write_input_generation(id, generation, &keys)?;
+    if !cleared_cleanly(hub, id) { tell_key_may_be_cleared(hub, id); }
+    Ok(())
+}
+
 /// A typed prompt named for the human, never by its text (a held queue's notice must not show
 /// messages): its agent message, a panel's events, else the human's own prompt.
 fn delivery_label(item: &Item) -> String {
@@ -1752,9 +1788,12 @@ fn probe(text: &str) -> String {
     line.chars().take(24).collect()
 }
 
+/// The input box shows `text` (its first line's start). Whitespace is ignored on both sides: a
+/// narrow box (agy at 34 columns) wraps the probe over two rows and indents the second.
 fn box_holds(composer: &str, text: &str) -> bool {
-    let p = probe(text);
-    (!p.is_empty() && composer.contains(&p)) || composer.contains("[Pasted")
+    let bare = |s: &str| s.chars().filter(|c| !c.is_whitespace()).collect::<String>();
+    let p = bare(&probe(text));
+    (!p.is_empty() && bare(composer).contains(&p)) || composer.contains("[Pasted")
 }
 
 /// Why typing must stop right now.
@@ -1897,7 +1936,8 @@ enum AfterTyping {
 fn after_typing(state: Option<Unsafe>, attempts: u8) -> AfterTyping {
     match state {
         None => AfterTyping::Submit,
-        Some(Unsafe::Working) => AfterTyping::TakeBack,
+        // Each take-back counts as an attempt: a prompt can't keep the queue in a loop of them.
+        Some(Unsafe::Working) if attempts < MAX_ATTEMPTS => AfterTyping::TakeBack,
         // The human opened a subagent while it was typed: the text sits in the main box,
         // which the next attempt clears (it matches `last_sent`) once main is back. Never
         // counts against the attempts: waiting for the human is not a failed delivery.
@@ -1933,14 +1973,15 @@ fn take_back_step(adapter: &dyn Adapter, screen: &crate::adapters::ScreenSnapsho
 }
 
 /// Enter was not pressed after typing (`AfterTyping::TakeBack`, or Antigravity's last look before
-/// Enter refused it). Take the text Muster typed back out of the box and queue the prompt again,
-/// without counting the attempt: an idle of Antigravity's can end by itself (1 Dec, the writer:
-/// idle while a background task ran, working again 9 s later), and a resumed turn is no failed
-/// delivery. Only text the box shows exactly as typed, with no key of the human's since, is
-/// deleted, and only outside a dialog (keys would answer it: the text then waits, as after
-/// `AfterTyping::Requeue`, for the next attempt to clear it). Anything else stops the delivery
-/// for review, saying what was left in the box (`left_in_box`).
-async fn take_back_typed(hub: &Arc<Hub>, id: SessionId, generation: Option<u64>, adapter: &dyn Adapter, mut item: Item) -> anyhow::Result<bool> {
+/// Enter refused it). Take the text Muster typed back out of the box and queue the prompt again:
+/// an idle of Antigravity's can end by itself (1 Dec, the writer: idle while a background task
+/// ran, working again 9 s later). The attempt counts, so no prompt takes the queue round this
+/// loop more than `MAX_ATTEMPTS` times. Only text the box shows exactly as typed, with no key of
+/// the human's since, is deleted, and only outside a dialog (keys would answer it: the text then
+/// waits, as after `AfterTyping::Requeue`, for the next attempt to clear it). A key of the
+/// human's noted by the time the box shows empty may have been deleted with it (`cleared_cleanly`):
+/// that, and anything else, stops the delivery for review, saying what was left in the box.
+async fn take_back_typed(hub: &Arc<Hub>, id: SessionId, generation: Option<u64>, adapter: &dyn Adapter, item: Item) -> anyhow::Result<bool> {
     // Enter was never pressed: a review must say so, whatever the last look marked.
     mark_stage(hub, id, generation, Stage::Typing)?;
     let read = || hub.screen(id).and_then(|s| adapter.composer_text(&s));
@@ -1953,14 +1994,19 @@ async fn take_back_typed(hub: &Arc<Hub>, id: SessionId, generation: Option<u64>,
             hub.injection.requeue(id, item)?;
             return Ok(false);
         }
+        TakeBack::Keys(_) if item.attempts >= MAX_ATTEMPTS => {}
         TakeBack::Keys(keys) => {
             hub.write_input_generation(id, generation, &keys)?;
             let start = tokio::time::Instant::now();
             while start.elapsed() < TAKE_BACK_FOR {
                 tokio::time::sleep(Duration::from_millis(100)).await;
                 if read().is_some_and(|c| c.trim().is_empty()) {
+                    if !cleared_cleanly(hub, id) {
+                        anyhow::bail!("Muster was taking {} back out of the input box (the agent started working again before \
+                            Enter) when a key of yours reached the terminal: what you typed may have been deleted with it. \
+                            Check the input box, then run `muster queue {id} --resume`", delivery_label(&item));
+                    }
                     tracing::info!(session = id, "the agent's turn went on before Enter; the typed prompt was taken back and requeued");
-                    item.attempts = item.attempts.saturating_sub(1);
                     hub.injection.requeue(id, item)?;
                     return Ok(false);
                 }
@@ -2036,11 +2082,19 @@ async fn deliver(hub: &Arc<Hub>, id: SessionId, mut item: Item) -> anyhow::Resul
     // 1. Leftover text in the input box. Clear it if muster put it there (Claude restores an
     //    interrupted prompt) or on interrupt-mode sends; otherwise it's the human's draft:
     //    wait rather than append to it and submit both.
+    //    This prompt itself isn't typed yet: its stage stays Selected (a review must never say
+    //    it was typed, and a crash here simply leaves it queued).
+    let human_before = hub.human_input_of(id).map(|(seq, _)| seq);
     if let Some(current) = composer(hub, id, adapter).filter(|c| !c.trim().is_empty()) {
         match clearing_keys(hub, id, adapter, &current, item.clear_first) {
             Some(clear) => {
-                mark_stage(hub, id, generation, Stage::Typing)?;
                 hub.write_input_generation(id, generation, &clear)?;
+                // A key of the human's that came meanwhile may have been cleared with it: say so,
+                // and type nothing into what they may be writing now.
+                if !no_key_since(hub, id, human_before) {
+                    tell_key_may_be_cleared(hub, id);
+                    return requeue(item);
+                }
                 tokio::time::sleep(Duration::from_millis(250)).await;
             }
             None => {
@@ -2107,13 +2161,13 @@ async fn deliver(hub: &Arc<Hub>, id: SessionId, mut item: Item) -> anyhow::Resul
         }
         if let Some(batch) = &item.panel && !panel_bound(hub, id, batch) {
             // Typed but not submitted: take the text back out; the events return to the panel.
-            if let Some(clear) = adapter.clear_input_bytes() { hub.write_input_generation(id, generation, &clear)?; }
+            clear_typed(hub, id, generation, adapter, &item)?;
             mark_stage(hub, id, generation, Stage::Selected)?;
             return Ok(false);
         }
         // Checked again right before Enter (the rules may have changed while it was typed).
         if switched_off(hub, info.kind, &item) {
-            if let Some(clear) = adapter.clear_input_bytes() { hub.write_input_generation(id, generation, &clear)?; }
+            clear_typed(hub, id, generation, adapter, &item)?;
             if item.panel.is_some() {
                 mark_stage(hub, id, generation, Stage::Selected)?;
                 return Ok(false);
@@ -2122,18 +2176,18 @@ async fn deliver(hub: &Arc<Hub>, id: SessionId, mut item: Item) -> anyhow::Resul
             return Ok(true);
         }
         if let Some(no) = crate::schedules::submit_gate(hub, &item.source, true) {
-            if let Some(clear) = adapter.clear_input_bytes() { hub.write_input_generation(id, generation, &clear)?; }
+            clear_typed(hub, id, generation, adapter, &item)?;
             crate::schedules::not_submitted(hub, &item.source, no);
             return Ok(true);
         }
         if let Some(why) = crate::spend::submit_gate(hub, id, &item.source) {
-            if let Some(clear) = adapter.clear_input_bytes() { hub.write_input_generation(id, generation, &clear)?; }
+            clear_typed(hub, id, generation, adapter, &item)?;
             crate::spend::not_submitted(hub, &item.source, why);
             return Ok(true);
         }
         // A self handoff's /clear whose right was taken back while it was typed: taken back out.
         if item.handoff == Some(HandoffPart::Clear) && !crate::self_handoff::still_allowed(hub, id) {
-            if let Some(clear) = adapter.clear_input_bytes() { hub.write_input_generation(id, generation, &clear)?; }
+            clear_typed(hub, id, generation, adapter, &item)?;
             return Ok(true);
         }
         // Its turn is OpenRouter spend from now on, even before the screen shows it working.
@@ -2180,10 +2234,8 @@ async fn deliver(hub: &Arc<Hub>, id: SessionId, mut item: Item) -> anyhow::Resul
     // 4. Still sitting in the box: take it back out and retry later.
     let still_there = composer(hub, id, adapter).is_some_and(|c| box_holds(&c, &item.text));
     if still_there && unsafe_to_type(hub, id, adapter, generation).is_none() {
-        if let Some(clear) = adapter.clear_input_bytes() {
-            mark_stage(hub, id, generation, Stage::Typing)?;
-            hub.write_input_generation(id, generation, &clear)?;
-        }
+        // Enter was pressed (twice): the stage stays Submitting, so a review never says it wasn't.
+        clear_typed(hub, id, generation, adapter, &item)?;
         if item.attempts < MAX_ATTEMPTS {
             return requeue(item);
         }
@@ -2388,8 +2440,24 @@ pub fn spawn_tasks(hub: Arc<Hub>) {
 }
 
 #[cfg(test)]
+#[path = "inject_delivery_tests.rs"]
+mod delivery_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Review finding 3: at 34 columns the first 24 characters of a message wrap over two rows,
+    /// so the check after Enter missed a prompt still in the box and called it delivered.
+    #[test]
+    fn a_prompt_wrapped_in_a_narrow_box_is_still_found_there() {
+        let agy = adapter_for(SessionKind::Antigravity);
+        let narrow = crate::adapters::tui::testutil::snap(include_str!("adapters/fixtures/antigravity_typed_34_cols.txt"));
+        let in_box = agy.composer_text(&narrow).unwrap();
+        assert!(in_box.contains("from\n  demo-agent"), "the probe wraps: {in_box:?}");
+        assert!(box_holds(&in_box, "[muster msg 3872 from demo-agent origin=human hop=2]\nanswer writing issue demo/app#1335"));
+        assert!(!box_holds(&in_box, "[muster msg 3873 from demo-agent origin=human hop=2]\nsomething else"));
+    }
 
     #[test]
     fn antigravity_another_sessions_callback_during_paste_does_not_park_the_prompt() {
@@ -2459,12 +2527,15 @@ mod tests {
             hub.edit_session_for_test(1, |s| s.state = state);
             assert_eq!(screen_unsafe(agy, &resumed, state), Some(Unsafe::Working), "{state:?}");
             assert_eq!(after_typing(screen_unsafe(agy, &resumed, state), 1), AfterTyping::TakeBack);
+            // Each take-back counts: at the last attempt the text stays and the delivery stops for
+            // review, so no prompt can keep the queue in a loop (review finding 2).
+            assert!(matches!(after_typing(screen_unsafe(agy, &resumed, state), MAX_ATTEMPTS), AfterTyping::Fail(_)));
             assert!(!key(PromptKey::Submit(None), &resumed), "Enter into a running turn ({state:?})");
             // The box shows exactly what was typed, with no key since: Ctrl-U per line takes it back.
             assert_eq!(take_back_step(agy, &resumed, state, typed, true), TakeBack::Keys(vec![0x15; 3]));
         }
         // agy after those keys, mid-run (captured): the box is empty, so the prompt goes back in
-        // the queue, its attempt not counted.
+        // the queue (the attempt counted).
         let cleared = fixture(include_str!("adapters/fixtures/antigravity_working_cleared.txt"));
         assert_eq!(agy.composer_text(&cleared).as_deref(), Some(""));
         // Never the human's text: a key since, other text in the box, or a dialog (keys would answer it).

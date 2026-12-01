@@ -2248,6 +2248,15 @@ impl Hub {
         if let Some(e) = self.inner.lock().sessions.get_mut(&id) { f(&mut e.info); }
     }
 
+    /// Tests: session `id` runs on `terminal` (a fake host's run), as run `terminal.generation`.
+    #[cfg(test)]
+    pub(crate) fn install_terminal_for_test(&self, id: SessionId, terminal: Arc<PtySession>) {
+        let mut g = self.inner.lock();
+        let Some(entry) = g.sessions.get_mut(&id) else { return };
+        entry.generation = terminal.generation;
+        self.set_pty(id, entry, Some(terminal));
+    }
+
     #[cfg(test)]
     pub(crate) fn set_pid_for_test(&self, id: SessionId, pid: Option<u32>) {
         if let Some(e) = self.inner.lock().sessions.get_mut(&id) { e.info.pid = pid; }

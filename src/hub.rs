@@ -1434,11 +1434,13 @@ impl Hub {
             folders.dedup();
             let folders: Vec<(std::path::PathBuf, String)> = folders.into_iter()
                 .map(|f| { let key = crate::usage::folder_key(&f.to_string_lossy()); (f, key) }).collect();
-            let home = std::fs::canonicalize(&home).unwrap_or(home);
+            // ~/.claude as Muster files it (canonical, so a link to elsewhere still matches).
+            let default_claude = std::fs::canonicalize(home.join(".claude")).unwrap_or_else(|_| home.join(".claude"));
             let key = crate::usage_history::IMPORT_STATE_KEY;
             let state: crate::usage_history::ImportState = self.store.load_runtime(key)?.unwrap_or_default();
-            let kept_from = now_ms() - crate::usage_history::KEEP_MS;
-            let (samples, next) = crate::usage_history::read_tap_logs(&logs, &folders, &home, &state, kept_from);
+            let now = now_ms();
+            let (samples, next) = crate::usage_history::read_tap_logs(&logs, &folders, &default_claude, &state,
+                now - crate::usage_history::KEEP_MS, now);
             let stored = self.store.import_usage_history(&crate::usage_history::thin(samples))?;
             if next != state {
                 self.store.save_runtime(key, &next)?;

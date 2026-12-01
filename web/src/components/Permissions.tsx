@@ -368,15 +368,17 @@ export function PermissionsDialog(
 
 /** A tab's permission badge, for elevated permissions: amber globe
  * (network) or shield (accept edits or auto), red warning shield (full access, bypass). Opens the
- * Permissions dialog. */
-export function PermBadge({ c }: { c: Channel }) {
+ * Permissions dialog. Shown on the focused tab only (layout/Pane.tsx). */
+export function PermBadge({ c, hidden = false }: { c: Channel; hidden?: boolean }) {
   const p = perms(c);
   if (!isElevated(p)) return null;
   const danger = isDangerous(p);
   return (
     <button
       type="button"
-      class={cx("tab-perm", danger ? "danger" : "elevated")}
+      class={cx("tab-perm", danger ? "danger" : "elevated", hidden && "tab-perm-hidden")}
+      aria-hidden={hidden || undefined}
+      tabIndex={hidden ? -1 : undefined}
       data-tip={`${summary(p)} · click to change`}
       aria-label={`Permissions: ${summary(p)}`}
       onPointerDown={(e) => e.stopPropagation()}

@@ -551,6 +551,11 @@ Deno.test("a move waiting for a restart says so, and offers Restart now only whe
   });
   const busy = pendingMove(moving, session("working"), profiles)!;
   assertEquals([busy.restart, busy.why, busy.wait], [false, "It is busy. Restart now works once it is idle.", "when idle"]);
+  const failedTurn = { ...session("error"), state_detail: "Turn failed: rate_limit: Try again later" };
+  assertEquals(pendingMove(moving, failedTurn, profiles)!.restart, true);
+  assertEquals(pendingMove(moving, { ...failedTurn, queued: 1 }, profiles)!.restart, false);
+  assertEquals(pendingMove(moving, { ...failedTurn, state_detail: "launch failed: no executable" }, profiles)!.restart, false);
+  assertEquals(pendingMove(moving, { ...failedTurn, kind: "codex" }, profiles)!.restart, false);
   const queued = pendingMove(moving, { ...session("idle"), queued: 2 }, profiles)!;
   assertEquals([queued.restart, queued.wait], [false, "messages waiting"]);
   check(queued.why!.startsWith("It has messages waiting to be typed"), queued.why!);

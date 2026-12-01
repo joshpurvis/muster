@@ -507,7 +507,7 @@ export function saveNotesBlocked(s: SessionInfo | undefined, oldAtLimit: boolean
 
 /** A move to another account waiting for the agent's next start (`handoff`): a running agent
  * keeps its old account until it restarts. `restart`: Restart now can apply it, on the same check
- * as the move's Now (a running, idle agent with nothing queued: src/agents.rs `session_idle`);
+ * as the move's Now (src/agents.rs `idle_for_move`); the daemon checks the draft and live work.
  * `why`: why not, when it can't. null: no move waiting. */
 export function pendingMove(
   a: Agent,
@@ -517,8 +517,11 @@ export function pendingMove(
   if (a.kind !== "claude" || !a.handoff) return null;
   const to = profileName(profiles, a.account_profile_id);
   const running = !!s && s.state !== "exited";
-  const idle = running && s.state === "idle" && s.queued === 0;
-  const queued = running && s.state === "idle" && s.queued > 0;
+  // The Claude adapter uses this prefix only for its main StopFailure hook.
+  const atPrompt = running && (s.state === "idle" ||
+    (s.kind === "claude" && s.state === "error" && s.state_detail?.startsWith("Turn failed: ")));
+  const idle = !!atPrompt && s.queued === 0;
+  const queued = atPrompt && s.queued > 0;
   // A destination turned off since the move was saved: it can't start there (the backend checks
   // before stopping anything, src/agents.rs `restart_moved`).
   const off = a.account_profile_id != null && profiles.find((p) => p.id === a.account_profile_id)?.enabled === false;

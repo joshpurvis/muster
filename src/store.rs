@@ -2174,17 +2174,26 @@ impl Store {
 
     /// Confirmation: never for a row that expired or was dropped meanwhile (`expire_quiet` skips
     /// rows a turn has in hand, so only an offer older than that loses).
-    fn mark_quiet_shown_on(tx: &rusqlite::Transaction, shown: &crate::quiet::Shown, at: i64) -> rusqlite::Result<()> {
+    fn mark_quiet_shown_on(tx: &rusqlite::Transaction, shown: &crate::quiet::Shown, run: u64, at: i64) -> rusqlite::Result<()> {
         for id in &shown.agent {
-            // Shown is when it reached the agent: `reply` may answer it from then on.
-            tx.execute("UPDATE agent_messages SET shown_at = ?2, delivered_at = COALESCE(delivered_at, ?2)
-                WHERE id = ?1 AND quiet = 1 AND shown_at IS NULL AND expired_at IS NULL", params![id, at])?;
+            Self::confirm_agent_offer_on(tx, *id, run, at)?;
         }
         for id in &shown.session {
             tx.execute("UPDATE quiet_messages SET shown_at = ?2 WHERE id = ?1 AND shown_at IS NULL AND dropped IS NULL",
                 params![id, at])?;
         }
         Ok(())
+    }
+
+    fn confirm_agent_offer_on(conn: &Connection, id: i64, run: u64, at: i64) -> rusqlite::Result<bool> {
+        Ok(conn.execute("UPDATE agent_messages SET shown_at = ?2, delivered_at = COALESCE(delivered_at, ?2)
+            WHERE id = ?1 AND offered_run = ?3 AND quiet = 1 AND shown_at IS NULL AND expired_at IS NULL
+            AND refused IS NULL", params![id, at, run as i64])? == 1)
+    }
+
+    /// An explicit reply confirms receipt just as the receiving run's next hook would.
+    pub fn confirm_agent_offer(&self, id: i64, run: u64) -> anyhow::Result<bool> {
+        Ok(Self::confirm_agent_offer_on(&self.conn.lock(), id, run, now_ms())?)
     }
 
     /// Keep a quiet message for an ordinary session's run `q.to_run`, unless `cap` already wait
@@ -2309,7 +2318,7 @@ impl Store {
         let mut connection = self.conn.lock();
         let tx = connection.transaction()?;
         if let Some(shown) = shown {
-            Self::mark_quiet_shown_on(&tx, shown, now_ms())?;
+            Self::mark_quiet_shown_on(&tx, shown, session.map_or(0, |(_, s)| s.generation), now_ms())?;
         }
         if let Some((id, reply)) = reply {
             tx.execute("UPDATE agent_messages SET reply=?2, replied_at=?3,

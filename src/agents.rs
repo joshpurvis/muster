@@ -3348,9 +3348,15 @@ pub fn session_busy(s: &SessionInfo) -> bool {
             || matches!(s.state, AgentState::Starting | AgentState::Working | AgentState::NeedsApproval | AgentState::AskingQuestion | AgentState::Stuck))
 }
 
-/// Idle and waiting for input: what Save notes first and Now need (an errored run is not).
+/// Idle and waiting for input, including for Save notes first.
 pub fn session_idle(s: &SessionInfo) -> bool {
     s.state == AgentState::Idle && s.queued == 0
+}
+
+/// A failed Claude turn also returns to its prompt. The sleep claim checks
+/// the input box and outstanding work before either kind of move stops it.
+pub(crate) fn idle_for_move(s: &SessionInfo) -> bool {
+    s.queued == 0 && (s.state == AgentState::Idle || crate::adapters::claude::stopped_with_error(s))
 }
 
 /// The agent's session when it is running (in a tab still open).
@@ -3448,7 +3454,7 @@ async fn restart_switched(hub: &Arc<Hub>, ks: &KindSwitch) -> anyhow::Result<(&'
     if live.kind == a.kind {
         return Ok(("replaced", None));
     }
-    if !session_idle(&live) {
+    if !idle_for_move(&live) {
         return Ok(("busy", None));
     }
     move_preflight(hub, &a)?;
@@ -3570,7 +3576,7 @@ async fn restart_moved(hub: &Arc<Hub>, sw: &Switch) -> anyhow::Result<(&'static 
         return Ok(("replaced", None));
     };
     let Some(live) = live_session(hub, &a) else { return Ok(("next_start", None)) };
-    if !session_idle(&live) {
+    if !idle_for_move(&live) {
         return Ok(("busy", None));
     }
     move_preflight(hub, &a)?;
@@ -3627,7 +3633,7 @@ fn fake_restart_moved(hub: &Arc<Hub>, sw: &Switch) -> anyhow::Result<&'static st
     };
     let Some(sid) = a.session_id else { return Ok("next_start") };
     match hub.session(sid) {
-        Some(s) if s.state != AgentState::Exited && !session_idle(&s) => Ok("busy"),
+        Some(s) if s.state != AgentState::Exited && !idle_for_move(&s) => Ok("busy"),
         Some(s) if s.state != AgentState::Exited => {
             move_preflight(hub, &a)?;
             handed_off(hub, a.id, sw.at);

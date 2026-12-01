@@ -382,7 +382,8 @@ impl BgTask {
     }
 
     fn accepts_notice_at(&self, at: Option<i64>) -> bool {
-        self.active_at.is_none_or(|start| at.is_some_and(|end| end > start))
+        // Older backends also stamped shells listed at Stop. Shells never resume.
+        !self.agent || self.active_at.is_none_or(|start| at.is_some_and(|end| end > start))
     }
 }
 
@@ -517,7 +518,7 @@ impl Background {
                     let (active, done): (Vec<_>, Vec<_>) = std::mem::take(&mut self.done).into_iter().partition(listed);
                     self.done = done;
                     self.tasks.extend(active);
-                    for t in self.tasks.iter_mut().filter(|t| listed(t)) {
+                    for t in self.tasks.iter_mut().filter(|t| t.agent && listed(t)) {
                         t.note_activity(at);
                     }
                 }
@@ -783,7 +784,7 @@ pub struct Facts {
 }
 
 /// Why `agent` can't sleep now, in words for the human (None: it can).
-pub fn blocker(agent: &Agent, info: Option<&SessionInfo>, f: &Facts) -> Option<String> {
+pub fn blocker(agent: &Agent, info: Option<&SessionInfo>, f: &Facts, why: Why) -> Option<String> {
     let Some(info) = info.filter(|i| f.live && i.state != AgentState::Exited) else {
         return Some("it isn't running".into());
     };
@@ -796,6 +797,7 @@ pub fn blocker(agent: &Agent, info: Option<&SessionInfo>, f: &Facts) -> Option<S
         AgentState::Working => Some("it is working"),
         AgentState::NeedsApproval => Some("it is waiting for approval"),
         AgentState::AskingQuestion => Some("it is asking a question"),
+        AgentState::Error if why == Why::Move && crate::adapters::claude::stopped_with_error(info) => None,
         AgentState::Error => Some("it shows an error"),
         AgentState::Stuck => Some("it looks stuck"),
         AgentState::Exited => Some("it isn't running"),
@@ -883,7 +885,8 @@ pub(crate) fn facts(hub: &Hub, a: &Agent) -> (Option<SessionInfo>, Facts) {
     let f = Facts {
         live: hub.live_session_ids().contains(&sid),
         queue_idle: crate::inject::queue_idle(hub, sid),
-        draft: info.as_ref().is_some_and(|i| i.state == AgentState::Idle) && crate::inject::has_draft(hub, sid),
+        draft: info.as_ref().is_some_and(|i| i.state == AgentState::Idle || crate::adapters::claude::stopped_with_error(i))
+            && crate::inject::has_draft(hub, sid),
         deliveries: hub.agents().sleep.deliveries(a.id),
         waking: hub.agents().sleep.waking(a.id),
         active_at: hub.agents().active_delivered_at(sid),
@@ -961,7 +964,7 @@ pub(crate) async fn sleep_held(hub: &Arc<Hub>, name: &str, why: Why, _held: &cra
         Why::Move if (a.handoff.is_some() || a.reset_on_next_start) && a.resume_id.is_none() => Agent { resume_id: Some(String::new()), ..a.clone() },
         _ => a.clone(),
     };
-    if let Some(no) = blocker(&checked, info.as_ref(), &f) {
+    if let Some(no) = blocker(&checked, info.as_ref(), &f, why) {
         return Err(NotNow(format!("{} can't sleep now: {no}", a.name)).into());
     }
     let info = info.expect("blocker checked the session");
@@ -1711,7 +1714,7 @@ async fn sweep(hub: &Arc<Hub>) {
         }
         let (info, f) = facts(hub, &a);
         let Some(info) = info else { continue };
-        if blocker(&a, Some(&info), &f).is_some() || !due(&a, &info, human_at(hub, info.id, now), now) {
+        if blocker(&a, Some(&info), &f, Why::Idle).is_some() || !due(&a, &info, human_at(hub, info.id, now), now) {
             continue;
         }
         if let Err(e) = sleep(hub, &a.name, Why::Idle).await {
@@ -1804,11 +1807,50 @@ mod tests {
         Facts { live: true, queue_idle: true, ..Facts::default() }
     }
 
+    #[tokio::test]
+    async fn a_stop_failure_allows_a_move_only_with_no_draft_queue_or_background_work() {
+        use crate::adapters::tui::testutil::snap;
+        use crate::terminal::testing::{live, serving_host};
+
+        let hub = hub(false);
+        let a = hub.agents().by_id(1).unwrap();
+        let (service, directory, host) = serving_host("failed-turn-move");
+        hub.install_terminal_for_test(1, live(&service, 1, 7, &directory));
+        hub.set_state_for_test(1, AgentState::Working);
+        let update = adapter_for(SessionKind::Claude).on_hook("StopFailure", &json!({
+            "hook_event_name":"StopFailure", "error":"rate_limit", "error_details":"Try again later",
+            "last_assistant_message":"Checking the build."
+        })).unwrap();
+        assert!(hub.set_state_checked(1, update, StateSource::Hook, Some(7)));
+        let check = || {
+            let (session, f) = facts(&hub, &a);
+            let s = session.unwrap();
+            (crate::agents::idle_for_move(&s), blocker(&a, Some(&s), &f, Why::Move))
+        };
+        let empty = snap(include_str!("adapters/fixtures/claude_idle_done.txt"));
+        *host.screen.lock() = empty.clone();
+        assert_eq!(check(), (true, None));
+        hub.edit_session_for_test(1, |s| s.queued = 1);
+        assert_eq!(check(), (false, Some("it has prompts waiting to be typed".into())));
+        hub.edit_session_for_test(1, |s| s.queued = 0);
+        *host.screen.lock() = snap(include_str!("adapters/fixtures/claude_typed_multiline.txt"));
+        assert_eq!(check().1.as_deref(), Some("there is unsent text in its input box"));
+        *host.screen.lock() = empty;
+        hub.edit_session_for_test(1, |s| s.background = 1);
+        assert!(check().1.unwrap().contains("background work still running"));
+        hub.edit_session_for_test(1, |s| {
+            s.background = 0;
+            s.state_detail = Some("launch failed: executable missing".into());
+        });
+        assert_eq!(check(), (false, Some("it shows an error".into())));
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
     #[test]
     fn only_an_idle_resumable_agent_with_nothing_pending_sleeps() {
         let a = agent();
-        assert_eq!(blocker(&a, Some(&info(AgentState::Idle)), &ready()), None);
-        let why = |a: &Agent, i: SessionInfo, f: Facts| blocker(a, Some(&i), &f).unwrap();
+        assert_eq!(blocker(&a, Some(&info(AgentState::Idle)), &ready(), Why::Manual), None);
+        let why = |a: &Agent, i: SessionInfo, f: Facts| blocker(a, Some(&i), &f, Why::Manual).unwrap();
         for (state, words) in [
             (AgentState::Working, "working"),
             (AgentState::NeedsApproval, "approval"),
@@ -1843,7 +1885,7 @@ mod tests {
         // A message typed in since it came to rest: its turn is starting.
         assert!(why(&a, info(AgentState::Idle), Facts { active_at: Some(1_000), ..ready() }).contains("middle of a turn"));
         // One whose turn ended (it came to rest after it was typed in) no longer counts.
-        assert_eq!(blocker(&a, Some(&info(AgentState::Idle)), &Facts { active_at: Some(999), ..ready() }), None);
+        assert_eq!(blocker(&a, Some(&info(AgentState::Idle)), &Facts { active_at: Some(999), ..ready() }, Why::Manual), None);
     }
 
     #[test]
@@ -2012,7 +2054,7 @@ mod tests {
         // While any runs, it doesn't sleep.
         let mut i = info(AgentState::Idle);
         i.background = 2;
-        assert!(blocker(&agent(), Some(&i), &ready()).unwrap().contains("2 background tasks"));
+        assert!(blocker(&agent(), Some(&i), &ready(), Why::Manual).unwrap().contains("2 background tasks"));
     }
 
     const CLEAR_TRANSCRIPT: &str = include_str!("fixtures/claude_background_clear.jsonl");
@@ -2066,20 +2108,41 @@ mod tests {
         assert_eq!(bg.running(), 1);
     }
 
-    /// 1 Dec 2026 (proof): a background shell still running at a turn's end is listed by that
-    /// Stop, which stamps it active; its finish notice then arrives as the next turn's prompt (a
-    /// user row, which carries no notice time) and was never accepted, so it counted forever.
+    /// A background shell can still be running at Stop and finish in between turns.
     #[test]
-    fn proof_a_shell_listed_at_stop_ends_with_its_untimed_notice() {
+    fn a_shell_listed_at_stop_ends_with_its_untimed_notice() {
         let mut bg = Background::default();
         bg.after_hook(Some(1), "PreToolUse", &json!({"tool_name":"Bash","tool_use_id":"call-1",
             "tool_input":{"run_in_background":true}}));
         bg.after_hook(Some(2), "PostToolUse", &json!({"tool_name":"Bash","tool_use_id":"call-1",
             "tool_response":{"backgroundTaskId":"bshell1"}}));
         bg.after_hook(Some(3), "Stop", &json!({"background_tasks":[{"id":"bshell1","type":"local_bash","status":"running"}]}));
+        assert_eq!(bg.tasks[0].active_at, None);
         let notice = "<task-notification>\n<task-id>bshell1</task-id>\n<tool-use-id>call-1</tool-use-id>\n<status>completed</status>\n</task-notification>";
         bg.transcript_result(&json!({"type":"user","origin":{"kind":"task-notification"},
             "message":{"role":"user","content":notice},"timestamp":"1970-01-01T00:00:00.009Z"}));
+        assert_eq!(bg.running(), 0);
+    }
+
+    #[test]
+    fn a_subagent_listed_at_stop_ignores_an_untimed_old_notice() {
+        let mut bg = Background::default();
+        bg.after_hook(None, "PostToolUse", &json!({"tool_name":"Agent","tool_use_id":"call-1",
+            "tool_response":{"status":"async_launched","agentId":"worker-alpha"}}));
+        bg.after_hook(Some(3), "Stop", &json!({"background_tasks":[{"id":"worker-alpha","type":"subagent","status":"running"}]}));
+        let notice = "<task-notification><task-id>worker-alpha</task-id><status>completed</status></task-notification>";
+        bg.transcript_result(&json!({"type":"user","origin":{"kind":"task-notification"},"message":{"content":notice}}));
+        assert_eq!(bg.running(), 1);
+        bg.after_hook(Some(4), "SubagentStop", &json!({"agent_id":"worker-alpha"}));
+        assert_eq!(bg.running(), 0);
+    }
+
+    #[test]
+    fn a_shell_stamped_by_an_older_backend_accepts_its_finish_notice() {
+        let mut bg: Background = serde_json::from_value(json!({"tasks":[
+            {"tool_use":"call-1","task":"shell-alpha","active_at":3}
+        ]})).unwrap();
+        bg.notified("<task-notification><task-id>shell-alpha</task-id><status>completed</status></task-notification>", None);
         assert_eq!(bg.running(), 0);
     }
 

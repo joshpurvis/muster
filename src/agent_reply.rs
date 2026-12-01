@@ -253,12 +253,17 @@ fn returnable(m: &AgentMessage, a: &Answer) -> bool {
         && a.hop <= m.hop.saturating_add(1) // also check routes saved by older backends
 }
 
-/// Did message `m` reach its agent? Never for a refused one.
-fn received(hub: &Hub, m: &AgentMessage) -> bool {
-    m.refused.is_none()
-        && (m.reply.is_some()
-            || hub.store().agent_message_delivered_at(m.id).ok().flatten().is_some()
-            || hub.agents().msg_status(hub.store(), m.id).delivered_at.is_some())
+/// An answer to a quiet offer can arrive before the hook confirming receipt.
+fn received(hub: &Hub, caller: SessionId, m: &AgentMessage) -> anyhow::Result<bool> {
+    if m.quiet && m.shown_at.is_none() && let Some(run) = hub.session_run(caller)
+        && hub.with_run(caller, run, || hub.store().confirm_agent_offer(m.id, run)).transpose()? == Some(true)
+    {
+        crate::quiet::shown(hub, caller, &crate::quiet::Shown { agent: vec![m.id], ..Default::default() });
+        return Ok(true);
+    }
+    // A hook may have confirmed the offer first.
+    Ok(m.reply.is_some() || hub.store().agent_message_delivered_at(m.id)?.is_some()
+        || hub.agents().msg_status(hub.store(), m.id).delivered_at.is_some())
 }
 
 /// Who asked message `m`, as far as a reply can reach them.
@@ -354,9 +359,6 @@ pub async fn reply(hub: &Arc<Hub>, caller: SessionId, msg_id: i64, text: String,
     if m.answer.is_some() {
         anyhow::bail!("you already replied to message {msg_id}; a message takes one reply");
     }
-    if !received(hub, &m) {
-        anyhow::bail!("message {msg_id} hasn't reached you yet (it is still waiting in your input queue)");
-    }
     if text.trim().is_empty() {
         anyhow::bail!("text must not be empty");
     }
@@ -364,6 +366,9 @@ pub async fn reply(hub: &Arc<Hub>, caller: SessionId, msg_id: i64, text: String,
     // stored: once stored, the message has had its one reply (the tool checks it first too).
     if !wake {
         crate::quiet::check_text(&text).map_err(|e| anyhow::anyhow!(e))?;
+    }
+    if !received(hub, caller, &m)? {
+        anyhow::bail!("message {msg_id} hasn't reached you yet (it is still waiting in your input queue)");
     }
     // The agent this session is now, its lead flag and its provenance, read together: a lead flag
     // turned off meanwhile can't lift newer scheduled work.

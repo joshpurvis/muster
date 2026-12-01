@@ -872,6 +872,15 @@ mod tests {
         assert_eq!(a.on_hook("SubagentStop", &json!({})), None);
     }
 
+    /// 1 Dec 2026 (proof): Claude Code 2.1.331 sends StopFailure as `error` (the kind) and
+    /// `error_details`; Muster read `error_type`/`error_message` and showed "Turn failed: unknown".
+    #[test]
+    fn proof_stop_failure_names_its_cause() {
+        let u = ClaudeAdapter.on_hook("StopFailure", &json!({"hook_event_name":"StopFailure","error":"rate_limit",
+            "error_details":"You've hit your limit"})).unwrap();
+        assert!(u.detail.as_deref().unwrap_or("").contains("rate_limit"), "{:?}", u.detail);
+    }
+
     /// A background subagent's tool calls (payloads captured from Claude Code, which adds
     /// `agent_id`) must not pull the main agent out of its question or its idle prompt.
     #[test]

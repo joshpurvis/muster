@@ -2066,6 +2066,23 @@ mod tests {
         assert_eq!(bg.running(), 1);
     }
 
+    /// 1 Dec 2026 (proof): a background shell still running at a turn's end is listed by that
+    /// Stop, which stamps it active; its finish notice then arrives as the next turn's prompt (a
+    /// user row, which carries no notice time) and was never accepted, so it counted forever.
+    #[test]
+    fn proof_a_shell_listed_at_stop_ends_with_its_untimed_notice() {
+        let mut bg = Background::default();
+        bg.after_hook(Some(1), "PreToolUse", &json!({"tool_name":"Bash","tool_use_id":"call-1",
+            "tool_input":{"run_in_background":true}}));
+        bg.after_hook(Some(2), "PostToolUse", &json!({"tool_name":"Bash","tool_use_id":"call-1",
+            "tool_response":{"backgroundTaskId":"bshell1"}}));
+        bg.after_hook(Some(3), "Stop", &json!({"background_tasks":[{"id":"bshell1","type":"local_bash","status":"running"}]}));
+        let notice = "<task-notification>\n<task-id>bshell1</task-id>\n<tool-use-id>call-1</tool-use-id>\n<status>completed</status>\n</task-notification>";
+        bg.transcript_result(&json!({"type":"user","origin":{"kind":"task-notification"},
+            "message":{"role":"user","content":notice},"timestamp":"1970-01-01T00:00:00.009Z"}));
+        assert_eq!(bg.running(), 0);
+    }
+
     #[test]
     fn background_regression_delayed_stop_keeps_the_new_child_shell_counted() {
         let mut bg = Background::default();

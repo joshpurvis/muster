@@ -980,6 +980,33 @@ mod tests {
         assert!(take(&hub, 2, None).await.unwrap()["context"].is_null());
     }
 
+    /// 1 Dec 2026 (proof, msg 3959 at 13:26:10): a prompt queued while the turn already runs
+    /// gets its own UserPromptSubmit, which took nothing new and dropped the first prompt's
+    /// pending set; the turn's hooks then confirmed nothing, so `reply` said "hasn't reached you".
+    #[tokio::test]
+    async fn proof_a_mid_turn_prompt_keeps_the_waited_message_answerable() {
+        let (hub, _, beta, _) = hub();
+        let q = agents::quiet(&hub, out(&beta, "PR link", 1)).await.unwrap();
+        let t = take(&hub, 2, None).await.unwrap();
+        prompt(&hub, 2, json!({"prompt": "<task-notification>", PAYLOAD_KEY: t["quiet"]}));
+        let t2 = take(&hub, 2, None).await.unwrap();
+        prompt(&hub, 2, json!({"prompt": "queued while working", PAYLOAD_KEY: t2["quiet"]}));
+        hook(&hub, 2, "PreToolUse", json!({"tool_name": "Bash"}));
+        hook(&hub, 2, "PostToolUse", json!({"tool_name": "Bash"}));
+        crate::agent_reply::reply(&hub, 2, q.msg_id, "read".into(), false).await.unwrap();
+    }
+
+    /// 1 Dec 2026 (proof, msg 3959 at 13:28:24): the reply is the turn's first tool call, and
+    /// it reaches the backend before the PreToolUse hook that would confirm the offer.
+    #[tokio::test]
+    async fn proof_a_reply_before_the_turns_first_hook_is_accepted() {
+        let (hub, _, beta, _) = hub();
+        let q = agents::quiet(&hub, out(&beta, "PR link", 1)).await.unwrap();
+        let t = take(&hub, 2, None).await.unwrap();
+        prompt(&hub, 2, json!({"prompt": "next", PAYLOAD_KEY: t["quiet"]}));
+        crate::agent_reply::reply(&hub, 2, q.msg_id, "read".into(), false).await.unwrap();
+    }
+
     #[tokio::test]
     async fn a_prompt_that_never_ran_leaves_its_messages_offered_for_a_later_turn() {
         let (hub, _, beta, _) = hub();

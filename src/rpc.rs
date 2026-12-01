@@ -3983,7 +3983,7 @@ mod tests {
         let (hub, _st) = fixture();
         agent(&hub, "rpc-otto");
         let on = json!({"name": "rpc-otto", "self_handoff": true});
-        let persona = || std::fs::read_to_string(crate::agents::home_dir_for("rpc-otto").join("CLAUDE.md")).unwrap();
+        let persona = || std::fs::read_to_string(hub.agents().home_dir_for("rpc-otto").join("CLAUDE.md")).unwrap();
         // `/api/rpc` from anywhere that isn't the owner's terminal, a script's WebSocket: refused.
         let e = call(&hub, "agent.update", on.clone()).await.unwrap_err();
         assert!(e.contains("only the human") && e.contains("--self-handoff on"), "{e}");
@@ -4036,7 +4036,7 @@ mod tests {
     async fn check_hand_edit_refused(name: &str, patch: Value) {
         let (hub, _st) = fixture();
         agent(&hub, name);
-        let home = crate::agents::home_dir_for(name);
+        let home = hub.agents().home_dir_for(name);
         let file = home.join("CLAUDE.md");
         let hand = std::fs::read_to_string(&file).unwrap() + "A hand-written instruction.\n";
         std::fs::write(&file, &hand).unwrap();
@@ -4070,7 +4070,7 @@ mod tests {
         let (hub, _st) = fixture();
         let name = "guard-revoke";
         agent(&hub, name);
-        let file = crate::agents::home_dir_for(name).join("CLAUDE.md");
+        let file = hub.agents().home_dir_for(name).join("CLAUDE.md");
         let on = json!({"name": name, "lead": true, "self_handoff": true});
         dispatch_via(&hub, &Principal::Local, "agent.update", on, Via::Window).await.map_err(|e| e.0).unwrap();
         let hand = std::fs::read_to_string(&file).unwrap() + "Keep these notes.\n";
@@ -4163,7 +4163,7 @@ mod tests {
     async fn only_the_human_makes_a_lead_agent() {
         let (hub, _st) = fixture();
         agent(&hub, "rpc-lena");
-        let persona = || std::fs::read_to_string(crate::agents::home_dir_for("rpc-lena").join("CLAUDE.md")).unwrap();
+        let persona = || std::fs::read_to_string(hub.agents().home_dir_for("rpc-lena").join("CLAUDE.md")).unwrap();
         let on = json!({"name": "rpc-lena", "lead": true});
         assert!(grants_owner_switch("agent.update", &on));
         assert!(!grants_owner_switch("agent.update", &json!({"name": "rpc-lena", "lead": false})));
@@ -4196,7 +4196,7 @@ mod tests {
         assert_eq!(r["lead"], true);
         // Taking it back is saved even when the persona file can't be rewritten (here a link,
         // which Muster never writes through); turning it on again is not.
-        let file = crate::agents::home_dir_for("rpc-lena").join("CLAUDE.md");
+        let file = hub.agents().home_dir_for("rpc-lena").join("CLAUDE.md");
         std::fs::remove_file(&file).unwrap();
         std::os::unix::fs::symlink("/dev/null", &file).unwrap();
         let r = call(&hub, "agent.update", json!({"name": "rpc-lena", "lead": false})).await.unwrap();
@@ -4238,7 +4238,7 @@ mod tests {
         assert!(e.contains("only the human"), "an agent can't make itself a lead: {e}");
         let r = dispatch_via(&hub, &Principal::Local, "agent.update", on, Via::Window).await.map_err(|e| e.0).unwrap();
         assert_eq!(r["lead"], true);
-        let persona = std::fs::read_to_string(crate::agents::home_dir_for("rpc-gina").join("AGENTS.md")).unwrap();
+        let persona = std::fs::read_to_string(hub.agents().home_dir_for("rpc-gina").join("AGENTS.md")).unwrap();
         assert!(persona.contains("## Lead agent") && persona.contains("message other agents and sessions"), "{persona}");
         assert!(persona.contains("call_mcp_tool"), "its own way to answer stays");
         // A reminder's turn: what it sends and starts goes as `lead`, one hop on.
@@ -4262,7 +4262,7 @@ mod tests {
         let kai = hub.agents().get("rpc-kai").unwrap();
         hub.agents().link_session(hub.store(), kai.id, Some(2)).unwrap();
         hub.agents().update(hub.store(), kai.id, |a| a.resume_id = Some("0f7e3c1a-58b2-4d0e-9a6c-2b1d4e5f6a7b".into())).unwrap();
-        let home = crate::agents::home_dir_for("rpc-kai");
+        let home = hub.agents().home_dir_for("rpc-kai");
         let window = |v: Value| { let hub = hub.clone(); async move {
             dispatch_via(&hub, &Principal::Local, "agent.update", v, Via::Window).await.map_err(|e| e.0) } };
         window(json!({"name": "rpc-kai", "lead": true, "model": "opus", "tools_up_front": true,
@@ -4320,7 +4320,7 @@ mod tests {
         hub.agents().link_session(hub.store(), otto.id, Some(2)).unwrap();
         // In a turn (the fixture's session has no process; its state says it works).
         hub.set_state_for_test(2, AgentState::Working);
-        let home = crate::agents::home_dir_for("rpc-otto");
+        let home = hub.agents().home_dir_for("rpc-otto");
         std::fs::create_dir_all(home.join("memory")).unwrap();
         std::fs::write(home.join("memory/handoff.md"), "next: ship it\n").unwrap();
         let file = home.join("memory/handoff.md").to_string_lossy().into_owned();

@@ -306,7 +306,7 @@ fn agent(name: &str, kind: SessionKind, provider: Provider, accepts: Vec<Origin>
         model: None,
         effort: None,
         persona: String::new(),
-        home_dir: format!("/tmp/muster-schedule-test/{name}"),
+        home_dir: crate::paths::agents_dir().join(crate::paths::random_token()).join(name).to_string_lossy().into_owned(),
             working_location: Default::default(), reset_on_next_start: false, handoff: None,
         permissions: Permissions::default(),
         accepts_origins: accepts,

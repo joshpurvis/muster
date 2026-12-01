@@ -385,14 +385,6 @@ pub fn check_name(name: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-pub fn home_dir_for(name: &str) -> PathBuf {
-    let base = paths::agents_dir();
-    // Unit tests have independent stores. Give their agents independent on-disk homes too.
-    #[cfg(test)]
-    let base = base.join(std::thread::current().name().unwrap_or("test"));
-    base.join(name.to_ascii_lowercase())
-}
-
 /// The instructions file the agent CLI reads from its cwd.
 pub fn persona_file(kind: SessionKind) -> &'static str {
     match kind {
@@ -1235,6 +1227,7 @@ pub const REFUSED_MAX_AGE_MS: i64 = 30 * 86_400_000;
 pub const REFUSED_KEEP: usize = 1000;
 
 pub struct Registry {
+    homes_dir: PathBuf,
     store: Store,
     inner: Mutex<RegInner>,
     /// Serializes agent starts, so two asks can't start one agent twice (and a sleep with them:
@@ -1278,6 +1271,10 @@ fn turn_route(store: &Store, id: SessionId, delivered: Option<i64>) -> Option<Pr
 }
 
 impl Registry {
+    pub fn home_dir_for(&self, name: &str) -> PathBuf {
+        self.homes_dir.join(name.to_ascii_lowercase())
+    }
+
     /// Is session `id` doing unattended work now (its provenance a schedule's or a trigger's)?
     /// A leaf lock: safe from anywhere.
     pub fn unattended_now(&self, id: SessionId) -> bool {
@@ -1315,7 +1312,12 @@ impl Registry {
         for a in inner.agents.values() {
             sleep.set_asleep(a.session_id, a.id, a.asleep_at.is_some());
         }
+        let homes_dir = paths::agents_dir();
+        // Independent test stores can create the same name, even in the same test.
+        #[cfg(test)]
+        let homes_dir = homes_dir.join(paths::random_token());
         Ok(Registry {
+            homes_dir,
             store: store.clone(),
             inner: Mutex::new(inner),
             start_lock: Default::default(),
@@ -2080,7 +2082,7 @@ pub fn create(hub: &Hub, req: NewAgent) -> anyhow::Result<Agent> {
     check_location(hub, &working_location)?;
     let sleep_after_min = crate::sleep::check_after(req.sleep_after_min)?;
     let persona = req.persona.unwrap_or_default();
-    let home = home_dir_for(&name);
+    let home = hub.agents().home_dir_for(&name);
     ensure_home(&home)?;
     // Removal leaves the home on disk. A newly created record must respect its prior file.
     let file = home.join(persona_file(kind));

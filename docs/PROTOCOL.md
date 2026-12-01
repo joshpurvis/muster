@@ -311,8 +311,7 @@ before it, types `/clear`
 into the agent's tab (Claude Code's own new conversation: the process and its background tasks
 keep running), waits up to 5 minutes for Claude's `SessionStart` hook with `source: "clear"` (else both are
 taken back), then lets go of the prompt that names the file and says the agent asked for it, when, and on what work
-(`[muster self-handoff origin=<o> hop=<n>] …`). Both prompts carry the asking turn's origin and
-hop. Each request, refusal, cancellation, failure and finished handoff is a `system` event in the
+(`[muster self-handoff origin=<o> hop=0] …`). Both prompts start a new chain at hop 0 and keep the asking turn's origin. Each request, refusal, cancellation, failure and finished handoff is a `system` event in the
 agent's tab (`data.self_handoff.stage`: `requested`, `refused`, `cancelled`, `failed`, `done`); a
 finished or failed one is also a `notice`. Rate limit: one per agent per 30 minutes, counted from
 the `/clear` (`MIN_GAP_MS` in `src/self_handoff.rs`; `self_handoff_at` on the record). Turning the right off before `/clear`

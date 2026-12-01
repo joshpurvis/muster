@@ -1160,11 +1160,11 @@ one agent can't reset another with a token read from its files. Muster then:
    its tab stay), unless the right was taken back meanwhile;
 4. waits up to 5 minutes for Claude's `SessionStart` hook with `source: "clear"` (else both are
    taken back unsent where they still wait, say behind a draft);
-5. lets the prompt go, and records the handoff done once it is typed: `[muster self-handoff origin=<o> hop=<n>] You (<name>) asked Muster for this
+5. lets the prompt go, and records the handoff done once it is typed: `[muster self-handoff origin=<o> hop=0] You (<name>) asked Muster for this
    new conversation yourself at <time>, with the tool start_fresh; the human did not type this. …
    Read your handoff file <path> and your memory/ notes, then carry on from there.`
 
-Both prompts carry the provenance of the turn that asked (no message id): a handoff asked while
+Both prompts start a new chain at hop 0 with the asking turn’s origin and no message id. A handoff asked while
 handling scheduled or triggered work stays that work (the prompt says it is not a new request from
 the human), and never becomes human-started. Every request, refusal, cancellation, failure and
 finished handoff is a `system` event in the agent's tab (`self_handoff.stage`); a finished or

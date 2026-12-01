@@ -20,7 +20,7 @@
 //!   process and background tasks keep running), waits for Claude's SessionStart hook with source
 //!   `clear` (a `/clear` that never got typed in that time is taken back), then types one prompt
 //!   naming the file, saying the agent asked for it and when (`first_prompt`). Both carry the
-//!   asking turn's origin and hop, so a handoff asked while handling scheduled or triggered work
+//!   asking turn's origin at hop zero. A handoff asked while handling scheduled or triggered work
 //!   stays that work and never becomes the human's.
 //! - Every request, refusal, cancellation, failure and finished handoff is a `system` event in the
 //!   agent's tab (`channel.timeline`, data `self_handoff`); a finished or failed one is a notice too.
@@ -248,8 +248,8 @@ pub fn check_request(agent: Option<&Agent>, session: &SessionInfo, file: &str, n
 
 /// The one prompt the new conversation gets: the agent asked for it itself, when, on what
 /// work, and where its handoff file is.
-pub fn first_prompt(name: &str, file: &Path, asked_at: i64, prov: Option<Prov>) -> String {
-    let (origin, hop) = prov.map_or((Origin::Human, 0), |p| (p.origin, p.hop));
+pub fn first_prompt(name: &str, file: &Path, asked_at: i64, prov: Prov) -> String {
+    let Prov { origin, hop, .. } = prov;
     let mut t = format!(
         "[muster self-handoff origin={} hop={hop}] You ({name}) asked Muster for this new conversation yourself at {}, \
          with the tool {TOOL}; the human did not type this. Your previous conversation was cleared. Read your handoff \
@@ -340,8 +340,7 @@ pub fn request(hub: &Arc<Hub>, caller: SessionId, file: &str) -> anyhow::Result<
         channel: session.channel_id,
         generation: hub.pty_generation(caller),
         file: path.clone(),
-        source: Source::Chain(Prov { origin, hop, msg_id: None }),
-        prov,
+        prov: fresh_chain(prov),
         asked_at: now,
     };
     let guard = PendingGuard { hub: hub.clone(), agent: a.id };
@@ -363,6 +362,11 @@ pub fn request(hub: &Arc<Hub>, caller: SessionId, file: &str) -> anyhow::Result<
     }))
 }
 
+/// The new conversation continues the same work with a fresh message budget.
+fn fresh_chain(asking: Option<Prov>) -> Prov {
+    Prov { origin: asking.map_or(Origin::Human, |p| p.origin), hop: 0, msg_id: None }
+}
+
 /// A request that passed its checks.
 struct Ask {
     agent: i64,
@@ -372,9 +376,8 @@ struct Ask {
     /// The run that asked: a restart since cancels it.
     generation: Option<u64>,
     file: PathBuf,
-    /// What the prompts carry: the asking turn's origin and hop.
-    source: Source,
-    prov: Option<Prov>,
+    /// Shared by the queued source and the first prompt's label.
+    prov: Prov,
     asked_at: i64,
 }
 
@@ -473,7 +476,7 @@ async fn drive(hub: &Arc<Hub>, ask: &Ask) -> Result<(), Stop> {
     if let Err(why) = resolve_file(&ask.file.to_string_lossy(), Path::new(&home), Path::new(&cwd)) {
         return Err(Stop::Cancelled(format!("its handoff file is no longer usable: {why}")));
     }
-    if let Some(why) = crate::spend::submit_gate(hub, ask.session, &ask.source) {
+    if let Some(why) = crate::spend::submit_gate(hub, ask.session, &Source::Chain(ask.prov)) {
         return Err(Stop::Cancelled(why));
     }
     // 3. `/clear` and the prompt, queued together, the prompt held at the head of the queue so
@@ -487,7 +490,7 @@ async fn drive(hub: &Arc<Hub>, ask: &Ask) -> Result<(), Stop> {
     }
     hub.agents().self_handoff.typed.lock().remove(&ask.session);
     let prompt = first_prompt(&ask.name, &ask.file, ask.asked_at, ask.prov);
-    crate::inject::enqueue_handoff(hub, ask.session, ask.generation, prompt, ask.source, FROM)
+    crate::inject::enqueue_handoff(hub, ask.session, ask.generation, prompt, Source::Chain(ask.prov), FROM)
         .map_err(|e| Stop::Failed(format!("queueing /clear: {e:#}")))?;
     let live = |hub: &Hub| hub.live_session_ids().contains(&ask.session) && hub.pty_generation(ask.session) == ask.generation;
     // 4. Claude starts the new conversation (its SessionStart hook, source `clear`).
@@ -705,17 +708,17 @@ mod tests {
     #[test]
     fn the_first_prompt_says_who_asked_when_and_on_what_work() {
         let f = Path::new("/home/a/memory/handoff.md");
-        let t = first_prompt("otto", f, 0, None);
+        let t = first_prompt("otto", f, 0, fresh_chain(None));
         assert!(t.starts_with("[muster self-handoff origin=human hop=0] You (otto) asked Muster"), "{t}");
         assert!(t.contains("the human did not type this") && t.contains("/home/a/memory/handoff.md"), "{t}");
         assert!(!t.contains("not a new request"));
         // Never an agent message's envelope: no reply goes anywhere.
         assert_eq!(crate::agents::parse_envelope(&t), None);
-        let s = first_prompt("otto", f, 0, Some(Prov { origin: Origin::Schedule, hop: 2, msg_id: Some(9) }));
-        assert!(s.starts_with("[muster self-handoff origin=schedule hop=2]") && s.contains("handling scheduled work"), "{s}");
+        let s = first_prompt("otto", f, 0, fresh_chain(Some(Prov { origin: Origin::Schedule, hop: 2, msg_id: Some(9) })));
+        assert!(s.starts_with("[muster self-handoff origin=schedule hop=0]") && s.contains("handling scheduled work"), "{s}");
         assert!(s.contains("not a new request from the human"));
-        let w = first_prompt("otto", f, 0, Some(Prov { origin: Origin::Webhook, hop: 1, msg_id: None }));
-        assert!(w.contains("handling triggered work"), "{w}");
+        let w = first_prompt("otto", f, 0, fresh_chain(Some(Prov { origin: Origin::Webhook, hop: 1, msg_id: None })));
+        assert!(w.contains("origin=webhook hop=0]") && w.contains("handling triggered work"), "{w}");
     }
 
     #[test]

@@ -233,6 +233,8 @@ pub fn parse_codex_reading(line: &str) -> Option<Sample> {
 pub struct ImportState {
     pub offsets: std::collections::BTreeMap<String, Cursor>,
     pub folders: Vec<String>,
+    /// Per series ("tool|account|window_minutes"): its newest window's highest figure ([`thin`]).
+    pub peaks: std::collections::BTreeMap<String, Peak>,
 }
 
 /// A read position in one file: the byte just past its last whole line read, in the file with
@@ -295,7 +297,7 @@ pub fn newest_account(path: &std::path::Path) -> Option<String> {
 pub fn read_tap_logs(logs: &[TapLogs], folders: &[(std::path::PathBuf, String)], default_claude: &std::path::Path,
     state: &ImportState, kept_from: i64, now: i64) -> (Vec<Sample>, ImportState) {
     let keys: Vec<String> = folders.iter().map(|(_, k)| k.clone()).collect();
-    let fresh = ImportState { offsets: Default::default(), folders: keys.clone() };
+    let fresh = ImportState { folders: keys.clone(), ..Default::default() };
     let state = if state.folders == keys { state } else { &fresh };
     let mut next = state.clone();
     let mut samples = Vec::new();
@@ -337,12 +339,43 @@ pub fn read_tap_logs(logs: &[TapLogs], folders: &[(std::path::PathBuf, String)],
     (samples, next)
 }
 
-/// Keep what a chart needs from imported samples: per series in time order, a sample that
-/// differs from the one before it, or a heartbeat after it.
-pub fn thin(mut samples: Vec<Sample>) -> Vec<Sample> {
+/// The highest figure seen so far in a series' newest window (`ImportState::peaks`).
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Peak {
+    /// Unix s.
+    pub resets_at: i64,
+    pub used: f64,
+}
+
+/// Reset times this close (s) are one window: a reset time may be reported a little differently.
+const SAME_WINDOW_S: i64 = 600;
+
+/// Keep what a chart needs from imported samples: per series in time order, drop a stale redraw
+/// and repeats. A status line redraws its session's last numbers, so an idle session logs older,
+/// lower figures between fresh ones (or an earlier window's, after a reset). Usage only grows
+/// within a window, so a figure below the highest already seen for its window, or one from an
+/// earlier window, is a redraw. `peaks` carries that highest figure from one import to the next.
+/// Then a sample is kept if it differs from the one kept before it, or a heartbeat after it.
+pub fn thin(mut samples: Vec<Sample>, peaks: &mut std::collections::BTreeMap<String, Peak>) -> Vec<Sample> {
     samples.sort_by(|a, b| (a.tool, &a.account, a.window_minutes, a.at).cmp(&(b.tool, &b.account, b.window_minutes, b.at)));
     let mut out: Vec<Sample> = Vec::new();
     for s in samples {
+        if let Some(r) = s.resets_at {
+            let key = format!("{}|{}|{}", s.tool, s.account, s.window_minutes);
+            match peaks.get_mut(&key) {
+                Some(p) if r < p.resets_at - SAME_WINDOW_S => continue,
+                Some(p) if r <= p.resets_at + SAME_WINDOW_S => {
+                    if s.used < p.used {
+                        continue;
+                    }
+                    p.used = s.used;
+                    p.resets_at = p.resets_at.max(r);
+                }
+                _ => {
+                    peaks.insert(key, Peak { resets_at: r, used: s.used });
+                }
+            }
+        }
         let keep = match out.last() {
             Some(p) if p.tool == s.tool && p.account == s.account && p.window_minutes == s.window_minutes =>
                 worth_storing(Some((p.at, p.used, p.resets_at)), &s),
@@ -444,7 +477,7 @@ mod tests {
         // ~/.claude held login B for a while, then A (A now); ~/.claude-personal holds B.
         let main = logs_dir.join("claude-bar.jsonl");
         std::fs::write(&main, [tap(1000, 5.0, 10.0, "B"), tap(2000, 6.0, 20.0, "A"), tap(3000, 7.0, 21.0, "A")].join("\n") + "\n").unwrap();
-        std::fs::write(logs_dir.join("claude-bar-claude-personal.jsonl"), tap(1500, 1.0, 50.0, "B") + "\n").unwrap();
+        std::fs::write(logs_dir.join("claude-bar-claude-personal.jsonl"), tap(1500, 6.0, 50.0, "B") + "\n").unwrap();
         std::fs::write(logs_dir.join("claude-bar.jsonl.bak-untagged"), tap(1, 99.0, 99.0, "A") + "\n").unwrap();
         // A Codex readings cache: an unknown window and a cut-off last line are skipped.
         std::fs::write(logs_dir.join("cache/codex-readings.jsonl"),
@@ -456,14 +489,14 @@ mod tests {
         let folders = vec![(home.join(".claude"), "dir:/main".to_string()), (home.join(".claude-personal"), "dir:/personal".to_string())];
         let logs = find_tap_logs(&state);
         let (samples, st) = read_tap_logs(&logs, &folders, &home.join(".claude"), &ImportState::default(), 0, NOW);
-        let thinned = thin(samples);
+        let thinned = thin(samples, &mut Default::default());
         let got: Vec<(&str, &str, i64, i64, f64)> = thinned.iter()
             .map(|s| (s.tool, s.account.as_str(), s.window_minutes, s.at / 1000, s.used)).collect();
         assert_eq!(got, vec![
             ("claude", "dir:/main", 300, 2000, 6.0), ("claude", "dir:/main", 300, 3000, 7.0),
             ("claude", "dir:/main", 10080, 2000, 20.0), ("claude", "dir:/main", 10080, 3000, 21.0),
             // B's line from ~/.claude goes where B is now.
-            ("claude", "dir:/personal", 300, 1000, 5.0), ("claude", "dir:/personal", 300, 1500, 1.0),
+            ("claude", "dir:/personal", 300, 1000, 5.0), ("claude", "dir:/personal", 300, 1500, 6.0),
             ("claude", "dir:/personal", 10080, 1000, 10.0), ("claude", "dir:/personal", 10080, 1500, 50.0),
             ("codex", "codex", 10080, 1000, 38.0),
         ]);
@@ -496,6 +529,21 @@ mod tests {
         let (old, _) = read_tap_logs(&logs, &folders, &home.join(".claude"), &ImportState::default(), 2_500_000, NOW);
         assert!(old.iter().all(|s| s.at >= 2_500_000), "{old:?}");
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn stale_redraws_are_dropped_across_imports() {
+        let c = |at: i64, used: f64, resets_at: i64| Sample { tool: "claude", account: "dir:/a".into(), window_minutes: 10080,
+            at, used, resets_at: Some(resets_at) };
+        let mut peaks = Default::default();
+        // 40, an idle session's 35 (same window), 42, a reset time 2 min off (same window), then
+        // the old window's 42 redrawn after the new window began.
+        let kept = thin(vec![c(1, 40.0, 1000), c(2, 35.0, 1000), c(3, 42.0, 1000), c(4, 43.0, 1120), c(5, 3.0, 9000),
+            c(6, 42.0, 1000)], &mut peaks);
+        assert_eq!(kept.iter().map(|s| s.used).collect::<Vec<_>>(), vec![40.0, 42.0, 43.0, 3.0]);
+        // The next import remembers the window's peak.
+        let kept = thin(vec![c(7, 2.0, 9000), c(8, 5.0, 9000)], &mut peaks);
+        assert_eq!(kept.iter().map(|s| s.used).collect::<Vec<_>>(), vec![5.0]);
     }
 
     #[test]

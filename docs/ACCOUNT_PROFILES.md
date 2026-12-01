@@ -232,7 +232,10 @@ Because a folder's login can change, a line goes to the folder whose own log's n
 same `account` (a login id, used only to match lines, never stored or shown); a login no folder
 holds now is skipped. These logs cover sessions Muster didn't start too. Muster reads them on the
 5-minute sampler and on each `usage_history.get`, from where the last read stopped (`runtime_state`
-`usage-import`), keeps the last 35 days, drops repeats (a changed figure or one every 10 minutes per
+`usage-import`), keeps the last 35 days, drops stale redraws (a status line redraws its session's
+last numbers, so an idle session logs older, lower figures between fresh ones: usage only grows
+within a window, so a figure below the highest already seen for its window, or one from an earlier
+window, is dropped), drops repeats (a changed figure or one every 10 minutes per
 window), and stores each unless its window already has a reading at that moment.
 The window's pace is the window's average since it started (reset time minus its length), carried
 from now to the reset; it is not shown in the first 5% of a window. Nothing here sends a request

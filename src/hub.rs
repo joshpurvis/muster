@@ -1439,9 +1439,9 @@ impl Hub {
             let key = crate::usage_history::IMPORT_STATE_KEY;
             let state: crate::usage_history::ImportState = self.store.load_runtime(key)?.unwrap_or_default();
             let now = now_ms();
-            let (samples, next) = crate::usage_history::read_tap_logs(&logs, &folders, &default_claude, &state,
+            let (samples, mut next) = crate::usage_history::read_tap_logs(&logs, &folders, &default_claude, &state,
                 now - crate::usage_history::KEEP_MS, now);
-            let stored = self.store.import_usage_history(&crate::usage_history::thin(samples))?;
+            let stored = self.store.import_usage_history(&crate::usage_history::thin(samples, &mut next.peaks))?;
             if next != state {
                 self.store.save_runtime(key, &next)?;
             }

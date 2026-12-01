@@ -13,8 +13,8 @@
 //!   huge tool result doesn't bloat the event log.
 //! - Antigravity's title callback accepts only `state`. Its stdin includes account data.
 //!   Only validated state, approval status and conversation id may reach either transport.
-//!   Beside it, the plan quota's allowlisted buckets (used percentage and reset time, nothing
-//!   else) go to `POST /usage/antigravity` (src/antigravity_usage.rs). The title command has no
+//!   Beside it, only the quota buckets (used percentage and reset time), current context tokens
+//!   and window capacity go to `POST /usage/antigravity` (src/antigravity_usage.rs). The title command has no
 //!   stdout.
 //! - Also sends `X-Muster-Agent: <agent>` (informational only).
 //!
@@ -78,7 +78,7 @@ pub fn run(agent: &str, event: &str, payload_arg: Option<String>) -> i32 {
         Some(p) => p.into_bytes(),
         None => read_stdin(),
     };
-    // Antigravity's plan quota goes its own way, beside the state (src/antigravity_usage.rs).
+    // Antigravity's context and plan quota go together, beside the state (src/antigravity_usage.rs).
     let usage = (agent == "antigravity" && event == "state")
         .then(|| {
             let id: crate::model::SessionId = std::env::var("MUSTER_SESSION_ID").ok()?.parse().ok()?;
@@ -96,7 +96,7 @@ pub fn run(agent: &str, event: &str, payload_arg: Option<String>) -> i32 {
 /// How long the title callback still waits for its quota report once the state is handled.
 const USAGE_WAIT: Duration = Duration::from_millis(600);
 
-/// Send the quota buckets of agy's callback input (`antigravity_usage::hook_body`: numbers only)
+/// Send the context and quota numbers of agy's callback input (`antigravity_usage::hook_body`: numbers only)
 /// to `POST /usage/antigravity` on a thread, unless this session sent the same figures within
 /// `RENEW_EVERY_MS` (recorded in `last`). The receiver hears when it is done.
 fn antigravity_usage(url: &str, token: &str, raw: &[u8], last: std::path::PathBuf) -> Option<std::sync::mpsc::Receiver<()>> {
@@ -636,7 +636,7 @@ mod tests {
         assert!(req.ends_with(r#"{"type":"agent-turn-complete"}"#));
     }
 
-    /// The title callback sends agy's quota numbers, and nothing else of its input, to
+    /// The title callback sends agy's context and quota numbers, and nothing else of its input, to
     /// `/usage/antigravity`; the same figures again only after `RENEW_EVERY_MS`.
     #[test]
     fn antigravity_quota_goes_to_its_own_endpoint_once_per_change() {

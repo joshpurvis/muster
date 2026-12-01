@@ -1181,10 +1181,17 @@ struct QuietPending {
     session: Vec<i64>,
 }
 
-/// A named agent's conversation size, as its status line last reported it (src/statusline.rs).
+/// A named agent's last accepted context reading. Older Claude entries lack a capacity and timestamp.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ContextSize {
-    /// The conversation it was measured in (Claude's session id, what `resume_id` holds).
+    /// Antigravity reports only numbers and is bound to a session/run.
+    #[serde(default)]
+    pub session: Option<SessionId>,
+    #[serde(default)]
+    pub window_size: Option<u64>,
+    #[serde(default)]
+    pub observed_at: Option<i64>,
+    /// Claude's conversation id (the original runtime format). Empty for a session-bound reading.
     pub conversation: String,
     /// The input tokens of its last model request: what resuming it re-reads.
     pub tokens: u64,
@@ -1195,6 +1202,13 @@ pub struct ContextSize {
     pub run: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_ms: Option<f64>,
+}
+
+impl ContextSize {
+    pub fn claude(conversation: &str, tokens: u64, window_size: Option<u64>, run: u64, api_ms: f64) -> Self {
+        Self { conversation: conversation.to_owned(), tokens, window_size, session: None,
+            run: Some(run), api_ms: Some(api_ms), observed_at: Some(now_ms()) }
+    }
 }
 
 /// Runtime key of the agents' conversation sizes.
@@ -1239,7 +1253,7 @@ pub struct Registry {
     unattended: Mutex<HashSet<SessionId>>,
     /// Fresh starts agents asked for that haven't happened yet (src/self_handoff.rs).
     pub(crate) self_handoff: crate::self_handoff::State,
-    /// Each named agent's conversation size by agent id (`note_context`), saved when it changes
+    /// Each named agent's last context report by agent id (`record_context`), saved on arrival
     /// so a backend restart keeps it for agents that sit idle. A leaf lock.
     context: Mutex<HashMap<i64, ContextSize>>,
     /// One answer at a time per agent through the cold-answer rule (src/relay.rs `rule_lock`).
@@ -1321,26 +1335,17 @@ impl Registry {
         })
     }
 
-    /// Agent `id`'s status line reported its conversation `conversation` at `tokens`, from run
-    /// `run` at API time `api_ms` (which orders reports within a run; a report without it can't
-    /// be ordered, so the caller drops it and the size stays as it was). Saved only when it
-    /// changed (a status line redraws often); a report older than the one kept for the same
-    /// conversation (it arrived late) is dropped.
-    pub(crate) fn note_context(&self, id: i64, conversation: &str, tokens: u64, run: u64, api_ms: f64)
-        -> anyhow::Result<()> {
-        // Agents removed since are dropped with the next save.
+    /// Store an accepted reading with its arrival time. Claude API time orders redraws
+    /// within a run. Antigravity reports are scoped to the run that owns the token.
+    pub(crate) fn record_context(&self, id: i64, next: ContextSize) -> anyhow::Result<()> {
         let known: HashSet<i64> = self.inner.lock().agents.keys().copied().collect();
         let mut g = self.context.lock();
-        let next = ContextSize { conversation: conversation.to_string(), tokens, run: Some(run), api_ms: Some(api_ms) };
-        if let Some(kept) = g.get(&id).filter(|k| k.conversation == conversation) {
-            let older = match (kept.run, kept.api_ms) {
-                (Some(k), _) if k != run => run < k,
-                (_, Some(k)) => api_ms < k,
-                _ => false,
+        if let Some(kept) = g.get(&id).filter(|k| k.conversation == next.conversation && k.session == next.session) {
+            let older = match (kept.run, next.run) {
+                (Some(old), Some(new)) if old != new => new < old,
+                _ => matches!((kept.api_ms, next.api_ms), (Some(old), Some(new)) if new < old),
             };
-            if older || *kept == next {
-                return Ok(());
-            }
+            if older || *kept == next { return Ok(()) }
         }
         let mut all = g.clone();
         all.insert(id, next);
@@ -1350,12 +1355,21 @@ impl Registry {
         Ok(())
     }
 
-    /// The size of the conversation agent `a` would resume, when its status line reported one
-    /// for that conversation (None: unknown, a Codex agent, no conversation, or the last report
-    /// was about another one).
-    pub fn context_size(&self, a: &Agent) -> Option<u64> {
-        let resume = a.resume_id.as_deref()?;
-        self.context.lock().get(&a.id).filter(|c| c.conversation == resume).map(|c| c.tokens)
+    #[cfg(test)]
+    pub(crate) fn note_context(&self, id: i64, conversation: &str, tokens: u64, run: u64, api_ms: f64) -> anyhow::Result<()> {
+        self.record_context(id, ContextSize::claude(conversation, tokens, None, run, api_ms))
+    }
+
+    pub fn context_reading(&self, a: &Agent, run: Option<u64>) -> Option<ContextSize> {
+        self.context.lock().get(&a.id).filter(|c| match a.kind {
+            SessionKind::Claude => c.session.is_none() && a.resume_id.as_deref() == Some(&c.conversation),
+            SessionKind::Antigravity => c.session.is_some() && c.session == a.session_id && c.run == run,
+            _ => false,
+        }).cloned()
+    }
+
+    pub fn context_size(&self, a: &Agent, run: Option<u64>) -> Option<u64> {
+        self.context_reading(a, run).map(|c| c.tokens)
     }
 
     /// When the human last had a prompt of their own taken in by named agent `agent` (Unix ms),
@@ -4336,6 +4350,33 @@ pub fn ask_result(
     out
 }
 
+/// Read-only rows for scripts. Explicit names retain their requested order.
+pub fn context_rows(hub: &Hub, names: &[String]) -> anyhow::Result<Vec<Value>> {
+    let mut agents = Vec::new();
+    if names.is_empty() {
+        agents = hub.agents().list();
+    } else {
+        let mut seen = HashSet::new();
+        for name in names {
+            let a = hub.agents().get(name).ok_or_else(|| no_agent(hub, name))?;
+            if seen.insert(a.id) { agents.push(a); }
+        }
+    }
+    agents.iter().map(|a| {
+        let session = a.session_id.and_then(|id| hub.session(id));
+        let run = session.as_ref().and_then(|s| hub.session_run(s.id));
+        let size = hub.agents().context_reading(a, run);
+        let state = if a.asleep_at.is_some() { "asleep" } else {
+            session.as_ref().map_or("stopped", |s| s.state.as_str())
+        };
+        let activity = session.as_ref().map(|s| hub.store().last_activity(s.id)).transpose()?.flatten();
+        Ok(json!({ "name": a.name, "kind": a.kind, "state": state, "session_id": a.session_id,
+            "context_tokens": size.as_ref().map(|c| c.tokens),
+            "context_window_size": size.as_ref().and_then(|c| c.window_size),
+            "context_at": size.and_then(|c| c.observed_at), "last_active_at": activity }))
+    }).collect()
+}
+
 /// An agent as listed (`agent.list`, MCP `list_agents`, `agent_upserted`): the record plus its
 /// session's state.
 pub fn agent_json(b: &Agent, session: Option<&SessionInfo>) -> Value {
@@ -5290,20 +5331,20 @@ mod tests {
         a.id = store.insert_agent(&a).unwrap();
         let reg = Registry::load(&store).unwrap();
         let a = reg.by_id(a.id).unwrap();
-        assert_eq!(reg.context_size(&a), None, "nothing reported yet");
+        assert_eq!(reg.context_size(&a, None), None, "nothing reported yet");
         reg.note_context(a.id, "conv-1", 216_003, 1, 1.0).unwrap();
-        assert_eq!(reg.context_size(&a), Some(216_003));
+        assert_eq!(reg.context_size(&a, None), Some(216_003));
         // Kept across a backend restart.
         let reg = Registry::load(&store).unwrap();
-        assert_eq!(reg.context_size(&a), Some(216_003));
+        assert_eq!(reg.context_size(&a, None), Some(216_003));
         // Reported for another conversation (a /clear, a fresh start): not the one it resumes.
         reg.note_context(a.id, "conv-2", 1_000, 1, 1.0).unwrap();
-        assert_eq!(reg.context_size(&a), None);
+        assert_eq!(reg.context_size(&a, None), None);
         let mut fresh = a.clone();
         fresh.resume_id = None;
-        assert_eq!(reg.context_size(&fresh), None, "no conversation, no size");
+        assert_eq!(reg.context_size(&fresh, None), None, "no conversation, no size");
         fresh.resume_id = Some("conv-2".into());
-        assert_eq!(reg.context_size(&fresh), Some(1_000));
+        assert_eq!(reg.context_size(&fresh, None), Some(1_000));
         // A removed agent's entry goes with the next save.
         reg.remove(&store, a.id).unwrap();
         reg.note_context(a.id + 1, "conv-9", 5, 1, 1.0).unwrap();
@@ -5362,17 +5403,17 @@ mod tests {
         reg.note_context(a.id, "conv-1", 40_000, 3, 900.0).unwrap();
         // The redraw from before the compaction (API time 500) lands after it: dropped.
         reg.note_context(a.id, "conv-1", 216_000, 3, 500.0).unwrap();
-        assert_eq!(reg.context_size(&a), Some(40_000));
+        assert_eq!(reg.context_size(&a, None), Some(40_000));
         // An older run's report too.
         reg.note_context(a.id, "conv-1", 216_000, 2, 9_000.0).unwrap();
-        assert_eq!(reg.context_size(&a), Some(40_000));
+        assert_eq!(reg.context_size(&a, None), Some(40_000));
         // A newer run of the same conversation starts its API time again: taken.
         reg.note_context(a.id, "conv-1", 41_000, 4, 10.0).unwrap();
-        assert_eq!(reg.context_size(&a), Some(41_000));
+        assert_eq!(reg.context_size(&a, None), Some(41_000));
         // Unreadable sizes are dropped at load, never a failed start.
         store.save_runtime(CONTEXT_KEY, &json!("not a map")).unwrap();
         let reg = Registry::load(&store).unwrap();
-        assert_eq!(reg.context_size(&a), None);
+        assert_eq!(reg.context_size(&a, None), None);
     }
 
     #[test]

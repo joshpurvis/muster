@@ -1336,6 +1336,12 @@ async fn dispatch_inner(hub: &Arc<Hub>, who: &Principal, method: &str, params: V
             }
             Ok(v)
         }
+        "agent.context" => {
+            #[derive(Deserialize)]
+            struct Params { #[serde(default)] names: Vec<String> }
+            let p: Params = parse(params)?;
+            Ok(Value::Array(crate::agents::context_rows(hub, &p.names)?))
+        }
         "agent.list" => {
             let out: Vec<Value> = hub
                 .agents()

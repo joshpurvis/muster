@@ -693,6 +693,14 @@ enum AgentCmd {
         #[arg(long)]
         json: bool,
     },
+    /// Show context tokens and last activity for named agents (default: all agents).
+    Context {
+        #[arg(value_name = "NAME")]
+        names: Vec<String>,
+        /// Print one JSON array. Unknown sizes and times are null.
+        #[arg(long)]
+        json: bool,
+    },
     /// Remove an agent and its session (its home folder stays on disk).
     Rm { name: String },
     /// Put an idle agent to sleep now: its process stops, its tab and conversation stay, and
@@ -808,6 +816,7 @@ fn main() -> ExitCode {
         Some(Cmd::Events { json, session, tab }) => {
             running().and_then(|d| cli::events(&d, json, session.as_deref(), tab.as_deref()))
         }
+        Some(cmd @ Cmd::Agent { action: AgentCmd::Context { .. } }) => running().and_then(|d| agent_cmd(&d, cmd)),
         Some(cmd) => ensure_daemon().and_then(|d| agent_cmd(&d, cmd)),
     };
     match r {
@@ -971,6 +980,7 @@ fn agent_cmd(d: &Discovery, cmd: Cmd) -> anyhow::Result<()> {
                     antigravity_mode: perms.antigravity_mode,
                 },
             ),
+            AgentCmd::Context { names, json } => cli::agent_context(d, &names, json, std::io::stdout().lock()),
             AgentCmd::Ls { json } => cli::agent_ls(d, json),
             AgentCmd::Rm { name } => cli::agent_rm(d, &name),
             AgentCmd::Sleep { name } => cli::agent_sleep(d, &name),

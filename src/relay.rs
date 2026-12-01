@@ -443,7 +443,7 @@ pub fn fresh_facts(hub: &Hub, a: &Agent, session: Option<&SessionInfo>, now: i64
         // Since it last came to rest or talked to its model (the human's keys count as `typing`);
         // asleep, since its last turn (stopping the process isn't activity).
         idle_for: info.last_turn_at.map(|t| (now - if live { crate::sleep::idle_since(info, None) } else { t }).max(0)),
-        tokens: hub.agents().context_size(a),
+        tokens: hub.agents().context_size(a, hub.session_run(info.id)),
         others_waiting: !f.queue_idle || f.deliveries > 0 || f.waking,
         typing: keys || (idle && f.draft),
         human_prompt_at: hub.agents().human_prompt_at(a.id),

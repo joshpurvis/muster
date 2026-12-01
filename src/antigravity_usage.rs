@@ -9,7 +9,7 @@
 //! `3p-weekly`; the owner's name for it, 1 Dec 2026). A pool
 //! nobody has used reads `remaining_fraction: 1` with `reset_time` 1970-01-01 (no window running).
 //!
-//! - The hook ([`hook_body`]) forwards only those four allowlisted buckets, each as a used
+//! - The hook ([`hook_body`]) forwards the current context token count and capacity, plus the four allowlisted buckets as a used
 //!   percentage and a reset time, to `POST /usage/antigravity` with the run's session token. The
 //!   payload's email, account, plan, paths and everything else never leave the hook.
 //! - The daemon checks the shape again ([`parse_report`]) and keeps the newest reading of each
@@ -49,9 +49,9 @@ const MAX_RESET_S: i64 = 9_999_999_999;
 /// What the title callback forwards from agy's JSON: the allowlisted buckets, each with its used
 /// percentage (one decimal) and its reset time (Unix seconds; null when no window is running:
 /// agy sends 1970-01-01 then, or no time). A bucket whose reset time can't be read is left out,
-/// so the daemon keeps its last good reading. None when it carries none of them.
+/// so the daemon keeps its last good reading. Context and quota can arrive independently.
 pub fn hook_body(payload: &Value) -> Option<Vec<u8>> {
-    let quota = payload.get("quota")?.as_object()?;
+    let quota = &payload["quota"];
     let mut out = Map::new();
     for (id, _, _) in BUCKETS {
         let Some(b) = quota.get(*id).and_then(Value::as_object) else { continue };
@@ -71,10 +71,28 @@ pub fn hook_body(payload: &Value) -> Option<Vec<u8>> {
         };
         out.insert((*id).into(), json!({"used_percentage": used, "resets_at": resets_at}));
     }
-    if out.is_empty() {
-        return None;
+    let mut body = Map::new();
+    if !out.is_empty() {
+        body.insert("quota".into(), Value::Object(out));
     }
-    serde_json::to_vec(&json!({ "quota": out })).ok()
+    if let Some((tokens, capacity)) = hook_context(&payload["context_window"]) {
+        body.insert("context".into(), json!({"tokens": tokens, "context_window_size": capacity}));
+    }
+    if body.is_empty() { return None }
+    serde_json::to_vec(&body).ok()
+}
+
+/// agy's status-line builder reports a nullable last request and the percentage of the
+/// current window in use. Its session totals need not describe the current request.
+fn hook_context(window: &Value) -> Option<(u64, u64)> {
+    let capacity = window["context_window_size"].as_u64().filter(|n| *n > 0)?;
+    let tokens = if window["current_usage"].is_null() {
+        let used = window["used_percentage"].as_f64().filter(|p| (0.0..=100.0).contains(p))?;
+        (capacity as f64 * used / 100.0).round() as u64
+    } else {
+        crate::statusline::input_tokens(&window["current_usage"])?
+    };
+    Some((tokens, capacity))
 }
 
 /// One bucket's reading as the daemon accepts it.
@@ -187,14 +205,24 @@ mod tests {
     const REAL: &str = include_str!("fixtures/antigravity_title_1.5.13.json");
 
     #[test]
-    fn the_hook_forwards_only_the_four_buckets_from_the_real_input() {
-        let body: Value = serde_json::from_slice(&hook_body(&serde_json::from_str(REAL).unwrap()).unwrap()).unwrap();
-        assert_eq!(body, json!({"quota": {
+    fn the_hook_forwards_only_quota_and_context_from_the_real_input() {
+        let mut input: Value = serde_json::from_str(REAL).unwrap();
+        input["context_window"]["total_input_tokens"] = json!(912_345);
+        input["context_window"]["used_percentage"] = json!(12.5);
+        let body: Value = serde_json::from_slice(&hook_body(&input).unwrap()).unwrap();
+        assert_eq!(body, json!({"context":{"tokens":65_536,"context_window_size":524_288}, "quota": {
             "gemini-5h": {"used_percentage": 29.9, "resets_at": 1_783_324_232},
             "gemini-weekly": {"used_percentage": 83.6, "resets_at": 1_783_595_700},
             "3p-5h": {"used_percentage": 0.0, "resets_at": null},
             "3p-weekly": {"used_percentage": 0.0, "resets_at": null},
         }}));
+        input["quota"] = Value::Null;
+        input["context_window"]["current_usage"] = json!({"input_tokens":7, "cache_read_input_tokens":200,
+            "cache_creation_input_tokens":30, "output_tokens":400});
+        let only: Value = serde_json::from_slice(&hook_body(&input).unwrap()).unwrap();
+        assert_eq!(only, json!({"context":{"tokens":237,"context_window_size":524_288}}));
+        input["context_window"]["current_usage"]["input_tokens"] = json!("7");
+        assert_eq!(hook_body(&input), None);
         let text = body.to_string();
         for private in ["example.invalid", "alpha", "/home", "Pro", "Gemini 4"] {
             assert!(!text.contains(private), "{private} in {text}");

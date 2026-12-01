@@ -617,6 +617,16 @@ async fn dispatch_inner(hub: &Arc<Hub>, who: &Principal, method: &str, params: V
             require_local(who, method)?;
             to_value(hub.antigravity_usage()?)
         }
+        "usage_history.get" => {
+            require_local(who, method)?;
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct P { since: i64 }
+            let p: P = parse(params)?;
+            let now = now_ms();
+            // At most what is kept; a time in the future reads only each series' newest.
+            to_value(hub.usage_history(p.since.clamp(now - crate::usage_history::KEEP_MS, now))?)
+        }
         "account_profile.same_account" => {
             require_local(who, method)?;
             #[derive(Deserialize)]

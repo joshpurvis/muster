@@ -56,6 +56,7 @@ mod store;
 mod terminal;
 mod updates;
 mod usage;
+mod usage_history;
 mod wm;
 mod worktree;
 
@@ -2075,6 +2076,7 @@ async fn daemon_main(openrouter_key: Option<openrouter::ApiKey>, launch: Option<
     // trigger watchers (git refs, GitHub through gh) and the OpenRouter spend sampler.
     schedules::spawn(hub.clone());
     spend::spawn(hub.clone());
+    usage_history::spawn(hub.clone());
 
     // Event log retention (also applied at startup).
     {

@@ -3317,6 +3317,62 @@ legend {
 @media (max-width: 760px) { .us { --us-col: 50px; } }
 
 .us.open .us-peak { display: none; }
+/* The heading's link to the Usage history window. */
+.us-history {
+  flex: none; height: 20px; padding: 0 6px; border-radius: var(--r);
+  font-size: 11px; color: var(--accent-strong);
+}
+.us-history:hover { background: var(--accent-softer); }
+.us-history:focus-visible { outline: none; box-shadow: inset 0 0 0 1.5px var(--pane-focus-ring); }
+
+/* Usage history window (components/UsageHistory.tsx): a time chart of every account, then a
+   compact table. Series colours are fixed slots, stepped per theme (checked with the dataviz
+   palette validator against --bg-overlay: dark all >= 3:1; light three below, so the figures
+   are labelled and the table carries them too). */
+.uh-dialog {
+  width: min(860px, calc(100vw - 48px));
+  --uh-1: #3987e5; --uh-2: #d95926; --uh-3: #199e70; --uh-4: #c98500;
+  --uh-5: #d55181; --uh-6: #0ca30c; --uh-7: #9085e9; --uh-8: #e66767;
+}
+:root[data-theme="light"] .uh-dialog {
+  --uh-1: #2a78d6; --uh-2: #eb6834; --uh-3: #1baf7a; --uh-4: #eda100;
+  --uh-5: #e87ba4; --uh-6: #008300; --uh-7: #6250d6; --uh-8: #e34948;
+}
+/* In a short window the body scrolls; nothing in it shrinks (the table's scroll box would). */
+.uh-dialog .dlg-body > * { flex-shrink: 0; }
+.uh-controls { display: flex; flex-wrap: wrap; gap: 10px; }
+.uh-chart { position: relative; min-width: 0; }
+.uh-chart svg { display: block; overflow: visible; }
+.uh-grid { stroke: var(--border); stroke-width: 1; }
+.uh-axis { fill: var(--text-faint); font-size: 10.5px; font-variant-numeric: tabular-nums; }
+.uh-future { fill: var(--hover); }
+.uh-line { fill: none; stroke: currentColor; stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
+.uh-gap { stroke-width: 1.5; stroke-dasharray: 3 4; opacity: 0.7; }
+.uh-proj { fill: none; stroke: currentColor; stroke-width: 1.5; stroke-dasharray: 4 4; opacity: 0.8; }
+.uh-dot { fill: currentColor; stroke: var(--bg-overlay); stroke-width: 1; }
+.uh-now { stroke: var(--text-muted); stroke-width: 1; }
+.uh-now-label { fill: var(--text-muted); }
+.uh-figure { fill: var(--text); font-size: 11px; font-weight: 600; font-variant-numeric: tabular-nums;
+  paint-order: stroke; stroke: var(--bg-overlay); stroke-width: 3px; stroke-linejoin: round; }
+.uh-cross { stroke: var(--text-faint); stroke-width: 1; stroke-dasharray: 2 3; }
+.uh-tip {
+  position: absolute; top: 4px; margin-left: 10px; pointer-events: none; z-index: 1;
+  min-width: 150px; padding: 6px 8px; border-radius: 6px; font-size: 11.5px;
+  background: var(--bg-3); border: 1px solid var(--border-strong); box-shadow: var(--shadow-sm);
+}
+.uh-tip-left { transform: translateX(calc(-100% - 20px)); }
+.uh-tip-time { color: var(--text-muted); margin-bottom: 3px; font-variant-numeric: tabular-nums; }
+.uh-tip-row { display: flex; align-items: center; gap: 6px; line-height: 18px; }
+.uh-tip-name { flex: 1; color: var(--text-muted); white-space: nowrap; }
+.uh-tip-row b { font-weight: 600; font-variant-numeric: tabular-nums; }
+.uh-swatch {
+  flex: none; display: inline-block; width: 10px; height: 10px; border-radius: 3px;
+  border: 2px solid transparent; box-sizing: border-box;
+}
+.uh-tip .uh-swatch { border: 0; }
+.uh-toggle { display: inline-flex; align-items: center; gap: 8px; text-align: left; font: inherit; color: inherit; }
+.uh-toggle:focus-visible { outline: none; box-shadow: 0 0 0 1.5px var(--pane-focus-ring); border-radius: 3px; }
+.uh-table .uh-full { color: var(--warn-text); }
 
 @keyframes ap-in {
   from {

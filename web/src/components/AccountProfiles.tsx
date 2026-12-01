@@ -135,6 +135,15 @@ export function UsageCard() {
           <IconChart size={13} />
           Usage
         </button>
+        <button
+          type="button"
+          class="us-history"
+          aria-haspopup="dialog"
+          data-tip="Usage over time, every account"
+          onClick={openHistory}
+        >
+          History
+        </button>
         <Peak accounts={accounts} />
         {open && <span class="us-cols" aria-hidden="true">{cols.map((c) => <span key={c}>{c}</span>)}</span>}
       </div>
@@ -157,12 +166,14 @@ export function UsageCard() {
 
 const usageMenu = (open: boolean) => () => [
   { label: open ? "Hide usage" : "Show usage", run: () => setPref("usageCard", !open) },
+  { label: "Usage history…", run: openHistory },
   ...(accountProfilesSupported.value ? [{ label: "Claude profiles…", run: () => openProfiles() }] : []),
   "sep" as const,
   { label: "Hide sidebar", keys: "Alt+G", run: A.toggleSidebar },
 ];
 
 const openProfiles = (account?: string) => (overlay.value = { kind: "account_profiles", account });
+const openHistory = () => (overlay.value = { kind: "usage_history" });
 
 /** One window of one account: a thin bar and its figure. A figure that is not current is drawn
  * hatched and grey. Its story is the hover tip; keyboard and screen readers get it from the row. */

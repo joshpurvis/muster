@@ -344,9 +344,10 @@ fn find(parent: &mut [usize], i: usize) -> usize {
 /// Default sessions would use now; observations filed under a folder no row uses are not shown.
 /// When Default is a profile (`is_default`, src/account_profiles.rs), there is no Default row:
 /// that profile's row stands for both.
-pub fn snapshot(profiles: &[AccountProfile], observations: &[(String, Window, Observation)],
-    eligible: impl Fn(Option<ProfileId>) -> Result<(), String>, default_dir: Option<&Path>, now: i64) -> UsageSnapshot {
-    // Row 0 is Default. Rows on one folder, or in one group the human declared, share an account.
+/// Row 0 is Default, then one row per profile: each row's configuration folder (Default's may
+/// be unknown) and its account, as the index of the account's first row. Rows on one folder, or
+/// in one group the human declared, share an account.
+fn account_roots(profiles: &[AccountProfile], default_dir: Option<&Path>) -> (Vec<Option<String>>, Vec<usize>) {
     let n = profiles.len() + 1;
     let dirs: Vec<Option<String>> = std::iter::once(default_dir.map(|d| d.to_string_lossy().into_owned()))
         .chain(profiles.iter().map(|p| Some(p.config_dir.clone()))).collect();
@@ -365,7 +366,52 @@ pub fn snapshot(profiles: &[AccountProfile], observations: &[(String, Window, Ob
             union(&mut parent, j + 1, i);
         }
     }
-    let roots: Vec<usize> = (0..n).map(|i| find(&mut parent, i)).collect();
+    let roots = (0..n).map(|i| find(&mut parent, i)).collect();
+    (dirs, roots)
+}
+
+/// One Claude account as the usage history names it: the folder keys its readings are filed
+/// under, the `account` key its snapshot rows carry, and its rows' names, Default first (the
+/// sidebar's name for it).
+#[derive(Debug, Clone, PartialEq)]
+pub struct HistoryAccount {
+    pub account: String,
+    pub name: String,
+    pub folders: Vec<String>,
+}
+
+/// The accounts [`snapshot`] shows, in its order, for the usage history (src/usage_history.rs).
+pub fn history_accounts(profiles: &[AccountProfile], default_dir: Option<&Path>) -> Vec<HistoryAccount> {
+    let (dirs, roots) = account_roots(profiles, default_dir);
+    let folded = profiles.iter().any(|p| p.is_default);
+    let mut out: Vec<HistoryAccount> = Vec::new();
+    for i in 0..dirs.len() {
+        let account = format!("account-{}", roots[i]);
+        let name = (i > 0).then(|| profiles[i - 1].name.clone()).or((!folded).then(|| "Default".to_string()));
+        let at = match out.iter().position(|a| a.account == account) {
+            Some(at) => at,
+            None => {
+                out.push(HistoryAccount { account, name: String::new(), folders: Vec::new() });
+                out.len() - 1
+            }
+        };
+        let a = &mut out[at];
+        if let Some(name) = name {
+            if !a.name.is_empty() { a.name.push_str(" · "); }
+            a.name.push_str(&name);
+        }
+        if let Some(key) = dirs[i].as_deref().map(folder_key) && !a.folders.contains(&key) {
+            a.folders.push(key);
+        }
+    }
+    out.retain(|a| !a.name.is_empty());
+    out
+}
+
+pub fn snapshot(profiles: &[AccountProfile], observations: &[(String, Window, Observation)],
+    eligible: impl Fn(Option<ProfileId>) -> Result<(), String>, default_dir: Option<&Path>, now: i64) -> UsageSnapshot {
+    let n = profiles.len() + 1;
+    let (dirs, roots) = account_roots(profiles, default_dir);
     let folded = profiles.iter().find(|p| p.is_default).map(|p| p.name.clone());
     let name = |i: usize| match i {
         0 => folded.clone().unwrap_or_else(|| "Default".to_string()),
@@ -991,6 +1037,28 @@ mod tests {
         let sug = s.suggestion.unwrap();
         assert_eq!((sug.choice, sug.choices.clone()), (ProfileChoice::Id(1), vec![ProfileChoice::Id(1)]));
         assert!(!sug.reason.contains("Default"), "{}", sug.reason);
+    }
+
+    /// The history names accounts with the snapshot's keys and the sidebar's names.
+    #[test]
+    fn history_accounts_match_the_snapshot_rows() {
+        let profiles = [profile(1, "Work", "/w", Some("g")), profile(2, "Home", "/d", None), profile(3, "Work 2", "/w2", Some("g"))];
+        let s = snapshot(&profiles, &[], |_| Ok(()), Some(Path::new("/d")), NOW);
+        let a = history_accounts(&profiles, Some(Path::new("/d")));
+        let got: Vec<(&str, &str, Vec<&str>)> = a.iter()
+            .map(|a| (a.account.as_str(), a.name.as_str(), a.folders.iter().map(String::as_str).collect())).collect();
+        assert_eq!(got, vec![
+            ("account-0", "Default · Home", vec!["dir:/d"]),
+            ("account-1", "Work · Work 2", vec!["dir:/w", "dir:/w2"]),
+        ]);
+        for r in &s.rows {
+            assert!(a.iter().any(|x| x.account == r.account && x.name.contains(&r.name)), "{r:?}");
+        }
+        // A folded Default has no name of its own.
+        let mut main = profile(1, "Main", "/home/u/.claude", None);
+        main.is_default = true;
+        let a = history_accounts(&[main], Some(Path::new("/home/u/.claude")));
+        assert_eq!(a.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(), ["Main"]);
     }
 
     /// Default's figures belong to the folder its sessions ran with: after the backend restarts

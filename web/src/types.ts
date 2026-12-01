@@ -90,6 +90,33 @@ export interface AntigravityUsage {
   }[];
 }
 
+/** One reading of one usage window (`usage_history.get`, src/usage_history.rs). */
+export interface UsagePoint {
+  /** Unix ms the reading was true. */
+  at: number;
+  used: number;
+  /** Unix s; null when no window was running or it is unknown. */
+  resets_at: number | null;
+}
+
+/** One window of one account over time. `key` is the sidebar row's: a Claude snapshot row's
+ * `account`, "codex" or "antigravity:<pool>". */
+export interface UsageSeries {
+  key: string;
+  tool: "claude" | "codex" | "antigravity";
+  name: string;
+  window_minutes: number;
+  /** Oldest first; the first may be from before `since`. */
+  points: UsagePoint[];
+}
+
+/** `usage_history.get {since}`. */
+export interface UsageHistory {
+  now: number;
+  since: number;
+  series: UsageSeries[];
+}
+
 /** `account_usage.get` / `hello.account_usage`. */
 export interface AccountUsage {
   evaluated_at: number;

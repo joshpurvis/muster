@@ -483,6 +483,8 @@ export type ScheduleOverlay = { kind: "schedule"; id?: number; agent?: string; d
 export type Overlay =
   /** `account`: the usage account to highlight (a sidebar Usage row was clicked). */
   | { kind: "account_profiles"; account?: string }
+  /** Usage over time, every account (the sidebar Usage card's History link). */
+  | { kind: "usage_history" }
   | { kind: "jump"; initial: string }
   | { kind: "new_tab"; worktree?: boolean; cwd?: string }
   | { kind: "shortcuts" }

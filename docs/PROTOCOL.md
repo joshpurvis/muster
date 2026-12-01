@@ -1604,6 +1604,7 @@ agent, with one `notice` and one `system` event whose data has
 | `account_usage.get` | `{}` | `UsageSnapshot` (below) |
 | `codex_usage.get` | `{}` | `CodexUsage \| null` (below); null when no recent Codex session log has plan limits |
 | `antigravity_usage.get` | `{}` | `AntigravityUsage \| null` (below); null when no Antigravity tab has reported its quota |
+| `usage_history.get` | `{since}` | `UsageHistory` (below): readings from `since` (Unix ms, clamped to the last 35 days and to now) on |
 | `account_profile.same_account` | `{id, with: number \| null}` | `AccountProfile`; `with`: the profile it signs in to the same account as, `null`: its own account |
 | `account_profile.login_changed` | `{account_profile: number \| "default"}` | `UsageSnapshot`; forgets that profile's (or Default's) usage and its same-account declaration |
 
@@ -1637,6 +1638,15 @@ Antigravity tab's title callback (`POST /usage/antigravity`), so it is only as f
 state change of an Antigravity tab; clients age it with the same `stale_after_ms`. Muster sends
 no request for it. `muster profile usage` prints it after the Claude table, and its `--json`
 adds it as `antigravity`.
+
+`UsageHistory` is `{now, since, series[]}`, one series per window of each account, in the sidebar's
+order (Claude accounts as the snapshot groups them, then Codex, then the Antigravity pools; shortest
+window first): `{key, tool: "claude" | "codex" | "antigravity", name, window_minutes, points[]}`.
+`key` is the snapshot row's `account`, `"codex"` or `"antigravity:<pool>"`; `name` is the sidebar's
+(a Claude account's profile names joined with " · "). Each point is `{at (Unix ms the reading was
+true), used, resets_at (Unix s or null)}`, oldest first; the first may be from before `since`, so
+a line can enter the chart at its left edge. Readings are kept 35 days (docs/ACCOUNT_PROFILES.md,
+"Usage history").
 
 These management methods are local-client-only (not available to paired devices or MCP).
 There is no login, token, configuration-file copy, or directory deletion API.

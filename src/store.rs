@@ -689,6 +689,30 @@ const MIGRATIONS: &[&str] = &[
     ALTER TABLE agent_messages ADD COLUMN final_delivery TEXT;
     CREATE INDEX agent_messages_pending_final ON agent_messages(id) WHERE final_delivery = '"pending"';
     "#,
+    // v37: usage over time (src/usage_history.rs): one row per reading of one window of one
+    // account (Claude: per configuration folder; Codex; each Antigravity pool), numbers and
+    // times only. Seeded with the Claude readings already confirmed fresh, so the chart starts
+    // with what Muster knows. An older backend ignores it.
+    r#"
+    CREATE TABLE usage_history (
+        tool TEXT NOT NULL,
+        account TEXT NOT NULL,
+        window_minutes INTEGER NOT NULL,
+        at INTEGER NOT NULL,
+        used REAL NOT NULL,
+        resets_at INTEGER,
+        PRIMARY KEY (tool, account, window_minutes, at)
+    ) WITHOUT ROWID;
+    CREATE INDEX usage_history_at ON usage_history(at);
+    INSERT OR IGNORE INTO usage_history(tool, account, window_minutes, at, used, resets_at)
+        SELECT 'claude', account, CASE window WHEN 'five_hour' THEN 300 ELSE 10080 END,
+            json_extract(record, '$.observed_at'), json_extract(record, '$.used_percentage'),
+            json_extract(record, '$.resets_at')
+        FROM usage_observations
+        WHERE window IN ('five_hour', 'seven_day') AND json_valid(record)
+            AND typeof(json_extract(record, '$.observed_at')) = 'integer'
+            AND typeof(json_extract(record, '$.used_percentage')) IN ('integer', 'real');
+    "#,
 ];
 
 /// The first non-blank line of `head`, trimmed, at most 120 characters (a note's preview).
@@ -702,6 +726,20 @@ pub struct PanelEventMoves {
     pub claim: Vec<PanelEvent>,
     pub release: Vec<PanelEvent>,
     pub park: Vec<PanelEvent>,
+}
+
+/// Store one usage reading if it is worth storing (`usage_history::worth_storing`).
+fn insert_history(conn: &Connection, s: &crate::usage_history::Sample) -> anyhow::Result<bool> {
+    let newest: Option<(i64, f64, Option<i64>)> = conn.query_row(
+        "SELECT at, used, resets_at FROM usage_history WHERE tool=?1 AND account=?2 AND window_minutes=?3
+         ORDER BY at DESC LIMIT 1",
+        params![s.tool, s.account, s.window_minutes], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional()?;
+    if !crate::usage_history::worth_storing(newest, s) {
+        return Ok(false);
+    }
+    conn.execute("INSERT OR IGNORE INTO usage_history(tool, account, window_minutes, at, used, resets_at)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6)", params![s.tool, s.account, s.window_minutes, s.at, s.used, s.resets_at])?;
+    Ok(true)
 }
 
 /// Remove exactly these queued events; each must still be there, so two consumers can never
@@ -2912,6 +2950,9 @@ impl Store {
             tx.execute("INSERT INTO usage_observations(account, window, record) VALUES (?1, ?2, ?3)
                 ON CONFLICT(account, window) DO UPDATE SET record=excluded.record",
                 params![account, w.key(), serde_json::to_string(o)?])?;
+            if let Some(sample) = crate::usage_history::claude_sample(&account, *w, o) {
+                insert_history(&tx, &sample)?;
+            }
         }
         if let Some(m) = &applied.run {
             tx.execute("INSERT INTO usage_runs(session_id, record) VALUES (?1, ?2)
@@ -2921,10 +2962,56 @@ impl Store {
         Ok(applied.notify)
     }
 
-    /// Forget `account`'s observations (the human reported a login change there).
+    /// Forget `account`'s observations and history (the human reported a login change there:
+    /// they belong to the login it had before).
     pub fn clear_usage(&self, account: &str) -> anyhow::Result<()> {
-        self.conn.lock().execute("DELETE FROM usage_observations WHERE account=?1", [account])?;
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM usage_observations WHERE account=?1", [account])?;
+        tx.execute("DELETE FROM usage_history WHERE tool='claude' AND account=?1", [account])?;
+        tx.commit()?;
         Ok(())
+    }
+
+    // ----- usage history (src/usage_history.rs) -----
+
+    /// Store the readings worth storing, in one transaction. Returns how many were stored.
+    pub fn record_usage_history(&self, samples: &[crate::usage_history::Sample]) -> anyhow::Result<usize> {
+        if samples.is_empty() {
+            return Ok(0);
+        }
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        let mut stored = 0;
+        for s in samples {
+            stored += usize::from(insert_history(&tx, s)?);
+        }
+        tx.commit()?;
+        Ok(stored)
+    }
+
+    /// Every reading from `since` (Unix ms) on, plus each series' newest one before it (where
+    /// its line enters the chart).
+    pub fn usage_history(&self, since: i64) -> anyhow::Result<Vec<crate::usage_history::Row>> {
+        let conn = self.conn.lock();
+        // SQLite takes the other columns of a MAX() aggregate from the row holding the maximum.
+        let mut st = conn.prepare(
+            "SELECT tool, account, window_minutes, at, used, resets_at FROM usage_history WHERE at >= ?1
+             UNION ALL
+             SELECT tool, account, window_minutes, MAX(at), used, resets_at FROM usage_history WHERE at < ?1
+                GROUP BY tool, account, window_minutes
+             ORDER BY 4",
+        )?;
+        let rows = st.query_map([since], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?,
+                crate::usage_history::Point { at: r.get(3)?, used: r.get(4)?, resets_at: r.get(5)? }))
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Delete readings older than `before` (Unix ms). Returns how many went.
+    pub fn prune_usage_history(&self, before: i64) -> anyhow::Result<usize> {
+        Ok(self.conn.lock().execute("DELETE FROM usage_history WHERE at < ?1", [before])?)
     }
 
     pub fn set_workspace_account_profile(&self, id: WorkspaceId, profile: Option<i64>) -> anyhow::Result<()> {
@@ -3727,6 +3814,43 @@ mod tests {
         assert!(store.settle_final(2, &FinalDelivery::Returned).unwrap());
         assert!(!store.settle_final(2, &FinalDelivery::Pending).unwrap());
         assert!(store.pending_final_messages().unwrap().is_empty());
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn usage_history_starts_with_the_confirmed_readings_and_keeps_only_news() {
+        use crate::usage_history::Sample;
+        let dir = std::env::temp_dir().join(format!("muster-usage-history-{:x}", rand::random::<u64>()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("muster.db");
+        let conn = Connection::open(&path).unwrap();
+        for sql in &MIGRATIONS[..36] { conn.execute_batch(sql).unwrap(); }
+        conn.pragma_update(None, "user_version", 36).unwrap();
+        // Confirmed (observed_at set) readings seed the history; an unconfirmed one doesn't.
+        conn.execute_batch(r#"INSERT INTO usage_observations(account, window, record) VALUES
+            ('dir:/a', 'seven_day', '{"used_percentage":41.5,"resets_at":2000,"observed_at":1000,"reported_at":1001,"session_id":1,"generation":1}'),
+            ('dir:/a', 'five_hour', '{"used_percentage":12,"resets_at":1500,"observed_at":null,"reported_at":1001,"session_id":1,"generation":1}'),
+            ('dir:/b', 'seven_day', 'not json')"#).unwrap();
+        drop(conn);
+        let store = Store::open(&path).unwrap();
+        let rows = store.usage_history(0).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!((rows[0].0.as_str(), rows[0].1.as_str(), rows[0].2), ("claude", "dir:/a", 10080));
+        assert_eq!(rows[0].3, crate::usage_history::Point { at: 1000, used: 41.5, resets_at: Some(2000) });
+        // Only a changed figure (or a heartbeat later) is stored; the window before `since` keeps
+        // its newest reading as the line's entry point.
+        let s = |at, used| Sample { tool: "codex", account: "codex".into(), window_minutes: 300, at, used, resets_at: None };
+        assert_eq!(store.record_usage_history(&[s(10, 5.0), s(20, 5.0), s(30, 6.0), s(25, 9.0)]).unwrap(), 2);
+        let codex: Vec<i64> = store.usage_history(15).unwrap().iter().filter(|r| r.0 == "codex").map(|r| r.3.at).collect();
+        assert_eq!(codex, vec![10, 30]);
+        let codex: Vec<i64> = store.usage_history(40).unwrap().iter().filter(|r| r.0 == "codex").map(|r| r.3.at).collect();
+        assert_eq!(codex, vec![30]);
+        // A login change forgets that folder's history; retention drops old readings.
+        store.clear_usage("dir:/a").unwrap();
+        assert!(store.usage_history(0).unwrap().iter().all(|r| r.0 != "claude"));
+        assert_eq!(store.prune_usage_history(20).unwrap(), 1);
+        assert_eq!(store.usage_history(0).unwrap().len(), 1);
         drop(store);
         std::fs::remove_dir_all(dir).unwrap();
     }

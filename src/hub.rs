@@ -1162,6 +1162,9 @@ impl Hub {
         if let Err(e) = self.store.prune_refused_agent_messages(refused_before, crate::agents::REFUSED_KEEP) {
             tracing::warn!("pruning refused agent messages: {e}");
         }
+        if let Err(e) = self.store.prune_usage_history(now_ms() - crate::usage_history::KEEP_MS) {
+            tracing::warn!("pruning usage history: {e}");
+        }
     }
 
     // ----- event bus -----
@@ -1388,9 +1391,37 @@ impl Hub {
         static WRITE: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
         let _w = WRITE.lock();
         let key = crate::antigravity_usage::STATE_KEY;
+        let now = now_ms();
         let mut stored: crate::antigravity_usage::Stored = self.store.load_runtime(key).ok().flatten().unwrap_or_default();
-        crate::antigravity_usage::merge(&mut stored, &report, now_ms());
-        self.store.save_runtime(key, &stored)
+        crate::antigravity_usage::merge(&mut stored, &report, now);
+        self.store.save_runtime(key, &stored)?;
+        if let Err(e) = self.store.record_usage_history(&crate::usage_history::antigravity_samples(&report, now)) {
+            tracing::warn!("recording Antigravity usage history: {e:#}");
+        }
+        Ok(())
+    }
+
+    /// Store the readings in Codex's newest session logs that the usage history lacks.
+    pub fn sample_codex_history(&self) {
+        // Readings past retention stay deleted, though the logs still hold them.
+        let kept_from = now_ms() - crate::usage_history::KEEP_MS;
+        let samples: Vec<_> = crate::codex_usage::read_all(&crate::codex_usage::codex_home())
+            .iter().filter(|u| u.observed_at >= kept_from).flat_map(crate::usage_history::codex_samples).collect();
+        if let Err(e) = self.store.record_usage_history(&samples) {
+            tracing::warn!("recording Codex usage history: {e:#}");
+        }
+    }
+
+    /// Usage over time from `since` (Unix ms) on, every account named as the sidebar names it
+    /// (src/usage_history.rs). Codex's logs are read first, so its line reaches its last turn.
+    pub fn usage_history(&self, since: i64) -> anyhow::Result<crate::usage_history::History> {
+        self.sample_codex_history();
+        let profiles = self.account_profiles()?;
+        let env: BTreeMap<String, String> = std::env::vars().collect();
+        let default_dir = crate::account_profiles::default_folder(&env);
+        let claude = crate::usage::history_accounts(&profiles, default_dir.as_deref());
+        let rows = self.store.usage_history(since)?;
+        Ok(crate::usage_history::build(&rows, &claude, now_ms(), since))
     }
 
     /// A status-line report (`POST /usage/claude`), attributed only by its run's session token:

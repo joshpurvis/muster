@@ -18,8 +18,10 @@ export interface Run {
  * the next reading. Long stretches without readings are `gap` runs. */
 export function lineRuns(points: UsagePoint[], now: number): Run[] {
   const segs: { kind: Run["kind"]; a: [number, number]; b: [number, number] }[] = [];
-  const flat = (t0: number, t1: number, v: number, held: boolean) => {
-    if (t1 > t0) segs.push({ kind: held && t1 - t0 > GAP_MS ? "gap" : "seen", a: [t0, v], b: [t1, v] });
+  // `silent`: how long the reading being held went without a next one (a reset inside that
+  // stretch never makes its halves look watched).
+  const flat = (t0: number, t1: number, v: number, silent: number) => {
+    if (t1 > t0) segs.push({ kind: silent > GAP_MS ? "gap" : "seen", a: [t0, v], b: [t1, v] });
   };
   const jump = (t: number, from: number, to: number) => {
     if (from !== to) segs.push({ kind: "seen", a: [t, from], b: [t, to] });
@@ -28,15 +30,17 @@ export function lineRuns(points: UsagePoint[], now: number): Run[] {
     const next = points[i + 1];
     const end = Math.max(p.at, next ? next.at : now);
     const reset = p.resets_at != null ? p.resets_at * 1000 : null;
-    let v = p.used;
+    const silent = end - p.at;
+    // A reading that arrived after its own reset time no longer applies: 0 from then on.
+    let v = reset != null && reset <= p.at ? 0 : p.used;
     let from = p.at;
     if (reset != null && reset > p.at && reset < end) {
-      flat(from, reset, v, true);
+      flat(from, reset, v, silent);
       jump(reset, v, 0);
       v = 0;
       from = reset;
     }
-    flat(from, end, v, true);
+    flat(from, end, v, silent);
     if (next) jump(next.at, v, next.used);
   });
   const runs: Run[] = [];
@@ -57,7 +61,7 @@ export function valueAt(points: UsagePoint[], t: number): number | null {
     p = q;
   }
   if (!p) return null;
-  return p.resets_at != null && p.resets_at * 1000 <= t && p.resets_at * 1000 > p.at ? 0 : p.used;
+  return p.resets_at != null && p.resets_at * 1000 <= t ? 0 : p.used;
 }
 
 /** Where the window is heading at its pace so far: from `now` at the newest figure to its reset

@@ -69,7 +69,7 @@ export function UsageHistoryDialog({ Modal, close }: { Modal: ModalT; close: () 
   const now = data?.now ?? Date.now();
 
   return (
-    <Modal class="dialog dlg-calm uh-dialog" label="Usage history">
+    <Modal class="dialog dialog-scroll dlg-calm uh-dialog" label="Usage history">
       <div class="dlg-head">
         <h2>Usage history</h2>
       </div>
@@ -352,7 +352,9 @@ function NowCell({ s, now }: { s: UsageSeries | undefined; now: number }) {
           ? `reset ${formatReset(n.resetAt! / 1000, now)}`
           : n.resetAt != null
           ? `resets ${formatReset(n.resetAt / 1000, now)}`
-          : "no window running"}
+          : n.used === 0
+          ? "no window running"
+          : "reset time unknown"}
       </span>
     </td>
   );

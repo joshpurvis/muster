@@ -709,7 +709,7 @@ const MIGRATIONS: &[&str] = &[
             json_extract(record, '$.observed_at'), json_extract(record, '$.used_percentage'),
             json_extract(record, '$.resets_at')
         FROM usage_observations
-        WHERE window IN ('five_hour', 'seven_day')
+        WHERE window IN ('five_hour', 'seven_day') AND json_valid(record)
             AND typeof(json_extract(record, '$.observed_at')) = 'integer'
             AND typeof(json_extract(record, '$.used_percentage')) IN ('integer', 'real');
     "#,
@@ -2994,11 +2994,13 @@ impl Store {
     /// its line enters the chart).
     pub fn usage_history(&self, since: i64) -> anyhow::Result<Vec<crate::usage_history::Row>> {
         let conn = self.conn.lock();
+        // SQLite takes the other columns of a MAX() aggregate from the row holding the maximum.
         let mut st = conn.prepare(
-            "SELECT tool, account, window_minutes, at, used, resets_at FROM usage_history h
-             WHERE at >= ?1 OR at = (SELECT MAX(at) FROM usage_history g WHERE g.tool=h.tool
-                AND g.account=h.account AND g.window_minutes=h.window_minutes AND g.at < ?1)
-             ORDER BY at",
+            "SELECT tool, account, window_minutes, at, used, resets_at FROM usage_history WHERE at >= ?1
+             UNION ALL
+             SELECT tool, account, window_minutes, MAX(at), used, resets_at FROM usage_history WHERE at < ?1
+                GROUP BY tool, account, window_minutes
+             ORDER BY 4",
         )?;
         let rows = st.query_map([since], |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?,
@@ -3828,7 +3830,8 @@ mod tests {
         // Confirmed (observed_at set) readings seed the history; an unconfirmed one doesn't.
         conn.execute_batch(r#"INSERT INTO usage_observations(account, window, record) VALUES
             ('dir:/a', 'seven_day', '{"used_percentage":41.5,"resets_at":2000,"observed_at":1000,"reported_at":1001,"session_id":1,"generation":1}'),
-            ('dir:/a', 'five_hour', '{"used_percentage":12,"resets_at":1500,"observed_at":null,"reported_at":1001,"session_id":1,"generation":1}')"#).unwrap();
+            ('dir:/a', 'five_hour', '{"used_percentage":12,"resets_at":1500,"observed_at":null,"reported_at":1001,"session_id":1,"generation":1}'),
+            ('dir:/b', 'seven_day', 'not json')"#).unwrap();
         drop(conn);
         let store = Store::open(&path).unwrap();
         let rows = store.usage_history(0).unwrap();

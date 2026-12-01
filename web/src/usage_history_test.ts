@@ -26,6 +26,11 @@ Deno.test("a reset drops the line to 0 at its time; a long silence is dashed", (
   equal(valueAt([pt(0, 40, (2 * H) / 1000)], H), 40);
   equal(valueAt([pt(0, 40, (2 * H) / 1000)], 2 * H), 0);
   equal(valueAt([pt(5, 40)], 0), null);
+  // A reset inside a long silence: both halves dashed.
+  equal(lineRuns([pt(0, 40, (45 * M) / 1000), pt(90 * M, 5)], 90 * M).map((r) => r.kind), ["gap", "seen", "gap", "seen"]);
+  // A reading that came after its own reset time draws 0, as the table shows it unknown.
+  equal(lineRuns([pt(30 * M, 52, 0)], H), [{ kind: "seen", pts: [[30 * M, 0], [H, 0]] }]);
+  equal(valueAt([pt(30 * M, 52, 0)], 40 * M), 0);
   // Just under the gap is still solid.
   equal(lineRuns([pt(0, 1), pt(GAP_MS, 2)], GAP_MS)[0].kind, "seen");
 });

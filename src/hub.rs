@@ -1403,8 +1403,10 @@ impl Hub {
 
     /// Store the readings in Codex's newest session logs that the usage history lacks.
     pub fn sample_codex_history(&self) {
+        // Readings past retention stay deleted, though the logs still hold them.
+        let kept_from = now_ms() - crate::usage_history::KEEP_MS;
         let samples: Vec<_> = crate::codex_usage::read_all(&crate::codex_usage::codex_home())
-            .iter().flat_map(crate::usage_history::codex_samples).collect();
+            .iter().filter(|u| u.observed_at >= kept_from).flat_map(crate::usage_history::codex_samples).collect();
         if let Err(e) = self.store.record_usage_history(&samples) {
             tracing::warn!("recording Codex usage history: {e:#}");
         }

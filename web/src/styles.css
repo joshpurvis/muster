@@ -3338,6 +3338,8 @@ legend {
   --uh-1: #2a78d6; --uh-2: #eb6834; --uh-3: #1baf7a; --uh-4: #eda100;
   --uh-5: #e87ba4; --uh-6: #008300; --uh-7: #6250d6; --uh-8: #e34948;
 }
+/* In a short window the body scrolls; nothing in it shrinks (the table's scroll box would). */
+.uh-dialog .dlg-body > * { flex-shrink: 0; }
 .uh-controls { display: flex; flex-wrap: wrap; gap: 10px; }
 .uh-chart { position: relative; min-width: 0; }
 .uh-chart svg { display: block; overflow: visible; }

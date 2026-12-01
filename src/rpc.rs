@@ -4075,6 +4075,9 @@ mod tests {
         dispatch_via(&hub, &Principal::Local, "agent.update", on, Via::Window).await.map_err(|e| e.0).unwrap();
         let hand = std::fs::read_to_string(&file).unwrap() + "Keep these notes.\n";
         std::fs::write(&file, &hand).unwrap();
+        let mixed = call(&hub, "agent.update", json!({"name":name, "lead":false, "autostart":true})).await.unwrap_err();
+        assert!(mixed.contains("--overwrite-hand-edits"), "{mixed}");
+        assert!(hub.agents().get(name).unwrap().lead);
         for right in ["lead", "self_handoff"] {
             let off = call(&hub, "agent.update", json!({"name":name, right:false})).await.unwrap();
             assert_eq!(off[right], false);

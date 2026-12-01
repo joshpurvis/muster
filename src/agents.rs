@@ -186,7 +186,7 @@ fn save_notes_wait() -> Duration {
     SAVE_NOTES_WAIT
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Agent {
     /// The Claude account profile its runs use. Changing it (`update`) always starts a new
     /// conversation, so a resume ID never crosses configuration dirs.
@@ -2491,8 +2491,8 @@ fn rewrite_persona(cur: &Agent, next: &Agent, overwrite: bool, revoke: bool)
             if !overwrite {
                 let detail = persona_diff(path, expected)?;
                 anyhow::bail!("{detail}\nRepeat the edit with --overwrite-hand-edits to keep a backup and rewrite it. \
-                To use the file's own text as the persona, run `muster agent edit {} --persona-file '{}' --overwrite-hand-edits`.",
-                    cur.name, path.display());
+                To use the file's own text as the persona, run `muster agent edit {} --persona-file {} --overwrite-hand-edits`.",
+                    cur.name, crate::adapters::claude::sh_quote(&path.to_string_lossy()));
             }
         }
         if diff.is_some() || from != to {
@@ -2667,9 +2667,12 @@ pub fn update_full(hub: &Hub, req: AgentUpdate, outside: bool) -> anyhow::Result
     // The persona file tells a promoted agent about its fresh start or its lead role, so it
     // follows the right.
     let changed = next.kind != cur.kind || next.persona != cur.persona || next.self_handoff != cur.self_handoff || next.lead != cur.lead;
-    let only_revokes = (next.lead != cur.lead || next.self_handoff != cur.self_handoff)
-        && next.kind == cur.kind && next.persona == cur.persona
-        && !(next.lead && !cur.lead) && !(next.self_handoff && !cur.self_handoff);
+    let only_revokes = (cur.lead && !next.lead || cur.self_handoff && !next.self_handoff)
+        && next == Agent {
+            lead: cur.lead && next.lead,
+            self_handoff: cur.self_handoff && next.self_handoff,
+            ..cur.clone()
+        };
     let (kept_aside, persona_note) = if changed || req.overwrite_hand_edits {
         match rewrite_persona(&cur, &next, req.overwrite_hand_edits, only_revokes) {
             Err(e) if only_revokes => (vec![], Some(format!("Right revoked. Could not rewrite the persona file: {e:#}"))),
@@ -2686,7 +2689,7 @@ pub fn update_full(hub: &Hub, req: AgentUpdate, outside: bool) -> anyhow::Result
     });
     // `now` alone changes nothing in the record: written back, it could restore a move a start
     // cleared meanwhile.
-    if channel_patch.is_none() && serde_json::to_value(&next)? == serde_json::to_value(&cur)? {
+    if channel_patch.is_none() && next == cur {
         let save_notes = req.save_notes.unwrap_or(false);
         let switch = waiting.map(|h| Switch { name: cur.name.clone(), from: h.from, to: cur.account_profile_id, at: h.at, now: true, save_notes });
         return Ok(UpdateResult { agent: cur, switch, kind_switch: pending, persona_note });

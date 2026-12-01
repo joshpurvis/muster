@@ -877,7 +877,7 @@ dialog has it, then Cancel and one primary button.
   there would close them. Picking a folder from the switcher follows the same rule. Ctrl+Shift+N skips the dialog (see Worktrees). It has no model choice, so
   no provider choice either: running on OpenRouter is a named agent's setting (below).
 - **Rename window…** (palette, `⋯`, the window chip): a small dialog; the title follows.
-- **Permissions** opens from the tab menu, shield icon or palette. New channels and agents start Claude and Antigravity in **Auto**. Claude checks actions before running them. Choose **Your default** to use the account’s Claude Code setting. Changes apply at the next launch.
+- **Permissions** opens from the tab menu, the shield icon or the palette. The shield (amber globe or shield for elevated permissions, red warning shield for full access or bypass) shows only on the focused tab: a channel's permissions are the same on all its tabs. New channels and agents start Claude and Antigravity in **Auto**. Claude checks actions before running them. Choose **Your default** to use the account’s Claude Code setting. Changes apply at the next launch.
 - **New agent / Edit agent** and the **message** overlay: see "Agents in the sidebar".
 - **Shortcuts sheet** (Alt+/ or F1). Context menus are custom and keyboard navigable. Toasts sit
   bottom-right. Modals trap focus. Never use `alert/confirm/prompt`.

@@ -368,7 +368,7 @@ export function PermissionsDialog(
 
 /** A tab's permission badge, for elevated permissions: amber globe
  * (network) or shield (accept edits or auto), red warning shield (full access, bypass). Opens the
- * Permissions dialog. */
+ * Permissions dialog. Shown on the focused tab only (layout/Pane.tsx). */
 export function PermBadge({ c }: { c: Channel }) {
   const p = perms(c);
   if (!isElevated(p)) return null;

@@ -884,7 +884,8 @@ function GroupTab(
       {asleep && (
         <span class="tab-asleep" data-tip="Asleep: a message sent with wake on, or typing here, wakes it">asleep</span>
       )}
-      {c && <PermBadge c={c} />}
+      {/* The channel's permissions are the same on each of its tabs: shown once, on the focused tab. */}
+      {c && active && groupFocused && <PermBadge c={c} />}
       {s.queued > 0 && <span class="tab-queued" data-tip={`${s.queued} queued`}>{s.queued}</span>}
       {!!s.quiet_waiting && (
         <span class="tab-quiet" data-tip={quietWaitingText(s.quiet_waiting)} aria-label={quietWaitingText(s.quiet_waiting)}>

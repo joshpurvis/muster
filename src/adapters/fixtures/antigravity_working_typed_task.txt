@@ -1,0 +1,25 @@
+
+      ▄▀▀▄
+     ▀▀▀▀▀▀
+    ▀▀▀▀▀▀▀▀
+   ▄▀▀    ▀▀▄
+  ▄▀▀      ▀▀▄
+
+  Antigravity CLI 1.5.13
+  Gemini 4 Neon (High)
+  /home/user/demo-app
+
+────────────────────────────────────────────────────────────
+> Run the shell command `sleep 45` once, then reply with the single word done.
+
+○ Thought for 5.1s (Execution timeout constraints require running the delay operation in the background to handle t...)
+○ Running (sleep 45) (ctrl+o to expand)
+⣻  Running command...
+└ Tip: Use /feedback to share your experience with the team.
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+> [muster msg 3872 from demo-agent origin=human hop=2]
+  answer writing issue demo/app#1335
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  ● [12:40:16] sleep 45 running
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+esc to cancel                                                           auto · Gemini 4 Neon · high · 1 task(s) · /tasks

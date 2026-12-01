@@ -1,0 +1,40 @@
+● Called 1 MCP tool (muste...)
+● Explored 2 files (reply_...)
+● Called 1 MCP to... (ctrl+o
+to expand)
+
+▸ Thought for 9s, 847 tokens
+
+  issue demo/app#1335
+
+  (muster reply for msg_id
+  9001 returned an error
+  because this session is
+  not a named agent. Also,
+  sleep 25 has completed:
+  finished.)
+
+────────────────────────────
+> Run the shell command `sleep
+  15` in the foreground, then
+  reply with the single word
+  ok.
+
+○ Thought for 5.1s (Execut...)
+● Ran (sleep 15) (ctrl+o to
+expand)
+
+  Running sleep 15; waiting
+  for it to finish.
+
+  ok
+
+───────────────────────────────
+> [muster msg 3872 from
+  sample-agent-alpha
+  origin=human hop=2]
+  answer writing issue
+  example-org/sample-project#1
+  335
+───────────────────────────────
+    auto · Gemini 4 Neon · high

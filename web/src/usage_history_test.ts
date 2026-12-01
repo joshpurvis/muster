@@ -1,4 +1,14 @@
-import { GAP_MS, historyAccounts, lineRuns, projection, spreadLabels, timeTicks, valueAt, windowNow } from "./usage_history.ts";
+import {
+  GAP_MS,
+  historyAccounts,
+  lineRuns,
+  projection,
+  spreadLabels,
+  timeTicks,
+  valueAt,
+  windowNow,
+  withLiveAccounts,
+} from "./usage_history.ts";
 import type { UsageSeries } from "./types.ts";
 
 function equal(a: unknown, b: unknown) {
@@ -86,4 +96,13 @@ Deno.test("axis labels: hours within a day, days within a week", () => {
 Deno.test("labels are pushed apart and kept inside the plot", () => {
   equal(spreadLabels([50, 52, 100], 12, 0, 200), [50, 62, 100]);
   equal(spreadLabels([195, 198], 12, 0, 200), [188, 200]);
+});
+
+Deno.test("every sidebar account gets a row, history or not, in the sidebar's order", () => {
+  const h = historyAccounts([{ key: "codex", tool: "codex", name: "Codex", window_minutes: 10080, points: [] }, series(300, [])]);
+  const all = withLiveAccounts(h, [
+    { key: "account-0", tool: "claude", name: "Work" },
+    { key: "antigravity:gemini", tool: "antigravity", name: "Antigravity Gemini models" },
+  ]);
+  equal(all.map((a) => [a.key, a.windows.size]), [["account-0", 1], ["antigravity:gemini", 0], ["codex", 1]]);
 });

@@ -2990,6 +2990,27 @@ impl Store {
         Ok(stored)
     }
 
+    /// Store readings imported from another tool's logs (`usage_history::read_tap_logs`, already
+    /// thinned): each unless its series already has a reading at that moment. They may be older
+    /// than what Muster recorded itself, so the newest-only rule of live readings doesn't apply.
+    pub fn import_usage_history(&self, samples: &[crate::usage_history::Sample]) -> anyhow::Result<usize> {
+        if samples.is_empty() {
+            return Ok(0);
+        }
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        let mut stored = 0;
+        {
+            let mut st = tx.prepare("INSERT OR IGNORE INTO usage_history(tool, account, window_minutes, at, used, resets_at)
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6)")?;
+            for s in samples {
+                stored += st.execute(params![s.tool, s.account, s.window_minutes, s.at, s.used, s.resets_at])?;
+            }
+        }
+        tx.commit()?;
+        Ok(stored)
+    }
+
     /// Every reading from `since` (Unix ms) on, plus each series' newest one before it (where
     /// its line enters the chart).
     pub fn usage_history(&self, since: i64) -> anyhow::Result<Vec<crate::usage_history::Row>> {

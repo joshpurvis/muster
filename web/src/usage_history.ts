@@ -135,6 +135,13 @@ export function historyAccounts(series: UsageSeries[]): HistoryAccount[] {
   return [...out.values()];
 }
 
+/** Every account the sidebar shows (`live`, its order first), each with its history if it has
+ * any, then accounts that have only history. An account with no readings yet still gets a row. */
+export function withLiveAccounts(history: HistoryAccount[], live: { key: string; tool: UsageSeries["tool"]; name: string }[]): HistoryAccount[] {
+  const out = live.map((l) => history.find((h) => h.key === l.key) ?? { ...l, windows: new Map<number, UsageSeries>() });
+  return [...out, ...history.filter((h) => !live.some((l) => l.key === h.key))];
+}
+
 /** Axis labels across [t0, t1]: every 3 hours within a day, every day within ~10 days,
  * every 5 days beyond. Local time. */
 export function timeTicks(t0: number, t1: number): { t: number; label: string }[] {

@@ -38,8 +38,10 @@ line per account that drops to 0 at each reset, dashed where no reading came for
 so far to its reset; hover for the figures at that time), then a table with each account's 5-hour
 and weekly figures and reset times, the chosen window's pace ("65% at reset", or "100% by Thu
 05:16" in warning colour) and how old its newest reading is. A row's colour button hides or shows
-its line. Readings are recorded from the update that added it (plus the Claude figures Muster
-already held) and kept 35 days (docs/ACCOUNT_PROFILES.md, "Usage history"). A named
+its line. Every account the sidebar shows has a row, with "none yet" until it has a reading.
+Readings are recorded from the update that added it, plus the Claude figures Muster already held
+and any earlier readings a status-line log on this machine holds, and kept 35 days
+(docs/ACCOUNT_PROFILES.md, "Usage history"). A named
 agent has no section of its own: it lives in its channel's row (see "Agents in the sidebar"), and
 agents whose channel isn't in this window (never started yet, or shown in another window) get a
 row after the channels, before Notes. **Alt+G** hides or shows the entire sidebar. The window's ⋯

@@ -209,6 +209,22 @@ CLI: `muster profile usage [--json]`. RPC and endpoint details: [PROTOCOL.md](PR
 `scripts/account-profiles-smoke.py --browser` drives the reporter through a fake Claude that runs
 its status-line command like Claude Code does.
 
+### Usage history
+
+`src/usage_history.rs`, store migration v37 (`usage_history`): every reading of every window,
+for the sidebar Usage card's History window (docs/UI.md, "Channels sidebar"). Claude readings are
+taken only once confirmed fresh (`observed_at` set; an unconfirmed figure has no time it was true),
+filed per configuration folder in the same transaction as the observation, and grouped into the
+snapshot's accounts when read. Codex's come from every `token_count` event in the tails of its six
+newest session logs, read every 5 minutes and on each `usage_history.get`, each dated by its event.
+Antigravity's are each tab report, dated on arrival. A reading is stored when it differs from its
+series' newest or that is 10 minutes old, never when older than the newest. Readings older than 35
+days go with the hourly retention. **Login changed** forgets that folder's history with its
+observations. The migration seeds the history with the confirmed Claude observations already held.
+The window's pace is the window's average since it started (reset time minus its length), carried
+from now to the reset; it is not shown in the first 5% of a window. Nothing here sends a request
+anywhere.
+
 ### Default
 
 Default is Claude Code's default folder, `~/.claude` (`$HOME/.claude` with `CLAUDE_CONFIG_DIR`

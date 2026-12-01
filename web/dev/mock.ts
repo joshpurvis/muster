@@ -828,6 +828,50 @@ function accountUsage() {
     no_suggestion: null,
   };
 }
+/** Invented usage over the last 30 days for `usage_history.get` (src/usage_history.rs): each
+ * window fills in daytime bursts and drops at its reset; the current window ends at the figure
+ * the sidebar shows. Deterministic, so screenshots repeat. */
+function usageHistory(since: number) {
+  const t = now();
+  const H = 3600_000;
+  const sim = (key: string, tool: string, name: string, minutes: number, resetInH: number, target: number, seed: number,
+    busy: number) => {
+    let x = seed;
+    const rand = () => (x = (x * 16807) % 2147483647) / 2147483647;
+    const len = minutes * 60_000;
+    const current = Math.floor((t + resetInH * H) / 60_000) * 60_000;
+    const points: { at: number; used: number; resets_at: number }[] = [];
+    for (let start = current - len * Math.ceil((current - (t - 31 * 24 * H)) / len); start < t; start += len) {
+      const reset = start + len;
+      const steps: [number, number][] = [];
+      let v = 0;
+      for (let at = start + 7 * 60_000; at < Math.min(reset, t); at += 15 * 60_000) {
+        const h = new Date(at).getHours();
+        if (h >= 8 && h < 23 && rand() < busy) steps.push([at, v += 0.2 + rand()]);
+      }
+      // The window running now was read a few minutes ago, whatever the hour.
+      if (reset > t) steps.push([t - 4 * 60_000, v += 0.2 + rand()]);
+      const end = reset > t ? target : minutes > 300 ? 45 + rand() * 50 : 15 + rand() * 85;
+      for (const [at, u] of steps) points.push({ at, used: Math.round((u * end) / v * 10) / 10, resets_at: reset / 1000 });
+    }
+    const before = points.filter((p) => p.at < since).pop();
+    return { key, tool, name, window_minutes: minutes, points: [...(before ? [before] : []), ...points.filter((p) => p.at >= since)] };
+  };
+  return {
+    now: t,
+    since,
+    series: [
+      sim("1", "claude", "Work", 300, 3, 82, 11, 0.5),
+      sim("1", "claude", "Work", 10080, 90, 61, 12, 0.5),
+      sim("2", "claude", "Personal", 300, 3, 12, 21, 0.2),
+      sim("2", "claude", "Personal", 10080, 90, 30, 22, 0.2),
+      sim("codex", "codex", "Codex", 10080, 96, 47, 31, 0.3),
+      sim("antigravity:gemini", "antigravity", "Antigravity Gemini models", 300, 3, 30, 41, 0.3),
+      sim("antigravity:gemini", "antigravity", "Antigravity Gemini models", 10080, 96, 84, 42, 0.4),
+    ],
+  };
+}
+
 const OR_MODELS = [
   ["anthropic/claude-opus-5.5", "Anthropic: Claude Opus 5.5", 1000000, 5, 25],
   ["anthropic/claude-sonnet-5.5", "Anthropic: Claude Sonnet 5.5", 1000000, 2, 10],
@@ -1747,6 +1791,7 @@ async function handle(method: string, p: any, ws?: WebSocket): Promise<unknown> 
       windows: [{ window_minutes: 10080, used_percentage: 47, resets_at: Math.floor(t / 1000) + 4 * 86_400 }],
     };
   }
+  if (method === "usage_history.get") return usageHistory(Math.max(Number(p.since) || 0, now() - 35 * 86_400_000));
   // Antigravity's two quota pools as its tabs last reported them (src/antigravity_usage.rs).
   if (method === "antigravity_usage.get") {
     const t = now();

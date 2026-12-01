@@ -40,6 +40,23 @@ pub fn codex_home() -> PathBuf {
 
 /// The newest figures any recent session log holds, or None when there are none.
 pub fn read(home: &Path) -> Option<CodexUsage> {
+    newest_logs(home).iter().filter_map(|p| last_in(p)).max_by_key(|u| u.observed_at)
+}
+
+/// Every reading in the tails of the same logs, oldest first (the usage history,
+/// src/usage_history.rs).
+pub fn read_all(home: &Path) -> Vec<CodexUsage> {
+    let mut all: Vec<CodexUsage> = newest_logs(home)
+        .iter()
+        .flat_map(|p| tail(p).map(|t| t.lines().filter(|l| l.contains("\"rate_limits\"")).filter_map(parse_line).collect::<Vec<_>>()))
+        .flatten()
+        .collect();
+    all.sort_by_key(|u| u.observed_at);
+    all
+}
+
+/// The [`FILES`] most recently modified session logs.
+fn newest_logs(home: &Path) -> Vec<PathBuf> {
     let mut files: Vec<(std::time::SystemTime, PathBuf)> = day_dirs(&home.join("sessions"))
         .into_iter()
         .flat_map(|d| std::fs::read_dir(d).into_iter().flatten().flatten())
@@ -48,7 +65,7 @@ pub fn read(home: &Path) -> Option<CodexUsage> {
         .filter_map(|p| Some((std::fs::metadata(&p).ok()?.modified().ok()?, p)))
         .collect();
     files.sort_by(|a, b| b.0.cmp(&a.0));
-    files.iter().take(FILES).filter_map(|(_, p)| last_in(p)).max_by_key(|u| u.observed_at)
+    files.into_iter().take(FILES).map(|(_, p)| p).collect()
 }
 
 /// Every sessions/YYYY/MM/DD folder (only their files' metadata is read).
@@ -59,14 +76,18 @@ fn day_dirs(root: &Path) -> Vec<PathBuf> {
     dirs(root).iter().flat_map(|y| dirs(y)).flat_map(|m| dirs(&m)).collect()
 }
 
-fn last_in(path: &Path) -> Option<CodexUsage> {
+/// The last [`TAIL_BYTES`] of a log. A cut-off first line simply fails to parse.
+fn tail(path: &Path) -> Option<String> {
     let mut f = std::fs::File::open(path).ok()?;
     let len = f.metadata().ok()?.len();
     f.seek(SeekFrom::Start(len.saturating_sub(TAIL_BYTES))).ok()?;
     let mut buf = Vec::new();
     f.take(TAIL_BYTES).read_to_end(&mut buf).ok()?;
-    // A cut-off first line simply fails to parse.
-    String::from_utf8_lossy(&buf).lines().rev().filter(|l| l.contains("\"rate_limits\"")).find_map(parse_line)
+    Some(String::from_utf8_lossy(&buf).into_owned())
+}
+
+fn last_in(path: &Path) -> Option<CodexUsage> {
+    tail(path)?.lines().rev().filter(|l| l.contains("\"rate_limits\"")).find_map(parse_line)
 }
 
 /// One log line, if it is an event with Codex's own plan limits.
@@ -172,7 +193,11 @@ mod tests {
         let resumed = LINE.replace("07:48:58", "09:00:00").replace("12.5", "55");
         std::fs::write(old_day.join("r.jsonl"), format!("{resumed}\n")).unwrap();
         assert_eq!(read(&home).unwrap().windows[0].used_percentage, 55.0);
+        // The history takes every reading, oldest first.
+        let all: Vec<f64> = read_all(&home).iter().map(|u| u.windows[0].used_percentage).collect();
+        assert_eq!(all, vec![12.5, 40.0, 55.0]);
         assert_eq!(read(&home.join("missing")), None);
+        assert!(read_all(&home.join("missing")).is_empty());
         std::fs::remove_dir_all(&home).unwrap();
     }
 }

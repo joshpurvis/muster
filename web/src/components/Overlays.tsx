@@ -50,6 +50,7 @@ import { menuClosedAt, menuOpener } from "./Menu.tsx";
 import { CommunicationDialog } from "./Communication.tsx";
 import { ScheduleDialog, ScheduleSettingsDialog } from "./Schedules.tsx";
 import { AccountProfilesDialog, ProfilePill, ProfileUsage } from "./AccountProfiles.tsx";
+import { UsageHistoryDialog } from "./UsageHistory.tsx";
 import { EndedSessionsDialog } from "./EndedSessions.tsx";
 import { UpdateBanner } from "./UpdateBanner.tsx";
 import { runningText } from "../updates.ts";
@@ -179,6 +180,8 @@ export function Overlays() {
   switch (o.kind) {
     case "account_profiles":
       return <AccountProfilesDialog Modal={Modal} close={close} account={o.account} />;
+    case "usage_history":
+      return <UsageHistoryDialog Modal={Modal} close={close} />;
     case "jump":
       return <Jump key={o.initial} initial={o.initial} />;
     case "new_tab":

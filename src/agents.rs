@@ -4441,8 +4441,9 @@ pub fn model_catalog() -> Value {
     let agy = |id, note, efforts| ModelChoice { id, note, efforts: Some(efforts) };
     let lmh = || vec!["low", "medium", "high"];
     let lmhx = || vec!["low", "medium", "high", "xhigh"];
-    // The Claude and GPT models draw on their own quota pool, apart from the Gemini models'.
-    let pool = Some("Claude and GPT quota");
+    // The Claude and GPT models draw on their own quota pool ("Gemini Opus"), apart from the
+    // Gemini models'.
+    let pool = Some("Gemini Opus quota");
     let antigravity = KindModels {
         models: vec![
             agy("gemini-4-neon", None, lmhx()),

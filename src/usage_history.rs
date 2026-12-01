@@ -6,8 +6,11 @@
 //!   are not history: nothing says when they were true.
 //! - Codex: every `token_count` reading in the tails of its newest session logs
 //!   (src/codex_usage.rs), read by [`spawn`]'s sampler every [`CODEX_EVERY`] and whenever a
-//!   client reads `codex_usage.get`, each dated by its own event.
+//!   client reads `usage_history.get`, each dated by its own event.
 //! - Antigravity: each report a tab sends (src/antigravity_usage.rs), dated on arrival.
+//! - Earlier readings another tool logged on this machine ([`TapLogs`]): status-line logs of
+//!   Claude's bars (which also cover sessions Muster didn't start) and a Codex readings cache,
+//!   read on the same sampler from where the last read stopped.
 //!
 //! A reading is stored when it differs from its series' newest, or when that is older than
 //! [`HEARTBEAT_MS`] (so a flat line still shows where Muster was watching); never one older
@@ -136,6 +139,255 @@ pub fn build(rows: &[Row], claude: &[crate::usage::HistoryAccount], now: i64, si
     History { now, since, series }
 }
 
+// ----- readings logged by another tool -----
+
+/// Status-line reading logs another tool may keep on this machine: a folder directly under
+/// `$XDG_STATE_HOME` (default `~/.local/state`) holding
+/// - `claude-bar.jsonl` (the `~/.claude` folder's status line) and `claude-bar-<profile>.jsonl`
+///   (another folder's: its last path segment, leading dots dropped, bytes outside
+///   `[A-Za-z0-9._-]` as `_`), one line per change:
+///   `{"at": <Unix s>, "rate_limits": {"five_hour"|"seven_day": {"used_percentage", "resets_at"}},
+///   "account": "<login id>"}`;
+/// - optionally `cache/codex-readings.jsonl`: `[<Unix s>, "5h"|"7d", <used %>, <resets_at s>, ...]`.
+///
+/// A folder's login can change, so a line is filed under the folder whose own log's newest line
+/// carries the same login id (a line without one, under its own log's folder; a login no folder
+/// has now, nowhere). The login id only matches lines up: it is never stored or shown.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TapLogs {
+    pub dir: std::path::PathBuf,
+}
+
+/// The tap log file name for configuration folder `folder` (see [`TapLogs`]).
+pub fn tap_file_name(folder: &std::path::Path, default_claude: &std::path::Path) -> String {
+    if folder == default_claude {
+        return "claude-bar.jsonl".into();
+    }
+    let seg = folder.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let seg: String = seg.trim_start_matches('.').bytes()
+        .map(|b| if b.is_ascii_alphanumeric() || b == b'.' || b == b'_' || b == b'-' { b as char } else { '_' })
+        .collect();
+    format!("claude-bar-{}.jsonl", if seg.is_empty() { "_".into() } else { seg })
+}
+
+/// Every folder directly under `state_home` holding a `claude-bar*.jsonl`.
+pub fn find_tap_logs(state_home: &std::path::Path) -> Vec<TapLogs> {
+    let mut out: Vec<TapLogs> = std::fs::read_dir(state_home).into_iter().flatten().flatten()
+        .map(|e| e.path())
+        .filter(|d| d.is_dir() && !d.is_symlink())
+        // A copy someone kept ("<name>.bak-<date>") repeats its source.
+        .filter(|d| !d.file_name().is_some_and(|n| n.to_string_lossy().contains(".bak")))
+        .filter(|d| std::fs::read_dir(d).into_iter().flatten().flatten().any(|f| is_tap_file(&f.file_name().to_string_lossy())))
+        .map(|dir| TapLogs { dir })
+        .collect();
+    out.sort_by(|a, b| a.dir.cmp(&b.dir));
+    out
+}
+
+fn is_tap_file(name: &str) -> bool {
+    name.starts_with("claude-bar") && name.ends_with(".jsonl")
+}
+
+/// One Claude tap line: Unix ms, login id, and each window's (used, resets_at s).
+#[derive(Debug, Clone, PartialEq)]
+pub struct TapLine {
+    pub at: i64,
+    pub account: Option<String>,
+    pub windows: Vec<(i64, f64, i64)>,
+}
+
+pub fn parse_tap_line(line: &str) -> Option<TapLine> {
+    let v: serde_json::Value = serde_json::from_str(line).ok()?;
+    let at = v.get("at")?.as_f64().filter(|a| a.is_finite() && *a > 0.0)?;
+    let rl = v.get("rate_limits")?;
+    let windows: Vec<(i64, f64, i64)> = [("five_hour", 300), ("seven_day", 10080)].iter().filter_map(|(k, m)| {
+        let w = rl.get(*k)?;
+        let used = w.get("used_percentage").or_else(|| w.get("used_percent"))?.as_f64()
+            .filter(|u| u.is_finite() && (0.0..=100.0).contains(u))?;
+        let resets = w.get("resets_at")?.as_i64().filter(|r| *r > 0)?;
+        Some((*m, used, resets))
+    }).collect();
+    if windows.is_empty() {
+        return None;
+    }
+    let account = v.get("account").and_then(|a| a.as_str()).filter(|a| !a.is_empty()).map(str::to_string);
+    Some(TapLine { at: (at * 1000.0) as i64, account, windows })
+}
+
+/// One Codex readings-cache row as a sample.
+pub fn parse_codex_reading(line: &str) -> Option<Sample> {
+    let v: serde_json::Value = serde_json::from_str(line).ok()?;
+    let a = v.as_array()?;
+    let at = a.first()?.as_f64().filter(|t| t.is_finite() && *t > 0.0)?;
+    let window_minutes = match a.get(1)?.as_str()? { "5h" => 300, "7d" => 10080, _ => return None };
+    let used = a.get(2)?.as_f64().filter(|u| u.is_finite() && (0.0..=100.0).contains(u))?;
+    let resets_at = a.get(3).and_then(|r| r.as_i64()).filter(|r| *r > 0);
+    Some(Sample { tool: "codex", account: "codex".into(), window_minutes, at: (at * 1000.0) as i64, used, resets_at })
+}
+
+/// Where each log's last read stopped (`runtime_state` [`IMPORT_STATE_KEY`]), and the folders
+/// the lines were filed for. With other folders, everything is read again from the start (the
+/// store ignores readings it already has), so a folder added later gets its earlier readings.
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct ImportState {
+    pub offsets: std::collections::BTreeMap<String, Cursor>,
+    pub folders: Vec<String>,
+    /// Per series ("tool|account|window_minutes"): its newest window's highest figure ([`thin`]).
+    pub peaks: std::collections::BTreeMap<String, Peak>,
+}
+
+/// A read position in one file: the byte just past its last whole line read, in the file with
+/// that identity (device and inode: a file replaced under the same name is read from the start).
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct Cursor {
+    pub offset: u64,
+    pub file: String,
+}
+
+pub const IMPORT_STATE_KEY: &str = "usage-import";
+
+/// A regular file at `path` (never a link, a pipe or a device), open for reading.
+fn open_regular(path: &std::path::Path) -> Option<(std::fs::File, std::fs::Metadata)> {
+    use std::os::unix::fs::OpenOptionsExt;
+    if !std::fs::symlink_metadata(path).ok()?.is_file() {
+        return None;
+    }
+    // O_NONBLOCK: something swapped in between the check and the open never blocks the read.
+    let f = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW).open(path).ok()?;
+    let m = f.metadata().ok()?;
+    m.is_file().then_some((f, m))
+}
+
+/// The whole lines of `path` after `cursor`, and the cursor after the last of them. Another
+/// file under that name, or one shorter than the cursor, is read from the start.
+pub fn read_new_lines(path: &std::path::Path, cursor: Option<&Cursor>) -> Option<(String, Cursor)> {
+    use std::io::{Read, Seek, SeekFrom};
+    use std::os::unix::fs::MetadataExt;
+    let (mut f, m) = open_regular(path)?;
+    let len = m.len();
+    let file = format!("{}:{}", m.dev(), m.ino());
+    let from = match cursor {
+        Some(c) if c.file == file && c.offset <= len => c.offset,
+        _ => 0,
+    };
+    f.seek(SeekFrom::Start(from)).ok()?;
+    let mut buf = Vec::new();
+    f.take(len - from).read_to_end(&mut buf).ok()?;
+    let whole = buf.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
+    buf.truncate(whole);
+    Some((String::from_utf8_lossy(&buf).into_owned(), Cursor { offset: from + whole as u64, file }))
+}
+
+/// The login id on the newest line of a tap log (its folder's login now).
+pub fn newest_account(path: &std::path::Path) -> Option<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let (mut f, m) = open_regular(path)?;
+    f.seek(SeekFrom::Start(m.len().saturating_sub(16 * 1024))).ok()?;
+    let mut buf = Vec::new();
+    f.take(16 * 1024).read_to_end(&mut buf).ok()?;
+    String::from_utf8_lossy(&buf).lines().rev().filter_map(parse_tap_line).find_map(|l| l.account)
+}
+
+/// Read what the tap logs gained since the last read: samples to store (dated from `kept_from`
+/// to a few minutes past `now`: a later date is no reading) and the new read positions.
+/// `folders`: every configuration folder Muster knows (canonical), with its folder key;
+/// `default_claude`: `~/.claude`, canonical (its log has no profile suffix).
+pub fn read_tap_logs(logs: &[TapLogs], folders: &[(std::path::PathBuf, String)], default_claude: &std::path::Path,
+    state: &ImportState, kept_from: i64, now: i64) -> (Vec<Sample>, ImportState) {
+    let keys: Vec<String> = folders.iter().map(|(_, k)| k.clone()).collect();
+    let fresh = ImportState { folders: keys.clone(), ..Default::default() };
+    let state = if state.folders == keys { state } else { &fresh };
+    let mut next = state.clone();
+    let mut samples = Vec::new();
+    let dated = |at: i64| at >= kept_from && at <= now + 5 * 60_000;
+    for log in logs {
+        // Each folder's log, and the login it holds now.
+        let own: Vec<(String, std::path::PathBuf, Option<String>)> = folders.iter().map(|(folder, key)| {
+            let file = log.dir.join(tap_file_name(folder, default_claude));
+            let account = newest_account(&file);
+            (key.clone(), file, account)
+        }).collect();
+        let files = std::fs::read_dir(&log.dir).into_iter().flatten().flatten()
+            .map(|e| e.path())
+            .filter(|p| is_tap_file(&p.file_name().unwrap_or_default().to_string_lossy()));
+        for file in files {
+            let id = file.to_string_lossy().into_owned();
+            let Some((text, cursor)) = read_new_lines(&file, state.offsets.get(&id)) else { continue };
+            next.offsets.insert(id, cursor);
+            let own_key = own.iter().find(|(_, f, _)| *f == file).map(|(k, _, _)| k.clone());
+            for line in text.lines().filter_map(parse_tap_line).filter(|l| dated(l.at)) {
+                let key = match &line.account {
+                    Some(a) => own.iter().find(|(_, _, now)| now.as_deref() == Some(a.as_str())).map(|(k, _, _)| k.clone()),
+                    None => own_key.clone(),
+                };
+                let Some(key) = key else { continue };
+                for (minutes, used, resets) in &line.windows {
+                    samples.push(Sample { tool: "claude", account: key.clone(), window_minutes: *minutes, at: line.at,
+                        used: *used, resets_at: Some(*resets) });
+                }
+            }
+        }
+        let codex = log.dir.join("cache").join("codex-readings.jsonl");
+        let id = codex.to_string_lossy().into_owned();
+        if let Some((text, cursor)) = read_new_lines(&codex, state.offsets.get(&id)) {
+            next.offsets.insert(id, cursor);
+            samples.extend(text.lines().filter_map(parse_codex_reading).filter(|s| dated(s.at)));
+        }
+    }
+    (samples, next)
+}
+
+/// The highest figure seen so far in a series' newest window (`ImportState::peaks`).
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Peak {
+    /// Unix s.
+    pub resets_at: i64,
+    pub used: f64,
+}
+
+/// Reset times this close (s) are one window: a reset time may be reported a little differently.
+const SAME_WINDOW_S: i64 = 600;
+
+/// Keep what a chart needs from imported samples: per series in time order, drop a stale redraw
+/// and repeats. A status line redraws its session's last numbers, so an idle session logs older,
+/// lower figures between fresh ones (or an earlier window's, after a reset). Usage only grows
+/// within a window, so a figure below the highest already seen for its window, or one from an
+/// earlier window, is a redraw. `peaks` carries that highest figure from one import to the next.
+/// Then a sample is kept if it differs from the one kept before it, or a heartbeat after it.
+pub fn thin(mut samples: Vec<Sample>, peaks: &mut std::collections::BTreeMap<String, Peak>) -> Vec<Sample> {
+    samples.sort_by(|a, b| (a.tool, &a.account, a.window_minutes, a.at).cmp(&(b.tool, &b.account, b.window_minutes, b.at)));
+    let mut out: Vec<Sample> = Vec::new();
+    for s in samples {
+        if let Some(r) = s.resets_at {
+            let key = format!("{}|{}|{}", s.tool, s.account, s.window_minutes);
+            match peaks.get_mut(&key) {
+                Some(p) if r < p.resets_at - SAME_WINDOW_S => continue,
+                Some(p) if r <= p.resets_at + SAME_WINDOW_S => {
+                    if s.used < p.used {
+                        continue;
+                    }
+                    p.used = s.used;
+                    p.resets_at = p.resets_at.max(r);
+                }
+                _ => {
+                    peaks.insert(key, Peak { resets_at: r, used: s.used });
+                }
+            }
+        }
+        let keep = match out.last() {
+            Some(p) if p.tool == s.tool && p.account == s.account && p.window_minutes == s.window_minutes =>
+                worth_storing(Some((p.at, p.used, p.resets_at)), &s),
+            _ => true,
+        };
+        if keep {
+            out.push(s);
+        }
+    }
+    out
+}
+
 /// Reads Codex's logs for new readings every [`CODEX_EVERY`], from startup on.
 pub fn spawn(hub: Arc<Hub>) {
     tokio::spawn(async move {
@@ -146,7 +398,10 @@ pub fn spawn(hub: Arc<Hub>) {
                 return;
             }
             let h = hub.clone();
-            let _ = tokio::task::spawn_blocking(move || h.sample_codex_history()).await;
+            let _ = tokio::task::spawn_blocking(move || {
+                h.sample_codex_history();
+                h.import_tap_logs();
+            }).await;
         }
     });
 }
@@ -200,6 +455,95 @@ mod tests {
             ("codex", "Codex", 300, vec![4]),
             ("antigravity:gemini", "Antigravity Gemini models", 10080, vec![5]),
         ]);
+    }
+
+    const NOW: i64 = 1_800_000_000_000;
+
+    fn tap(at: i64, five: f64, week: f64, account: &str) -> String {
+        format!(r#"{{"at":{at},"rate_limits":{{"five_hour":{{"used_percentage":{five},"resets_at":{}}},"seven_day":{{"used_percentage":{week},"resets_at":{}}}}},"model":"m","account":"{account}","profile":"p"}}"#,
+            at + 3600, at + 86_400)
+    }
+
+    #[test]
+    fn tap_logs_are_filed_by_the_login_each_folder_holds_now() {
+        let root = std::env::temp_dir().join(format!("muster-tap-{:x}", rand::random::<u64>()));
+        let home = root.join("home");
+        let state = root.join("state");
+        let logs_dir = state.join("some-tool");
+        std::fs::create_dir_all(logs_dir.join("cache")).unwrap();
+        std::fs::create_dir_all(state.join("unrelated")).unwrap();
+        std::fs::create_dir_all(state.join("some-tool.bak-20261022")).unwrap();
+        std::fs::write(state.join("some-tool.bak-20261022/claude-bar.jsonl"), tap(1, 1.0, 1.0, "A") + "\n").unwrap();
+        // ~/.claude held login B for a while, then A (A now); ~/.claude-personal holds B.
+        let main = logs_dir.join("claude-bar.jsonl");
+        std::fs::write(&main, [tap(1000, 5.0, 10.0, "B"), tap(2000, 6.0, 20.0, "A"), tap(3000, 7.0, 21.0, "A")].join("\n") + "\n").unwrap();
+        std::fs::write(logs_dir.join("claude-bar-claude-personal.jsonl"), tap(1500, 6.0, 50.0, "B") + "\n").unwrap();
+        std::fs::write(logs_dir.join("claude-bar.jsonl.bak-untagged"), tap(1, 99.0, 99.0, "A") + "\n").unwrap();
+        // A Codex readings cache: an unknown window and a cut-off last line are skipped.
+        std::fs::write(logs_dir.join("cache/codex-readings.jsonl"),
+            "[1000.5,\"7d\",38,5000,\"codex/plus\"]\n[1001,\"0m\",1,5000,\"x\"]\n[1002,\"7d\",39").unwrap();
+        assert_eq!(find_tap_logs(&state), vec![TapLogs { dir: logs_dir.clone() }]);
+        assert_eq!(tap_file_name(&home.join(".claude"), &home.join(".claude")), "claude-bar.jsonl");
+        assert_eq!(tap_file_name(&root.join(".claude-personal"), &home.join(".claude")), "claude-bar-claude-personal.jsonl");
+        assert_eq!(tap_file_name(&root.join("a b"), &home.join(".claude")), "claude-bar-a_b.jsonl");
+        let folders = vec![(home.join(".claude"), "dir:/main".to_string()), (home.join(".claude-personal"), "dir:/personal".to_string())];
+        let logs = find_tap_logs(&state);
+        let (samples, st) = read_tap_logs(&logs, &folders, &home.join(".claude"), &ImportState::default(), 0, NOW);
+        let thinned = thin(samples, &mut Default::default());
+        let got: Vec<(&str, &str, i64, i64, f64)> = thinned.iter()
+            .map(|s| (s.tool, s.account.as_str(), s.window_minutes, s.at / 1000, s.used)).collect();
+        assert_eq!(got, vec![
+            ("claude", "dir:/main", 300, 2000, 6.0), ("claude", "dir:/main", 300, 3000, 7.0),
+            ("claude", "dir:/main", 10080, 2000, 20.0), ("claude", "dir:/main", 10080, 3000, 21.0),
+            // B's line from ~/.claude goes where B is now.
+            ("claude", "dir:/personal", 300, 1000, 5.0), ("claude", "dir:/personal", 300, 1500, 6.0),
+            ("claude", "dir:/personal", 10080, 1000, 10.0), ("claude", "dir:/personal", 10080, 1500, 50.0),
+            ("codex", "codex", 10080, 1000, 38.0),
+        ]);
+        // The next read takes only what was added, and finishes the cut-off line once it is whole.
+        let (again, st2) = read_tap_logs(&logs, &folders, &home.join(".claude"), &st, 0, NOW);
+        assert!(again.is_empty(), "{again:?}");
+        use std::io::Write;
+        std::fs::OpenOptions::new().append(true).open(&main).unwrap().write_all((tap(4000, 8.0, 22.0, "A") + "\n").as_bytes()).unwrap();
+        std::fs::OpenOptions::new().append(true).open(logs_dir.join("cache/codex-readings.jsonl")).unwrap().write_all(b",5000]\n").unwrap();
+        let (more, _) = read_tap_logs(&logs, &folders, &home.join(".claude"), &st2, 0, NOW);
+        let got: Vec<(&str, i64, f64)> = more.iter().map(|s| (s.account.as_str(), s.at / 1000, s.used)).collect();
+        assert_eq!(got, vec![("dir:/main", 4000, 8.0), ("dir:/main", 4000, 22.0), ("codex", 1002, 39.0)]);
+        // A reading dated in the future is no reading.
+        std::fs::OpenOptions::new().append(true).open(&main).unwrap().write_all((tap(NOW / 1000 + 3600, 9.0, 9.0, "A") + "\n").as_bytes()).unwrap();
+        let (future, st3) = read_tap_logs(&logs, &folders, &home.join(".claude"), &st2, 0, NOW);
+        assert!(future.iter().all(|s| s.at <= NOW), "{future:?}");
+        // A file replaced under the same name, as long as before, is read again from the start.
+        let codex = logs_dir.join("cache/codex-readings.jsonl");
+        let before = std::fs::read(&codex).unwrap();
+        let tmp = logs_dir.join("cache/new");
+        std::fs::write(&tmp, &before).unwrap();
+        std::fs::rename(&tmp, &codex).unwrap();
+        let (again, st4) = read_tap_logs(&logs, &folders, &home.join(".claude"), &st3, 0, NOW);
+        assert_eq!(again.iter().filter(|s| s.tool == "codex").count(), 2, "{again:?}");
+        // Another set of folders starts over, so a folder added later gets its earlier readings.
+        let more_folders = vec![folders[0].clone()];
+        let (redo, _) = read_tap_logs(&logs, &more_folders, &home.join(".claude"), &st4, 0, NOW);
+        assert!(redo.iter().any(|s| s.at == 2_000_000), "{redo:?}");
+        // Retention: nothing older than `kept_from`.
+        let (old, _) = read_tap_logs(&logs, &folders, &home.join(".claude"), &ImportState::default(), 2_500_000, NOW);
+        assert!(old.iter().all(|s| s.at >= 2_500_000), "{old:?}");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn stale_redraws_are_dropped_across_imports() {
+        let c = |at: i64, used: f64, resets_at: i64| Sample { tool: "claude", account: "dir:/a".into(), window_minutes: 10080,
+            at, used, resets_at: Some(resets_at) };
+        let mut peaks = Default::default();
+        // 40, an idle session's 35 (same window), 42, a reset time 2 min off (same window), then
+        // the old window's 42 redrawn after the new window began.
+        let kept = thin(vec![c(1, 40.0, 1000), c(2, 35.0, 1000), c(3, 42.0, 1000), c(4, 43.0, 1120), c(5, 3.0, 9000),
+            c(6, 42.0, 1000)], &mut peaks);
+        assert_eq!(kept.iter().map(|s| s.used).collect::<Vec<_>>(), vec![40.0, 42.0, 43.0, 3.0]);
+        // The next import remembers the window's peak.
+        let kept = thin(vec![c(7, 2.0, 9000), c(8, 5.0, 9000)], &mut peaks);
+        assert_eq!(kept.iter().map(|s| s.used).collect::<Vec<_>>(), vec![5.0]);
     }
 
     #[test]

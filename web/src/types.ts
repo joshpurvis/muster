@@ -74,9 +74,9 @@ export interface CodexUsage {
  * (src/antigravity_usage.rs). Two pools, each with a 5-hour and a weekly window. */
 export interface AntigravityUsage {
   pools: {
-    /** "gemini" or "3p" (the Claude and GPT models). */
+    /** "gemini" or "3p" (the Claude and GPT models, shown as "Gemini Opus"). */
     id: string;
-    /** "Gemini models", "Claude and GPT models". */
+    /** "Gemini models", "Gemini Opus". */
     name: string;
     /** Shortest window first. */
     windows: {

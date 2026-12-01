@@ -1412,10 +1412,53 @@ impl Hub {
         }
     }
 
+    /// Import what another tool's status-line logs gained since the last read
+    /// (`usage_history::TapLogs`), filed under the configuration folders Muster knows.
+    pub fn import_tap_logs(&self) {
+        let home = crate::paths::home_dir();
+        let state_home = std::env::var_os("XDG_STATE_HOME").map(std::path::PathBuf::from)
+            .filter(|p| p.is_absolute()).unwrap_or_else(|| home.join(".local/state"));
+        let logs = crate::usage_history::find_tap_logs(&state_home);
+        if logs.is_empty() {
+            return;
+        }
+        // One import at a time: the sampler and a History window can ask at once.
+        static IMPORT: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+        let _one = IMPORT.lock();
+        let result = (|| -> anyhow::Result<usize> {
+            let env: BTreeMap<String, String> = std::env::vars().collect();
+            let mut folders: Vec<std::path::PathBuf> = self.account_profiles()?.into_iter()
+                .map(|p| std::path::PathBuf::from(p.config_dir)).collect();
+            folders.extend(crate::account_profiles::default_folder(&env));
+            folders.sort();
+            folders.dedup();
+            let folders: Vec<(std::path::PathBuf, String)> = folders.into_iter()
+                .map(|f| { let key = crate::usage::folder_key(&f.to_string_lossy()); (f, key) }).collect();
+            // ~/.claude as Muster files it (canonical, so a link to elsewhere still matches).
+            let default_claude = std::fs::canonicalize(home.join(".claude")).unwrap_or_else(|_| home.join(".claude"));
+            let key = crate::usage_history::IMPORT_STATE_KEY;
+            let state: crate::usage_history::ImportState = self.store.load_runtime(key)?.unwrap_or_default();
+            let now = now_ms();
+            let (samples, mut next) = crate::usage_history::read_tap_logs(&logs, &folders, &default_claude, &state,
+                now - crate::usage_history::KEEP_MS, now);
+            let stored = self.store.import_usage_history(&crate::usage_history::thin(samples, &mut next.peaks))?;
+            if next != state {
+                self.store.save_runtime(key, &next)?;
+            }
+            Ok(stored)
+        })();
+        match result {
+            Ok(n) if n > 0 => tracing::info!("imported {n} earlier usage readings"),
+            Ok(_) => {}
+            Err(e) => tracing::warn!("importing earlier usage readings: {e:#}"),
+        }
+    }
+
     /// Usage over time from `since` (Unix ms) on, every account named as the sidebar names it
     /// (src/usage_history.rs). Codex's logs are read first, so its line reaches its last turn.
     pub fn usage_history(&self, since: i64) -> anyhow::Result<crate::usage_history::History> {
         self.sample_codex_history();
+        self.import_tap_logs();
         let profiles = self.account_profiles()?;
         let env: BTreeMap<String, String> = std::env::vars().collect();
         let default_dir = crate::account_profiles::default_folder(&env);

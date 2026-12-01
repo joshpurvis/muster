@@ -474,7 +474,7 @@ their profile for fresh conversations and replacement sessions until it is moved
 | `muster profile disable PROFILE` | Prevent new launches and restarts; running sessions remain usable. |
 | `muster profile enable PROFILE` | Allow new launches again. |
 | `muster profile default PATH PROFILE` | Set a workspace default for future Claude tasks; `default` clears it. |
-| `muster profile usage [--json]` | Each account's last reported 5-hour and weekly usage, reset times and when it was last observed, then a suggestion for where a new task has the most known room (or why there is none). Unknown, stale, unconfirmed and reset figures say so. Then Antigravity's two quota pools (Gemini models; Claude and GPT models) as its tabs last reported them; `--json` adds them as `antigravity` (`antigravity_usage.get`, null when none reported). |
+| `muster profile usage [--json]` | Each account's last reported 5-hour and weekly usage, reset times and when it was last observed, then a suggestion for where a new task has the most known room (or why there is none). Unknown, stale, unconfirmed and reset figures say so. Then Antigravity's two quota pools (Gemini models; Gemini Opus, the Claude and GPT models) as its tabs last reported them; `--json` adds them as `antigravity` (`antigravity_usage.get`, null when none reported). |
 | `muster profile same-account PROFILE [OTHER]` | Declare that PROFILE signs in to the same Claude account as OTHER: one set of limits, shown on both, never added. Without OTHER it is its own account again. |
 | `muster profile login-changed PROFILE` | You signed in to another account in PROFILE (or `default`): forget its usage and its same-account declaration. |
 

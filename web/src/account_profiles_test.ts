@@ -249,7 +249,7 @@ Deno.test("Antigravity shows one row per quota pool, aged like Codex's", () => {
   const u = {
     pools: [
       { id: "gemini", name: "Gemini models", windows: [w(10080, 84, NOW / 1000 + 86_400), w(300, 30, NOW / 1000 + 3600)] },
-      { id: "3p", name: "Claude and GPT models", windows: [w(300, 0, null), w(10080, 5, NOW / 1000 - 1)] },
+      { id: "3p", name: "Gemini Opus", windows: [w(300, 0, null), w(10080, 5, NOW / 1000 - 1)] },
       { id: "later", name: "Some new pool", windows: [] },
     ],
   };
@@ -257,7 +257,7 @@ Deno.test("Antigravity shows one row per quota pool, aged like Codex's", () => {
   equal(rest, []); // a pool with no windows is not shown
   equal([gemini.name, gemini.full, gemini.tool, gemini.key], ["Gemini", "Antigravity Gemini models", "antigravity", "antigravity:gemini"]);
   equal(gemini.bars.map((b) => [b.label, b.bar.label, b.bar.level]), [["5h", "30%", "ok"], ["Wk", "84%", "warn"]]);
-  equal(other.name, "Claude+GPT");
+  equal([other.name, other.full], ["Gemini Opus", "Antigravity Gemini Opus"]);
   // Unused: 0% with no window running. Past its reset: unknown.
   equal([other.bars[0].bar.label, other.bars[0].bar.current, other.bars[0].bar.tip], ["0%", true, "5-hour: 0% · no window running"]);
   equal([other.bars[1].bar.label, other.bars[1].bar.fill], ["–", null]);

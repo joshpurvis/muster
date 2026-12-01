@@ -221,6 +221,22 @@ Antigravity's are each tab report, dated on arrival. A reading is stored when it
 series' newest or that is 10 minutes old, never when older than the newest. Readings older than 35
 days go with the hourly retention. **Login changed** forgets that folder's history with its
 observations. The migration seeds the history with the confirmed Claude observations already held.
+**Earlier readings another tool logged.** Muster also reads status-line reading logs kept on this
+machine by another tool (`usage_history::TapLogs`): any folder directly under `$XDG_STATE_HOME`
+(default `~/.local/state`, folders named `*.bak*` skipped) holding `claude-bar.jsonl` (the
+`~/.claude` folder's status line) or `claude-bar-<profile>.jsonl` (another folder's: its last path
+segment without leading dots, other bytes than `[A-Za-z0-9._-]` as `_`), one JSON line per change
+`{at (Unix s), rate_limits: {five_hour, seven_day: {used_percentage, resets_at}}, account}`, and
+optionally `cache/codex-readings.jsonl` rows `[at (Unix s), "5h" | "7d", used, resets_at, plan]`.
+Because a folder's login can change, a line goes to the folder whose own log's newest line has the
+same `account` (a login id, used only to match lines, never stored or shown); a login no folder
+holds now is skipped. These logs cover sessions Muster didn't start too. Muster reads them on the
+5-minute sampler and on each `usage_history.get`, from where the last read stopped (`runtime_state`
+`usage-import`), keeps the last 35 days, drops stale redraws (a status line redraws its session's
+last numbers, so an idle session logs older, lower figures between fresh ones: usage only grows
+within a window, so a figure below the highest already seen for its window, or one from an earlier
+window, is dropped), drops repeats (a changed figure or one every 10 minutes per
+window), and stores each unless its window already has a reading at that moment.
 The window's pace is the window's average since it started (reset time minus its length), carried
 from now to the reset; it is not shown in the first 5% of a window. Nothing here sends a request
 anywhere.

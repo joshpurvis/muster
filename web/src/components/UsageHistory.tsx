@@ -2,11 +2,13 @@ import type { ComponentChildren } from "preact";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
 import { rpc } from "../rpc.ts";
 import type { UsageHistory, UsageSeries } from "../types.ts";
-import { formatAge, formatReset, windowName } from "../account_profiles.ts";
+import { accountBars, antigravityBars, asOf, codexBars, formatAge, formatReset, windowName } from "../account_profiles.ts";
+import { accountUsage, antigravityUsage, codexUsage } from "../state.ts";
 import {
   type HistoryAccount,
   historyAccounts,
   lineRuns,
+  withLiveAccounts,
   projection,
   spreadLabels,
   timeTicks,
@@ -62,7 +64,21 @@ export function UsageHistoryDialog({ Modal, close }: { Modal: ModalT; close: () 
     };
   }, [range]);
 
-  const accounts = useMemo(() => historyAccounts(data?.series ?? []), [data]);
+  // The sidebar's accounts (kept current by its Usage card), so one without readings yet still
+  // shows; then any that only have history.
+  const live = (() => {
+    const t = Date.now();
+    const u = accountUsage.value;
+    const staleAfter = u?.stale_after_ms ?? STALE_MS;
+    const codex = codexBars(codexUsage.value, t, staleAfter);
+    return [
+      ...(u?.rows.length ? accountBars(asOf(u, t), t) : []),
+      ...(codex ? [codex] : []),
+      ...antigravityBars(antigravityUsage.value, t, staleAfter),
+    ].map((a) => ({ key: a.key, tool: a.tool, name: a.full ?? a.name }));
+  })();
+  const liveKeys = live.map((a) => `${a.key}\u0000${a.name}`).join("\u0001");
+  const accounts = useMemo(() => withLiveAccounts(historyAccounts(data?.series ?? []), live), [data, liveKeys]);
   const windows = [...new Set((data?.series ?? []).map((s) => s.window_minutes))].sort((a, b) => a - b);
   const shownWin = windows.includes(win) ? win : windows[windows.length - 1] ?? win;
   const slot = (key: string) => (accounts.findIndex((a) => a.key === key) % SLOTS) + 1;
@@ -294,7 +310,7 @@ function HistoryTable({ accounts, win, now, slot, hidden, onToggle }: {
         </thead>
         <tbody>
           {accounts.map((a) => {
-            const latest = Math.max(...[...a.windows.values()].map((s) => s.points[s.points.length - 1]?.at ?? 0));
+            const latest = Math.max(0, ...[...a.windows.values()].map((s) => s.points[s.points.length - 1]?.at ?? 0));
             const chosen = a.windows.get(win);
             const p = chosen ? projection(chosen, now) : null;
             const off = hidden.has(a.key);
@@ -331,7 +347,7 @@ function HistoryTable({ accounts, win, now, slot, hidden, onToggle }: {
                       )
                     : <span class="usage-detail">–</span>}
                 </td>
-                <td class="usage-seen">{latest ? formatAge(latest, now) : "–"}</td>
+                <td class="usage-seen">{latest ? formatAge(latest, now) : "none yet"}</td>
               </tr>
             );
           })}

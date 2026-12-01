@@ -197,7 +197,7 @@ export interface AccountBars {
   key: string;
   tool: "claude" | "codex" | "antigravity";
   /** Every profile on this account, Default first; "Codex" for Codex; an Antigravity pool's short
-   * name ("Gemini", "Claude+GPT"). */
+   * name ("Gemini", "Gemini Opus"). */
   name: string;
   /** The name in full where `name` is short (an Antigravity pool), for the tip and screen readers. */
   full?: string;
@@ -268,9 +268,9 @@ export function codexBars(u: CodexUsage | null, now: number, staleAfterMs: numbe
 }
 
 /** An Antigravity pool's short row name: the sidebar's name column fits about ten characters. */
-const POOL_SHORT: Record<string, string> = { gemini: "Gemini", "3p": "Claude+GPT" };
+const POOL_SHORT: Record<string, string> = { gemini: "Gemini", "3p": "Gemini Opus" };
 
-/** Antigravity's two quota pools (Gemini models; Claude and GPT models), one row each, aged like
+/** Antigravity's two quota pools (Gemini models; Gemini Opus, its Claude and GPT models), one row each, aged like
  * Codex's figures. A pool nobody has used yet has no window running: 0% and no reset time (any
  * other figure without one has an unknown reset time). */
 export function antigravityBars(u: AntigravityUsage | null, now: number, staleAfterMs: number): AccountBars[] {

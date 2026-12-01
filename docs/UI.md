@@ -29,7 +29,7 @@ kills it, and reopening restores the window's channel selection, layouts and sid
 
 The sidebar is one list of channels in a 240px dock, with Messages and Usage under it. Usage has
 one row per Claude account, then Codex, then Antigravity's two quota pools, **Gemini** and
-**Claude+GPT** (the Claude and GPT models agy runs), each with its 5-hour and weekly bars; a row's
+**Gemini Opus** (the Claude and GPT models agy runs), each with its 5-hour and weekly bars; a row's
 tip names it in full, and a pool nobody has used yet reads 0% with no window running. **History**
 in its heading (or Usage history… in its right-click menu) opens the Usage history window: every
 account's usage over the last 1, 7 or 30 days as one chart for the 5-hour or weekly window (a step

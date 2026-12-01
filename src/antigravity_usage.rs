@@ -5,7 +5,8 @@
 //! callback input and its `/usage` output on 25 Nov 2026; `quota` is null while it signs in).
 //!
 //! A Google AI plan gives two pools, each with a 5-hour and a weekly limit: the Gemini models
-//! (`gemini-5h`, `gemini-weekly`) and the Claude and GPT models (`3p-5h`, `3p-weekly`). A pool
+//! (`gemini-5h`, `gemini-weekly`) and the Claude and GPT models, shown as "Gemini Opus" (`3p-5h`,
+//! `3p-weekly`; the owner's name for it, 1 Dec 2026). A pool
 //! nobody has used reads `remaining_fraction: 1` with `reset_time` 1970-01-01 (no window running).
 //!
 //! - The hook ([`hook_body`]) forwards only those four allowlisted buckets, each as a used
@@ -30,7 +31,7 @@ pub const BUCKETS: &[(&str, &str, i64)] = &[
 ];
 
 /// The pools, in display order: (pool id, name).
-pub const POOLS: &[(&str, &str)] = &[("gemini", "Gemini models"), ("3p", "Claude and GPT models")];
+pub const POOLS: &[(&str, &str)] = &[("gemini", "Gemini models"), ("3p", "Gemini Opus")];
 
 /// Where the daemon keeps the readings (`runtime_state` key).
 pub const STATE_KEY: &str = "antigravity-usage";

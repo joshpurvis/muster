@@ -648,9 +648,9 @@ const AGENT_MODELS = {
       { id: "gemini-pro-orchestrator-neon", note: "Neon plans, Hydrogen works", efforts: [] },
       { id: "gemini-pro-orchestrator", note: "Carbon plans, Hydrogen works", efforts: [] },
       { id: "gemini-pro-orchestrator-argon", note: "Argon plans, Hydrogen works", efforts: [] },
-      { id: "claude-opus-5-5", note: "Claude and GPT quota", efforts: ["low", "medium", "high"] },
-      { id: "claude-sonnet-5-5", note: "Claude and GPT quota", efforts: ["low", "medium", "high"] },
-      { id: "gpt-oss-120b", note: "Claude and GPT quota", efforts: ["medium"] },
+      { id: "claude-opus-5-5", note: "Gemini Opus quota", efforts: ["low", "medium", "high"] },
+      { id: "claude-sonnet-5-5", note: "Gemini Opus quota", efforts: ["low", "medium", "high"] },
+      { id: "gpt-oss-120b", note: "Gemini Opus quota", efforts: ["medium"] },
     ],
     efforts: [],
   },
@@ -1805,7 +1805,7 @@ async function handle(method: string, p: any, ws?: WebSocket): Promise<unknown> 
     return {
       pools: [
         { id: "gemini", name: "Gemini models", windows: [w(300, 30, s + 3 * 3600), w(10080, 84, s + 4 * 86_400)] },
-        { id: "3p", name: "Claude and GPT models", windows: [w(300, 12, s + 2 * 3600), w(10080, 0, null)] },
+        { id: "3p", name: "Gemini Opus", windows: [w(300, 12, s + 2 * 3600), w(10080, 0, null)] },
       ],
     };
   }

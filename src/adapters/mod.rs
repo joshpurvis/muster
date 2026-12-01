@@ -308,6 +308,13 @@ pub trait Adapter: Send + Sync {
         None
     }
 
+    /// Bytes that delete `typed` from the input box and nothing else, when the box holds only
+    /// `typed` with the cursor at its end (Muster just typed it into an empty box, and no key
+    /// has reached the terminal since). Default: `clear_input_bytes`.
+    fn take_back_bytes(&self, _typed: &str) -> Option<Vec<u8>> {
+        self.clear_input_bytes()
+    }
+
     /// The name of another conversation the terminal shows instead of the agent's own (Claude
     /// Code's subagent view), if any. Keys typed then reach that conversation, not the agent.
     fn other_view(&self, _screen: &ScreenSnapshot) -> Option<String> {

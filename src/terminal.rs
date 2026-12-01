@@ -854,6 +854,11 @@ pub(crate) mod testing {
         pub stall: std::sync::atomic::AtomicBool,
         /// Launches it was asked for (each refused as unsupported).
         pub spawns: Mutex<Vec<muster_terminal_protocol::SpawnSpec>>,
+        /// The screen it answers with (empty by default), and what each input does to it: a
+        /// scripted terminal, for delivery tests.
+        pub screen: Mutex<ScreenSnapshot>,
+        #[allow(clippy::type_complexity)]
+        pub on_input: Mutex<Option<Box<dyn FnMut(&[u8], &mut ScreenSnapshot) + Send>>>,
     }
 
     /// A host that serves a backend: an empty inventory, an idle event stream, and input
@@ -877,7 +882,8 @@ pub(crate) mod testing {
                     match request.command {
                         Command::Inventory => { let _ = wire::write(&mut stream, &Frame::json(&Response::Inventory(runs.clone())).unwrap()); }
                         Command::Screen { .. } => {
-                            let _ = wire::write(&mut stream, &Frame::json(&Response::Screen(ScreenSnapshot::default())).unwrap());
+                            let screen = received.screen.lock().clone();
+                            let _ = wire::write(&mut stream, &Frame::json(&Response::Screen(screen)).unwrap());
                         }
                         Command::Events => {
                             let _ = wire::write(&mut stream, &Frame::json(&Response::Attached).unwrap());
@@ -888,6 +894,7 @@ pub(crate) mod testing {
                             while let Ok(frame) = wire::read(&mut stream) {
                                 let Ok(Request { command: Command::Input { run, data }, .. }) = frame.decode::<Request>() else { return };
                                 while received.stall.load(std::sync::atomic::Ordering::SeqCst) { std::thread::sleep(Duration::from_millis(5)) }
+                                if let Some(script) = received.on_input.lock().as_mut() { script(&data, &mut received.screen.lock()) }
                                 received.inputs.lock().push((run, data));
                                 if wire::write(&mut stream, &Frame::json(&Response::Ok).unwrap()).is_err() { return }
                             }

@@ -1,0 +1,26 @@
+  returned an error because
+  this session is not a named
+  agent. Also, sleep 25 has
+  completed: finished.)
+
+───────────────────────────────
+> Run the shell command `sleep
+  15` in the foreground, then
+  reply with the single word ok.
+
+○ Thought for 5.1s (Execution...)
+● Ran (sleep 15) (ctrl+o to
+expand)
+
+  Running sleep 15; waiting for
+  it to finish.
+
+  ok
+
+──────────────────────────────────
+> [muster msg 3872 from
+  demo-agent origin=human hop=2]
+  answer writing issue
+  demo/app#1335
+──────────────────────────────────
+       auto · Gemini 4 Neon · high

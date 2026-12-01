@@ -337,6 +337,15 @@ fn composer_rules(lines: &[String], mut bottom: usize) -> Option<(usize, usize, 
     Some((top, bottom, walked))
 }
 
+/// agy's footer says it works: `esc to cancel` (or `esc to interrupt`) heads a line, in column 0,
+/// below the last solid rule (under the input box and any status rows), within the last 15 lines.
+/// Only there: a prompt in the box that mentions it ("The UI says esc to cancel") is indented
+/// under its `> ` and above that rule, and read as working it took itself back out forever.
+fn working_footer(lines: &[String]) -> bool {
+    let below = tui::rfind(lines, tui::is_solid_rule).map_or(0, |i| i + 1);
+    lines[below..].iter().rev().take(15).any(|l| WORKING.iter().any(|hint| l.starts_with(hint)))
+}
+
 // The composer and modal content are separated from past turns by a solid rule.
 fn active_dialog_lines(lines: &[String]) -> &[String] {
     tui::rfind(lines, |l| !l.starts_with(char::is_whitespace) && tui::is_solid_rule(l)).map_or(lines, |i| &lines[i + 1..])
@@ -488,7 +497,7 @@ impl Adapter for AntigravityAdapter {
                 .take(n)
                 .any(|l| hints.iter().any(|h| l.contains(h)))
         };
-        if tail_has(15, WORKING) {
+        if working_footer(lines) {
             Some(StateUpdate::new(AgentState::Working))
         } else if current != AgentState::Error && tail_has(8, IDLE_HINTS) {
             Some(StateUpdate::new(AgentState::Idle))
@@ -527,11 +536,17 @@ impl Adapter for AntigravityAdapter {
         let bottom = tui::rfind(lines, tui::is_solid_rule)?;
         // A panel can leave a complete, inactive composer visible above its controls. agy
         // 1.5.13 drops "? for shortcuts" while the box holds text, leaving the right-aligned
-        // status ("auto · Gemini 4 Neon · high") alone on the line under it.
-        let status_only = lines.get(bottom + 1).map(String::as_str).filter(|l| {
+        // status ("auto · Gemini 4 Neon · high") alone on the line under it: far in at full
+        // width, only a few columns in at a narrow one (4 at 31 columns, 1 Dec: a message Muster
+        // typed read as no box at all). While agy works, "esc to cancel" heads that line instead,
+        // and the box is still there to type into or clear.
+        let under = lines.get(bottom + 1).map(String::as_str);
+        let status_only = under.filter(|l| {
             let t = l.trim_start();
-            l.len() - t.len() >= 8 && t.split(" · ").count() >= 2
+            l.len() > t.len() && t.split(" · ").count() >= 2
         });
+        let working = under.and_then(|l| WORKING.iter().find_map(|hint| l.strip_prefix(hint)))
+            .filter(|rest| rest.split(" · ").count() >= 2);
         // A typed slash command opens agy's command menu under the box instead.
         let menu = lines[bottom + 1..].iter().take(12).any(|l| l.contains("enter Select"))
             && lines.get(bottom + 1).is_some_and(|l| l.trim_start_matches([' ', '>']).starts_with('/'));
@@ -539,6 +554,7 @@ impl Adapter for AntigravityAdapter {
             .iter()
             .find_map(|l| l.trim_start().strip_prefix("? for shortcuts"))
             .or(status_only)
+            .or(working)
             .or(menu.then_some(""))?;
         let (top, bottom, walked) = composer_rules(lines, bottom)?;
         // Muster's copy of the screen can lose the box's top border (24 Nov: agy redrew a wrapped
@@ -581,6 +597,15 @@ impl Adapter for AntigravityAdapter {
 
     fn interrupt_bytes(&self) -> Vec<u8> {
         vec![0x1b]
+    }
+
+    /// agy 1.5.13 has no key that clears the whole box (checked 1 Dec). Ctrl-U deletes back to
+    /// the start of the line, however it wraps, and at a line's start deletes the line break
+    /// before it; on an empty box it does nothing, idle or working. So 2n-1 presses delete n
+    /// lines typed with the cursor at their end.
+    fn take_back_bytes(&self, typed: &str) -> Option<Vec<u8>> {
+        let lines = typed.replace("\r\n", "\n").split('\n').count();
+        Some(vec![0x15; 2 * lines - 1])
     }
 }
 
@@ -858,6 +883,45 @@ mod tests {
         let lost_both = timer.replacen(thoughts, "", 1).replacen(&format!("{rule}\n>\n"), "", 1);
         assert_eq!(lost_both.matches(&rule).count(), 3, "fixture shape changed");
         assert!(read(&lost_both).is_none());
+    }
+
+    /// 1 Dec, the writer's tab: its terminal was 34 columns wide (the phone's size) when Muster
+    /// typed a message; the status line under the box then sits 7 columns in, the box read as
+    /// missing right after the paste, the delivery was paused with the text left in the box, and
+    /// nothing more was typed for 34 minutes. Real agy 1.5.13 screens: a box holding text is found
+    /// at a narrow width, and while agy works (`esc to cancel` heads the line under it), with or
+    /// without a background task's row.
+    #[test]
+    fn a_box_holding_text_is_found_at_any_width_and_while_working() {
+        let read = |text: &str| AntigravityAdapter.composer_text(&snap(text));
+        let demo = "[muster msg 3872 from demo-agent origin=human hop=2]\n  answer writing issue demo/app#1335";
+        assert_eq!(read(include_str!("fixtures/antigravity_typed_34_cols.txt")).as_deref(),
+            Some("[muster msg 3872 from\n  demo-agent origin=human hop=2]\n  answer writing issue\n  demo/app#1335"));
+        assert_eq!(read(include_str!("fixtures/antigravity_typed_narrow.txt")).as_deref(),
+            Some("[muster msg 3872 from\n  sample-agent-alpha\n  origin=human hop=2]\n  answer writing issue\n  example-org/sample-project#1\n  335"));
+        for (fixture, expected) in [
+            (include_str!("fixtures/antigravity_working_typed.txt"), demo),
+            (include_str!("fixtures/antigravity_working_typed_task.txt"), demo),
+            (include_str!("fixtures/antigravity_task_wait_typed.txt"), demo),
+            (include_str!("fixtures/antigravity_working_cleared.txt"), ""),
+            (include_str!("fixtures/antigravity_working_task_empty.txt"), ""),
+        ] {
+            assert_eq!(read(fixture).as_deref(), Some(expected));
+        }
+        // Review finding 2: a prompt in the box that mentions the working hint is no working footer.
+        let idle_typed = include_str!("fixtures/antigravity_typed_prompt.txt")
+            .replace("What is 17 plus 25? Answer with the number.", "The UI says esc to cancel. Explain it.");
+        for screen in [idle_typed.clone(), idle_typed.replace("[muster msg 1 from human origin=human hop=0]\n  ", "")] {
+            let screen = snap(&screen);
+            assert_eq!(AntigravityAdapter.detect_from_screen(&screen, AgentState::Idle).map(|u| u.state), None, "{:?}", screen.lines);
+        }
+        for working in [include_str!("fixtures/antigravity_working_typed_task.txt"), include_str!("fixtures/antigravity_working.txt")] {
+            assert_eq!(AntigravityAdapter.detect_from_screen(&snap(working), AgentState::Idle).map(|u| u.state), Some(AgentState::Working));
+        }
+        // A footer status line with no room left before it (wider than the terminal) is not one.
+        let typed = include_str!("fixtures/antigravity_typed_prompt.txt");
+        let status = "                                                                                             auto · Gemini 4 Neon · high";
+        assert!(read(&typed.replace(status, "auto · Gemini 4 Neon · high")).is_none());
     }
 
     #[test]

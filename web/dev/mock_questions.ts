@@ -62,9 +62,10 @@ export function questionMock(d: QuestionDeps) {
       asker: { label: p.asker ?? s?.name ?? `session ${p.asker_session}`, session_id: p.asker_session, kind: (s?.kind ?? "codex") as never,
         ...(p.named ? { agent_id: 1000 + p.asker_session } : {}) },
       product: p.product, question: p.question, context: p.context, example: p.example, kind: p.kind ?? "pick_one",
-      options: (p.options ?? []).map((o: any, i: number) => ({ letter: "abcdef"[i], text: o.text, ...(o.why ? { why: o.why } : {}) })),
+      options: (p.options ?? []).map((o: any, i: number) => ({ letter: "abcdef"[i], text: o.text, costs: o.costs, needs_you: o.needs_you, ...(o.why ? { why: o.why } : {}) })),
+      changes: p.changes, worked_example: p.worked_example, subject: p.subject, background: p.background, technical: p.technical,
       pick: p.pick ?? [], if_no_answer: p.if_no_answer, holding_up: p.holding_up, area: p.area ?? "other",
-      pictures: p.picture ? [{ path: "/home/user/shots/card.svg", caption: p.picture }] : undefined,
+      pictures: p.pictures ?? (p.picture ? [{ path: "/home/user/shots/card.svg", caption: p.picture }] : undefined),
       links: p.links, details: p.details, note_to_self: p.note_to_self ?? "On a: update the card and rebuild the recipe pages.",
     };
     all.set(id, q);
@@ -103,7 +104,8 @@ export function questionMock(d: QuestionDeps) {
         case "question.picture": {
           const q = get(p.id);
           if (!q.pictures?.[p.index]) throw new Error(`Q${q.id} has no picture ${Number(p.index) + 1}`);
-          return { src: `data:image/svg+xml;charset=utf-8,${encodeURIComponent(CARD_SVG)}`, caption: q.pictures[p.index].caption };
+          const body = q.pictures[p.index].side === "after" ? CARD_SVG.replace("Order a box", "Choose loaves") : CARD_SVG;
+          return { src: `data:image/svg+xml;charset=utf-8,${encodeURIComponent(body)}`, caption: q.pictures[p.index].caption };
         }
         case "question.answer": {
           const q = get(p.id);
@@ -156,3 +158,34 @@ export function questionMock(d: QuestionDeps) {
     },
   };
 }
+
+/** Invented decision cards for mock.matrix_seed. The older shape exercises the original page. */
+export const sampleQuestions = [
+  {
+    number: 41, asker_session: 1, asker: "bakery planner", product: "Loaf Box", question: "How should people choose their Friday bread?",
+    context: "The weekly box comes with three loaves chosen by the bakery.",
+    example: "A household that likes rye can request a different mix before Thursday.",
+    subject: "Inside the bread box", changes: [
+      { what: "Loaf choices", today: { number: "1", text: "fixed mix of three loaves" },
+        after: { a: { number: "3", text: "mixes to choose from" }, b: { number: "6", text: "loaves to mix and match" },
+          c: { number: "1", text: "fixed mix, as today" } } },
+      { what: "Cutoff", today: { text: "Thursday at noon" },
+        after: { a: { text: "Thursday at noon" }, c: { text: "Thursday at noon" } } },
+    ],
+    worked_example: { case: "A household orders rye for Friday.", today: "Leave a note at checkout.",
+      after: { a: "Choose the rye mix.", b: "Pick each loaf.", c: "Leave a note at checkout." } },
+    options: [
+      { text: "Offer three mixes", why: "The baker can pack each mix ahead of time.", needs_you: "Approve the three mixes",
+        costs: { time: "One morning", money: "none", usage: "Three shelf labels", risk: "One mix may sell out" } },
+      { text: "Choose each loaf", needs_you: "Approve the order form", costs: { time: "Two mornings", money: "none", usage: "Six shelf labels", risk: "Slower packing" } },
+      { text: "Keep one mix", needs_you: "none", costs: { time: "none", money: "none", usage: "none", risk: "Requests can be missed" } },
+    ],
+    pictures: ["before", "after"].map((side) => ({ path: `/sample/${side}.svg`, side, caption: side === "before" ? "Order a fixed box" : "Choose the loaves", focus: { x: 14, y: 65 } })),
+    pick: ["a"], if_no_answer: "The bakery keeps packing the same mix.", holding_up: "Friday’s order form",
+    background: "Several households have asked for more rye.", technical: "The order form stores the chosen mix.",
+  },
+  { number: 42, asker_session: 1, asker: "bakery planner", product: "Loaf Box", question: "Which day should the bakery send its reminder?",
+    context: "Orders close at noon on Thursday.", example: "A Wednesday reminder gives people a day to change their box.",
+    options: [{ text: "Wednesday", why: "There is time to change an order." }, { text: "Thursday morning" }],
+    pick: ["a"], if_no_answer: "Reminders keep going out on Wednesday." },
+];

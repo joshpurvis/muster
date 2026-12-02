@@ -178,3 +178,11 @@ export function whatHappened(q: Question, now: number = Date.now()): { text: str
       };
   }
 }
+
+/** One comparison column for a small card or a long list of options. Own words has a single outcome. */
+export function matrixLetters(q: Question, narrow: boolean, shown: string): string[] {
+  const letters = q.options.map((o) => o.letter);
+  if (!letters.length) return ["after"];
+  if (narrow || letters.length > 4) return [letters.includes(shown) ? shown : letters[0]];
+  return letters;
+}

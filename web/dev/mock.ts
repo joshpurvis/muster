@@ -6,14 +6,18 @@ import { iconNames } from "../src/panels/kit/icons.ts";
 //
 //   deno task build:dev && deno task mock      -> http://127.0.0.1:17744/#token=dev
 //
+// mock.matrix_seed adds invented comparison and original-format cards on demand.
+// MOCK_CARDS may name a local JSON file (relative paths start at the repository root):
+// {questions: [mock.question_post arguments], prs: [{n, title, repo, summary, changes,
+// worked_example, costs, pictures, ...}]}. PR pictures may carry an embedded data URI in src.
 // Not part of the production bundle.
 
-import type { Note, NoteAuthor, NoteSummary, Panel, PanelResource } from "../src/types.ts";
+import type { Note, NoteAuthor, NoteSummary, Pr, Panel, PanelResource } from "../src/types.ts";
 import { isPreviewUrl } from "../src/panels/preview.ts";
 import { hiddenCharsOrSpaces, memoryFileNameError } from "../src/agents.ts";
 import { servePanelHtml } from "./build_panels.ts";
 import { scheduleMock } from "./mock_schedules.ts";
-import { questionMock } from "./mock_questions.ts";
+import { questionMock, sampleQuestions } from "./mock_questions.ts";
 import { prMock } from "./mock_prs.ts";
 
 const PORT = Number(Deno.env.get("MOCK_PORT") ?? 17744);
@@ -954,6 +958,65 @@ const questionsMock = questionMock({
 
 const prsMock = prMock({ now, broadcast });
 
+/** The same morning's notebook, with the packing list fourth or pinned first. */
+function packingList(pinned: boolean) {
+  const deliveries = ["Flour delivery", "New rye order", "Friday pickup"];
+  const names = pinned ? ["Packing list", ...deliveries] : [...deliveries, "Packing list"];
+  const rows = names.map((name, i) => {
+    const y = 58 + i * 34;
+    return `<text x="24" y="${y}" fill="#283637" font-size="16">${i + 1}.  ${name}</text>`;
+  }).join("");
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="620" height="182" font-family="sans-serif">
+    <rect width="620" height="182" fill="#fff9ef"/><rect width="620" height="30" fill="#314943"/>
+    <text x="24" y="21" fill="white" font-size="14">Bakery notebook</text>${rows}</svg>`;
+  return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
+}
+
+const samplePrs = [
+  { n: 51, title: "Keep the packing list at the top", repo: "bakery/notebook",
+    summary: "Pin the packing list so the morning shift can find it when new notes arrive.",
+    who_notices: "Anyone opening the bakery notebook.", subject: "Finding a pinned note",
+    changes: [{ what: "Position in the list", before: { number: "4th", text: "after three newer notes" },
+      after: { number: "1st", text: "above newer notes" } }],
+    worked_example: { case: "Three delivery notes arrive overnight.", before: "Scroll past the deliveries.", after: "Open the first note." },
+    costs: { time: "One click to pin", money: "none", usage: "none", risk: "An outdated list can stay pinned" },
+    technical: "Pinned notes sort ahead of the newest edits.",
+    pictures: [{ side: "before", caption: "Deliveries first", focus: { x: 14, y: 28 }, src: packingList(false) },
+      { side: "after", caption: "Packing list pinned first", focus: { x: 14, y: 28 }, src: packingList(true) }],
+  },
+  { n: 52, title: "Show the notebook title on printouts", repo: "bakery/notebook",
+    summary: "Printed notes include the notebook title so the team can return them to the right shelf." },
+];
+
+type MockPrCard = Partial<Pick<Pr, "repo" | "card" | "summary" | "who_notices" | "tests" | "undo" | "after_merge" | "details" |
+  "technical" | "subject" | "worked_example" | "costs" | "github" | "verdict" | "head_sha">> & {
+    n: number; title: string; changes?: Pr["comparison_rows"]; agent?: string;
+    pictures?: { caption: string; side: string; focus?: { x: number; y: number }; src?: string }[];
+  };
+const fixtureImages = new Map<string, string>();
+function addCards(cards: { questions?: Parameters<typeof questionsMock.post>[0][]; prs?: MockPrCard[] }) {
+  const questions = (cards.questions ?? []).map((q) => questionsMock.post(q));
+  const prs = (cards.prs ?? []).map(({ n, title, agent, changes, pictures, ...fields }) => {
+    const p = prsMock.handle("mock.pr_post", { n, title, agent, ...fields }) as Pr;
+    // Consume the mock's pending first read before applying a fixture's own GitHub read.
+    prsMock.handle("pr.refresh", { id: p.id });
+    Object.assign(p, fields, { comparison_rows: changes });
+    if (pictures) p.pictures = pictures.map((pic, i) => {
+      if (pic.src) fixtureImages.set(`${p.id}:${p.post}:${i}`, pic.src);
+      return { path: `/sample/${i}`, file: `${p.post}/${i}`, caption: pic.caption,
+        side: pic.side === "before" ? "before" : "after", focus: pic.focus };
+    });
+    broadcast("pr_upserted", p);
+    return p;
+  });
+  return { questions, prs };
+}
+// Older isolated mock runners grant only the original environment permissions.
+if ((await Deno.permissions.query({ name: "env", variable: "MOCK_CARDS" })).state === "granted") {
+  const file = Deno.env.get("MOCK_CARDS");
+  if (file) addCards(JSON.parse(await Deno.readTextFile(new URL(file, new URL("../../", import.meta.url)))));
+}
+
 // ---------- schedules (dev/mock_schedules.ts) ----------
 
 const sched = scheduleMock({
@@ -1848,6 +1911,11 @@ async function handle(method: string, p: any, ws?: WebSocket): Promise<unknown> 
     return {};
   }
   if (method.startsWith("schedule.") || method.startsWith("trigger.")) return sched.handle(method, p);
+  if (method === "mock.matrix_seed") return addCards({ questions: sampleQuestions, prs: samplePrs });
+  if (method === "pr.picture") {
+    const src = fixtureImages.get(`${p.id}:${p.post}:${p.index}`);
+    if (src) return { src, caption: (prsMock.handle("pr.get", p) as Pr).pictures?.[p.index]?.caption };
+  }
   if (method.startsWith("question.") || method.startsWith("mock.question_")) return questionsMock.handle(method, p);
   if (method.startsWith("pr.") || method.startsWith("mock.pr_")) return prsMock.handle(method, p);
   if (method.startsWith("agent.") || method.startsWith("mock.")) return agentMethod(method, p);

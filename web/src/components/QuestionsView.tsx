@@ -1,5 +1,5 @@
 // The Questions tab (docs/UI.md "Questions"): the open questions agents asked the human,
-// holding-up-work first, beside the question shown whole (context, example, pictures, lettered
+// holding-up-work first, beside the question shown whole (a comparison matrix when supplied, context, example, pictures, lettered
 // options with the asker's pick, the human's own words, what happens if nobody answers). Send
 // gives the answer; it goes after a few seconds and can be taken back until the asker has read it.
 // "Answered" lists the recent answers with how each reached its asker. Below 760 px wide the list
@@ -7,13 +7,14 @@
 //
 // Left for later steps (docs/UI.md): the key sheet and one-key answers, Later and Skip, the
 // product and age filters, find, one question at a time, pasting a picture into an answer.
-import { useContext, useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
+import { createContext, type ComponentChildren } from "preact";
+import { useContext, useId, useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import {
   afterAnswer, ageText, answeredQuestions, choose, clockText, type Draft, draftFor, drafts, HOLD_SECONDS, howText,
-  loadPicture, openQuestions, pickedText, pictures, questions, questionsFilter, readyToSend, refreshQuestion, selectedQuestion,
+  loadPicture, matrixLetters, openQuestions, pickedText, pictures, questions, questionsFilter, readyToSend, refreshQuestion, selectedQuestion,
   sendAnswer, sendsText, setDraft, typeWords, undoAnswer, whatHappened, whoText,
 } from "../questions.ts";
-import type { Question } from "../types.ts";
+import type { ComparisonCell, PictureFocus, Question, QuestionChoice } from "../types.ts";
 import { agents, agentsLoaded, dismissToastKey, sessions, toast } from "../state.ts";
 import { isAsleep } from "../agents.ts";
 import { wakeCold } from "../cache.ts";
@@ -185,6 +186,17 @@ function Pictures({ q, onZoom }: { q: Question; onZoom: (p: { src: string; capti
   const list = q.pictures ?? [];
   useEffect(() => list.forEach((_, i) => loadPicture(q.id, i)), [q.id, list.length]);
   if (!list.length) return null;
+  if (q.changes?.length) {
+    const before: MatrixPicture[] = [], after: MatrixPicture[] = [];
+    list.forEach((p, i) => {
+      const got = pictures.value.get(`${q.id}:${i}`);
+      const side = p.side ?? (i % 2 === 0 ? "before" : "after");
+      (side === "before" ? before : after).push({ ...p, side, src: got?.src,
+        message: got?.error, open: got?.src ? () => onZoom({ src: got.src!, caption: p.caption }) : undefined });
+    });
+    return <>{Array.from({ length: Math.max(before.length, after.length) }, (_, i) =>
+      <MatrixPictures key={i} pair={[before[i], after[i]]} />)}</>;
+  }
   return (
     <>
       {list.map((p, i) => {
@@ -317,7 +329,11 @@ function Details({ q }: { q: Question }) {
   return (
     <details class="qv-details">
       <summary>Details</summary>
+      {q.background && <p><b>Background</b><br /><LinkedText text={q.background} /></p>}
+      {q.technical && <p><b>Technical</b><br /><LinkedText text={q.technical} /></p>}
       {q.details && <p><LinkedText text={q.details} /></p>}
+      {q.changes?.length && <div class="mx-reasons">{q.options.filter((o) => o.why).map((o) =>
+        <p key={o.letter}><b>{o.letter}) </b><LinkedText text={o.text} /><br /><LinkedText text={o.why!} /></p>)}</div>}
       <p class="qv-note-head">{q.asker.label}'s note to itself (it comes back with your answer):</p>
       <p><LinkedText text={q.note_to_self} /></p>
       {(q.pictures ?? []).map((p, i) => <p key={i}>Picture {i + 1}: {p.path}</p>)}
@@ -369,20 +385,186 @@ function OptionLinks({ q }: { q: Question }) {
   );
 }
 
+export const costSlots = ["time", "money", "usage", "risk"] as const;
+
+function MatrixValue({ value }: { value?: string | ComparisonCell }) {
+  if (value == null) return <span class="mx-hole">not on the card</span>;
+  if (typeof value === "string") return <LinkedText text={value} />;
+  return <>{value.number && <strong class="mx-number"><LinkedText text={value.number} /></strong>}<LinkedText text={value.text} /></>;
+}
+
+interface MatrixColumn { key: string; title: ComponentChildren; chosen?: boolean }
+const MatrixContext = createContext({ small: false, id: "" });
+
+export function MatrixTable({ columns, subject, small = false, children }: {
+  columns: MatrixColumn[]; subject: string; small?: boolean; children: ComponentChildren;
+}) {
+  const id = useId();
+  return (
+    <MatrixContext.Provider value={{ small, id }}><table class="mx-table" aria-label={subject}>
+      <colgroup>{!small && <col class="mx-gutter" />}{columns.map((c) => <col key={c.key} />)}</colgroup>
+      <thead><tr>{!small && <td class="mx-gutter" />}{columns.map((c) => (
+        <th scope="col" id={`${id}-${c.key}`} key={c.key} data-column={c.key} class={cx(c.chosen && "mx-chosen")}>{c.title}</th>
+      ))}</tr></thead>
+      <tbody>
+        <MatrixBand count={columns.length} label={subject} />
+        {children}
+      </tbody>
+    </table></MatrixContext.Provider>
+  );
+}
+
+export function MatrixBand({ count, label }: { count: number; label: string }) {
+  return <tr><th class="mx-band" colSpan={count + (useContext(MatrixContext).small ? 0 : 1)}><LinkedText text={label} /></th></tr>;
+}
+
+export function MatrixRow({ label, columns, values }: {
+  label: string; columns: MatrixColumn[]; values: (ComparisonCell | string | undefined)[];
+}) {
+  const { small, id } = useContext(MatrixContext);
+  const labelId = useId();
+  return <>
+    {small && <tr class="mx-mobile-label"><th id={labelId} colSpan={columns.length}><LinkedText text={label} /></th></tr>}
+    <tr>
+      {!small && <th id={labelId} scope="row" class="mx-gutter"><LinkedText text={label} /></th>}
+      {columns.map((c, i) => <td key={c.key} headers={`${id}-${c.key} ${labelId}`} data-column={c.key} class={cx(c.chosen && "mx-chosen")}>
+        <MatrixValue value={values[i]} />
+      </td>)}
+    </tr>
+  </>;
+}
+
+export interface MatrixPicture {
+  src?: string; caption: string; side?: "before" | "after"; focus?: PictureFocus; message?: string; stale?: boolean;
+  open?: () => void;
+}
+
+/** Keep the focal point in view on load, on resize and when changing scale. */
+function Crop({ picture, large, onPan }: {
+  picture: MatrixPicture; large: boolean; onPan: (el: HTMLDivElement, positioned?: boolean) => void;
+}) {
+  const frame = useRef<HTMLDivElement>(null);
+  const [width, setWidth] = useState<number>();
+  useLayoutEffect(() => {
+    const el = frame.current;
+    if (!el || !width) return;
+    const center = () => {
+      const { x, y } = picture.focus ?? { x: 50, y: 50 };
+      el.scrollLeft = el.scrollWidth * x / 100 - el.clientWidth / 2;
+      el.scrollTop = el.scrollHeight * y / 100 - el.clientHeight / 2;
+      onPan(el, true);
+    };
+    center();
+    const ro = new ResizeObserver(center);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [width, large, picture.focus?.x, picture.focus?.y]);
+  const image = <img src={picture.src} alt={picture.caption} style={width ? { width: width * (large ? 2 : 1) } : undefined}
+    onLoad={(e) => setWidth(e.currentTarget.naturalWidth)} />;
+  return <figure class="mx-figure">
+    {picture.src ? <div ref={frame} class={cx("mx-crop", large && "large")} tabIndex={large ? 0 : undefined}
+      aria-label={large ? `Scroll picture: ${picture.caption}` : undefined}
+      onScroll={(e) => large && onPan(e.currentTarget)}>
+      {picture.open && !picture.focus && !large
+        ? <button type="button" aria-label={`Show full size: ${picture.caption}`} onClick={picture.open}>{image}</button>
+        : image}
+    </div> : <div class="qv-shot-missing">{picture.message ?? "Loading the picture…"}</div>}
+    <figcaption>{picture.side && <b>{picture.side} </b>}{picture.stale && <span class="pm-tag warn">older version </span>}
+      {picture.caption}
+    </figcaption>
+  </figure>;
+}
+
+/** One Enlarge button and one scroll position for both sides of a comparison. */
+export function MatrixPictures({ pair, columns }: { pair: (MatrixPicture | undefined)[]; columns?: MatrixColumn[] }) {
+  const { small } = useContext(MatrixContext);
+  const [large, setLarge] = useState(false);
+  const syncing = useRef(new WeakMap<HTMLElement, [number, number]>());
+  const onPan = (source: HTMLDivElement, positioned = false) => {
+    const last = syncing.current.get(source);
+    syncing.current.set(source, [source.scrollLeft, source.scrollTop]);
+    if (positioned || !last) return;
+    const dx = source.scrollLeft - last[0], dy = source.scrollTop - last[1];
+    if (!dx && !dy) return;
+    for (const other of source.closest(".mx-pair, tr")?.querySelectorAll<HTMLElement>(".mx-crop") ?? []) {
+      if (other === source) continue;
+      other.scrollBy(dx, dy);
+      syncing.current.set(other, [other.scrollLeft, other.scrollTop]);
+    }
+  };
+  const button = <button type="button" class="qv-btn mx-enlarge" aria-expanded={large} onClick={() => setLarge(!large)}>
+    {large ? "Make small" : "Enlarge"}</button>;
+  const cells = pair.map((pic, i) => pic ? <Crop key={i} picture={pic} large={large} onPan={onPan} /> : null);
+  const heading = <span class="mx-pic-head">Pictures{button}</span>;
+  if (columns) return <>
+    {small && <tr><th colSpan={columns.length} class="mx-band">{heading}</th></tr>}
+    <tr>{!small && <th scope="row" class="mx-gutter">{heading}</th>}{cells.map((cell, i) =>
+      <td key={i} class={cx(columns[i].chosen && "mx-chosen")}>{cell}</td>)}</tr>
+  </>;
+  return <section class="mx-picture-block">{heading}<div class="mx-pair">
+    {cells.map((cell, i) => <div key={i}>{cell}</div>)}
+  </div></section>;
+}
+
+function QuestionMatrix({ q, narrow, shown, picked }: { q: Question; narrow: boolean; shown: string; picked: string[] }) {
+  const choices = matrixLetters(q, narrow, shown).map((l) => q.options.find((o) => o.letter === l));
+  const columns: MatrixColumn[] = [{ key: "today", title: "Today" }, ...choices.map((o) => ({
+    key: o?.letter ?? "after", chosen: o ? picked.includes(o.letter) : true,
+    title: o ? <div class="mx-heading">
+      <span class="mx-option-head"><span class="qv-letter">{o.letter}</span>{q.pick.includes(o.letter) && <small>{q.asker.label}’s pick</small>}</span>
+      <LinkedText text={o.text} />{o.why && <span class="mx-why"><LinkedText text={o.why} /></span>}
+    </div> : "After",
+  }))];
+  const example = q.worked_example;
+  const row = (label: string, today: string | ComparisonCell | undefined,
+    after: (letter: string, o?: QuestionChoice) => string | ComparisonCell | undefined) => (
+    <MatrixRow label={label} columns={columns} values={[
+      today, ...choices.map((o) => after(o?.letter ?? "after", o)),
+    ]} />
+  );
+  return <MatrixTable small={narrow} columns={columns} subject={q.subject ?? "What changes"}>
+    {q.changes?.map((r) => row(r.what, r.today, (l) => r.after[l]))}
+    {example && <><MatrixBand count={columns.length} label={`Example · ${example.case}`} />
+      {row("In that case", example.today, (l) => example.after[l])}</>}
+    {!!q.options.length && <><MatrixBand count={columns.length} label="What it costs" />
+      {costSlots.map((k) => row(k[0].toUpperCase() + k.slice(1), "—", (_, o) => o?.costs?.[k]))}</>}
+    {q.options.some((o) => o.needs_you) && row("Needs from you", "—", (_, o) => o?.needs_you)}
+  </MatrixTable>;
+}
+
 function QuestionPage({ q, now, narrow, onBack, onZoom }: {
   q: Question; now: number; narrow: boolean; onBack: () => void; onZoom: (p: { src: string; caption: string }) => void;
 }) {
+  const matrix = !!q.changes?.length;
+  const picked = q.answer?.picked ?? draftFor(q, drafts.value).pick;
+  const [shown, setShown] = useState(picked[0] ?? "a");
+  const ref = useRef<HTMLDivElement>(null);
+  const [small, setSmall] = useState(narrow);
+  useLayoutEffect(() => {
+    const el = ref.current;
+    if (!el || !matrix) return;
+    const size = () => setSmall(el.clientWidth < NARROW_PX);
+    const ro = new ResizeObserver(size);
+    ro.observe(el);
+    size();
+    return () => ro.disconnect();
+  }, [matrix]);
   return (
-    <div class="qv-card">
+    <div ref={ref} class={cx("qv-card", matrix && "mx-card", small && matrix && "mx-small")}>
       <Head q={q} now={now} narrow={narrow} onBack={onBack} />
+      {matrix && <QuestionMatrix q={q} narrow={small} shown={shown} picked={picked} />}
       <Pictures q={q} onZoom={onZoom} />
-      {q.status === "answered" ? <Answered q={q} now={now} /> : <Answering q={q} now={now} />}
-      <Details q={q} />
+      {q.status === "answered" ? <>
+        {matrix && (small || q.options.length > 4) && <div class="mx-switch">{q.options.map((o) =>
+          <button key={o.letter} type="button" aria-pressed={shown === o.letter} class="qv-btn" onClick={() => setShown(o.letter)}>Show {o.letter}</button>)}</div>}
+        <Answered q={q} now={now} />
+      </> : <Answering q={q} now={now} onShow={setShown} />}
+      {(!matrix || q.status === "answered") && <Details q={q} />}
     </div>
   );
 }
 
-function Answering({ q, now }: { q: Question; now: number }) {
+function Answering({ q, now, onShow }: { q: Question; now: number; onShow: (letter: string) => void }) {
   const d = draftFor(q, drafts.value);
   const [busy, setBusy] = useState(false);
   const { agent, gone, session } = askerSession(q);
@@ -421,7 +603,15 @@ function Answering({ q, now }: { q: Question; now: number }) {
     }
   };
 
-  return (
+  const matrix = !!q.changes?.length;
+  const fate = (
+    <div class="qv-fate">
+      <div><span>If you don't answer</span><span><LinkedText text={q.if_no_answer} /></span></div>
+      {typeof q.holding_up === "string" && q.holding_up && <div><span>Holding up</span><span><LinkedText text={q.holding_up} /></span></div>}
+      <div><span>After you answer</span><span class={cx("qv-dot", after.tone)} aria-live="polite">{after.text}</span></div>
+    </div>
+  );
+  const controls = (
     <>
       {q.options.length > 0 && (
         <>
@@ -433,20 +623,20 @@ function Answering({ q, now }: { q: Question; now: number }) {
               return (
                 <button key={o.letter} type="button" class={cx("qv-opt", on && "on")} role={many ? "checkbox" : undefined}
                   aria-checked={many ? on : undefined} aria-pressed={many ? undefined : on}
-                  onClick={() => update(choose(q, d, o.letter))}>
+                  onClick={() => { onShow(o.letter); update(choose(q, d, o.letter)); }}>
                   <span class="qv-letter" aria-hidden="true">{o.letter}</span>
                   {many && <span class="qv-box" aria-hidden="true">{on ? "✓" : ""}</span>}
                   <span class="qv-txt">
                     <span class="qv-lbl"><LinkedText text={o.text} inButton /></span>
-                    {o.why && <span class="qv-why"><LinkedText text={o.why} inButton /></span>}
+                    {!matrix && o.why && <span class="qv-why"><LinkedText text={o.why} inButton /></span>}
                   </span>
-                  {theirs && !many && <span class="qv-pick">{q.asker.label}'s pick</span>}
-                  {theirs && many && <span class="qv-pick">picked by {q.asker.label}</span>}
+                  {!matrix && theirs && !many && <span class="qv-pick">{q.asker.label}'s pick</span>}
+                  {!matrix && theirs && many && <span class="qv-pick">picked by {q.asker.label}</span>}
                 </button>
               );
             })}
           </div>
-          <OptionLinks q={q} />
+          {!matrix && <OptionLinks q={q} />}
         </>
       )}
       <div class="qv-say">
@@ -463,11 +653,7 @@ function Answering({ q, now }: { q: Question; now: number }) {
           }} />
       </div>
       {q.kind !== "own_words" && sendsText(q, d) && <p class="qv-sends" aria-live="polite">{sendsText(q, d)}</p>}
-      <div class="qv-fate">
-        <div><span>If you don't answer</span><span><LinkedText text={q.if_no_answer} /></span></div>
-        {typeof q.holding_up === "string" && q.holding_up && <div><span>Holding up</span><span><LinkedText text={q.holding_up} /></span></div>}
-        <div><span>After you answer</span><span class={cx("qv-dot", after.tone)} aria-live="polite">{after.text}</span></div>
-      </div>
+      {!matrix && fate}
       <div class="qv-acts">
         <button type="button" class="qv-btn primary" disabled={!ready || busy} onClick={() => void send()}
           data-tip={ready ? `Goes to ${q.asker.label} after ${HOLD_SECONDS} seconds; you can undo it until it reads it` : undefined}
@@ -478,6 +664,13 @@ function Answering({ q, now }: { q: Question; now: number }) {
       </div>
     </>
   );
+  if (!matrix) return controls;
+  return <>
+    {fate}
+    <OptionLinks q={q} />
+    <Details q={q} />
+    <div class="mx-dock">{controls}</div>
+  </>;
 }
 
 async function undo(q: Question) {

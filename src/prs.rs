@@ -22,6 +22,7 @@
 //!   (src/relay.rs): to the posting agent by name, else its session, else its lead; a restart
 //!   finishes it.
 
+use crate::questions::{Cell, Costs, Focus, matrix_optional, matrix_text};
 use std::sync::Arc;
 
 use anyhow::Context;
@@ -97,8 +98,26 @@ pub enum Side {
     After,
 }
 
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PrRow {
+    pub what: String,
+    pub before: Cell,
+    pub after: Cell,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PrExample {
+    pub case: String,
+    pub before: String,
+    pub after: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Picture {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focus: Option<Focus>,
     /// Where the agent had it (shown in Details).
     pub path: String,
     pub caption: String,
@@ -282,6 +301,16 @@ pub struct Note {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Pr {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comparison_rows: Option<Vec<PrRow>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subject: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worked_example: Option<PrExample>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub costs: Option<Costs>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub technical: Option<String>,
     /// The card's number (P<id>), from the row.
     #[serde(default)]
     pub id: i64,
@@ -488,6 +517,7 @@ fn gh_words(e: &GhError) -> String {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PictureIn {
+    pub focus: Option<Focus>,
     pub path: String,
     pub caption: String,
     pub side: Side,
@@ -497,6 +527,11 @@ pub struct PictureIn {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NewPr {
+    pub changes: Option<Vec<PrRow>>,
+    pub subject: Option<String>,
+    pub worked_example: Option<PrExample>,
+    pub costs: Option<Costs>,
+    pub technical: Option<String>,
     pub repo: String,
     pub number: u64,
     pub head_sha: String,
@@ -519,6 +554,11 @@ pub struct NewPr {
 /// A card that passed the check, its pictures read, not yet stored.
 #[derive(Debug, Clone)]
 pub struct Checked {
+    pub changes: Option<Vec<PrRow>>,
+    pub subject: Option<String>,
+    pub worked_example: Option<PrExample>,
+    pub costs: Option<Costs>,
+    pub technical: Option<String>,
     pub repo: String,
     pub number: u64,
     pub head_sha: String,
@@ -548,7 +588,7 @@ fn plain(t: &str) -> String {
         .collect()
 }
 
-fn clean(t: &str) -> String {
+pub(crate) fn clean(t: &str) -> String {
     plain(t).trim().to_string()
 }
 
@@ -579,7 +619,7 @@ fn ext_of(mime: &str) -> &'static str {
 /// The check every card passes before it is stored: which pull request and commit, what changes
 /// and who notices, the tests the agent ran, how to undo it, what comes after the merge, and
 /// pictures that are images. Every problem is listed, so one retry can fix them all.
-pub fn check(c: NewPr) -> Result<Checked, Vec<String>> {
+pub fn check(mut c: NewPr) -> Result<Checked, Vec<String>> {
     let mut p = Vec::new();
     let repo = c.repo.trim().to_string();
     if crate::pr::split_repo(&repo).is_none() {
@@ -608,12 +648,30 @@ pub fn check(c: NewPr) -> Result<Checked, Vec<String>> {
     if let Some(d) = &details {
         field(&mut p, "details", d, 1, 2000, false, "");
     }
+    if let Some(rows) = &mut c.changes {
+        if !(1..=4).contains(&rows.len()) { p.push("changes needs 1 to 4 rows".into()); }
+        for (i, row) in rows.iter_mut().enumerate() {
+            let name = format!("changes row {}", i + 1);
+            matrix_text(&mut p, &format!("{name}.what"), &mut row.what, 60);
+            row.before.check(&mut p, &format!("{name}.before"), 160, i == 0);
+            row.after.check(&mut p, &format!("{name}.after"), 160, i == 0);
+        }
+    }
+    if let Some(ex) = &mut c.worked_example {
+        matrix_text(&mut p, "worked_example.case", &mut ex.case, 160);
+        matrix_text(&mut p, "worked_example.before", &mut ex.before, 300);
+        matrix_text(&mut p, "worked_example.after", &mut ex.after, 300);
+    }
+    if let Some(costs) = &mut c.costs { costs.check(&mut p, "costs"); }
+    matrix_optional(&mut p, "subject", &mut c.subject, 40);
+    matrix_optional(&mut p, "technical", &mut c.technical, 1600);
     if c.pictures.len() > MAX_PICTURES {
         p.push(format!("at most {MAX_PICTURES} pictures (it has {})", c.pictures.len()));
     }
     let mut pictures = Vec::new();
     let mut bytes = 0usize;
     for (i, pic) in c.pictures.into_iter().take(MAX_PICTURES).enumerate() {
+        if let Some(focus) = &pic.focus { focus.check(&mut p, &format!("picture {}", i + 1)); }
         let caption = clean(&pic.caption);
         field(&mut p, &format!("picture {}'s caption", i + 1), &caption, 3, 200, true, "say what it shows");
         let path = pic.path.trim().to_string();
@@ -638,7 +696,7 @@ pub fn check(c: NewPr) -> Result<Checked, Vec<String>> {
         }
         match crate::panel_apps::read_image(std::path::Path::new("/"), path.trim_start_matches('/')) {
             Ok((mime, data)) => {
-                let pic = PictureIn { path, caption, side: pic.side };
+                let pic = PictureIn { path, caption, focus: pic.focus, side: pic.side };
                 // Too tall to read: left out, its place kept (the poster is told; `post`).
                 match too_tall(mime, &data) {
                     Some(size) => pictures.push(CheckedPicture { pic, mime, data: Vec::new(), too_tall: Some(size) }),
@@ -661,7 +719,8 @@ pub fn check(c: NewPr) -> Result<Checked, Vec<String>> {
     if !p.is_empty() {
         return Err(p);
     }
-    Ok(Checked { repo, number: c.number, head_sha, summary, who_notices, pictures, tests, undo, after_merge, details })
+    Ok(Checked { repo, number: c.number, head_sha, summary, who_notices, pictures, tests, undo, after_merge, details,
+        changes: c.changes, subject: c.subject, worked_example: c.worked_example, costs: c.costs, technical: c.technical })
 }
 
 /// MCP `post_pr` for session `caller`. Returns at once, without calling GitHub.
@@ -674,13 +733,15 @@ pub fn post(hub: &Hub, caller: SessionId, args: Value) -> anyhow::Result<Value> 
     let route = agents::outgoing(hub.agents().prov(caller));
     let now = now_ms();
     let pictures_of = |post: u32| c.pictures.iter().enumerate().map(|(i, x)| Picture {
-        path: x.pic.path.clone(), caption: x.pic.caption.clone(), side: x.pic.side, too_tall: x.too_tall,
+        focus: x.pic.focus.clone(), path: x.pic.path.clone(), caption: x.pic.caption.clone(), side: x.pic.side, too_tall: x.too_tall,
         file: if x.too_tall.is_some() { String::new() } else { format!("{post}/{i}.{}", ext_of(x.mime)) },
     }).collect::<Vec<_>>();
     let card = Pr {
         id: 0, status: Status::Waiting, created_at: now, updated_at: now, poster: poster.clone(), origin: route.origin.clone(),
         hop: route.hop, repo: c.repo.clone(), number: c.number, head_sha: c.head_sha.clone(), summary: c.summary.clone(),
         who_notices: c.who_notices.clone(), pictures: pictures_of(1), tests: c.tests.clone(), undo: c.undo.clone(),
+        comparison_rows: c.changes.clone(), subject: c.subject.clone(), worked_example: c.worked_example.clone(),
+        costs: c.costs.clone(), technical: c.technical.clone(),
         after_merge: c.after_merge.clone(), details: c.details.clone(), post: 1, later: None, github: None, verdict: None,
         read_error: None, refused: None, merge: None, changes: None, stale_told: false, withdrawn: None, closed: None,
         outbox: Vec::new(),

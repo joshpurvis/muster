@@ -2413,8 +2413,8 @@ fn switch_kind(next: &mut Agent, to: SessionKind) {
     }
 }
 
-/// Compare only against text Muster could have written. Never normalize the on-disk bytes:
-/// doing so could hide a hand edit. Tool renames also ran during the old bots/ relocation.
+/// Accept the generated text and the upgrades applied by prepare_persona.
+/// Compare the on-disk bytes verbatim so a hand edit stays visible.
 fn differing_persona(path: &Path, generated: &str, kind: SessionKind) -> anyhow::Result<Option<String>> {
     refuse_symlink(path)?;
     if let Some(meta) = lstat(path)? {
@@ -2426,11 +2426,35 @@ fn differing_persona(path: &Path, generated: &str, kind: SessionKind) -> anyhow:
         Err(e) => anyhow::bail!("reading {}: {e}", path.display()),
     };
     let expected = upgraded_persona(generated, kind);
-    if actual == generated.as_bytes() || actual == expected.as_bytes()
-        || actual == upgraded_persona(&rename_old_tools(generated), kind).as_bytes() {
+    if actual == generated.as_bytes() || actual == expected.as_bytes() {
         return Ok(None);
     }
     Ok(Some(expected))
+}
+
+/// Keep printable text readable and escape controls and invalid bytes in the displayed diff.
+fn persona_diff_line(line: &[u8]) -> String {
+    use std::fmt::Write;
+    let mut out = String::new();
+    for chunk in line.utf8_chunks() {
+        let chars = chunk.valid().chars().map(Ok);
+        let invalid = chunk.invalid().iter().copied().map(Err);
+        for item in chars.chain(invalid) {
+            let before = out.len();
+            match item {
+                Ok(c) if c.is_ascii_control() => write!(out, "\\x{:02x}", c as u8).unwrap(),
+                Ok(c) if c.is_control() => out.extend(c.escape_unicode()),
+                Ok(c) => out.push(c),
+                Err(byte) => write!(out, "\\x{byte:02x}").unwrap(),
+            }
+            if out.len() > 240 {
+                out.truncate(before);
+                out.push('…');
+                return out;
+            }
+        }
+    }
+    out
 }
 
 fn persona_diff(path: &Path, expected: &str) -> anyhow::Result<String> {
@@ -2443,10 +2467,10 @@ fn persona_diff(path: &Path, expected: &str) -> anyhow::Result<String> {
         .stdin(input).output()?;
     anyhow::ensure!(diff.status.code() == Some(1), "could not compare {}: {}", path.display(),
         String::from_utf8_lossy(&diff.stderr));
-    let text = String::from_utf8_lossy(&diff.stdout);
-    let hunks = text.lines().skip(2);
-    let count = hunks.clone().filter(|line| line.starts_with(['+', '-'])).count();
-    let excerpt = hunks.take(12).map(|line| truncate_bytes(line, 240)).collect::<Vec<_>>().join("\n");
+    let text = diff.stdout.strip_suffix(b"\n").unwrap_or(&diff.stdout);
+    let hunks = text.split(|&b| b == b'\n').skip(2);
+    let count = hunks.clone().filter(|line| matches!(line.first(), Some(b'+' | b'-'))).count();
+    let excerpt = hunks.take(12).map(persona_diff_line).collect::<Vec<_>>().join("\n");
     Ok(format!("{} has hand edits ({count} differing lines, additions and removals).\n{excerpt}", path.display()))
 }
 
@@ -5826,6 +5850,45 @@ mod tests {
         std::fs::write(&p, &mine).unwrap();
         upgrade_file(&p, update_memory_sentence).unwrap();
         assert_eq!(std::fs::read_to_string(&p).unwrap(), mine);
+    }
+
+    #[test]
+    fn fresh_persona_refusal_escapes_terminal_controls() {
+        let home = tempfile::tempdir().unwrap();
+        let cur = Agent {
+            persona: "Original.".into(),
+            home_dir: home.path().to_string_lossy().into_owned(),
+            ..agent(SessionKind::Claude)
+        };
+        let file = home.path().join(persona_file(cur.kind));
+        let mut edited = persona_text_for(&cur).into_bytes();
+        edited.extend_from_slice("café \x1b[2J \u{9b} \x00 \x7f ".as_bytes());
+        edited.extend_from_slice(b"\x9b\r\n");
+        std::fs::write(&file, &edited).unwrap();
+
+        let next = Agent { persona: "Updated.".into(), ..cur.clone() };
+        let error = rewrite_persona(&cur, &next, false, false).unwrap_err().to_string();
+        assert!(error.chars().all(|c| c == '\n' || !c.is_control()));
+        assert!(error.contains(r"+café \x1b[2J \u{9b} \x00 \x7f \x9b\x0d"));
+        assert_eq!(std::fs::read(file).unwrap(), edited);
+    }
+
+    #[test]
+    fn fresh_persona_refuses_a_hand_edited_tool_name() {
+        let home = tempfile::tempdir().unwrap();
+        let cur = Agent {
+            persona: "Use ask_bot.".into(),
+            home_dir: home.path().to_string_lossy().into_owned(),
+            ..agent(SessionKind::Claude)
+        };
+        let file = home.path().join(persona_file(cur.kind));
+        let edited = persona_text_for(&cur).replace("Use ask_bot.", "Use ask_agent.");
+        std::fs::write(&file, &edited).unwrap();
+
+        let next = Agent { persona: "Updated.".into(), ..cur.clone() };
+        let error = rewrite_persona(&cur, &next, false, false).unwrap_err().to_string();
+        assert!(error.contains("has hand edits") && error.contains("+Use ask_agent."));
+        assert_eq!(std::fs::read_to_string(file).unwrap(), edited);
     }
 
     #[test]

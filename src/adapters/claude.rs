@@ -31,6 +31,15 @@ use crate::model::*;
 
 pub struct ClaudeAdapter;
 
+// Only the main StopFailure hook sets this error detail. Keep the prefix when
+// the CLI supplies a description too, so moves can recognize an ended turn.
+const TURN_FAILED: &str = "Turn failed: ";
+
+pub(crate) fn stopped_with_error(info: &SessionInfo) -> bool {
+    info.kind == SessionKind::Claude && info.state == AgentState::Error
+        && info.state_detail.as_deref().is_some_and(|detail| detail.starts_with(TURN_FAILED))
+}
+
 /// Per-session MCP tool-call timeout (ms): above muster's 1800s wait_for_state maximum.
 pub const MCP_TOOL_TIMEOUT_MS: u64 = 1_900_000;
 
@@ -474,16 +483,16 @@ impl Adapter for ClaudeAdapter {
                 },
             ),
             "StopFailure" => {
-                let kind = payload
-                    .get("error_type")
-                    .and_then(|v| v.as_str())
+                let kind = ["error", "error_type"].into_iter()
+                    .find_map(|key| payload[key].as_str().filter(|s| !s.is_empty()))
                     .unwrap_or("unknown");
-                let msg = first_line(payload.get("error_message").or(payload.get("message")), 160);
+                let msg = ["error_details", "error_message", "message"].into_iter()
+                    .find_map(|key| first_line(payload.get(key), 160));
                 Some(StateUpdate::with(
                     Error,
                     match msg {
-                        Some(m) => format!("{kind}: {m}"),
-                        None => format!("Turn failed: {kind}"),
+                        Some(m) => format!("{TURN_FAILED}{kind}: {m}"),
+                        None => format!("{TURN_FAILED}{kind}"),
                     },
                 ))
             }
@@ -864,12 +873,29 @@ mod tests {
             None
         );
         assert_eq!(
-            a.on_hook("StopFailure", &json!({"error_type":"rate_limit"}))
-                .unwrap()
-                .state,
-            AgentState::Error
+            a.on_hook("StopFailure", &json!({"error_type":"rate_limit"})),
+            Some(StateUpdate::with(AgentState::Error, "Turn failed: rate_limit"))
         );
         assert_eq!(a.on_hook("SubagentStop", &json!({})), None);
+    }
+
+    /// The StopFailure payload built by Claude Code 2.1.331.
+    #[test]
+    fn stop_failure_names_its_cause() {
+        let u = ClaudeAdapter.on_hook("StopFailure", &json!({"hook_event_name":"StopFailure","error":"rate_limit",
+            "error_details":"You've hit your limit","last_assistant_message":"Checking the build."})).unwrap();
+        assert!(u.detail.as_deref().unwrap_or("").contains("rate_limit"), "{:?}", u.detail);
+        assert_eq!(u.detail.as_deref(), Some("Turn failed: rate_limit: You've hit your limit"));
+    }
+
+    #[test]
+    fn stop_failure_prefers_current_fields_and_falls_back_to_legacy_details() {
+        let detail = |payload| ClaudeAdapter.on_hook("StopFailure", &payload).unwrap().detail.unwrap();
+        assert_eq!(detail(json!({"error":"rate_limit","error_type":"old","error_details":"current",
+            "error_message":"legacy","message":"fallback"})), "Turn failed: rate_limit: current");
+        assert_eq!(detail(json!({"error_type":"auth","error_message":"sign in","message":"fallback"})),
+            "Turn failed: auth: sign in");
+        assert_eq!(detail(json!({"error_type":"auth","message":"sign in"})), "Turn failed: auth: sign in");
     }
 
     /// A background subagent's tool calls (payloads captured from Claude Code, which adds

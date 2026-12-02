@@ -428,6 +428,24 @@ pub fn rule_verdict(f: &FreshFacts, rule: Rule) -> Verdict {
 /// session as the caller read it (None: it has none). Resting is what a sleep needs too
 /// (src/sleep.rs `blocker`): no sub-agent, background task, turn just typed in or wake under way.
 pub fn fresh_facts(hub: &Hub, a: &Agent, session: Option<&SessionInfo>, now: i64) -> FreshFacts {
+    // A shell can finish between turns. Re-read the session after the scan so the verdict
+    // also sees any state change or new work that arrived while reading the transcript.
+    let refreshed;
+    let session = match session {
+        Some(s) if s.state == AgentState::Idle && s.background > 0 => {
+            // The final restart guard is synchronous. Let the daemon run other tasks while
+            // this check reads the transcript, including the first scan of a long conversation.
+            let scan = || crate::sleep::reconcile_background(hub, s.id);
+            match tokio::runtime::Handle::try_current() {
+                Ok(rt) if rt.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread =>
+                    tokio::task::block_in_place(scan),
+                _ => scan(),
+            }
+            refreshed = hub.session(s.id);
+            refreshed.as_ref()
+        }
+        _ => session,
+    };
     let Some(info) = session else { return FreshFacts { now, ..FreshFacts::default() } };
     let live = info.state != AgentState::Exited && hub.live_session_ids().contains(&info.id);
     let keys = hub.human_input_of(info.id).is_some_and(|(_, at)| at.elapsed().as_millis() < HUMAN_TYPING_MS);

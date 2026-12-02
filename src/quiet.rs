@@ -18,7 +18,8 @@
 //! saves for the backend (`PAYLOAD_KEY`). Except on a human-typed turn, callbacks raise provenance
 //! again to what was offered to the run and not yet shown, and the run's next top-level hook
 //! (`PreToolUse`, `PostToolUse`, `Stop`; never a subagent's: the turn ran) marks the named ones
-//! shown. A prompt that never ran (another hook blocked it) leaves them offered, and an offer
+//! shown. An explicit reply also confirms the message it answers if offered to this run.
+//! A prompt that never ran (another hook blocked it) leaves them offered, and an offer
 //! nothing confirmed is offered again after `REOFFER_MS` (at once to a newer run): lost callbacks
 //! mean "maybe twice", never "never".
 //!
@@ -977,6 +978,61 @@ mod tests {
         assert!(hook(&hub, 2, "Stop", json!({})).quiet.is_none());
         // Shown is never offered again, even after the re-offer time.
         hub.store().offer_quiet(&[q.msg_id], &[], 0, 0).unwrap();
+        assert!(take(&hub, 2, None).await.unwrap()["context"].is_null());
+    }
+
+    /// A second prompt can replace the pending set while the first turn is still working.
+    #[tokio::test]
+    async fn a_mid_turn_prompt_keeps_an_offered_message_answerable() {
+        let (hub, _, beta, _) = hub();
+        let q = agents::quiet(&hub, out(&beta, "PR link", 1)).await.unwrap();
+        let t = take(&hub, 2, None).await.unwrap();
+        prompt(&hub, 2, json!({"prompt": "<task-notification>", PAYLOAD_KEY: t["quiet"]}));
+        let t2 = take(&hub, 2, None).await.unwrap();
+        prompt(&hub, 2, json!({"prompt": "queued while working", PAYLOAD_KEY: t2["quiet"]}));
+        hook(&hub, 2, "PreToolUse", json!({"tool_name": "Bash"}));
+        hook(&hub, 2, "PostToolUse", json!({"tool_name": "Bash"}));
+        crate::agent_reply::reply(&hub, 2, q.msg_id, "read".into(), false).await.unwrap();
+    }
+
+    /// The first tool call can reach the backend before its PreToolUse hook.
+    #[tokio::test]
+    async fn a_reply_before_the_turns_first_tool_hook_is_accepted() {
+        let (hub, _, beta, _) = hub();
+        let q = agents::quiet(&hub, out(&beta, "PR link", 1)).await.unwrap();
+        let t = take(&hub, 2, None).await.unwrap();
+        prompt(&hub, 2, json!({"prompt": "next", PAYLOAD_KEY: t["quiet"]}));
+        crate::agent_reply::reply(&hub, 2, q.msg_id, "read".into(), false).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_reply_cannot_confirm_another_sessions_or_a_previous_runs_offer() {
+        let (hub, _, beta, _) = hub();
+        hub.set_generation_for_test(2, 5);
+        let q = agents::quiet(&hub, out(&beta, "status", 0)).await.unwrap();
+        assert_eq!(take(&hub, 2, None).await.unwrap()["quiet"]["agent"], json!([q.msg_id]));
+        let reply = |caller| crate::agent_reply::reply(&hub, caller, q.msg_id, "read".into(), false);
+        assert!(reply(1).await.unwrap_err().to_string().contains("no message"));
+        hub.set_generation_for_test(2, 7);
+        assert!(reply(2).await.unwrap_err().to_string().contains("hasn't reached you"));
+        let m = hub.store().agent_message(q.msg_id).unwrap().unwrap();
+        assert!(m.shown_at.is_none() && m.answer.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_quiet_message_confirmed_by_reply_is_never_offered_again() {
+        let (hub, _, beta, _) = hub();
+        let q = agents::quiet(&hub, out(&beta, "status", 0)).await.unwrap();
+        let t = take(&hub, 2, None).await.unwrap();
+        prompt(&hub, 2, json!({"prompt":"next", PAYLOAD_KEY:t["quiet"]}));
+        crate::agent_reply::reply(&hub, 2, q.msg_id, "read".into(), false).await.unwrap();
+        let m = hub.store().agent_message(q.msg_id).unwrap().unwrap();
+        assert!(m.shown_at.is_some());
+        assert_eq!(hub.store().agent_message_delivered_at(q.msg_id).unwrap(), m.shown_at);
+        assert_eq!(hub.session(2).unwrap().quiet_waiting, 0);
+        assert!(hook(&hub, 2, "PreToolUse", json!({})).quiet.is_none());
+        // A fresh run would get an unconfirmed offer immediately.
+        hub.set_generation_for_test(2, 7);
         assert!(take(&hub, 2, None).await.unwrap()["context"].is_null());
     }
 

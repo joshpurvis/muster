@@ -418,11 +418,16 @@ human"); the **Questions** tab is where the human sees and answers them (`web/sr
   answer box and Send together. Picture pairs show their focus area at natural size;
   **Enlarge** grows both inside the card so you can scroll them together. Background and
   technical notes are in **Details**. Cards without change rows keep the original layout.
+- **Card pictures** open over the whole Muster window when you click a preview or press Enter on it.
+  The whole picture fits on opening and when you resize the window. For a height-limited picture,
+  click it or select **Full width** to read it by scrolling vertically. Click again or select **Fit**
+  to see it all. Use ← and → or **Previous** and **Next** to cycle through the card’s pictures.
+  Each opens fitted, with its caption. Esc, **Close**, or a click on the backdrop returns focus to the preview.
 - **Layout**: a bar with **Open N** and **Answered N**; the list on the left (340px), "Holding up
   work" first, then "Can wait", oldest first in each, each row its number, the question, product,
   asker and age; the question on the right: its number, product, asker ("passed on by" a lead),
   when it was asked, an amber **Holding up work** tag, the question, its context, **Example**, its
-  pictures on the original layout (click for full size; Esc or a click closes), the lettered options (each with its why;
+  pictures on the original layout, the lettered options (each with its why;
   the asker's pick is marked "<asker>'s pick" and starts out chosen), a box for the human's own
   words (every question; the only box for an "own words" question), then **If you don't answer**,
   **Holding up** and **After you answer** (where the asker is now: working, idle, cold, asleep or

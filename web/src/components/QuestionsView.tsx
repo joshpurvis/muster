@@ -1,3 +1,4 @@
+import { PictureViewer } from "./PictureViewer.tsx";
 import { RewriteLine, RewriteDetails } from "./CardRewrite.tsx";
 // The Questions tab (docs/UI.md "Questions"): the open questions agents asked the human,
 // holding-up-work first, beside the question shown whole (a comparison matrix when supplied, context, example, pictures, lettered
@@ -16,7 +17,7 @@ import {
   sendAnswer, sendsText, setDraft, typeWords, undoAnswer, whatHappened, whoText,
 } from "../questions.ts";
 import type { ComparisonCell, PictureFocus, Question, QuestionChoice } from "../types.ts";
-import { agents, agentsLoaded, dismissToastKey, sessions, toast } from "../state.ts";
+import { agents, agentsLoaded, dismissToastKey, focusedGroup, focusedTabId, sessions, shownAlone, toast } from "../state.ts";
 import { isAsleep } from "../agents.ts";
 import { wakeCold } from "../cache.ts";
 import { QUESTIONS_TAB } from "../layout/tree.ts";
@@ -70,7 +71,9 @@ export function QuestionsView() {
   const [narrow, setNarrow] = useState(false);
   /** Narrow: the question is shown instead of the list. */
   const [paging, setPaging] = useState(false);
-  const [zoomed, setZoomed] = useState<{ src: string; caption: string } | null>(null);
+  const [zoom, setZoom] = useState<{
+    questionId: number; answeredAt?: number; index: number; opener: HTMLButtonElement;
+  } | null>(null);
   const now = useNow();
 
   useLayoutEffect(() => {
@@ -86,12 +89,45 @@ export function QuestionsView() {
   const open = openQuestions.value;
   const answered = answeredQuestions.value;
   const list = filter === "open" ? open : answered;
-  const chosen = selectedQuestion.value === null ? undefined : questions.value.get(selectedQuestion.value);
-  // The one picked, even just answered (its page shows how it went), else the first of the list.
-  const current = chosen && chosen.status !== "withdrawn" ? chosen : list[0];
+  // An automatically displayed card can move down the list while its picture is open.
+  const chosenId = zoom?.questionId ?? selectedQuestion.value;
+  const chosen = chosenId === null ? undefined : questions.value.get(chosenId);
+  const available = chosen && chosen.status !== "withdrawn" && (!zoom || chosen.answer?.at === zoom.answeredAt);
+  const current = available ? chosen : list[0];
   // A peek belongs to the card it was opened from: another card shown closes it.
   const peeking = cardPeeks.value.has(QUESTIONS_TAB);
   useLayoutEffect(() => () => closePeek(QUESTIONS_TAB, false), [current?.id]);
+
+  const pageKey = `${current?.id}/${current?.answer?.at ?? "open"}`;
+  const items = current?.pictures?.map((p, index) => {
+    const got = pictures.value.get(`${current.id}:${index}`);
+    return { ...p, src: got?.src, message: got?.error };
+  }) ?? [];
+  useEffect(() => {
+    current?.pictures?.forEach((_, i) => loadPicture(current.id, i));
+  }, [current?.id, items.length]);
+  const viewing = zoom && available && items[zoom.index] && focusedTabId.value === QUESTIONS_TAB &&
+    (!shownAlone.value || shownAlone.value === focusedGroup.value?.id) ? zoom : null;
+  const closePicture = () => {
+    setZoom(null);
+    // Wait for the new card to render and lose inert. A group shortcut owns its new pane's focus.
+    requestAnimationFrame(() => {
+      const root = ref.current;
+      if (!root?.getClientRects().length || focusedTabId.peek() !== QUESTIONS_TAB) return;
+      if (zoom?.opener.isConnected) zoom.opener.focus();
+      else {
+        const heading = root.querySelector<HTMLElement>(".qv-q");
+        const target = heading?.getClientRects().length ? heading : root.querySelector<HTMLElement>(".qv-row.sel");
+        (target ?? root).focus({ preventScroll: true });
+      }
+    });
+  };
+  useLayoutEffect(() => {
+    if (zoom && !viewing) {
+      if (!available && selectedQuestion.peek() === zoom.questionId) selectedQuestion.value = null;
+      closePicture();
+    }
+  }, [zoom, viewing]);
 
   const pick = (q: Question) => {
     selectedQuestion.value = q.id;
@@ -108,7 +144,7 @@ export function QuestionsView() {
   return (
     <div class={cx("questions-view", narrow && "narrow", narrow && paging && "paging")} ref={ref} tabIndex={-1}
       aria-label="Questions">
-      <div class="qv-bar" role="toolbar" aria-label="Which questions">
+      <div class="qv-bar" role="toolbar" aria-label="Which questions" inert={!!viewing}>
         <h1>Questions</h1>
         <button type="button" class={cx("qv-chip", filter === "open" && "on")} aria-pressed={filter === "open"}
           onClick={() => showFilter("open")}>
@@ -119,7 +155,7 @@ export function QuestionsView() {
           Answered <span class="qv-n">{answered.length}</span>
         </button>
       </div>
-      <div class="qv-body">
+      <div class="qv-body" inert={!!viewing}>
         <QuestionList list={list} filter={filter} current={current} now={now} onPick={pick} />
         <div class="qv-stage">
           {/* Under a peek the card stays as it was (scroll, choices, typed answer), out of reach. */}
@@ -127,7 +163,10 @@ export function QuestionsView() {
             {current
               ? (
                 <CardCtx.Provider value={{ tab: QUESTIONS_TAB, card: current.number }}>
-                  <QuestionPage key={`${current.id}/${current.answer?.at ?? "open"}`} q={current} now={now} narrow={narrow} onBack={() => setPaging(false)} onZoom={setZoomed} />
+                  <QuestionPage key={pageKey} q={current} now={now} narrow={narrow} onBack={() => setPaging(false)}>
+                    <Pictures items={items} matrix={!!current.changes?.length} onOpen={(index, opener) =>
+                      setZoom({ questionId: current.id, answeredAt: current.answer?.at, index, opener })} />
+                  </QuestionPage>
                 </CardCtx.Provider>
               )
               : (
@@ -141,7 +180,9 @@ export function QuestionsView() {
           <CardPeek tab={QUESTIONS_TAB} />
         </div>
       </div>
-      {zoomed && <Lightbox {...zoomed} onClose={() => setZoomed(null)} />}
+      {viewing && <PictureViewer pictures={items} index={viewing.index} widthControl
+        onStep={(dir) => setZoom({ ...viewing, index: (viewing.index + dir + items.length) % items.length })}
+        onClose={closePicture} />}
     </div>
   );
 }
@@ -183,64 +224,25 @@ function QuestionList({ list, filter, current, now, onPick }: {
   );
 }
 
-function Pictures({ q, onZoom }: { q: Question; onZoom: (p: { src: string; caption: string }) => void }) {
-  const list = q.pictures ?? [];
-  useEffect(() => list.forEach((_, i) => loadPicture(q.id, i)), [q.id, list.length]);
-  if (!list.length) return null;
-  if (q.changes?.length) {
+function Pictures({ items, matrix, onOpen }: {
+  items: MatrixPicture[]; matrix: boolean; onOpen: (index: number, opener: HTMLButtonElement) => void;
+}) {
+  if (matrix) {
     const before: MatrixPicture[] = [], after: MatrixPicture[] = [];
-    list.forEach((p, i) => {
-      const got = pictures.value.get(`${q.id}:${i}`);
+    items.forEach((p, i) => {
       const side = p.side ?? (i % 2 === 0 ? "before" : "after");
-      (side === "before" ? before : after).push({ ...p, side, src: got?.src,
-        message: got?.error, open: got?.src ? () => onZoom({ src: got.src!, caption: p.caption }) : undefined });
+      (side === "before" ? before : after).push({ ...p, side, open: (opener) => onOpen(i, opener) });
     });
     return <>{Array.from({ length: Math.max(before.length, after.length) }, (_, i) =>
-      <MatrixPictures key={i} pair={[before[i], after[i]]} />)}</>;
+      <MatrixPictures key={i} pair={[before[i], after[i]]} openAllCrops />)}</>;
   }
-  return (
-    <>
-      {list.map((p, i) => {
-        const got = pictures.value.get(`${q.id}:${i}`);
-        return (
-          <figure key={i} class="qv-fig">
-            {got?.src
-              ? (
-                <button type="button" class="qv-shot" aria-label={`Show full size: ${p.caption}`} data-tip="Full size"
-                  onClick={() => onZoom({ src: got.src!, caption: p.caption })}>
-                  <img src={got.src} alt={p.caption} />
-                </button>
-              )
-              : <div class="qv-shot-missing">{got?.error ? `Can't show this picture: ${got.error}` : "Loading the picture…"}</div>}
-            <figcaption>{p.caption}</figcaption>
-          </figure>
-        );
-      })}
-    </>
-  );
-}
-
-function Lightbox({ src, caption, onClose }: { src: string; caption: string; onClose: () => void }) {
-  const close = useRef<HTMLButtonElement>(null);
-  useEffect(() => {
-    // Back to the picture that opened it once it closes.
-    const opener = document.activeElement as HTMLElement | null;
-    close.current?.focus();
-    return () => opener?.isConnected && opener.focus();
-  }, []);
-  return (
-    <div class="qv-lightbox" role="dialog" aria-modal="true" aria-label={caption}
-      onClick={onClose}
-      onKeyDown={(e) => {
-        if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); onClose(); }
-        // The only control: the keyboard stays on it.
-        else if (e.key === "Tab") { e.preventDefault(); close.current?.focus(); }
-      }}>
-      <img src={src} alt={caption} />
-      <div class="qv-lightbox-cap">{caption}</div>
-      <button type="button" class="qv-btn qv-lightbox-close" ref={close} onClick={onClose}>Close (Esc)</button>
-    </div>
-  );
+  return <>{items.map((p, i) => <figure key={i} class="qv-fig">
+    {p.src
+      ? <button type="button" class="qv-shot" aria-label={`Show full size: ${p.caption}`} data-tip="Full size"
+        onClick={(e) => onOpen(i, e.currentTarget)}><img src={p.src} alt={p.caption} /></button>
+      : <div class="qv-shot-missing">{p.message ? `Can't show this picture: ${p.message}` : "Loading the picture…"}</div>}
+    <figcaption>{p.caption}</figcaption>
+  </figure>)}</>;
 }
 
 type LinkPart = Exclude<TextPart, string>;
@@ -438,12 +440,12 @@ export function MatrixRow({ label, columns, values }: {
 
 export interface MatrixPicture {
   src?: string; caption: string; side?: "before" | "after"; focus?: PictureFocus; message?: string; stale?: boolean;
-  open?: () => void;
+  open?: (opener: HTMLButtonElement) => void;
 }
 
 /** Keep the focal point in view on load, on resize and when changing scale. */
-function Crop({ picture, large, onPan }: {
-  picture: MatrixPicture; large: boolean; onPan: (el: HTMLDivElement, positioned?: boolean) => void;
+function Crop({ picture, large, openAllCrops, onPan }: {
+  picture: MatrixPicture; large: boolean; openAllCrops: boolean; onPan: (el: HTMLDivElement, positioned?: boolean) => void;
 }) {
   const frame = useRef<HTMLDivElement>(null);
   const [width, setWidth] = useState<number>();
@@ -467,8 +469,8 @@ function Crop({ picture, large, onPan }: {
     {picture.src ? <div ref={frame} class={cx("mx-crop", large && "large")} tabIndex={large ? 0 : undefined}
       aria-label={large ? `Scroll picture: ${picture.caption}` : undefined}
       onScroll={(e) => large && onPan(e.currentTarget)}>
-      {picture.open && !picture.focus && !large
-        ? <button type="button" aria-label={`Show full size: ${picture.caption}`} onClick={picture.open}>{image}</button>
+      {picture.open && (openAllCrops || (!picture.focus && !large))
+        ? <button type="button" aria-label={`Show full size: ${picture.caption}`} onClick={(e) => picture.open?.(e.currentTarget)}>{image}</button>
         : image}
     </div> : <div class="qv-shot-missing">{picture.message ?? "Loading the picture…"}</div>}
     <figcaption>{picture.side && <b>{picture.side} </b>}{picture.stale && <span class="pm-tag warn">older version </span>}
@@ -478,7 +480,9 @@ function Crop({ picture, large, onPan }: {
 }
 
 /** One Enlarge button and one scroll position for both sides of a comparison. */
-export function MatrixPictures({ pair, columns }: { pair: (MatrixPicture | undefined)[]; columns?: MatrixColumn[] }) {
+export function MatrixPictures({ pair, columns, openAllCrops = false }: {
+  pair: (MatrixPicture | undefined)[]; columns?: MatrixColumn[]; openAllCrops?: boolean;
+}) {
   const { small } = useContext(MatrixContext);
   const [large, setLarge] = useState(false);
   const syncing = useRef(new WeakMap<HTMLElement, [number, number]>());
@@ -496,7 +500,7 @@ export function MatrixPictures({ pair, columns }: { pair: (MatrixPicture | undef
   };
   const button = <button type="button" class="qv-btn mx-enlarge" aria-expanded={large} onClick={() => setLarge(!large)}>
     {large ? "Make small" : "Enlarge"}</button>;
-  const cells = pair.map((pic, i) => pic ? <Crop key={i} picture={pic} large={large} onPan={onPan} /> : null);
+  const cells = pair.map((pic, i) => pic ? <Crop key={i} picture={pic} large={large} openAllCrops={openAllCrops} onPan={onPan} /> : null);
   const heading = <span class="mx-pic-head">Pictures{button}</span>;
   if (columns) return <>
     {small && <tr><th colSpan={columns.length} class="mx-band">{heading}</th></tr>}
@@ -534,8 +538,8 @@ function QuestionMatrix({ q, narrow, shown, picked }: { q: Question; narrow: boo
   </MatrixTable>;
 }
 
-function QuestionPage({ q, now, narrow, onBack, onZoom }: {
-  q: Question; now: number; narrow: boolean; onBack: () => void; onZoom: (p: { src: string; caption: string }) => void;
+function QuestionPage({ q, now, narrow, onBack, children }: {
+  q: Question; now: number; narrow: boolean; onBack: () => void; children: ComponentChildren;
 }) {
   const matrix = !!q.changes?.length;
   const picked = q.answer?.picked ?? draftFor(q, drafts.value).pick;
@@ -557,7 +561,7 @@ function QuestionPage({ q, now, narrow, onBack, onZoom }: {
       <RewriteLine card={q} />
       <Head q={q} now={now} narrow={narrow} onBack={onBack} />
       {matrix && <QuestionMatrix q={q} narrow={small} shown={shown} picked={picked} />}
-      <Pictures q={q} onZoom={onZoom} />
+      {children}
       {q.status === "answered" ? <>
         {matrix && (small || q.options.length > 4) && <div class="mx-switch">{q.options.map((o) =>
           <button key={o.letter} type="button" aria-pressed={shown === o.letter} class="qv-btn" onClick={() => setPreview(o.letter)}>Show {o.letter}</button>)}</div>}

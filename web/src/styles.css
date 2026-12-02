@@ -6732,6 +6732,13 @@ fieldset.sch-then > legend {
 .qv-words { margin-top: 4px; color: var(--text-muted); white-space: pre-wrap; }
 .qv-other { color: var(--text-faint); margin: 0 0 14px; font-size: 12.5px; }
 
+/* WebKitGTK paints active native scroll thumbs above the fixed lightbox. Skip painting
+   the covered question content and sidebar lists, preserving their layout and scroll positions. */
+.qv-body[inert],
+.app-body:has(.pane.focused .questions-view:not(.prs-view) > .pm-lightbox) > .sidebar :is(.channels-scroll, .ap-feed-list) {
+  visibility: hidden;
+}
+
 .qv-lightbox {
   position: fixed;
   inset: 0;
@@ -6746,8 +6753,6 @@ fieldset.sch-then > legend {
   cursor: zoom-out;
   outline: none;
 }
-.qv-lightbox img { max-width: 100%; max-height: calc(100% - 40px); border-radius: 8px; box-shadow: var(--shadow); }
-.qv-lightbox-cap { color: #e4e4e8; font-size: 12px; }
 
 /* Narrow (a small group, or a phone-sized window): the list and the question take turns. */
 .questions-view.narrow .qv-list { width: 100%; border-right: 0; }
@@ -6863,6 +6868,9 @@ fieldset.sch-then > legend {
 .pm-zoomed { width: min(100%, 1400px); height: calc(100vh - 170px); display: flex; align-items: center; justify-content: center;
   flex: none; }
 .pm-zoomed img { max-width: 100%; max-height: 100%; object-fit: contain; border-radius: 8px; box-shadow: var(--shadow); background: #f4f5f8; }
+.pm-zoomed.full-width { display: block; overflow: hidden auto; overscroll-behavior: contain; }
+.pm-zoomed.full-width img { display: block; margin: 0 auto; max-height: none; height: auto; cursor: zoom-out; }
+.pm-zoomed img.can-zoom { cursor: zoom-in; }
 .pm-box-bar { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; justify-content: center; }
 .pm-box-bar .qv-btn { background: var(--bg-2); }
 .pm-seg { display: inline-flex; border: 1px solid var(--border-strong); border-radius: 7px; overflow: hidden; background: var(--bg-2); }

@@ -1377,11 +1377,23 @@ impl Hub {
     /// An Antigravity tab's quota report (`POST /usage/antigravity`). Its token must belong to an
     /// Antigravity session; every one shares the machine's agy login, so the newest report wins.
     pub fn record_antigravity_usage(&self, token: &str, body: &serde_json::Value) -> anyhow::Result<()> {
-        {
+        let (session, generation) = {
             let g = self.inner.lock();
             let id = *g.tokens.get(token).context("unknown session token")?;
             let e = g.sessions.get(&id).context("unknown session token")?;
             anyhow::ensure!(e.info.kind == SessionKind::Antigravity, "Antigravity usage comes from Antigravity sessions");
+            (id, e.generation)
+        };
+        if let Some(context) = body.get("context") {
+            let tokens = context["tokens"].as_u64().context("context.tokens must be a non-negative integer")?;
+            let capacity = context["context_window_size"].as_u64().filter(|n| *n > 0)
+                .context("context.context_window_size must be a positive integer")?;
+            if let Some(a) = self.agents.by_session(session).filter(|a| a.kind == SessionKind::Antigravity) {
+                self.agents.record_context(a.id, crate::agents::ContextSize {
+                    conversation: String::new(), session: Some(session), tokens, run: Some(generation),
+                    window_size: Some(capacity), observed_at: Some(now_ms()), api_ms: None,
+                })?;
+            }
         }
         let report = crate::antigravity_usage::parse_report(body);
         if report.is_empty() {
@@ -1488,7 +1500,8 @@ impl Hub {
             && let Some(api_ms) = report.api_ms
             && let Some(agent) = self.agents.by_session(session)
         {
-            self.agents.note_context(agent.id, conv, tokens, generation, api_ms)?;
+            let capacity = c["context_window_size"].as_u64().filter(|n| *n > 0);
+            self.agents.record_context(agent.id, crate::agents::ContextSize::claude(conv, tokens, capacity, generation, api_ms))?;
         }
         // A report with only the API time (before the run's first response) is the baseline
         // the next one is measured against.
@@ -6007,6 +6020,43 @@ mod tests {
         Hub::new(cfg, store).unwrap()
     }
 
+    #[tokio::test]
+    async fn fresh_chain_at_the_hop_limit_can_send_again() {
+        use crate::agents::{Origin, Prov, Source};
+        let (service, dir, _received) = crate::terminal::testing::serving_host("fresh-chain");
+        let hub = agent_fixture_with(Some(service.clone()));
+        let _terminal = install_terminal(&hub, &service, 2, 42, &dir);
+        let a = hub.agents.by_session(2).unwrap();
+        hub.agents.update(&hub.store, a.id, |a| {
+            a.self_handoff = true;
+            a.home_dir = dir.to_string_lossy().into_owned();
+        }).unwrap();
+        hub.edit_session_for_test(2, |s| s.state = AgentState::Idle);
+        let old = Prov { origin: Origin::Human, hop: crate::mcp::guard::MAX_AGENT_HOPS, msg_id: Some(8) };
+        hub.agents.set_prov(2, Some(old)).unwrap();
+        let file = dir.join("handoff.md");
+        std::fs::write(&file, "carry on").unwrap();
+        crate::self_handoff::request(&hub, 2, file.to_str().unwrap()).unwrap();
+        let item = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let queues = hub.store.load_runtime::<serde_json::Value>("prompt-queues").unwrap().unwrap();
+                if let Some(prompt) = queues["2"]["items"].as_array().and_then(|items| items.iter()
+                    .find(|i| i["handoff"].get("prompt").is_some())) {
+                    break prompt.clone();
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        }).await.expect("queued first prompt");
+        hub.shutdown().await;
+        let source: Source = serde_json::from_value(item["source"].clone()).unwrap();
+        hub.agents.on_delivered(2, source, now_ms()).unwrap();
+        let prov = hub.agents.prov(2);
+        let send = crate::agents::route(&a, prov, None, 0);
+        assert!(send.is_ok(), "first prompt {:?}, source {prov:?}, send {send:?}", item["text"]);
+        assert_eq!(prov, Some(Prov { origin: Origin::Human, hop: 0, msg_id: None }));
+        assert!(item["text"].as_str().unwrap().contains("origin=human hop=0]"));
+    }
+
     /// A status-line report's conversation size goes to the named agent on that run (by its
     /// token), for the conversation it names; a plain session's is not kept.
     #[test]
@@ -6021,21 +6071,93 @@ mod tests {
             working_location: None, account_profile: None, provider: None, name: "alpha".into(), kind: Some(SessionKind::Claude),
             model: None, effort: None, persona: None, accepts: None, permissions: None, autostart: false, sleep_after_min: None,
         }).unwrap();
-        assert!(hub.agents.context_size(&a).is_none());
+        assert!(hub.agents.context_size(&a, None).is_none());
         hub.agents.link_session(&hub.store, a.id, Some(2)).unwrap();
         hub.agents.update(&hub.store, a.id, |b| b.resume_id = Some("11111111-2222-4333-8444-555555555555".into())).unwrap();
         hub.record_usage("claude-run", &body).unwrap();
-        assert_eq!(hub.agents.context_size(&hub.agents.by_id(a.id).unwrap()), Some(216_003));
+        assert_eq!(hub.agents.context_size(&hub.agents.by_id(a.id).unwrap(), None), Some(216_003));
         // A forged conversation id is never stored.
         hub.record_usage("claude-run", &serde_json::json!({"context": {"conversation": "--x", "tokens": 9}})).unwrap();
-        assert_eq!(hub.agents.context_size(&hub.agents.by_id(a.id).unwrap()), Some(216_003));
+        assert_eq!(hub.agents.context_size(&hub.agents.by_id(a.id).unwrap(), None), Some(216_003));
         // One without the run's API time can't be ordered against the kept one (a redraw from
         // before a compaction, arriving late): dropped.
         let mut late = body.clone();
         late["api_duration_ms"] = serde_json::Value::Null;
         late["context"]["tokens"] = serde_json::json!(40_000);
         hub.record_usage("claude-run", &late).unwrap();
-        assert_eq!(hub.agents.context_size(&hub.agents.by_id(a.id).unwrap()), Some(216_003));
+        assert_eq!(hub.agents.context_size(&hub.agents.by_id(a.id).unwrap(), None), Some(216_003));
+    }
+
+    #[tokio::test]
+    async fn agent_context_cli_reads_each_kind_and_the_last_state_change() {
+        use clap::Parser;
+        use serde_json::{Value, json};
+        let hub = fixture_with(None, |store| {
+            let mut info = crate::mcp::guard::test_session(0, None);
+            info.kind = SessionKind::Codex;
+            store.insert_session(&StoredSession { info, extra_args: vec![] }).unwrap();
+        });
+        hub.edit_session_for_test(1, |s| s.kind = SessionKind::Antigravity);
+        for (name, kind, id) in [("alpha", "claude", 2), ("beta", "antigravity", 1), ("gamma", "codex", 3)] {
+            let a = crate::agents::create(&hub, serde_json::from_value(json!({"name":name, "kind":kind})).unwrap()).unwrap();
+            hub.agents.link_session(&hub.store, a.id, Some(id)).unwrap();
+            hub.inner.lock().tokens.insert(name.into(), id);
+            hub.set_state_for_test(id, AgentState::Working);
+        }
+        let real = include_bytes!("fixtures/claude_statusline_2.1.318.json");
+        let report: Value = serde_json::from_slice(&crate::statusline::report_body(real).unwrap()).unwrap();
+        let alpha = hub.agents.get("alpha").unwrap();
+        hub.agents.update(&hub.store, alpha.id, |a| a.resume_id = report["context"]["conversation"].as_str().map(str::to_owned)).unwrap();
+        hub.record_usage("alpha", &report).unwrap();
+        let mut agy: Value = serde_json::from_str(include_str!("fixtures/antigravity_title_1.5.13.json")).unwrap();
+        agy["context_window"]["used_percentage"] = json!(25);
+        let mut report: Value = serde_json::from_slice(&crate::antigravity_usage::hook_body(&agy).unwrap()).unwrap();
+        hub.record_antigravity_usage("beta", &report).unwrap();
+        for field in ["tokens", "context_window_size"] {
+            let original = report["context"][field].take();
+            report["context"][field] = json!("123");
+            assert!(hub.record_antigravity_usage("beta", &report).unwrap_err().to_string().contains(field));
+            report["context"][field] = original;
+        }
+        let beta = hub.agents.get("beta").unwrap();
+        assert_eq!(hub.agents.context_size(&beta, hub.session_run(1)), Some(131_072));
+        assert_eq!(hub.agents.context_size(&beta, Some(hub.session_run(1).unwrap() + 1)), None);
+
+        // Only hook and state events move the clock. This real transition also changes the row's state.
+        hub.store.insert_event(Some(1), Some(1), EventKind::Hook, &json!({}), 100).unwrap();
+        assert_eq!(hub.store.last_activity(1).unwrap(), Some(100));
+        assert!(hub.set_state_checked(1, StateUpdate::new(AgentState::Idle), StateSource::Hook, None));
+        let activity = hub.store.last_activity(1).unwrap().unwrap();
+        assert!(activity > 100);
+        hub.store.insert_event(Some(1), Some(1), EventKind::Note, &json!({}), activity + 500).unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let app = crate::server::router(hub.clone()).unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>()).await.unwrap();
+        });
+        tokio::task::spawn_blocking(move || {
+            let d = crate::paths::Discovery { pid: std::process::id(), port, panel_port: None, token: "t".into(), version: "test".into() };
+            let cli = crate::Cli::try_parse_from(["muster", "agent", "context", "beta", "ALPHA", "gamma", "--json"]).unwrap();
+            let Some(crate::Cmd::Agent { action: crate::AgentCmd::Context { names, json } }) = cli.cmd else { panic!("context command") };
+            let mut out = Vec::new();
+            crate::cli::agent_context(&d, &names, json, &mut out).unwrap();
+            let rows: Vec<Value> = serde_json::from_slice(&out).unwrap();
+            assert_eq!(rows.len(), 3);
+            let (beta, alpha, gamma) = (&rows[0], &rows[1], &rows[2]);
+            assert!(beta["context_at"].as_i64().unwrap() > 0 && alpha["context_at"].as_i64().unwrap() > 0);
+            assert_eq!(*beta, json!({"name":"beta","kind":"antigravity","state":"idle","context_tokens":131072,
+                "context_window_size":524288,"context_at":beta["context_at"],"last_active_at":activity,"session_id":1}));
+            assert_eq!(*alpha, json!({"name":"alpha","kind":"claude","state":"working","context_tokens":216003,
+                "context_window_size":1000000,"context_at":alpha["context_at"],"last_active_at":null,"session_id":2}));
+            assert_eq!(*gamma, json!({"name":"gamma","kind":"codex","state":"working","context_tokens":null,
+                "context_window_size":null,"context_at":null,"last_active_at":null,"session_id":3}));
+            out.clear();
+            crate::cli::agent_context(&d, &[], false, &mut out).unwrap();
+            assert_eq!(String::from_utf8(out).unwrap().lines().count(), 3);
+            assert!(crate::cli::agent_context(&d, &["missing".into()], true, &mut Vec::new()).is_err());
+        }).await.unwrap();
     }
 
     /// Antigravity quota reports come only from an Antigravity tab's token, keep the newest

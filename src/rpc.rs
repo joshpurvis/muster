@@ -1314,7 +1314,7 @@ async fn dispatch_inner(hub: &Arc<Hub>, who: &Principal, method: &str, params: V
             // Letting an agent take scheduled or triggered work, or moving one that does to or
             // from the subscription, only with a click in the owner's window: checked with the
             // record it changes, under one lock (`agents::widens_unattended`).
-            let (b, switch, kind_switch) = crate::agents::update_full(hub, p, via == Via::Outside)?;
+            let crate::agents::UpdateResult { agent: b, switch, kind_switch, persona_note } = crate::agents::update_full(hub, p, via == Via::Outside)?;
             // A move to another account: Save notes first and Now (`agents::switch_account`).
             let switch = match switch {
                 Some(sw) => Some(crate::agents::switch_account(hub, sw).await),
@@ -1327,6 +1327,7 @@ async fn dispatch_inner(hub: &Arc<Hub>, who: &Principal, method: &str, params: V
             };
             let b = hub.agents().get(&b.name).unwrap_or(b);
             let mut v = crate::agents::agent_view(hub, &b);
+            if let Some(note) = persona_note { v["persona_note"] = json!(note); }
             if let Some(sw) = switch {
                 v["switch"] = sw;
             }
@@ -1334,6 +1335,12 @@ async fn dispatch_inner(hub: &Arc<Hub>, who: &Principal, method: &str, params: V
                 v["kind_switch"] = ks;
             }
             Ok(v)
+        }
+        "agent.context" => {
+            #[derive(Deserialize)]
+            struct Params { #[serde(default)] names: Vec<String> }
+            let p: Params = parse(params)?;
+            Ok(Value::Array(crate::agents::context_rows(hub, &p.names)?))
         }
         "agent.list" => {
             let out: Vec<Value> = hub
@@ -3976,7 +3983,7 @@ mod tests {
         let (hub, _st) = fixture();
         agent(&hub, "rpc-otto");
         let on = json!({"name": "rpc-otto", "self_handoff": true});
-        let persona = || std::fs::read_to_string(crate::agents::home_dir_for("rpc-otto").join("CLAUDE.md")).unwrap();
+        let persona = || std::fs::read_to_string(hub.agents().home_dir_for("rpc-otto").join("CLAUDE.md")).unwrap();
         // `/api/rpc` from anywhere that isn't the owner's terminal, a script's WebSocket: refused.
         let e = call(&hub, "agent.update", on.clone()).await.unwrap_err();
         assert!(e.contains("only the human") && e.contains("--self-handoff on"), "{e}");
@@ -4024,6 +4031,67 @@ mod tests {
         let e = dispatch_via(&hub, &Principal::Local, "agent.update", json!({"name": "rpc-cody", "self_handoff": true}), Via::Window)
             .await.map_err(|e| e.0).unwrap_err();
         assert!(e.contains("only Claude agents support self handoff"), "{e}");
+    }
+
+    async fn check_hand_edit_refused(name: &str, patch: Value) {
+        let (hub, _st) = fixture();
+        agent(&hub, name);
+        let home = hub.agents().home_dir_for(name);
+        let file = home.join("CLAUDE.md");
+        let hand = std::fs::read_to_string(&file).unwrap() + "A hand-written instruction.\n";
+        std::fs::write(&file, &hand).unwrap();
+        let mut params = patch;
+        params["name"] = json!(name);
+        let result = dispatch_via(&hub, &Principal::Local, "agent.update", params, Via::Window).await;
+        assert!(result.is_err(), "update succeeded and the active persona lost its hand edit");
+        let error = result.unwrap_err().0;
+        assert!(error.contains("CLAUDE.md") && error.contains("+A hand-written instruction.")
+            && error.contains("--overwrite-hand-edits"), "{error}");
+        assert_eq!(std::fs::read_to_string(file).unwrap(), hand);
+    }
+
+    #[tokio::test]
+    async fn fresh_persona_edit_preserves_hand_edits() {
+        check_hand_edit_refused("guard-persona", json!({"persona":"Organize notes."})).await;
+    }
+
+    #[tokio::test]
+    async fn fresh_persona_lead_grant_preserves_hand_edits() {
+        check_hand_edit_refused("guard-lead", json!({"lead":true})).await;
+    }
+
+    #[tokio::test]
+    async fn fresh_persona_kind_switch_preserves_hand_edits() {
+        check_hand_edit_refused("guard-kind", json!({"kind":"antigravity"})).await;
+    }
+
+    #[tokio::test]
+    async fn fresh_persona_revocation_and_explicit_overwrite() {
+        let (hub, _st) = fixture();
+        let name = "guard-revoke";
+        agent(&hub, name);
+        let file = hub.agents().home_dir_for(name).join("CLAUDE.md");
+        let on = json!({"name": name, "lead": true, "self_handoff": true});
+        dispatch_via(&hub, &Principal::Local, "agent.update", on, Via::Window).await.map_err(|e| e.0).unwrap();
+        let hand = std::fs::read_to_string(&file).unwrap() + "Keep these notes.\n";
+        std::fs::write(&file, &hand).unwrap();
+        let mixed = call(&hub, "agent.update", json!({"name":name, "lead":false, "autostart":true})).await.unwrap_err();
+        assert!(mixed.contains("--overwrite-hand-edits"), "{mixed}");
+        assert!(hub.agents().get(name).unwrap().lead);
+        for right in ["lead", "self_handoff"] {
+            let off = call(&hub, "agent.update", json!({"name":name, right:false})).await.unwrap();
+            assert_eq!(off[right], false);
+            assert!(off["persona_note"].as_str().unwrap().contains("has hand edits"));
+            assert_eq!(std::fs::read(&file).unwrap(), hand.as_bytes());
+        }
+        let saved = hub.store().load_agents().unwrap().pop().unwrap();
+        assert!(!saved.lead && !saved.self_handoff);
+        let ok = call(&hub, "agent.update", json!({"name":name, "persona":"New instructions.", "overwrite_hand_edits":true})).await.unwrap();
+        let backup = std::fs::read_dir(file.parent().unwrap()).unwrap().flatten()
+            .find(|e| e.file_name().to_string_lossy().starts_with("CLAUDE.md.before-edit-")).unwrap();
+        assert!(ok["persona_note"].as_str().unwrap().contains(backup.file_name().to_str().unwrap()));
+        assert_eq!(std::fs::read_to_string(backup.path()).unwrap(), hand);
+        assert!(std::fs::read_to_string(file).unwrap().contains("New instructions."));
     }
 
     /// Tools up front: `http_call` runs the owner check for it alone too (the CLI's
@@ -4098,7 +4166,7 @@ mod tests {
     async fn only_the_human_makes_a_lead_agent() {
         let (hub, _st) = fixture();
         agent(&hub, "rpc-lena");
-        let persona = || std::fs::read_to_string(crate::agents::home_dir_for("rpc-lena").join("CLAUDE.md")).unwrap();
+        let persona = || std::fs::read_to_string(hub.agents().home_dir_for("rpc-lena").join("CLAUDE.md")).unwrap();
         let on = json!({"name": "rpc-lena", "lead": true});
         assert!(grants_owner_switch("agent.update", &on));
         assert!(!grants_owner_switch("agent.update", &json!({"name": "rpc-lena", "lead": false})));
@@ -4131,7 +4199,7 @@ mod tests {
         assert_eq!(r["lead"], true);
         // Taking it back is saved even when the persona file can't be rewritten (here a link,
         // which Muster never writes through); turning it on again is not.
-        let file = crate::agents::home_dir_for("rpc-lena").join("CLAUDE.md");
+        let file = hub.agents().home_dir_for("rpc-lena").join("CLAUDE.md");
         std::fs::remove_file(&file).unwrap();
         std::os::unix::fs::symlink("/dev/null", &file).unwrap();
         let r = call(&hub, "agent.update", json!({"name": "rpc-lena", "lead": false})).await.unwrap();
@@ -4173,7 +4241,7 @@ mod tests {
         assert!(e.contains("only the human"), "an agent can't make itself a lead: {e}");
         let r = dispatch_via(&hub, &Principal::Local, "agent.update", on, Via::Window).await.map_err(|e| e.0).unwrap();
         assert_eq!(r["lead"], true);
-        let persona = std::fs::read_to_string(crate::agents::home_dir_for("rpc-gina").join("AGENTS.md")).unwrap();
+        let persona = std::fs::read_to_string(hub.agents().home_dir_for("rpc-gina").join("AGENTS.md")).unwrap();
         assert!(persona.contains("## Lead agent") && persona.contains("message other agents and sessions"), "{persona}");
         assert!(persona.contains("call_mcp_tool"), "its own way to answer stays");
         // A reminder's turn: what it sends and starts goes as `lead`, one hop on.
@@ -4197,13 +4265,13 @@ mod tests {
         let kai = hub.agents().get("rpc-kai").unwrap();
         hub.agents().link_session(hub.store(), kai.id, Some(2)).unwrap();
         hub.agents().update(hub.store(), kai.id, |a| a.resume_id = Some("0f7e3c1a-58b2-4d0e-9a6c-2b1d4e5f6a7b".into())).unwrap();
-        let home = crate::agents::home_dir_for("rpc-kai");
+        let home = hub.agents().home_dir_for("rpc-kai");
         let window = |v: Value| { let hub = hub.clone(); async move {
             dispatch_via(&hub, &Principal::Local, "agent.update", v, Via::Window).await.map_err(|e| e.0) } };
         window(json!({"name": "rpc-kai", "lead": true, "model": "opus", "tools_up_front": true,
             "permissions": {"claude_mode": "bypass", "codex_sandbox": "workspace_write"}})).await.unwrap();
         std::fs::write(home.join("CLAUDE.md"), "edited by hand\n").unwrap();
-        let to = json!({"name": "rpc-kai", "kind": "antigravity", "model": "gemini-4-neon-high"});
+        let to = json!({"name": "rpc-kai", "kind": "antigravity", "overwrite_hand_edits": true, "model": "gemini-4-neon-high"});
         // Not from a script, an agent, or for Codex.
         let e = call(&hub, "agent.update", to.clone()).await.unwrap_err();
         assert!(e.contains("only the human") && e.contains("--kind antigravity"), "{e}");
@@ -4219,14 +4287,15 @@ mod tests {
         let r = window(to).await.unwrap();
         assert_eq!((r["kind"].as_str(), r["model"].as_str(), r["lead"].as_bool()), (Some("antigravity"), Some("gemini-4-neon-high"), Some(true)));
         assert_eq!(r["kind_switch"]["outcome"], "next_start", "{r}");
-        assert_eq!(r["kind_switch"]["kept_aside"], json!(["CLAUDE.md.before-antigravity"]));
+        let kept = r["kind_switch"]["kept_aside"][0].as_str().unwrap();
+        assert!(kept.strip_prefix("CLAUDE.md.before-edit-").unwrap().parse::<i64>().is_ok());
         let a = hub.agents().get("rpc-kai").unwrap();
         assert_eq!((a.id, a.session_id, a.tools_up_front, a.reset_on_next_start), (kai.id, Some(2), false, true));
         assert_eq!(a.permissions.antigravity_mode, crate::model::AntigravityMode::FullAccess, "bypass is full access");
         assert_eq!(hub.store().load_agents().unwrap()[0].kind, SessionKind::Antigravity, "saved");
         // Persona: the new CLI's file from the record; the hand-edited one kept, none left to mislead.
         assert!(!home.join("CLAUDE.md").exists());
-        assert_eq!(std::fs::read_to_string(home.join("CLAUDE.md.before-antigravity")).unwrap(), "edited by hand\n");
+        assert_eq!(std::fs::read_to_string(home.join(kept)).unwrap(), "edited by hand\n");
         let agents_md = std::fs::read_to_string(home.join("AGENTS.md")).unwrap();
         assert!(agents_md.contains("persistent muster agent (antigravity)") && agents_md.contains("## Lead agent"), "{agents_md}");
         // Until its next run, its Claude run keeps the subscription's schedule rules.
@@ -4254,7 +4323,7 @@ mod tests {
         hub.agents().link_session(hub.store(), otto.id, Some(2)).unwrap();
         // In a turn (the fixture's session has no process; its state says it works).
         hub.set_state_for_test(2, AgentState::Working);
-        let home = crate::agents::home_dir_for("rpc-otto");
+        let home = hub.agents().home_dir_for("rpc-otto");
         std::fs::create_dir_all(home.join("memory")).unwrap();
         std::fs::write(home.join("memory/handoff.md"), "next: ship it\n").unwrap();
         let file = home.join("memory/handoff.md").to_string_lossy().into_owned();

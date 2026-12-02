@@ -916,18 +916,19 @@ export function AgentDialog(
         if (locationChanged) patch.reset_conversation = true;
       }
       if (Object.keys(patch).length) {
-        const a = await rpc.call<Agent & { switch?: AgentSwitch; kind_switch?: AgentKindSwitch }>(
+        const a = await rpc.call<Agent & { switch?: AgentSwitch; kind_switch?: AgentKindSwitch; persona_note?: string }>(
           "agent.update",
           { name: agent.name, ...patch },
         );
         knowAgent(a);
+        if (a.persona_note) toast("info", a.persona_note, 8000);
         if (a.kind_switch) {
           const m = kindSwitchMessage(a.name, a.kind_switch);
           toast(m.level, m.text, 8000);
         } else if (a.switch) {
           const m = switchMessage(a.name, a.switch);
           toast(m.level, m.text, 8000);
-        } else {
+        } else if (!a.persona_note) {
           const later = ["provider", "model", "effort", "permissions", "working_location"].some((k) => k in patch) && A.agentLive(agent);
           toast(
             "success",
@@ -1630,7 +1631,7 @@ export function AgentDialog(
               Sleep when idle: {SLEEP_AFTER_MIN} to {SLEEP_AFTER_MAX} minutes (under More options).
             </span>
           )}
-          {err && <div class="form-error">{err}</div>}
+          {err && <div class="form-error" style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{err}</div>}
         </div>
         <div class="dlg-foot">
           {askDiscard

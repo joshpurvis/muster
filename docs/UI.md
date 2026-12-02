@@ -1111,6 +1111,10 @@ sends only what changed (`schedule.settings.set`). The dialog scrolls in a short
   Only the owner's click (or terminal) switches. Then persona (monospace textarea, written to `CLAUDE.md` / `AGENTS.md`), accepted origins (Human, Schedule, Webhook (triggered) checkboxes,
   at least one), the Permissions pill opening only the control for the agent's kind, and an
   Autostart toggle (under More options).
+- When an edit would replace a hand-edited persona file, the dialog shows the file name, changed-line
+  count and a diff. Repeat the edit in the CLI with `--overwrite-hand-edits` to keep a
+  `<file>.before-edit-<ms>` backup. Add `--persona-file PATH` to use that text as the new persona.
+  Turning off lead or self-handoff alone saves the right change and preserves the hand-edited file.
 - Ticking Schedule or Webhook on a Claude agent shows, in amber: "Anthropic's consumer terms are
   unclear about unattended use; scheduled work is safer on a Codex agent."
 - Edit shows the kind badge, name and home folder, and a second tab, **Memory**: the files in

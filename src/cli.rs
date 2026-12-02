@@ -2774,7 +2774,7 @@ pub fn agent_new(d: &Discovery, o: AgentOpts) -> anyhow::Result<()> {
 }
 
 /// `muster agent edit`.
-pub fn agent_edit(d: &Discovery, o: AgentOpts) -> anyhow::Result<()> {
+pub fn agent_edit(d: &Discovery, overwrite_hand_edits: bool, o: AgentOpts) -> anyhow::Result<()> {
     let base = if o.kind.is_none()
         && (o.claude_mode.is_some() || o.codex_sandbox.is_some() || o.antigravity_mode.is_some())
         && (o.claude_mode.is_none() || o.codex_sandbox.is_none())
@@ -2788,6 +2788,7 @@ pub fn agent_edit(d: &Discovery, o: AgentOpts) -> anyhow::Result<()> {
         Value::Null
     };
     let mut params = o.params(o.kind.is_none().then_some(&base))?;
+    if overwrite_hand_edits { params["overwrite_hand_edits"] = json!(true); }
     let to = o.profile.as_deref().map(|p| profile_choice(d, p)).transpose()?;
     if let Value::Object(m) = move_params(&o.switch, to) {
         params.as_object_mut().expect("an object").extend(m);
@@ -2798,6 +2799,7 @@ pub fn agent_edit(d: &Discovery, o: AgentOpts) -> anyhow::Result<()> {
     }
     let b = client::rpc(d, "agent.update", params)?;
     print_agent("updated", &b, &o.name);
+    if let Some(note) = b["persona_note"].as_str() { println!("  {note}"); }
     if let Some(line) = switch_line(b["name"].as_str().unwrap_or(&o.name), &b["switch"]) {
         println!("  {line}");
     }
@@ -2862,6 +2864,22 @@ pub fn switch_line(name: &str, sw: &Value) -> Option<String> {
             running on its current account: `muster agent edit {name} --now` moves it now if it is idle."),
     };
     Some(format!("{what}{notes}"))
+}
+
+pub fn agent_context(d: &Discovery, names: &[String], as_json: bool, mut out: impl std::io::Write) -> anyhow::Result<()> {
+    let rows = client::rpc(d, "agent.context", json!({"names": names}))?;
+    if as_json {
+        serde_json::to_writer_pretty(&mut out, &rows)?;
+        writeln!(out)?;
+        return Ok(());
+    }
+    for row in rows.as_array().context("expected agent context rows")? {
+        let number = |key: &str| row[key].as_u64().map_or_else(|| "-".into(), |n| n.to_string());
+        writeln!(out, "{}  {}  {}  tokens={}  window={}  context_at={}  last_active_at={}  session={}",
+            row["name"].as_str().unwrap_or("?"), row["kind"].as_str().unwrap_or("?"), row["state"].as_str().unwrap_or("?"),
+            number("context_tokens"), number("context_window_size"), number("context_at"), number("last_active_at"), number("session_id"))?;
+    }
+    Ok(())
 }
 
 /// `muster agent ls`: `NAME  KIND  MODEL  ACCEPTS  SELF-HANDOFF  SESSION  STATE`.
@@ -3169,7 +3187,7 @@ mod tests {
             opts.claude_mode = claude_flag.map(str::to_owned);
             let mut req: agents::AgentUpdate = serde_json::from_value(opts.params(None).unwrap()).unwrap();
             req.by_owner = true;
-            let (updated, _, _) = agents::update_full(&hub, req, false).unwrap();
+            let updated = agents::update_full(&hub, req, false).unwrap().agent;
             for permissions in [updated.permissions, hub.channel(tab_id).unwrap().permissions] {
                 assert_eq!(permissions.claude_mode, expected);
                 assert_eq!(permissions.codex_sandbox, CodexSandbox::WorkspaceWrite);

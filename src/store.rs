@@ -3674,6 +3674,14 @@ impl Store {
         Ok(conn.last_insert_rowid())
     }
 
+    /// Latest retained hook or state change for this session. Usage redraws are not activity.
+    pub fn last_activity(&self, session: SessionId) -> anyhow::Result<Option<i64>> {
+        Ok(self.conn.lock().query_row(
+            "SELECT ts FROM events WHERE session_id = ?1 AND kind IN ('hook', 'state_change')
+             ORDER BY id DESC LIMIT 1", [session], |r| r.get(0),
+        ).optional()?)
+    }
+
     /// Retention: delete noise events (`NOISE_EVENT_KINDS`) older than `cutoff_ts`, and all but
     /// the newest `per_channel` noise events of each channel. The channel's history (notes,
     /// prompts, agent posts, approvals, session start/exit, system notices) is never pruned.

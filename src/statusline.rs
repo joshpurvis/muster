@@ -46,12 +46,22 @@ pub fn run(agent: &str) -> i32 {
 /// not read: older versions summed the whole session there.
 pub(crate) fn context_of(v: &Value) -> Option<Value> {
     let id = v.get("session_id").and_then(Value::as_str).filter(|s| crate::agents::valid_resume_id(s))?;
-    let u = v.get("context_window")?.get("current_usage")?;
+    let window = v.get("context_window")?;
+    let tokens = input_tokens(window.get("current_usage")?)?;
+    let mut context = json!({"conversation": id, "tokens": tokens});
+    if let Some(size) = window["context_window_size"].as_u64().filter(|n| *n > 0) {
+        context["context_window_size"] = json!(size);
+    }
+    Some(context)
+}
+
+/// Input resident in the last request, including both cache counts. Output is separate.
+pub(crate) fn input_tokens(u: &Value) -> Option<u64> {
     let mut tokens: u64 = 0;
     for key in ["input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"] {
         tokens = tokens.checked_add(u.get(key)?.as_u64()?)?;
     }
-    Some(json!({"conversation": id, "tokens": tokens}))
+    Some(tokens)
 }
 
 /// Only the documented usage windows, the run's API time and the conversation's size; None when
@@ -115,7 +125,7 @@ mod tests {
     fn the_report_carries_the_conversations_size_from_the_real_input() {
         let real = include_str!("fixtures/claude_statusline_2.1.318.json");
         let body: Value = serde_json::from_slice(&report_body(real.as_bytes()).unwrap()).unwrap();
-        assert_eq!(body["context"], json!({"conversation": "11111111-2222-4333-8444-555555555555", "tokens": 216_003}));
+        assert_eq!(body["context"], json!({"conversation": "11111111-2222-4333-8444-555555555555", "tokens": 216_003, "context_window_size": 1_000_000}));
         let text = body.to_string();
         assert!(!text.contains("alpha") && !text.contains("demo-app") && !text.contains("opus"), "{text}");
         // Before the conversation's first response Claude Code sends `current_usage: null`.

@@ -355,7 +355,8 @@ export function prMock(d: PrDeps) {
     return c;
   }
 
-  const listed = () => [...all.values()].filter((p) => p.status !== "withdrawn" && p.status !== "changes_asked");
+  const listed = () => [...all.values()].filter((p) => (p.status !== "withdrawn" && p.status !== "changes_asked") ||
+    p.outbox?.some(n => n.kind !== "stale" && ["refused", "undelivered"].includes(n.delivery.status)));
 
   return {
     seed,
@@ -411,6 +412,7 @@ export function prMock(d: PrDeps) {
           if (!String(p.words ?? "").trim()) throw new Error("say what to change (1 to 4000 characters)");
           c.status = "changes_asked";
           c.changes = { at: d.now(), words: String(p.words).trim() };
+          c.outbox = [...(c.outbox ?? []), { kind: "changes_asked", at: d.now(), from: "human", delivery: { status: "delivered" } }];
           touch(c);
           publish(c);
           return c;
@@ -419,6 +421,15 @@ export function prMock(d: PrDeps) {
           const c = get(p.id);
           if (p.later) c.later = d.now();
           else delete c.later;
+          touch(c);
+          publish(c);
+          return c;
+        }
+        case "mock.pr_delivery": {
+          const c = get(p.id);
+          const n = c.outbox?.at(-1);
+          if (!n) throw new Error("card needs a result first");
+          n.delivery = p.delivery;
           touch(c);
           publish(c);
           return c;

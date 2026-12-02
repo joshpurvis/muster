@@ -29,10 +29,10 @@ import {
   arrivedPrs, askChanges, banner, baseName, canMerge, cardState, CLICK_GUARD_MS, COUNTDOWN_S, GROUPS, groupOf, leftOut, leftOutText, loadPrPicture,
   makesWay, mergeCommand, mergedPrs, nb, nextReady, offReason, otherSide, pairs, pairText, pictureKey, pillMark, prPictures,
   prs, prsFilter, prsInView, seenPr, refreshPrs, REFRESH_EVERY_MS, repoName, type Rule, rules, selectedPr, setLater, shortSha, sizeOf,
-  sortWaiting, stepPicture, tagText, target, titleOf, toldText, waitingPrs,
+  resultIssues, resultNotDelivered, sortWaiting, stepPicture, tagText, target, titleOf, toldText, waitingPrs,
 } from "../prs.ts";
 import { cancelMerge, clearSettled, failedMerges, mergedHere, queuedMerges, startMerge } from "../prs_merges.ts";
-import { ageText, clockText } from "../questions_model.ts";
+import { ageText, clockText, retryText } from "../questions_model.ts";
 import type { Pr } from "../types.ts";
 import { agents, sessions, toast } from "../state.ts";
 import { cardPeeks, closePeek } from "../card_peek.ts";
@@ -143,7 +143,7 @@ export function PrsView() {
   const list = filter === "waiting" ? waiting : merged;
   const chosen = selectedPr.value === null ? undefined : prs.value.get(selectedPr.value);
   // The one picked, even just merged or closed (its page says how it went), else the first of the list.
-  const current = chosen && cardState(chosen) !== "gone" ? chosen : list[0];
+  const current = chosen && (cardState(chosen) !== "gone" || resultIssues(chosen).length > 0) ? chosen : list[0];
   const peeking = cardPeeks.value.has(PRS_TAB);
   useLayoutEffect(() => () => closePeek(PRS_TAB, false), [current?.id]);
   // A reorder of the list moves what is under the pointer: Merge ignores clicks for a moment.
@@ -316,7 +316,7 @@ function Strip({ list, current, fresh, onPick }: { list: Pr[]; current: Pr | und
     <div class="pb-strip" role="tablist" aria-label="Pull requests" ref={ref} onKeyDown={onKey}>
       {list.map((p) => {
         const on = p.id === current?.id;
-        const mark = queuedMark(p) ?? pillMark(p);
+        const mark = resultNotDelivered(p) ? { glyph: "!", cls: "bad", status: "Not delivered" } : queuedMark(p) ?? pillMark(p);
         return (
           <button key={p.id} id={`prs-pill-${p.id}`} type="button" role="tab" aria-selected={on} aria-controls="prs-stage"
             tabIndex={on || (!list.some((x) => x.id === current?.id) && p === list[0]) ? 0 : -1}
@@ -388,6 +388,7 @@ function AllMenu({ list, filter, current, now, onPick, onClose }: {
                     </span>
                     <span class="qv-sub">
                       <span>{p.repo}</span><span aria-hidden="true">·</span><span>{p.poster.label}</span>
+                      {resultNotDelivered(p) && <span class="qv-tag delivery-failed">Not delivered</span>}
                       {p.status !== "merged" && <><span aria-hidden="true">·</span><span>{ageText(now - p.created_at)}</span></>}
                     </span>
                   </button>
@@ -418,6 +419,13 @@ function Stage({ p, now, narrow, onZoom }: { p: Pr; now: number; narrow: boolean
       </div>
       {/* Non-breaking hyphens: a balanced title never breaks "sign-up" across lines. */}
       <h2 class="qv-q" tabIndex={-1}>{nb(titleOf(p))}</h2>
+      {resultIssues(p).map((n, i) => <p key={i} class="qv-warn">
+        <strong class={cx(n.delivery.retry_at == null && "qv-tag delivery-failed")}>
+          {n.delivery.retry_at == null ? "Not delivered" : "Delivery delayed"}
+        </strong> {n.kind === "changes_asked" ? "Change request" : "Merge result"} for {n.delivery.to ?? p.poster.label}.
+        {n.delivery.note && ` ${n.delivery.note.replace(/^not delivered( to [^:]+)?: /, "")}.`}
+        {n.delivery.retry_at != null && ` ${retryText(n.delivery.retry_at, n.at, now)}`}
+      </p>)}
       {s === "merged" && <MergedBlock p={p} now={now} />}
       {b && (
         <div class={cx("pm-banner", b.tone)} role="status">
@@ -465,8 +473,7 @@ function MergedBlock({ p, now }: { p: Pr; now: number }) {
         {target(p)} is in {baseName(p)}{commit ? <> as commit <span class="mono">{shortSha(commit)}</span></> : ""}
       </div>
       <div class="qv-words">
-        Merged at {clockText(p.merge?.done_at ?? p.updated_at, now)} by your click. {nb(toldText(p, "merged"))}; what comes after
-        the merge: “{p.after_merge}”
+        Merged at {clockText(p.merge?.done_at ?? p.updated_at, now)} by your click. {resultIssues(p).some(n => n.kind === "merged") ? "" : `${nb(toldText(p, "merged"))}. `}After the merge: “{p.after_merge}”
       </div>
     </div>
   );
@@ -707,7 +714,7 @@ function Dock({ p, now, order, onPick }: { p: Pr; now: number; order: string; on
     </span>
   );
 
-  if (s === "merged" || s === "closed") {
+  if (s === "merged" || s === "closed" || s === "gone") {
     // Not one already counting down or being sent from here.
     const next = nextReady(waitingPrs.value.filter((x) => x.id === p.id || !queuedMerges.value.has(x.id)), p);
     return (

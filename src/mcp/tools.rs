@@ -791,19 +791,8 @@ async fn question_tool<B: Backend>(st: &McpState<B>, caller: SessionId, name: &s
             return Err(format!("rate limit: at most {} questions, answers, note writes or posts per minute; try again in {wait_s}s", st.limits.post_per_window));
         }
     }
-    // An answer is a message to the asker: it counts toward the send limit too, as ask_agent does.
-    let sends = name == "record_answer";
-    if sends && let Err(wait_s) = st.edit_guard(|g| g.sends.check_and_record(
-        caller, now_ms(), st.limits.send_per_window, st.limits.send_window_ms,
-    ))? {
-        return Err(format!("rate limit: at most {} messages per minute. Try again in {wait_s}s.", st.limits.send_per_window));
-    }
-    let r = st.backend.question_tool(caller, name, Value::Object(args.clone())).await;
-    if sends && r.is_err() {
-        // Refused before anything was stored or sent: the slot isn't used.
-        if let Err(error) = st.edit_guard(|g| g.sends.refund(caller)) { tracing::warn!("{error}"); }
-    }
-    r.map(|v| pretty(&v)).map_err(|e| format!("{e:#}"))
+    st.backend.question_tool(caller, name, Value::Object(args.clone())).await
+        .map(|v| pretty(&v)).map_err(|e| format!("{e:#}"))
 }
 
 /// Pull requests for the human to merge (src/prs.rs). Posting and withdrawing share the post
@@ -1949,7 +1938,7 @@ async fn reply<B: Backend>(st: &McpState<B>, caller: SessionId, a: &Args<'_>) ->
     st.backend.agent_reply(caller, msg_id, text, wake).await.map(|v| pretty(&v)).map_err(|e| format!("{e:#}"))
 }
 
-fn reserve_send<B: Backend>(st: &McpState<B>, caller: SessionId) -> Result<(), String> {
+pub(crate) fn reserve_send<B: Backend>(st: &McpState<B>, caller: SessionId) -> Result<(), String> {
     if let Err(wait_s) = st.edit_guard(|g| g.sends.check_and_record(
         caller, now_ms(), st.limits.send_per_window, st.limits.send_window_ms,
     ))? {

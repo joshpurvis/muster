@@ -864,7 +864,9 @@ provenance: `human`, hop 0). An answer takes its hop from its question:
 | UserPromptSubmit that showed quiet messages | A prompt with confirmed human input stays at hop 0. A hand-back without human input keeps its route and counts the depth of ordinary notes shown. End-of-chain notes never deepen a turn. |
 
 **Persona files.** Editing the persona, granting lead or self-handoff, or switching kind checks
-the current file against the stored persona with Muster’s generated sections and upgrades.
+the current file against the stored persona and the known instruction text for that agent’s kind and rights.
+An owner’s paragraph inside an older generated section counts as a hand edit. Muster backs up the
+existing file before a rewrite changes it, including a template-only update.
 For a hand edit, Muster shows the file name, changed-line count and a short diff. Repeat the edit
 with `muster agent edit NAME ... --overwrite-hand-edits` to keep the old file as
 `<file>.before-edit-<ms>`. Use `--persona-file PATH` with that flag to use the file’s text
@@ -1306,7 +1308,7 @@ an answer the human typed in chat with `record_answer`. Code: `src/questions.rs`
 | `post_question` | `question`, `context`, `example`, `kind?` (`pick_one` default, `yes_no`, `pick_several`, `own_words`), `options?: [{text, why?, costs?, needs_you?}]`, `pick?` (a letter, or a list for `pick_several`), `if_no_answer`, `note_to_self`, `holding_up?`, `product?`, `area?` (`merge`, `money`, `public`, `customer_dns`, `other` default), `details?`, `pictures?: [{path, caption, side?, focus?}]`, `links?: [{label, url}]`, `changes?`, `subject?`, `worked_example?`, `background?`, `technical?` | `{number, question: "Q<n>", status: "open", answer_goes_to, note}`, at once. Refused, with every problem listed: no `context` (20 to 1000 characters), no concrete `example` (20 to 800, not the context again), no `if_no_answer` (15 to 500), no `note_to_self` (30 to 4000: what the asker will do with each answer and which files to reopen), a `question` that isn't one line of 10 to 300 characters; for every kind but `own_words`, fewer than 2 or more than 6 options (`yes_no`: exactly 2), no `pick`, a pick that isn't an option, a `pick_one` or `yes_no` pick that isn't option a (the pick goes first), or a picked option without a `why`. `own_words` (a paste, a value) takes no options and no pick. Options are lettered a to f in the order given. Pictures: up to 6, absolute paths (no control characters) of existing png, jpg, gif, webp or svg files, each with a caption; links: up to 4, each an http(s) address (opened in the browser) or a Muster link (`muster://panel/<id>`, `note/<id>`, `tab/<id>`, `agent/<name>`: shown over the card). In `context`, `example`, options and details, a `[label](url)` with either kind of address shows on the card as a link; other Markdown shows as written. The same question still open from the same asker is refused with its number; at most 20 open per asker and 200 in all. The optional comparison fields are described below. Old cards render as before. |
 | `list_questions` | `number?`, `status?` (`open` default, `answered`, `withdrawn`, `all`), `mine?`, `limit?` (newest 200 at most) | `{questions: [{number, id, status, asker, passed_on_by, product, question, kind, options, pick, holding_up, if_no_answer, area, answer, withdrawn, asker_now}], shown, total}`, oldest first: the newest `limit` that match (`total`: how many match in all), of those the caller may read (`shown`; see "Who reads" below). `asker_now` (open ones): the asker's `state`, `running`, `asleep`, `cold` (its next message would re-read its whole conversation uncached), `idle_ms`, `new_conversation` (`{why, size_k, asleep, to}` when an answer now would start its recipient in a new conversation, its old one being cold and large, see "A cold, large conversation starts fresh" below; `to`: the lead's name when the answer goes to the lead of an asker that ended; else null). `answer`: `{picked, words, how, recorded_by, at, delivery}`. With `number`: that question whole (the asker's `note_to_self` and its ids included). `mine`: only the caller's (a named agent's across its restarts and fresh starts). |
 | `withdraw_question` | `number`, `reason` | `{number, question, status: "withdrawn"}`. Only the asker, only while open. |
-| `record_answer` | `number`, `words` (the human's answer, verbatim, at most 4000 characters), `pick?` | `{number, question, status: "answered", picked, delivery: {status, note, to, msg_id, session_id, at, fresh?}, delivered}` (`fresh: {why, replaces, run}`: the asker was started in a new conversation for it). See below. |
+| `record_answer` | `number`, `words` (the human's answer, verbatim, at most 4000 characters), `pick?` | `{number, question, status: "answered", picked, delivery: {status, note, to, msg_id, session_id, at, fresh?, retry_at?}, delivered}` (`fresh: {why, replaces, run}`: the asker was started in a new conversation for it). See below. |
 
 A question with `changes` opens as a Matrix. Send `changes` with `options[].costs`, `options[].needs_you` or `worked_example` because these fields appear only in the before/after table. The one-line `example` remains required. Lengths below count characters.
 
@@ -1324,8 +1326,8 @@ A question with `changes` opens as a Matrix. Send `changes` with `options[].cost
 All comparison text accepts the same `[label](url)` card links as `context`.
 
 `post_question`, `withdraw_question` and `record_answer` share the post rate limit (30 per minute
-with note writes, panel updates and posts); `record_answer` also counts toward the send limit (20
-messages a minute with `send_message` and `ask_agent`). Every call is audited (`mcp_call`).
+with note writes, panel updates and posts). Once the answer is stored, each attempt to deliver it
+uses the send limit (20 messages a minute with `send_message` and `ask_agent`). Every call is audited (`mcp_call`).
 
 **Who reads.** A session sees the questions it asked, those of sessions it started, those asked
 in its own workspace and in one whose output a sharing rule lets it read; a named agent (a lead
@@ -1344,11 +1346,12 @@ another agent's message, nor scheduled or triggered work), unless it started the
 with nothing stored, with letters that aren't the question's or more than one for
 `pick_one`/`yes_no`, and when the answer couldn't reach the asker under the rules the caller's
 own messages follow: for a named agent `ask_agent`'s (its accepted origins, the hop limit, the
-daily cap, a tab with more permissions than the caller's channel); for a session
+a tab with more permissions than the caller's channel); for a session
 `send_message`'s (never a shell, never one that ended, another workspace only with a sharing
 rule, never a channel with more permissions). Once the question was answered or withdrawn it is
-refused; if the answer's delivery failed (`refused`, `undelivered`), the one who recorded it sends
-it again by calling `record_answer` with the same words and pick. Muster can't check that the
+refused. The daily message cap is checked at delivery. If a temporary limit is reached, Muster
+keeps the answer and retries every ten minutes for up to 24 hours. `delivery.retry_at` gives the
+next try in Unix milliseconds. After a final failure, the recorder can send it again by calling `record_answer` with the same words and pick. Muster can't check that the
 human said it: the message says who recorded it and that Muster can't check it, and arrives as
 that recorder's message, never as the human's own input.
 

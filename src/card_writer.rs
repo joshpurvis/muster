@@ -881,7 +881,7 @@ async fn send(hub: &Arc<Hub>, card: &Card, now: i64) -> Result<()> {
         from_session: None,
         route,
     };
-    let result = agents::deliver_inner(hub, out, Some(&held), Some(&card.source())).await;
+    let result = agents::deliver_inner(hub, out, Some(&held), None, Some(&card.source())).await;
     if result.as_ref().is_err_and(|e| e.is::<crate::inject::DeliveryPending>()) {
         return Ok(());
     }
@@ -908,6 +908,7 @@ async fn send_return(hub: &Arc<Hub>, card: &Card, answer: &str) -> Result<()> {
         ..card.asker().clone()
     };
     let letter = relay::Letter {
+        id: None,
         poster: &recipient,
         recorder: None,
         from: "muster".into(),
@@ -918,7 +919,9 @@ async fn send_return(hub: &Arc<Hub>, card: &Card, answer: &str) -> Result<()> {
         envelope: &envelope,
         fresh: None,
     };
-    if let Some(previous) = relay::found_after_restart(hub, &letter)? {
+    // No receipt for this notice: look for its message or prompt from when this writing job began.
+    let unsent = relay::Delivery { at: None, ..relay::outcome(relay::DeliveryStatus::Pending, String::new()) };
+    if let Some(previous) = relay::found_after_restart(hub, &letter, &unsent, card.job().since)? {
         anyhow::ensure!(previous.status == relay::DeliveryStatus::Delivered, "{}", previous.note.unwrap_or_default());
         return Ok(());
     }

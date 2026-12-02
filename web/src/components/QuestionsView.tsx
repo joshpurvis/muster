@@ -12,7 +12,7 @@ import { createContext, type ComponentChildren } from "preact";
 import { useContext, useId, useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import {
   afterAnswer, ageText, answeredQuestions, choose, clockText, type Draft, draftFor, drafts, HOLD_SECONDS, howText,
-  loadPicture, matrixLetters, openQuestions, pickedText, pictures, questions, questionsFilter, readyToSend, refreshQuestion, selectedQuestion,
+  loadPicture, matrixLetters, notDelivered, openQuestions, pickedText, pictures, questions, questionsFilter, readyToSend, refreshQuestion, selectedQuestion,
   sendAnswer, sendsText, setDraft, typeWords, undoAnswer, whatHappened, whoText,
 } from "../questions.ts";
 import type { ComparisonCell, PictureFocus, Question, QuestionChoice } from "../types.ts";
@@ -168,7 +168,7 @@ function QuestionList({ list, filter, current, now, onPick }: {
                 {q.product && <><span>{q.product}</span><span aria-hidden="true">·</span></>}
                 <span>{q.asker.label}</span>
                 {q.status === "open" && <><span aria-hidden="true">·</span><span>{ageText(now - q.created_at)}</span></>}
-                {q.answer && (
+                {notDelivered(q.answer?.delivery) ? <span class="qv-tag delivery-failed">Not delivered</span> : q.answer && (
                   <span class="qv-tag ans">
                     {q.answer.picked.length ? `${q.answer.picked.join(", ")} ✓` : "answered ✓"}
                   </span>

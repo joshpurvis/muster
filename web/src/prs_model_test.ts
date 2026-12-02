@@ -1,5 +1,5 @@
 import {
-  arrivalText, makesWay, PostBook, stillNew,
+  arrivalText, makesWay, prBadgeCount, resultNotDelivered, PostBook, stillNew,
   banner, canMerge, leftOutOf, leftOutText, cardState, dotClass, firstLine, pillMark, toldText, groupOf, nextReady, offReason, otherSide, pairs, pairText, rules, sortMerged,
   sortWaiting, stepPicture, tagText, viewOrder, worthShowing,
 } from "./prs_model.ts";
@@ -220,4 +220,17 @@ Deno.test("a new card takes the stage only from nothing or a card that is done w
 Deno.test("the toast names one new card, or counts several and names the first", () => {
   equal(arrivalText([pr(1)]), "New PR to merge: acme/notes-app #201");
   equal(arrivalText([pr(1), pr(2), pr(3)]), "3 new PRs to merge: acme/notes-app #201 and 2 more");
+});
+
+
+Deno.test("merged and changes-requested cards stay visible when their result needs attention", () => {
+  const merged = pr(1, { status: "merged", outbox: [{ kind: "merged", at: 1, from: "muster",
+    delivery: { status: "refused", note: "the agent was removed" } }] });
+  const changes = pr(2, { status: "changes_asked", outbox: [{ kind: "changes_asked", at: 2, from: "human",
+    delivery: { status: "refused", retry_at: 600_002 } }] });
+  equal(prBadgeCount([merged, changes, pr(3)]), 2);
+  equal(resultNotDelivered(merged), true);
+  equal(resultNotDelivered(changes), false);
+  equal(sortWaiting([changes, merged]).map(p => p.id), [2]);
+  equal(worthShowing([merged], Number.MAX_SAFE_INTEGER), true);
 });

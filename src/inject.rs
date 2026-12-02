@@ -24,6 +24,7 @@ use tokio::sync::broadcast::error::RecvError;
 
 use crate::adapters::{Adapter, adapter_for};
 use crate::hub::{Hub, ServerEvent};
+use crate::relay::LetterId;
 use crate::model::{AgentState, Decision, EventKind, SessionId, SessionKind};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -96,6 +97,11 @@ struct Item {
 }
 
 impl Item {
+    fn carries(&self, letter: LetterId, message: Option<i64>) -> bool {
+        matches!(self.source, crate::agents::Source::Chain(p) if p.msg_id == message)
+            && (message.is_some() || self.text.starts_with(&letter.session_prefix()))
+    }
+
     fn mcp_commands(&self) -> &'static [&'static str] {
         if self.text == "/clear" { &["/mcp", "/clear"] } else { &["/mcp"] }
     }
@@ -166,7 +172,14 @@ pub(crate) struct PanelBatch {
 
 /// What happens to the panel events of a batch removed from a queue before it was typed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Unsent {
+enum Unsent<'a> {
+    /// The delivery worker completed submission.
+    Submitted,
+    /// A gate took the prompt back before Enter.
+    Refused(&'a str),
+    Undo,
+    /// A fresh start only carries prompts allowed into the new run.
+    FreshStart,
     /// Back to the panel queue (the opener exited, restarted, moved, or the task closed).
     Release,
     /// Gone (the human cleared the session's prompt queue).
@@ -202,7 +215,7 @@ fn panel_moves(previous: &HashMap<SessionId, SessQ>, next: &HashMap<SessionId, S
         if after.contains_key(id) { continue }
         if *started {
             moves.park.extend(batch.events.iter().filter(|e| batch.fetch.contains(&e.id)).cloned());
-        } else if unsent == Unsent::Release {
+        } else if !matches!(unsent, Unsent::Discard | Unsent::Undo) {
             moves.release.extend(batch.events.iter().cloned());
         }
     }
@@ -225,6 +238,9 @@ struct Active { item: Item, stage: Stage }
 
 #[derive(Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct SessQ {
+    /// Receipts carried by this queue. Older queues recover their identities from the cards.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    letters: Vec<(LetterId, Option<i64>)>,
     items: VecDeque<Item>,
     #[serde(skip)]
     busy: bool,
@@ -240,6 +256,12 @@ struct SessQ {
     /// joins them instead of taking them back to the stopped run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     parked_from: Option<u64>,
+}
+
+impl SessQ {
+    fn holds_letter(&self, (letter, message): (LetterId, Option<i64>)) -> bool {
+        self.items.iter().chain(self.active.iter().map(|a| &a.item)).any(|item| item.carries(letter, message))
+    }
 }
 
 /// Carried prompts parked by their run's exit, waiting for the next run (`adopt`).
@@ -274,6 +296,8 @@ fn rebase(q: &mut SessQ, generation: Option<u64>) {
 pub struct Queues {
     inner: Mutex<HashMap<SessionId, SessQ>>,
     store: crate::store::Store,
+    settled: tokio::sync::mpsc::UnboundedSender<LetterId>,
+    settlements: Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<LetterId>>>,
     /// In memory only: no delivery attempt before this time (see REQUEUE_BACKOFF).
     retry_at: Mutex<HashMap<SessionId, tokio::time::Instant>>,
     /// In memory only: sessions whose human was told their queue waits while a subagent's
@@ -303,7 +327,7 @@ impl Queues {
 
     pub fn load(store: &crate::store::Store) -> anyhow::Result<Self> {
         let mut queues: HashMap<SessionId, SessQ> = store.load_runtime("prompt-queues")?.unwrap_or_default();
-        for queue in queues.values_mut() {
+        for (&session, queue) in &mut queues {
             if let Some(active) = queue.active.take() {
                 if active.stage == Stage::Selected {
                     queue.items.push_front(active.item);
@@ -313,34 +337,68 @@ impl Queues {
                 }
             }
             queue.busy = false;
+            if queue.letters.is_empty() && queue.items.iter().chain(queue.active.iter().map(|a| &a.item))
+                .any(|item| matches!(item.source, crate::agents::Source::Chain(_)) && item.text.starts_with("[muster ")) {
+                queue.letters = store.queued_receipts(session)?.into_iter().filter(|r| queue.holds_letter(*r)).collect();
+            }
             if settle_orphaned_handoff(queue) {
                 tracing::warn!("a self handoff was waiting when the backend stopped: its prompts were settled");
             }
         }
         store.save_runtime("prompt-queues", &queues)?;
-        Ok(Self { inner: Mutex::new(queues), store: store.clone(), retry_at: Mutex::new(HashMap::new()), view_noticed: Mutex::default(), stalls: Mutex::default(), held: Mutex::default(), returns: Mutex::default(), opening: Mutex::default(), typed: Mutex::default() })
+        let (settled, settlements) = tokio::sync::mpsc::unbounded_channel();
+        Ok(Self { settled, settlements: Mutex::new(Some(settlements)), inner: Mutex::new(queues), store: store.clone(), retry_at: Mutex::new(HashMap::new()), view_noticed: Mutex::default(), stalls: Mutex::default(), held: Mutex::default(), returns: Mutex::default(), opening: Mutex::default(), typed: Mutex::default() })
     }
 
     fn edit<T>(&self, id: SessionId, change: impl FnOnce(&mut SessQ) -> T) -> anyhow::Result<T> {
         self.edit_with(id, Unsent::Release, change)
     }
 
-    fn persist(&self, previous: &HashMap<SessionId, SessQ>, next: &HashMap<SessionId, SessQ>, unsent: Unsent) -> anyhow::Result<()> {
-        self.store.save_prompt_queues(next, &panel_moves(previous, next, unsent))
+    fn persist(&self, id: SessionId, previous: &HashMap<SessionId, SessQ>, next: &HashMap<SessionId, SessQ>, unsent: Unsent, receipt: Option<&crate::relay::Admission>) -> anyhow::Result<()> {
+        let before = previous.get(&id);
+        let after = next.get(&id);
+        let reason = match unsent {
+            Unsent::Refused(why) => Some(why),
+            Unsent::Submitted => None,
+            Unsent::Undo => Some("the owner took the answer back"),
+            Unsent::Discard => Some("the prompt queue was cleared before delivery"),
+            Unsent::Release => Some("the session did not keep the prompt before delivery"),
+            Unsent::FreshStart => Some("the agent is being started fresh; send it again once it runs"),
+        };
+        let outcomes: Vec<_> = before.into_iter().flat_map(|q| &q.letters)
+            .filter(|r| !after.is_some_and(|q| q.letters.contains(r)))
+            .map(|&(letter, message)| {
+                // A restart can lose an active prompt after Enter. Never retry that uncertain submission.
+                let uncertain = unsent == Unsent::FreshStart && before.and_then(|q| q.active.as_ref())
+                    .is_some_and(|a| a.stage != Stage::Selected && a.item.carries(letter, message));
+                (letter, if uncertain { Some("the session restarted during delivery") } else { reason })
+            }).collect();
+        self.store.settle_prompt_queues(next, &panel_moves(previous, next, unsent), receipt, &outcomes)?;
+        for (letter, _) in outcomes { let _ = self.settled.send(letter); }
+        Ok(())
     }
 
     fn edit_with<T>(&self, id: SessionId, unsent: Unsent, change: impl FnOnce(&mut SessQ) -> T) -> anyhow::Result<T> {
+        self.edit_with_receipt(id, unsent, None, |q| Ok(change(q)))
+    }
+
+    fn edit_with_receipt<T>(&self, id: SessionId, unsent: Unsent, receipt: Option<&crate::relay::Admission>,
+        change: impl FnOnce(&mut SessQ) -> anyhow::Result<T>) -> anyhow::Result<T> {
         let mut guard = self.inner.lock();
         let previous = guard.get(&id).cloned().unwrap_or_default();
         let mut queue = previous.clone();
-        let result = change(&mut queue);
+        let result = change(&mut queue)?;
+        if !previous.letters.is_empty() {
+            queue.letters = previous.letters.iter().copied().filter(|r| queue.holds_letter(*r)).collect();
+        }
+        if let Some(r) = receipt { queue.letters.push((r.letter, r.message)); }
         if queue != previous {
             // `busy` is not persisted: flipping it alone needs no database write.
             let durable = |q: &SessQ| SessQ { busy: false, ..q.clone() };
             let persist = durable(&queue) != durable(&previous);
             let mut next = guard.clone();
             next.insert(id, queue);
-            if persist { self.persist(&guard, &next, unsent)?; }
+            if persist { self.persist(id, &guard, &next, unsent, receipt)?; }
             *guard = next;
         }
         Ok(result)
@@ -357,7 +415,7 @@ impl Queues {
         let mut next = guard.clone();
         let existed = next.remove(&id).is_some();
         if existed {
-            self.persist(&guard, &next, Unsent::Release)?;
+            self.persist(id, &guard, &next, Unsent::Release, None)?;
             *guard = next;
         }
         Ok(existed)
@@ -456,7 +514,7 @@ fn refuse_queued(hub: &Arc<Hub>, id: SessionId) {
     if !hub.injection.inner.lock().get(&id).is_some_and(|q| q.items.iter().any(automated)) { return }
     let Some(info) = hub.session(id) else { return };
     if crate::agy_switch::check(hub, info.kind).is_ok() { return }
-    let taken = hub.injection.edit_with(id, Unsent::Release, |q| {
+    let taken = hub.injection.edit_with(id, Unsent::Refused(crate::agy_switch::REFUSAL), |q| {
         let (taken, kept): (VecDeque<Item>, VecDeque<Item>) = std::mem::take(&mut q.items).into_iter().partition(automated);
         q.items = kept;
         taken
@@ -617,7 +675,7 @@ fn take_back(hub: &Hub, is: impl Fn(&Item) -> bool) -> anyhow::Result<bool> {
         .filter(|(_, q)| untyped(q).any(&is)).map(|(id, _)| *id).collect();
     let mut taken = false;
     for id in sessions {
-        taken |= hub.injection.edit_with(id, Unsent::Discard, |q| {
+        taken |= hub.injection.edit_with(id, Unsent::Undo, |q| {
             let before = q.items.len();
             let typed = q.last_sent.clone();
             q.items.retain(|item| !is(item) || typed.as_deref() == Some(item.text.as_str()));
@@ -1103,6 +1161,13 @@ pub async fn send(
     from: String,
     source: crate::agents::Source,
 ) -> anyhow::Result<SendOutcome> {
+    send_with_receipt(hub, id, text, mode, from, source, None).await
+}
+
+pub(crate) async fn send_with_receipt(
+    hub: &Arc<Hub>, id: SessionId, text: String, mode: SendMode, from: String,
+    source: crate::agents::Source, receipt: Option<&crate::relay::Admission<'_>>,
+) -> anyhow::Result<SendOutcome> {
     anyhow::ensure!(!hub.is_shutting_down(), "application backend is stopping; prompt was not queued");
     let info = hub
         .session(id)
@@ -1161,7 +1226,7 @@ pub async fn send(
     // Deliver right away if nothing is ahead of us and the agent is ready.
     let generation = item.generation;
     let current = hub.pty_generation(id);
-    let deliver_now = hub.injection.edit(id, |q| {
+    let deliver_now = hub.injection.edit_with_receipt(id, Unsent::Release, receipt, |q| {
         anyhow::ensure!(current == generation, "the terminal run changed");
         rebase(q, generation);
         join_parked(hub, q, &item)?;
@@ -1173,7 +1238,7 @@ pub async fn send(
             q.items.push_back(item.clone());
             Ok(false)
         }
-    })??;
+    })?;
     if !deliver_now {
         let n = queue_len(hub, id);
         sync_queued(hub, id);
@@ -1365,7 +1430,7 @@ fn finish(hub: &Arc<Hub>, id: SessionId, generation: Option<u64>, result: &anyho
             }
         }
     };
-    if let Err(error) = hub.injection.edit(id, settle) {
+    if let Err(error) = hub.injection.edit_with(id, if matches!(result, Ok(true)) { Unsent::Submitted } else { Unsent::Release }, settle) {
         // Freed in memory all the same (a queue left busy would never be typed again), but the
         // attempt's record stays as saved: one past selection waits for review, so the next save
         // settles its panel events from the record it really has.
@@ -1679,7 +1744,7 @@ fn drop_queue_of_run(hub: &Hub, id: SessionId, run: Option<Option<u64>>) {
         // A fresh start's restart: keep what was never typed for the next run (`rebase`). A
         // prompt being typed may have arrived, and isn't resent; panel events go back to their
         // panels and a self handoff's prompts are dropped, as on any exit.
-        let kept = hub.injection.edit(id, |q| {
+        let kept = hub.injection.edit_with(id, Unsent::FreshStart, |q| {
             if !ours(q) || parked(q) { return None }
             if let Some(active) = q.active.take() && active.stage == Stage::Selected { q.items.push_front(active.item); }
             let (keep, others): (VecDeque<Item>, VecDeque<Item>) = std::mem::take(&mut q.items).into_iter()
@@ -2037,6 +2102,36 @@ fn delivery_identity(item: &Item) -> String {
     format!("text:{:016x}", h.finish())
 }
 
+/// A newer result or post can arrive while the old result waits behind a running turn.
+fn superseded_pr(hub: &Hub, id: SessionId, item: &Item) -> anyhow::Result<bool> {
+    let result = hub.injection.inner.lock().get(&id).and_then(|q| q.letters.iter().find_map(|&(letter, message)| {
+        if let LetterId::Pr(card, index) = letter && item.carries(letter, message) { Some((card, index)) } else { None }
+    }));
+    let Some((card, index)) = result else { return Ok(false) };
+    let p = hub.store().pr(card)?.ok_or_else(|| anyhow::anyhow!("card P{card} is gone"))?;
+    Ok(p.outbox.get(index).is_some_and(|n| n.kind != crate::prs::NoteKind::Stale) && crate::prs::current_result(&p) != Some(index))
+}
+
+fn refuse_old_result(hub: &Hub, id: SessionId, item: &Item) -> anyhow::Result<()> {
+    let why = "a newer result or post superseded this PR result";
+    refuse_active(hub, id, item, why)?;
+    if let crate::agents::Source::Chain(p) = item.source && let Some(msg) = p.msg_id {
+        hub.store().set_agent_message_refused(msg, why)?;
+        crate::agents::publish_message(hub, msg);
+    }
+    Ok(())
+}
+
+/// Remove the selected prompt and record a relay refusal in the same transaction. The
+/// worker remains busy until finish, so a new attempt cannot inherit this one's outcome.
+fn refuse_active(hub: &Hub, id: SessionId, item: &Item, why: &str) -> anyhow::Result<()> {
+    hub.injection.edit_with(id, Unsent::Refused(why), |q| {
+        if q.generation == item.generation && q.active.as_ref().is_some_and(|a| a.item.text == item.text) {
+            q.active = None;
+        }
+    })
+}
+
 /// Type and submit one prompt. Ok(true) = accepted; Ok(false) = put back in the queue.
 async fn deliver(hub: &Arc<Hub>, id: SessionId, mut item: Item) -> anyhow::Result<bool> {
     let info = hub
@@ -2056,7 +2151,12 @@ async fn deliver(hub: &Arc<Hub>, id: SessionId, mut item: Item) -> anyhow::Resul
             mark_stage(hub, id, generation, Stage::Selected)?;
             return Ok(false);
         }
+        refuse_active(hub, id, &item, crate::agy_switch::REFUSAL)?;
         crate::agy_switch::not_typed(hub, &item.source);
+        return Ok(true);
+    }
+    if superseded_pr(hub, id, &item)? {
+        refuse_old_result(hub, id, &item)?;
         return Ok(true);
     }
     if let Some(why) = unsafe_to_type(hub, id, adapter, generation) {
@@ -2069,6 +2169,7 @@ async fn deliver(hub: &Arc<Hub>, id: SessionId, mut item: Item) -> anyhow::Resul
     // A schedule's prompt that may no longer go (paused, expired, removed, timed out while it
     // waited here) is taken back, never typed (src/schedules/ `submit_gate`).
     if let Some(no) = crate::schedules::submit_gate(hub, &item.source, false) {
+        refuse_active(hub, id, &item, "the scheduled prompt was taken back")?;
         crate::schedules::not_submitted(hub, &item.source, no);
         return Ok(true);
     }
@@ -2079,6 +2180,7 @@ async fn deliver(hub: &Arc<Hub>, id: SessionId, mut item: Item) -> anyhow::Resul
     // Unattended work for an OpenRouter session past a spend cap (or with today's spend
     // unknown) is taken back too, whoever queued it (src/spend.rs).
     if let Some(why) = crate::spend::submit_gate_fresh(hub, id, &item.source).await {
+        refuse_active(hub, id, &item, &why)?;
         crate::spend::not_submitted(hub, &item.source, why);
         return Ok(true);
     }
@@ -2178,22 +2280,30 @@ async fn deliver(hub: &Arc<Hub>, id: SessionId, mut item: Item) -> anyhow::Resul
             return Ok(false);
         }
         // Checked again right before Enter (the rules may have changed while it was typed).
+        if superseded_pr(hub, id, &item)? {
+            clear_typed(hub, id, generation, adapter, &item)?;
+            refuse_old_result(hub, id, &item)?;
+            return Ok(true);
+        }
         if switched_off(hub, info.kind, &item) {
             clear_typed(hub, id, generation, adapter, &item)?;
             if item.panel.is_some() {
                 mark_stage(hub, id, generation, Stage::Selected)?;
                 return Ok(false);
             }
+            refuse_active(hub, id, &item, crate::agy_switch::REFUSAL)?;
             crate::agy_switch::not_typed(hub, &item.source);
             return Ok(true);
         }
         if let Some(no) = crate::schedules::submit_gate(hub, &item.source, true) {
             clear_typed(hub, id, generation, adapter, &item)?;
+            refuse_active(hub, id, &item, "the scheduled prompt was taken back")?;
             crate::schedules::not_submitted(hub, &item.source, no);
             return Ok(true);
         }
         if let Some(why) = crate::spend::submit_gate(hub, id, &item.source) {
             clear_typed(hub, id, generation, adapter, &item)?;
+            refuse_active(hub, id, &item, &why)?;
             crate::spend::not_submitted(hub, &item.source, why);
             return Ok(true);
         }
@@ -2409,6 +2519,7 @@ pub fn resume_queue(hub: &Arc<Hub>, id: SessionId) -> anyhow::Result<()> {
 
 /// Background tasks (queue draining). Called once at daemon start.
 pub fn spawn_tasks(hub: Arc<Hub>) {
+    let mut settlements = hub.injection.settlements.lock().take().expect("one injector per backend");
     let mut rx = hub.subscribe();
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(1));
@@ -2416,6 +2527,9 @@ pub fn spawn_tasks(hub: Arc<Hub>) {
         let mut ticks = 0u32;
         loop {
             tokio::select! {
+                Some(letter) = settlements.recv() => {
+                    if let Err(e) = letter.publish(&hub) { tracing::warn!("publishing prompt outcome: {e:#}"); }
+                }
                 ev = rx.recv() => match ev {
                     Ok(ServerEvent::SessionUpserted(info)) => {
                         let has_items = hub.injection.inner.lock().get(&info.id).is_some_and(|q| !q.items.is_empty());

@@ -141,6 +141,16 @@ export function questionMock(d: QuestionDeps) {
         case "mock.question_hold":
           holdMs = Number(p.ms) || 0;
           return { hold_ms: holdMs };
+        case "mock.question_delivery": {
+          const q = get(p.id);
+          if (!q.answer) throw new Error("answer the question first");
+          q.answer.delivery = p.delivery;
+          q.can_undo = q.answer.how === "tab" && p.delivery.status !== "delivered";
+          q.read_at = p.delivery.status === "delivered" ? d.now() : null;
+          q.updated_at = Math.max(q.updated_at + 1, d.now());
+          publish(q);
+          return view(q);
+        }
         case "mock.question_record": {
           // A lead records what the human said in chat.
           const q = get(p.id);

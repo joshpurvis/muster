@@ -5270,6 +5270,7 @@ impl Hub {
     /// Only the explicit full-stop CLI operation shuts down the terminal host.
     pub async fn shutdown(&self) {
         self.shutting_down.store(true, Ordering::SeqCst);
+        if let Some(mcp) = self.mcp() { mcp.close_subscriptions(); }
         self.human_input.wake.notify_all();
         // Let already-started submissions reach a recorded outcome. No new queued
         // delivery starts while stopping. A timeout leaves its durable in-flight

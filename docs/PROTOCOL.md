@@ -621,7 +621,7 @@ Recurring and one-off messages to a named agent (`src/schedules/`, docs/SCHEDULI
 Phase 1). Each run is an ordinary agent message with origin `schedule` at hop 0 from sender
 `schedule:<id>` (the envelope reads `[muster msg <n> from schedule:<id> origin=schedule hop=0]`),
 sent through the same path as `agent.ask`, so the agent's accepted origins, the hop limit, the
-200-a-day cap and the unattended cap all apply, and a refusal is recorded like any other
+daily cap of 200 new messages and the unattended cap all apply, and a refusal is recorded like any other
 (`agent_message`). Desktop client token only: devices get no `schedule.*` method and no schedule
 events. Only the human makes, approves or changes schedules: a mutating call whose
 `from_session` is an agent's session, or a shell tab with an agent's provenance (one an agent
@@ -771,7 +771,10 @@ is locally, e.g. 23 or 25 hours), and refuses with `daily cap: it already ran on
 by when it was sent, over any 24 hours. The newest 500 runs
 per schedule are kept, whichever way they were made.
 
-**Caps.** Besides the 200-a-day cap, each agent takes at most `unattended_cap` (default 24)
+**Caps.** Each agent can receive 200 new messages from any origin per rolling 24 hours.
+An answer whose `reply_to` identifies a message that agent sent from any of its sessions can
+still arrive at 200. It uses no slot. Other delivered messages count, including replies to
+another sender's message. Refusals use no slot. Each agent also takes at most `unattended_cap` (default 24)
 messages a day whose origin isn't `human` (scheduled or triggered, at any hop): over it, a
 message is refused `agent X already got N unattended … messages in the last 24 hours`.
 

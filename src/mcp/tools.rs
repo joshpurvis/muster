@@ -261,7 +261,7 @@ pub fn tool_definitions() -> Vec<Value> {
         tool(
             "ask_agent",
             "Ask agent",
-            "Ask an agent something and wait for its answer. Starts the agent if it isn't running (or wakes it if asleep: woke is true), delivers the text (after a one-line [muster msg ...] header naming you, the origin and the hop) through its input queue, waits until its turn ends, and returns {reply, state, timed_out, msg_id}. reply is the agent's final message for that turn (null if it stopped on a permission prompt or question: check state). If the ask times out, its later final message is logged and can reach a Claude sender as a quiet note. Refused when the agent doesn't accept your origin (a chain started by a schedule or webhook can't reach a Claude agent by default; scheduled work a lead agent passes on goes as origin=lead, which is taken like the human's), when the chain is more than 8 hops deep, or past the agent's 200 messages a day. Rate limited with send_message (20 per minute). While the human has automated messages to Antigravity turned off (the default), messages to Antigravity agents and sessions are refused.",
+            "Ask an agent something and wait for its answer. Starts the agent if it isn't running (or wakes it if asleep: woke is true), delivers the text (after a one-line [muster msg ...] header naming you, the origin and the hop) through its input queue, waits until its turn ends, and returns {reply, state, timed_out, msg_id}. reply is the agent's final message for that turn (null if it stopped on a permission prompt or question: check state). If the ask times out, its later final message is logged and can reach a Claude sender as a quiet note. Refused when the agent doesn't accept your origin (a chain started by a schedule or webhook can't reach a Claude agent by default; scheduled work a lead agent passes on goes as origin=lead, which is taken like the human's), when the chain is more than 8 hops deep, or past the agent's 200 new messages per rolling 24 hours (answers to its own messages are exempt). Rate limited with send_message (20 per minute). While the human has automated messages to Antigravity turned off (the default), messages to Antigravity agents and sessions are refused.",
             json!({
                 "type": "object",
                 "properties": {
@@ -1784,7 +1784,7 @@ fn agent_send<B: Backend>(st: &McpState<B>, caller: SessionId, name: &str, text:
     }
     let recent = st
         .backend
-        .agent_messages_since(agent.id, now_ms() - guard::AGENT_CAP_WINDOW_MS);
+        .daily_cap_usage_for(agent.id, now_ms() - guard::AGENT_CAP_WINDOW_MS, crate::agents::outgoing(prov).reply_to);
     let route = crate::agents::route(&agent, prov, None, recent).map_err(refused)?;
     if !wake {
         crate::quiet::check_quiet_origin(route.origin)?;

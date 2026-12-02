@@ -96,8 +96,8 @@ pub trait Backend: Send + Sync + 'static {
         let lead = self.agents().iter().any(|a| a.session_id == Some(caller) && crate::agents::is_lead(a));
         crate::agents::sending_prov(self.prov(caller), lead)
     }
-    /// Messages delivered to the agent at or after `since` (unix ms).
-    fn agent_messages_since(&self, agent_id: i64, since: i64) -> usize;
+    /// Daily-cap usage for the proposed delivery, excluding answers to the receiver's own messages.
+    fn daily_cap_usage_for(&self, agent_id: i64, since: i64, reply_to: Option<i64>) -> usize;
     /// Start the agent if needed, record and send the message (`agents::deliver`).
     fn agent_deliver(&self, out: Outgoing) -> impl Future<Output = anyhow::Result<Delivery>> + Send;
     /// Where an agent message stands: delivered, running, its reply (a late `reply` left for a
@@ -237,11 +237,11 @@ impl Backend for HubBackend {
     fn send_prov(&self, caller: SessionId) -> Option<Prov> {
         self.0.agents().send_prov(caller)
     }
-    fn agent_messages_since(&self, agent_id: i64, since: i64) -> usize {
+    fn daily_cap_usage_for(&self, agent_id: i64, since: i64, reply_to: Option<i64>) -> usize {
         // Unreadable: count as full (refuse) rather than unlimited.
         self.0
             .store()
-            .count_agent_messages_since(agent_id, since)
+            .daily_cap_usage_for(agent_id, since, reply_to)
             .unwrap_or(usize::MAX)
     }
     async fn agent_deliver(&self, out: Outgoing) -> anyhow::Result<Delivery> {

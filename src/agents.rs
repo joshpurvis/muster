@@ -32,8 +32,8 @@
 //! keeps its route and counts ordinary notes it sees. End-of-chain notes never raise a route.
 //! An answer given later with the `reply` tool is src/agent_reply.rs.
 //! Delivery is refused when the agent doesn't accept the origin, past `guard::MAX_AGENT_HOPS`, or
-//! past the agent's daily cap (`guard::check_agent_delivery`; the cap is re-checked atomically
-//! with the insert).
+//! at the daily cap for new messages. Answers to this agent's own messages are exempt from
+//! the daily cap. The store rechecks the cap atomically with the insert.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -4239,8 +4239,8 @@ pub fn precheck(
     forced: Option<Origin>,
 ) -> anyhow::Result<Route> {
     let since = now_ms() - guard::AGENT_CAP_WINDOW_MS;
-    let recent = hub.store().count_agent_messages_since(agent.id, since)?;
     let proposed = proposed_route(prov, forced);
+    let recent = hub.store().daily_cap_usage_for(agent.id, since, proposed.reply_to)?;
     // `antigravity-messaging` first (src/agy_switch.rs): the reason the sender needs then.
     let mut checked = crate::agy_switch::check_agent(hub, agent).and_then(|()| route(agent, prov, forced, recent));
     // The unattended cap, before the agent is started for a message that would be refused

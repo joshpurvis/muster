@@ -41,8 +41,6 @@ struct Data {
     prov: HashMap<SessionId, crate::agents::Prov>,
     /// Source of every send, in order.
     sources: Vec<crate::agents::Source>,
-    /// Messages delivered per agent (for the daily cap).
-    agent_counts: HashMap<i64, usize>,
     deliveries: Vec<crate::agents::Outgoing>,
     /// Messages kept for an agent's or session's next turn (src/quiet.rs).
     quiet: Vec<crate::agents::Outgoing>,
@@ -130,6 +128,20 @@ impl Mock {
             d: Mutex::new(d),
             tx,
         })
+    }
+
+    fn store_outgoing(&self, agent: &crate::agents::Agent, out: &crate::agents::Outgoing) -> anyhow::Result<i64> {
+        self.store.insert_agent_message(&crate::agents::message_record(agent, &out.from, out.from_session, out.route, &out.text))
+    }
+
+    fn fill_daily_cap(&self, name: &str) {
+        let d = self.d.lock();
+        let agent = d.agents.iter().find(|a| a.name == name).unwrap();
+        let msg = crate::agents::message_record(agent, "human", None, crate::agents::outgoing(None), "new work");
+        let used = self.store.count_agent_messages_since(agent.id, 0).unwrap();
+        for _ in used..super::guard::AGENT_DAILY_PROMPT_CAP {
+            self.store.insert_agent_message(&msg).unwrap();
+        }
     }
 
     fn update(&self, id: SessionId, f: impl FnOnce(&mut SessionInfo)) {
@@ -263,14 +275,17 @@ impl Backend for Arc<Mock> {
     fn prov(&self, caller: SessionId) -> Option<crate::agents::Prov> {
         self.d.lock().prov.get(&caller).copied()
     }
-    fn agent_messages_since(&self, agent_id: i64, _since: i64) -> usize {
-        self.d.lock().agent_counts.get(&agent_id).copied().unwrap_or(0)
+    fn daily_cap_usage_for(&self, agent_id: i64, since: i64, reply_to: Option<i64>) -> usize {
+        self.store.daily_cap_usage_for(agent_id, since, reply_to).unwrap()
     }
     async fn agent_quiet(&self, out: crate::agents::Outgoing, width: i64) -> anyhow::Result<crate::agents::QuietSent> {
         let mut d = self.d.lock();
+        let agent = d.agents.iter().find(|a| a.name == out.agent).unwrap();
+        let msg_id = self.store_outgoing(agent, &out)?;
+        let session_id = agent.session_id;
         d.quiet_widths.push(width);
         d.quiet.push(out);
-        Ok(crate::agents::QuietSent { msg_id: 100 + d.quiet.len() as i64, session_id: Some(3), sent_at_ms: 0, waiting: d.quiet.len() })
+        Ok(crate::agents::QuietSent { msg_id, session_id, sent_at_ms: 0, waiting: d.quiet.len() })
     }
     fn session_quiet(&self, to: &SessionInfo, from: String, _from_session: Option<SessionId>, route: crate::agents::Route,
         text: String, _bind: Option<crate::quiet::Bind>) -> anyhow::Result<Value> {
@@ -286,10 +301,10 @@ impl Backend for Arc<Mock> {
         }
         let agent = d.agents.iter().find(|b| b.name == out.agent).unwrap().clone();
         let sid = agent.session_id.unwrap();
-        *d.agent_counts.entry(agent.id).or_default() += 1;
+        let msg_id = self.store_outgoing(&agent, &out)?;
         d.deliveries.push(out);
         Ok(crate::agents::Delivery {
-            msg_id: d.deliveries.len() as i64,
+            msg_id,
             session_id: sid,
             sent_at_ms: 0,
             delivered: true,
@@ -304,8 +319,7 @@ impl Backend for Arc<Mock> {
     }
     fn agent_message_status(&self, msg_id: i64) -> crate::agents::MsgStatus {
         let d = self.d.lock();
-        let out = &d.deliveries[msg_id as usize - 1];
-        let sid = d.agents.iter().find(|b| b.name == out.agent).and_then(|b| b.session_id).unwrap();
+        let sid = self.store.agent_message(msg_id).unwrap().unwrap().to_session.unwrap();
         crate::agents::MsgStatus {
             delivered_at: Some(0),
             active: true,
@@ -1906,10 +1920,10 @@ fn with_agents(m: &Mock) {
         d.sessions.insert(id, session(id, 20, kind, None));
         d.live.insert(id);
         d.tokens.insert(tok.into(), id);
-        d.agents.push(Agent {
+        let mut agent = Agent {
             account_profile_id: None, handoff: None,
             provider: Default::default(),
-            id: id as i64,
+            id: 0,
             name: name.into(),
             kind,
             model: None,
@@ -1924,7 +1938,9 @@ fn with_agents(m: &Mock) {
             resume_id: None,
             created_at: 0,
             autostart: false, sleep_after_min: None, asleep_at: None, self_handoff: false, self_handoff_at: None, tools_up_front: false, lead: false, spawn_workspaces: Vec::new(),
-        });
+        };
+        agent.id = m.store.insert_agent(&agent).unwrap();
+        d.agents.push(agent);
         d.replies.insert(id, format!("{name} says hi"));
     }
 }
@@ -1989,7 +2005,7 @@ async fn ask_agent_origin_rule_hops_and_cap() {
     assert!(err && t.contains("too deep"), "{t}");
     m.d.lock().prov.clear();
     // Daily cap.
-    m.d.lock().agent_counts.insert(3, crate::mcp::guard::AGENT_DAILY_PROMPT_CAP);
+    m.fill_daily_cap("ada");
     let (t, err) = call(&st, "ask_agent", json!({"agent": "ada", "text": "x"})).await;
     assert!(err && t.contains("last 24 hours"), "{t}");
     // Each policy refusal was kept for the sidebar's message log (origin x2, hops, cap).
@@ -2011,7 +2027,8 @@ async fn a_lead_agents_scheduled_turn_counts_as_the_humans() {
     {
         let mut d = m.d.lock();
         let mut bea = d.agents.iter().find(|a| a.name == "ada").unwrap().clone();
-        (bea.id, bea.name, bea.session_id, bea.home_dir) = (6, "bea".into(), Some(6), "/data/agents/bea".into());
+        (bea.name, bea.session_id, bea.home_dir) = ("bea".into(), Some(6), "/data/agents/bea".into());
+        bea.id = m.store.insert_agent(&bea).unwrap();
         d.agents.push(bea);
         d.sessions.insert(6, session(6, 20, SessionKind::Claude, None));
         d.live.insert(6);
@@ -2163,7 +2180,7 @@ async fn tell_agent_wakes_or_waits_as_the_sender_says_with_ask_agents_guards() {
     let (t, err) = call(&st, "tell_agent", json!({"agent": "ada", "text": "x", "wake": false})).await;
     assert!(err && t.contains("too deep"), "{t}");
     m.d.lock().prov.clear();
-    m.d.lock().agent_counts.insert(3, crate::mcp::guard::AGENT_DAILY_PROMPT_CAP);
+    m.fill_daily_cap("ada");
     let (t, err) = call(&st, "tell_agent", json!({"agent": "ada", "text": "x", "wake": false})).await;
     assert!(err && t.contains("last 24 hours"), "{t}");
     assert_eq!(m.d.lock().refused.len(), 3);
@@ -2759,9 +2776,10 @@ fn with_antigravity(m: &Mock) {
     with_agents(m);
     let mut d = m.d.lock();
     let mut agy = d.agents[0].clone();
-    (agy.id, agy.name, agy.kind, agy.session_id) = (5, "agy".into(), SessionKind::Antigravity, Some(5));
+    (agy.name, agy.kind, agy.session_id) = ("agy".into(), SessionKind::Antigravity, Some(5));
     agy.accepts_origins = crate::agents::default_accepts(SessionKind::Antigravity);
     agy.home_dir = "/data/agents/agy".into();
+    agy.id = m.store.insert_agent(&agy).unwrap();
     d.agents.push(agy);
     d.sessions.insert(5, session(5, 20, SessionKind::Antigravity, None));
     d.sessions.insert(6, session(6, 10, SessionKind::Antigravity, None));
@@ -2799,7 +2817,8 @@ async fn antigravity_messaging_off_refuses_every_tool_that_types_into_antigravit
         let d = m.d.lock();
         assert!(d.deliveries.is_empty() && d.sends.is_empty() && d.quiet.is_empty() && d.quiet_sessions.is_empty());
         assert_eq!(d.sessions.len(), sessions, "nothing spawned");
-        assert_eq!(d.refused, vec![(5, REFUSAL.to_string()), (5, REFUSAL.to_string())], "ask and tell are in agy's log");
+        let agy_id = d.agents.iter().find(|a| a.name == "agy").unwrap().id;
+        assert_eq!(d.refused, vec![(agy_id, REFUSAL.to_string()); 2], "ask and tell are in agy's log");
     }
     // Claude and Codex agents are unaffected.
     let (t, err) = call(&st, "tell_agent", json!({"agent": "ada", "text": "go", "wake": true})).await;

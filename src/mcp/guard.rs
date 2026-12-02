@@ -110,7 +110,7 @@ pub const AGENTS_MAY_APPROVE: bool = false;
 /// sends while handling a hop-N message is hop N+1. Deeper chains are refused, a lead agent's
 /// messages included (`agents::sending_prov` keeps the hop).
 pub const MAX_AGENT_HOPS: u32 = 8;
-/// Messages muster delivers to one agent per rolling 24 hours (any origin, the human's included).
+/// New messages per agent per rolling 24 hours, from any origin. Answers to its own messages are exempt.
 pub const AGENT_DAILY_PROMPT_CAP: usize = 200;
 pub const AGENT_CAP_WINDOW_MS: i64 = 24 * 60 * 60 * 1000;
 /// Unattended messages (scheduled or triggered: any origin but the human's, at any hop) one
@@ -127,7 +127,7 @@ pub fn unattended_cap_refusal(agent: &str, recent: usize, cap: u32) -> String {
 }
 
 /// May a message with `origin` at `hop` be delivered to agent `agent` (which accepts `accepts`
-/// and was sent `recent` messages in the last 24 hours)?
+/// and has daily-cap usage `recent` for this delivery)?
 pub fn check_agent_delivery(agent: &str, accepts: &[Origin], origin: Origin, hop: u32, recent: usize) -> Result<(), String> {
     if !accepts.contains(&origin.accepted_as()) {
         let list: Vec<&str> = accepts.iter().map(|o| o.as_str()).collect();
@@ -148,7 +148,7 @@ pub fn check_agent_delivery(agent: &str, accepts: &[Origin], origin: Origin, hop
     }
     if recent >= AGENT_DAILY_PROMPT_CAP {
         return Err(format!(
-            "agent {agent} already got {recent} messages in the last 24 hours (cap {AGENT_DAILY_PROMPT_CAP}). Try again later or ask the human."
+            "agent {agent} already got {recent} new messages in the last 24 hours (cap {AGENT_DAILY_PROMPT_CAP}; answers to its own messages don't count). Try again later or ask the human."
         ));
     }
     Ok(())

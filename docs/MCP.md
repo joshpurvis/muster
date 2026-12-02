@@ -843,7 +843,9 @@ provenance: `human`, hop 0). An answer takes its hop from its question:
 | UserPromptSubmit that showed quiet messages | A prompt with confirmed human input stays at hop 0. A hand-back without human input keeps its route and counts the depth of ordinary notes shown. End-of-chain notes never deepen a turn. |
 
 **Persona files.** Editing the persona, granting lead or self-handoff, or switching kind checks
-the current file against the stored persona with Muster’s generated sections and upgrades.
+the current file against the stored persona and the known instruction text for that agent’s kind and rights.
+An owner’s paragraph inside an older generated section counts as a hand edit. Muster backs up the
+existing file before a rewrite changes it, including a template-only update.
 For a hand edit, Muster shows the file name, changed-line count and a short diff. Repeat the edit
 with `muster agent edit NAME ... --overwrite-hand-edits` to keep the old file as
 `<file>.before-edit-<ms>`. Use `--persona-file PATH` with that flag to use the file’s text
@@ -1280,8 +1282,8 @@ A question with `changes` opens as a Matrix. Send `changes` with `options[].cost
 All comparison text accepts the same `[label](url)` card links as `context`.
 
 `post_question`, `withdraw_question` and `record_answer` share the post rate limit (30 per minute
-with note writes, panel updates and posts); `record_answer` also counts toward the send limit (20
-messages a minute with `send_message` and `ask_agent`). Every call is audited (`mcp_call`).
+with note writes, panel updates and posts). Once the answer is stored, each attempt to deliver it
+uses the send limit (20 messages a minute with `send_message` and `ask_agent`). Every call is audited (`mcp_call`).
 
 **Who reads.** A session sees the questions it asked, those of sessions it started, those asked
 in its own workspace and in one whose output a sharing rule lets it read; a named agent (a lead

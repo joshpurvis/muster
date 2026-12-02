@@ -943,11 +943,36 @@ impl Store {
         Ok(())
     }
 
+    /// Reattach queued prompts (including queues written by an older backend) to their
+    /// stored owner. Called once at startup for each nonempty session queue.
+    pub fn queued_receipts(&self, session: SessionId) -> anyhow::Result<Vec<(crate::relay::LetterId, Option<i64>)>> {
+        use crate::relay::LetterId;
+        let conn = self.conn.lock();
+        let mut query = conn.prepare("SELECT 0, id, json_extract(record,'$.answer.at'), json_extract(record,'$.answer.delivery.msg_id')
+            FROM questions WHERE json_extract(record,'$.answer.delivery.session_id')=?1
+            AND json_extract(record,'$.answer.delivery.status') IN ('delivering','delivered')
+            UNION ALL SELECT 1, prs.id, n.key, json_extract(n.value,'$.delivery.msg_id')
+            FROM prs, json_each(prs.record,'$.outbox') n WHERE json_extract(n.value,'$.delivery.session_id')=?1
+            AND json_extract(n.value,'$.delivery.status') IN ('delivering','delivered')")?;
+        Ok(query.query_map([session], |r| {
+            let id = r.get(1)?;
+            let letter = if r.get::<_, i64>(0)? == 0 { LetterId::Answer(id, r.get(2)?) } else { LetterId::Pr(id, r.get(2)?) };
+            Ok((letter, r.get(3)?))
+        })?.collect::<Result<_, _>>()?)
+    }
+
     /// Save the prompt queues together with the panel event moves their change implies, in one
     /// transaction: a batch admitted to a queue leaves its panels' queues (`claim`), one dropped
     /// before typing returns to them (`release`), and placeholder events of a typed batch stay
     /// fetchable (`park`).
+    #[cfg(test)]
     pub fn save_prompt_queues(&self, queues: &impl serde::Serialize, moves: &PanelEventMoves, receipt: Option<&crate::relay::Admission>) -> anyhow::Result<()> {
+        self.settle_prompt_queues(queues, moves, receipt, &[])
+    }
+
+    /// Save the queues, panel moves, admission receipt and outcomes of removed letters atomically.
+    pub fn settle_prompt_queues(&self, queues: &impl serde::Serialize, moves: &PanelEventMoves, receipt: Option<&crate::relay::Admission>,
+        outcomes: &[(crate::relay::LetterId, Option<&str>)]) -> anyhow::Result<()> {
         let mut conn = self.conn.lock();
         let tx = conn.transaction()?;
         tx.execute("INSERT INTO runtime_state(key,record) VALUES ('prompt-queues',?1)
@@ -965,6 +990,22 @@ impl Store {
                 AND (?5 IS NULL OR json_extract(record,'$.answer.at')=?5)"),
                 params![id, r.session, r.message, r.to, answer_at])?;
             anyhow::ensure!(changed == 1, "the delivery was already accepted or its claim has changed");
+        }
+        for &(letter, reason) in outcomes {
+            use crate::relay::LetterId;
+            match letter {
+                LetterId::Answer(id, at) => Self::edit_question(&tx, id, |q| {
+                    if let Some(a) = q.answer.as_mut().filter(|a| a.at == at) { a.delivery.left_queue(reason, at, true); }
+                    Ok(())
+                }).map(|_| ())?,
+                LetterId::Pr(id, index) => Self::edit_pr(&tx, id, |p| {
+                    if let Some(n) = p.outbox.get_mut(index) {
+                        n.delivery.left_queue(reason, n.at, n.kind != crate::prs::NoteKind::Stale);
+                        crate::prs::retire_old_results(p);
+                    }
+                    Ok(())
+                }).map(|_| ())?,
+            }
         }
         apply_panel_claims(&tx, &moves.claim)?;
         for (events, parked) in [(&moves.release, false), (&moves.park, true)] {
@@ -1318,6 +1359,13 @@ impl Store {
         -> anyhow::Result<(crate::questions::Question, T)> {
         let mut conn = self.conn.lock();
         let tx = conn.transaction()?;
+        let out = Self::edit_question(&tx, id, edit)?;
+        tx.commit()?;
+        Ok(out)
+    }
+
+    fn edit_question<T>(tx: &rusqlite::Transaction, id: i64, edit: impl FnOnce(&mut crate::questions::Question) -> anyhow::Result<T>)
+        -> anyhow::Result<(crate::questions::Question, T)> {
         let raw: Option<String> = tx.query_row("SELECT record FROM questions WHERE id = ?1", [id], |r| r.get(0)).optional()?;
         let raw = raw.with_context(|| format!("no question Q{id} (see list_questions)"))?;
         let before = Self::row_question(id, &raw)?;
@@ -1328,7 +1376,6 @@ impl Store {
             after.updated_at = now_ms().max(before.updated_at + 1);
             tx.execute("UPDATE questions SET status = ?2, updated_at = ?3, record = ?4 WHERE id = ?1",
                 params![id, after.status.as_str(), after.updated_at, serde_json::to_string(&after)?])?;
-            tx.commit()?;
         }
         Ok((after, out))
     }
@@ -1478,6 +1525,13 @@ impl Store {
         -> anyhow::Result<(crate::prs::Pr, T)> {
         let mut conn = self.conn.lock();
         let tx = conn.transaction()?;
+        let out = Self::edit_pr(&tx, id, edit)?;
+        tx.commit()?;
+        Ok(out)
+    }
+
+    fn edit_pr<T>(tx: &rusqlite::Transaction, id: i64, edit: impl FnOnce(&mut crate::prs::Pr) -> anyhow::Result<T>)
+        -> anyhow::Result<(crate::prs::Pr, T)> {
         let raw: Option<String> = tx.query_row("SELECT record FROM prs WHERE id = ?1", [id], |r| r.get(0)).optional()?;
         let raw = raw.with_context(|| format!("no pull request card P{id}"))?;
         let before = Self::row_pr(id, &raw)?;
@@ -1488,7 +1542,6 @@ impl Store {
             after.updated_at = now_ms().max(before.updated_at + 1);
             tx.execute("UPDATE prs SET status = ?2, head_sha = ?3, updated_at = ?4, record = ?5 WHERE id = ?1",
                 params![id, after.status.as_str(), after.head_sha, after.updated_at, serde_json::to_string(&after)?])?;
-            tx.commit()?;
         }
         Ok((after, out))
     }

@@ -592,8 +592,9 @@ named agent).
 A temporary delivery refusal carries `answer.delivery.retry_at` (Unix milliseconds). Muster
 persists this time, rechecks the delivery guards every ten minutes, and stops 24 hours after
 the answer was recorded. A restart preserves the deadline and resumes overdue work immediately.
-Admission to a recipient's input queue and its receipt commit together. Recovery uses the
-receipt even if the recipient has moved or the prompt has left the queue. A final failure has
+Admission to a recipient's input queue and its receipt commit together. A later discard updates
+the card when the prompt leaves the queue. Recovery confirms submission or a retained prompt
+before reporting delivery. A final failure has
 status `refused` or `undelivered` and no `retry_at`. Undo removes the answer and its retry.
 
 Every change (posted, answered, taken back, withdrawn, a delivery moving on) emits
@@ -607,7 +608,8 @@ Pull request cards agents posted for the human to merge (`src/prs.rs`; the agent
 docs/MCP.md "Pull requests to merge"; the window's side is docs/UI.md "PRs to merge"). Stored in
 the `prs` table (migration v31), one JSON record per card; the row id is its number (P<id>).
 Merge results and change requests use the same delivery timer and receipt as question answers.
-The outbox note carries `delivery.retry_at` while waiting. A retry sends only the stored note.
+The outbox note carries `delivery.retry_at` while waiting. A newer result or a repost cancels
+the previous result’s retry. Reconnecting windows take the outstanding delivery warnings from `pr.list`.
 Desktop client token only: devices have no `pr.*` methods and get no `pr_upserted` events (the
 phone doesn't show the tab).
 

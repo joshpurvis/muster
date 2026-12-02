@@ -14,7 +14,7 @@
 import { computed, signal } from "@preact/signals";
 import { rpc } from "./rpc.ts";
 import type { Pr, PrSize } from "./types.ts";
-import { type LeftOut, leftOutOf, PostBook, type PrPost, prBadgeCount, sortMerged, sortWaiting, stillNew } from "./prs_model.ts";
+import { type LeftOut, leftOutOf, PostBook, type PrPost, prBadgeCount, resultIssues, sortMerged, sortWaiting, stillNew } from "./prs_model.ts";
 import type { Seen } from "./prs_merge_queue.ts";
 
 export * from "./prs_model.ts";
@@ -80,10 +80,14 @@ export async function loadPrs() {
   const changed = changedDuringLoad = new Map();
   try {
     const r = await rpc.call<{ prs: Pr[] }>("pr.list", {});
+    if (changedDuringLoad !== changed) return;
     const loaded = new Map(r.prs.map((p) => [p.id, p]));
-    // Cards the list leaves out (withdrawn, changes asked) are kept as this window last saw them.
+    // Keep hidden cards for ordering late events. The server lists every outstanding delivery issue,
+    // so a cached warning on an omitted card has been settled.
     for (const [id, p] of prs.peek()) {
-      if (!loaded.has(id) && (p.status === "withdrawn" || p.status === "changes_asked")) loaded.set(id, p);
+      if (loaded.has(id) || (p.status !== "withdrawn" && p.status !== "changes_asked")) continue;
+      const settled = new Set(resultIssues(p));
+      loaded.set(id, settled.size ? { ...p, outbox: p.outbox?.filter(note => !settled.has(note)) } : p);
     }
     for (const [id, p] of changed) {
       const l = loaded.get(id);

@@ -285,6 +285,8 @@ pub enum NoteKind {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Note {
     pub kind: NoteKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub post: Option<u32>,
     pub at: i64,
     /// The sender label: `muster` for Muster's results, `human` for the human's own words.
     pub from: String,
@@ -768,9 +770,12 @@ pub fn post(hub: &Hub, caller: SessionId, args: Value) -> anyhow::Result<Value> 
             return Err(PostRefusal::Theirs(old.poster.label.clone(), old.id));
         }
         // Posted again: the new commit, words and pictures; what Muster read for the old one,
-        // and what the human did with it, start over. Messages still on their way keep going.
+        // and what the human did with it, start over. Retire any outstanding result from the old post.
         let post = old.post + 1;
-        Ok(Pr { id: old.id, created_at: now, pictures: pictures_of(post), post, outbox: old.outbox.clone(), ..card.clone() })
+        let mut next = Pr { id: old.id, created_at: now, pictures: pictures_of(post), post, outbox: old.outbox.clone(), ..card.clone() };
+        for n in &mut next.outbox { n.post.get_or_insert(old.post); }
+        retire_old_results(&mut next);
+        Ok(next)
     }, write).map_err(|e| anyhow::anyhow!("the card was not posted: {e:#}"))?;
     let (pr, replaced) = match stored {
         Ok(x) => x,
@@ -1159,7 +1164,26 @@ fn push(p: &mut Pr, kind: NoteKind, from: &str, text: String) {
     // origin human, hop 0); a stale notice, which no click caused, carries the poster's own
     // provenance from when it posted.
     let route = (kind == NoteKind::Stale).then_some(crate::agents::Prov { origin: p.origin, hop: p.hop, msg_id: None });
-    p.outbox.push(Note { kind, at: now_ms(), from: from.into(), text, delivery: Delivery::pending(None), to: Some(p.poster.clone()), route });
+    p.outbox.push(Note { kind, post: Some(p.post), at: now_ms(), from: from.into(), text, delivery: Delivery::pending(None), to: Some(p.poster.clone()), route });
+    retire_old_results(p);
+}
+
+/// Keep immutable outbox indices for admission receipts and restart recovery. Only the
+/// last result for this post can still need sending. Older records predate the post field.
+pub(crate) fn current_result(p: &Pr) -> Option<usize> {
+    p.outbox.iter().rposition(|n| n.kind != NoteKind::Stale
+        && n.post.map_or(p.post == 1 || n.at >= p.created_at, |post| post == p.post))
+}
+
+pub(crate) fn retire_old_results(p: &mut Pr) {
+    let current = current_result(p);
+    for (i, n) in p.outbox.iter_mut().enumerate() {
+        if n.kind != NoteKind::Stale && Some(i) != current
+            && !matches!(n.delivery.status, DeliveryStatus::Delivered | DeliveryStatus::NotNeeded)
+        {
+            n.delivery = crate::relay::outcome(DeliveryStatus::NotNeeded, "superseded by a newer result or post".into());
+        }
+    }
 }
 
 fn short(sha: &str) -> &str { &sha[..sha.len().min(7)] }
@@ -1470,7 +1494,7 @@ pub fn later(hub: &Hub, id: i64, post: u32, on: bool) -> anyhow::Result<Value> {
 // ----- messages to the poster -----
 
 /// The prefix of note `index`'s first line in a session that isn't a named agent.
-fn note_prefix(id: i64, index: usize) -> String {
+pub(crate) fn note_prefix(id: i64, index: usize) -> String {
     format!("[muster pull request P{id} note {index} from ")
 }
 
@@ -1518,6 +1542,7 @@ fn letter<T>(pr: &Pr, index: usize, run: impl FnOnce(&crate::relay::Letter<'_>) 
 pub async fn send_notes(hub: &Arc<Hub>, id: i64) {
     loop {
         let claimed = hub.store().update_pr(id, |p| {
+            retire_old_results(p);
             let now = now_ms();
             let mut expired = false;
             for n in &mut p.outbox {
@@ -1698,6 +1723,7 @@ async fn resume_one(hub: &Arc<Hub>, gh: &Arc<Gh>, u: &Unfinished) -> anyhow::Res
         })?;
     }
     let (pr, ()) = hub.store().update_pr(id, |p| {
+        retire_old_results(p);
         for n in &mut p.outbox {
             if n.kind != NoteKind::Stale { n.delivery.plan_retry(n.at, now_ms()); }
         }

@@ -927,7 +927,7 @@ pub async fn answer_in_tab(hub: &Arc<Hub>, number: i64, pick: Vec<String>, words
 }
 
 /// The start of an answer typed into a session that isn't a named agent (`answer_envelope`).
-fn session_prefix(number: i64) -> String {
+pub(crate) fn session_prefix(number: i64) -> String {
     format!("[muster answer to question Q{number} from ")
 }
 
@@ -982,8 +982,12 @@ pub fn undo(hub: &Arc<Hub>, number: i64, answered_at: Option<i64>) -> anyhow::Re
         },
     };
     let (q, ()) = hub.store().update_question(number, |q| {
-        anyhow::ensure!(q.status == Status::Answered && q.answer.as_ref().is_some_and(|a| a.how == How::Tab && a.at == at
-            && a.delivery.status == status), "your answer to Q{number} changed meanwhile (it is on its way now)");
+        let unchanged = q.answer.as_ref().is_some_and(|a| {
+            // Taking the prompt out above may already have recorded its refusal.
+            let taken_back = status == DeliveryStatus::Delivered && a.delivery.status == DeliveryStatus::Refused;
+            a.how == How::Tab && a.at == at && (a.delivery.status == status || taken_back)
+        });
+        anyhow::ensure!(q.status == Status::Answered && unchanged, "your answer to Q{number} changed meanwhile (it is on its way now)");
         q.status = Status::Open;
         q.answer = None;
         Ok(())
@@ -2498,9 +2502,46 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn recovery_uses_the_queue_receipt_even_if_the_session_ended() {
+    async fn disabling_messaging_refuses_the_queued_answer() {
         use crate::terminal::testing::{live, serving_host};
         let hub = fixture();
+        let (service, path, _) = serving_host("answer-switch");
+        hub.install_terminal_for_test(3, live(&service, 3, 1, &path));
+        hub.edit_session_for_test(3, |s| { s.kind = SessionKind::Antigravity; s.state = AgentState::Working; });
+        crate::agy_switch::set(&hub, true, true).unwrap();
+        let n = ask_n(&hub, 3, 1);
+        assert_eq!(answered(&hub, n).await.status, DeliveryStatus::Delivered);
+        crate::agy_switch::set(&hub, false, true).unwrap();
+        let d = hub.store().question(n).unwrap().unwrap().answer.unwrap().delivery;
+        assert_eq!(d.status, DeliveryStatus::Refused, "the queued answer must show the switch refusal");
+        assert!(d.retry_at.is_none());
+    }
+
+    #[tokio::test]
+    async fn record_answer_stores_words_before_the_send_limit() {
+        let hub = fixture();
+        let st = Arc::new(crate::mcp::McpState::new(crate::mcp::backend::HubBackend(hub.clone())));
+        hub.set_mcp(Arc::downgrade(&st));
+        agent(&hub, "writer", SessionKind::Codex, 3);
+        agent(&hub, "lead", SessionKind::Claude, 2);
+        post(&hub, 3, good()).unwrap();
+        for _ in 0..st.limits.send_per_window {
+            st.edit_guard(|g| g.sends.check_and_record(2, now_ms(), st.limits.send_per_window, st.limits.send_window_ms)).unwrap().unwrap();
+        }
+        let result = crate::mcp::call_as(&hub, 2, "record_answer", json!({"number":1, "words":"Q1 a", "pick":"a"})).await;
+        let a = hub.store().question(1).unwrap().unwrap().answer.expect("the send limit must leave the owner's answer stored");
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(a.words, "Q1 a");
+        assert_eq!(a.delivery.status, DeliveryStatus::Refused);
+        assert!(a.delivery.retry_at.is_some() && a.delivery.note.unwrap().contains("per minute"));
+    }
+
+    #[tokio::test]
+    async fn recovery_refuses_the_receipt_if_restoration_dropped_the_prompt() {
+        use crate::terminal::testing::{live, serving_host};
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("restoration.db");
+        let hub = fixture_on(crate::store::Store::open(&db).unwrap());
         let parent = agent(&hub, "lead", SessionKind::Claude, 2);
         let (service, path, _) = serving_host("session-receipt");
         hub.install_terminal_for_test(5, live(&service, 5, 1, &path));
@@ -2516,9 +2557,12 @@ mod tests {
         let saved = hub.store().question(n).unwrap().unwrap().answer.unwrap().delivery;
         assert_eq!((saved.status, saved.session_id), (DeliveryStatus::Delivering, Some(5)));
         hub.edit_session_for_test(5, |s| s.state = AgentState::Exited);
+        drop(hub);
+        let hub = fixture_on(crate::store::Store::open(&db).unwrap()); // Hub::new runs inject::restore.
+        assert!(!crate::inject::holds_prompt(&hub, 5, &session_prefix(n)));
         resume(&hub, unfinished(&hub)).await;
         let d = hub.store().question(n).unwrap().unwrap().answer.unwrap().delivery;
-        assert_eq!((d.status, d.session_id), (DeliveryStatus::Delivered, Some(5)));
+        assert_eq!(d.status, DeliveryStatus::Refused, "a dropped prompt cannot be delivered by its receipt");
         assert!(hub.store().agent_messages(Some(parent.id), None, 10).unwrap().is_empty());
     }
 

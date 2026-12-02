@@ -122,10 +122,38 @@ fn temporary_refusal(reason: &str) -> bool {
         || (reason.starts_with("budget: ") && reason.contains("daily cap") && reason.contains("OpenRouter"))
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LetterId {
     Answer(i64, i64), // question number and answer timestamp
     Pr(i64, usize),  // card number and immutable outbox index
+}
+
+impl LetterId {
+    pub fn session_prefix(self) -> String {
+        match self {
+            Self::Answer(id, _) => crate::questions::session_prefix(id),
+            Self::Pr(id, index) => crate::prs::note_prefix(id, index),
+        }
+    }
+
+    /// Called outside the queue lock, after the queue and its outcome have committed.
+    pub fn publish(self, hub: &Arc<Hub>) -> anyhow::Result<()> {
+        match self {
+            Self::Answer(id, at) => if let Some(q) = hub.store().question(id)? {
+                crate::questions::publish(hub, &q);
+                if let Some(next) = q.answer.filter(|a| a.at == at).and_then(|a| a.delivery.retry_at) {
+                    Retry::Answer { id, answered_at: at }.wake_at(hub, next);
+                }
+            },
+            Self::Pr(id, index) => if let Some(p) = hub.store().pr(id)? {
+                crate::prs::publish(hub, &p);
+                if let Some(next) = p.outbox.get(index).and_then(|n| n.delivery.retry_at) {
+                    Retry::Pr(id).wake_at(hub, next);
+                }
+            },
+        }
+        Ok(())
+    }
 }
 
 /// Recorded in the same SQLite transaction that admits the carrying prompt to its queue.
@@ -180,6 +208,25 @@ impl Delivery {
         let deadline = created.saturating_add(RETRY_WINDOW);
         if now < deadline && reason.is_some_and(temporary_refusal) {
             self.retry_at = Some(self.at.unwrap_or(created).saturating_add(RETRY_INTERVAL).min(deadline));
+        }
+    }
+
+    /// The queue submitted this letter or discarded it. A discard can race the sending
+    /// task or arrive much later while the card already says it was queued.
+    pub fn left_queue(&mut self, refusal: Option<&str>, created: i64, retry: bool) {
+        if !matches!(self.status, DeliveryStatus::Delivering | DeliveryStatus::Delivered) { return }
+        let now = now_ms();
+        if let Some(reason) = refusal {
+            self.status = DeliveryStatus::Refused;
+            self.at = Some(now);
+            self.note = Some(format!("not delivered: {reason}"));
+            self.retry_at = None;
+            if retry { self.plan_retry(created, now); }
+        } else {
+            self.status = DeliveryStatus::Delivered;
+            self.at = Some(now);
+            self.retry_at = None;
+            self.note = Some(format!("submitted to {}", self.to.as_deref().unwrap_or("the recipient")));
         }
     }
 
@@ -775,6 +822,7 @@ async fn send_to_agent(hub: &Arc<Hub>, l: &Letter<'_>, to: &Agent, note: Option<
         }
         Err(e) if e.downcast_ref::<crate::inject::DeliveryPending>().is_some() => {
             d.msg_id = hub.store().find_question_delivery(to.id, &l.from, &text).ok().flatten();
+            d.session_id = d.msg_id.and_then(|id| hub.store().agent_message(id).ok().flatten()?.to_session);
             d.note = Some(format!("{started}queued for {}; Muster is confirming its delivery", to.name));
             d
         }
@@ -812,6 +860,12 @@ pub async fn deliver(hub: &Arc<Hub>, l: &Letter<'_>) -> Delivery {
             }
         }
         return d;
+    }
+    if matches!(t, Target::Agent(..) | Target::Session(..))
+        && let (Some(caller), Some(st)) = (recorder, hub.mcp())
+        && let Err(why) = crate::mcp::tools::reserve_send(&st, caller)
+    {
+        return outcome(DeliveryStatus::Refused, format!("not delivered: {why}"));
     }
     match t {
         Target::NotNeeded(why) => outcome(DeliveryStatus::NotNeeded, why),
@@ -863,11 +917,24 @@ pub fn found_after_restart(hub: &Arc<Hub>, l: &Letter<'_>, claim: &Delivery, cre
         result.at = Some(now_ms());
         result.status = DeliveryStatus::Delivered;
         result.note = Some(format!("accepted by session {sid} before the backend restart"));
-        if let Some(msg) = result.msg_id
-            && let Some(reason) = hub.store().agent_message(msg)?.and_then(|m| m.refused)
-        {
+        let reason = if let Some(msg) = result.msg_id {
+            let carrier = hub.store().agent_message(msg)?;
+            if let Some(why) = carrier.as_ref().and_then(|m| m.refused.clone()) {
+                Some(why)
+            } else if crate::inject::holds_message(hub, msg) || carrier.is_some_and(|m| m.reply.is_some())
+                || hub.store().agent_message_delivered_at(msg)?.is_some() {
+                None
+            } else {
+                Some("the carrying message was neither submitted nor kept in the queue".into())
+            }
+        } else if crate::inject::holds_prompt(hub, sid, &l.prefix) {
+            None
+        } else {
+            Some("the prompt was not kept and its submission could not be confirmed".into())
+        };
+        if let Some(why) = reason {
             result.status = DeliveryStatus::Refused;
-            result.note = Some(format!("not delivered: {reason}"));
+            result.note = Some(format!("not delivered: {why}"));
         }
         return Ok(Some(result));
     }
@@ -876,8 +943,12 @@ pub fn found_after_restart(hub: &Arc<Hub>, l: &Letter<'_>, claim: &Delivery, cre
     if l.poster.agent_id.is_none() {
         let from = l.from_session.map_or_else(|| l.from.clone(), |s| format!("session:{s}"));
         if let Some(id) = hub.store().admitted_session_prompt(l.poster.session_id, l.poster.parent_id, &l.prefix, &from, since)? {
-            return Ok(Some(Delivery { to: Some(format!("session {id}")), session_id: Some(id),
-                ..outcome(DeliveryStatus::Delivered, format!("accepted by session {id} before the backend restart")) }));
+            let (status, note) = if crate::inject::holds_prompt(hub, id, &l.prefix) {
+                (DeliveryStatus::Delivered, format!("queued for session {id} before the backend restart"))
+            } else {
+                (DeliveryStatus::Refused, format!("not delivered: submission to session {id} could not be confirmed after restart"))
+            };
+            return Ok(Some(Delivery { to: Some(format!("session {id}")), session_id: Some(id), ..outcome(status, note) }));
         }
     }
     let live: HashSet<SessionId> = hub.live_session_ids().into_iter().collect();

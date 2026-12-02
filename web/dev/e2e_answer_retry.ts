@@ -48,6 +48,31 @@ try {
   await badge("");
   await answered();
   await b.wait("!document.querySelector('.qv-row .delivery-failed') && document.querySelector('.qv-fate')?.textContent.includes('read it')");
+  const card = await rpc("mock.pr_post");
+  await rpc("pr.ask_changes", { id: card.id, post: card.post, words: "Include the test report." });
+  await rpc("mock.pr_delivery", { id: card.id, delivery: { status: "refused", retry_at: Date.now() + 600_000 } });
+  await b.wait("document.querySelector('.prs-tab')");
+  await b.click(".prs-tab");
+  await b.wait("document.querySelector('.qv-warn')?.textContent.includes('tries again')");
+  await b.eval(`${M}.rpc.suspend()`);
+  // Settle the result through a second connection while the window misses its event.
+  const peer = new WebSocket(`ws://${new URL(url).host}/ws?token=dev`);
+  try {
+    await new Promise<void>((ok, fail) => { peer.onopen = () => ok(); peer.onerror = fail; });
+    await new Promise<void>((ok, fail) => {
+      peer.onmessage = e => {
+        const reply = JSON.parse(e.data);
+        if (reply.id === 1) reply.error ? fail(Error(reply.error.message)) : ok();
+      };
+      peer.send(JSON.stringify({ id: 1, method: "mock.pr_delivery", params: { id: card.id, delivery: { status: "delivered" } } }));
+    });
+  } finally { peer.close(); }
+  await b.eval(`${M}.rpc.resume()`);
+  await b.wait(`${M}.rpc.isOpen`);
+  await b.wait("!document.querySelector('.prs-tab')").catch(() => {
+    throw new Error("reconnect must clear the omitted card's cached retry warning and tab");
+  });
+  console.log("Passed: reconnect clears a settled PR retry.");
   console.log("Passed: retry time, failed row and badge, reload, Undo, re-answer and delivery.");
 } catch (e) {
   if (shots) await b.shot(`${shots}/answer-retry-failed.png`).catch(() => {});

@@ -763,6 +763,7 @@ fn upgrade_file(path: &Path, upgrade: impl FnOnce(&str) -> String) -> anyhow::Re
     let text = std::fs::read_to_string(path)?;
     let next = upgrade(&text);
     if next != text {
+        keep_persona(path, "update", true)?;
         paths::write_private(path, next.as_bytes())?;
     }
     Ok(())
@@ -2415,61 +2416,80 @@ fn switch_kind(next: &mut Agent, to: SessionKind) {
 
 /// Match the recorded persona in full before interpreting any headings. A persona may itself
 /// contain Markdown headings, including ones with the same names as our generated sections.
-fn only_generated_changes(actual: &str, generated: &str, persona: &str) -> bool {
+fn only_generated_changes(actual: &str, generated: &str, persona: &str, kind: SessionKind) -> bool {
     let persona = persona.trim();
     let persona = if persona.is_empty() { "(none given)" } else { persona };
-    let marker = "\n## Persona\n\n";
-    let (Some((preamble, content)), Some((header, reference))) =
-        (actual.split_once(marker), generated.split_once(marker)) else { return false };
-    if preamble != header {
-        // Our heading and one generated introduction. Extra lines before Persona are human's.
-        let mut lines = preamble.lines().filter(|line| !line.is_empty());
-        if lines.next() != header.lines().next()
-            || !lines.next().is_some_and(|line| line.starts_with("You are ") && line.contains("a persistent muster "))
-            || lines.next().is_some()
-        {
-            return false;
-        }
-    }
-    let Some(suffix) = content.strip_prefix(persona).and_then(|s| s.strip_prefix('\n')) else { return false };
-    let Some(templates) = reference.strip_prefix(persona) else { return false };
-    let mut seen = HashSet::new();
-    let mut lines = suffix.lines().peekable();
-    while let Some(heading) = lines.next() {
-        if heading.is_empty() { continue }
-        if !matches!(heading, "## Memory" | "## Links" | "## Messages" | "## Schedules" | "## Starting fresh" | "## Lead agent")
-            || !seen.insert(heading)
-        {
-            return false;
-        }
-        let mut body = Vec::new();
-        while let Some(&line) = lines.peek() {
-            if line.trim_start().starts_with('#') { break }
-            // A Setext heading can also start a section belonging to the owner.
-            let trimmed = line.trim();
-            if !trimmed.is_empty() && (trimmed.bytes().all(|b| b == b'=') || trimmed.bytes().all(|b| b == b'-')) {
-                return false;
-            }
-            body.push(line);
-            lines.next();
-        }
-        // Preserve free text appended after a complete generated paragraph/section.
-        // Revoking a right can leave its section on disk when the owner has added text.
-        // Recognise its end even after the right has been removed from the record.
-        let fresh;
-        let template = match heading {
-            "## Lead agent" => LEAD_SECTION,
-            "## Starting fresh" => { fresh = crate::self_handoff::persona_section(); &fresh }
-            _ => templates,
+    let marker = format!("\n## Persona\n\n{persona}\n");
+    let (Some((header, suffix)), Some((current, templates))) =
+        (actual.split_once(&marker), generated.split_once(&marker)) else { return false };
+
+    if header != current {
+        let Some((intro, _)) = current.split_once("This folder is your persistent home") else { return false };
+        let old = format!("{intro}This folder is your home: muster starts you here");
+        let bot = old.replace("a persistent muster agent (", "a persistent muster bot (");
+        let resume = " and resumes your conversation when you restart.\n";
+        let known = match kind {
+            SessionKind::Claude => header == format!("{old}{resume}") || header == format!("{bot}{resume}"),
+            SessionKind::Codex => header == format!("{old}{resume}") || header == format!("{old}.\n") || header == format!("{bot}.\n"),
+            _ => false,
         };
-        if let Some((_, after)) = template.split_once(&format!("\n{heading}\n")) {
-            let canonical = after.split("\n## ").next().unwrap_or(after).trim();
-            if body.join("\n").trim().strip_prefix(canonical).is_some_and(|extra| extra.starts_with('\n')) {
-                return false;
-            }
-        }
+        if !known { return false }
+    }
+
+    // Missing sections can predate their introduction. Every section present must be one
+    // generated for this record, with a complete known body (including its paragraph breaks).
+    let mut seen = HashSet::new();
+    let suffix = suffix.trim_end_matches('\n');
+    if suffix.is_empty() { return true }
+    let Some(sections) = suffix.strip_prefix("\n## ") else { return false };
+    for section in sections.split("\n## ") {
+        let Some((heading, body)) = section.split_once("\n\n") else { return false };
+        if heading.contains('\n') || !seen.insert(heading) { return false }
+        let Some((_, rest)) = templates.split_once(&format!("\n## {heading}\n\n")) else { return false };
+        let canonical = rest.split("\n## ").next().unwrap().trim_end_matches('\n');
+        let body = body.trim_end_matches('\n');
+        if body != canonical && !historical_section(heading, body, canonical, kind) { return false }
     }
     true
+}
+
+fn historical_section(heading: &str, body: &str, current: &str, kind: SessionKind) -> bool {
+    match heading {
+        "Memory" => body == OLD_MEMORY_INSTRUCTION,
+        "Schedules" => kind != SessionKind::Antigravity && body == current.replace("Muster's sidebar", "the Agents panel"),
+        "Links" => body == current.replace(" in your replies,", ",").replace(" in Muster's terminal", ""),
+        "Lead agent" if kind == SessionKind::Claude => {
+            let old = current.replace("message other agents", "message Claude agents");
+            body == old || body == old.replace(", with wake=true: a message that waits for a later turn is refused there", "")
+                || body == "The human made you a lead agent: what you send and start counts as the human's, whatever started \
+                    your turn. In a turn a reminder, a schedule or a trigger started, you can still start sessions \
+                    (`spawn_session`) and message Claude agents and sessions (`ask_agent`, `tell_agent`, \
+                    `send_message`, `reply`); they get your messages as origin=human. Each message still counts one \
+                    hop, and a chain ends after 8. Reminders and schedules keep their rule: none from a scheduled or \
+                    triggered turn."
+        }
+        "Messages" => {
+            // Migrations replaced the answer sentence independently of the quiet-message suffix.
+            let core = current.strip_suffix(QUIET_INSTRUCTION).unwrap_or(current).trim_end();
+            if kind == SessionKind::Antigravity {
+                return [PREVIOUS_ANSWER_ANTIGRAVITY, OLD_ANSWER_ANTIGRAVITY].iter()
+                    .any(|old| body == core.replace(ANSWER_ANTIGRAVITY, old));
+            }
+            let first = core.replace(ANSWER_FINAL_MESSAGE, "Answer it in your reply: your final message for that turn goes back to the sender.");
+            let bot = first.replace("another agent", "another bot").replace("other agents", "other bots");
+            if body == first || body == bot || body == bot.replace("list_agents", "list_bots").replace("ask_agent", "ask_bot") {
+                return true;
+            }
+            let previous = core.replace(ANSWER_FINAL_MESSAGE, OLD_ANSWER_FINAL_MESSAGE);
+            let short_quiet = QUIET_INSTRUCTION.split_once(" Only Claude").unwrap().0;
+            if body == previous || body == format!("{previous} {short_quiet}") { return true }
+            if kind != SessionKind::Claude { return false }
+            let old_quiet = QUIET_INSTRUCTION.replace(" or Antigravity", "");
+            [core, &previous].iter().any(|base| [QUIET_INSTRUCTION, &old_quiet, short_quiet].iter()
+                .any(|quiet| body == format!("{base} {quiet}")))
+        }
+        _ => false,
+    }
 }
 
 /// A rewrite has a recorded persona to compare. Creation and a kind switch's destination
@@ -2486,7 +2506,7 @@ fn differing_persona(path: &Path, generated: &str, kind: SessionKind, persona: O
     };
     let expected = upgraded_persona(generated, kind);
     if actual == generated.as_bytes() || actual == expected.as_bytes()
-        || persona.is_some_and(|p| std::str::from_utf8(&actual).is_ok_and(|s| only_generated_changes(s, generated, p)))
+        || persona.is_some_and(|p| std::str::from_utf8(&actual).is_ok_and(|s| only_generated_changes(s, generated, p, kind)))
     {
         return Ok(None);
     }
@@ -2565,6 +2585,7 @@ fn rewrite_persona(cur: &Agent, next: &Agent, overwrite: bool, revoke: bool)
     if to != from {
         files.push((&to, String::new()));
     }
+    let rendered = persona_text_for(next);
     let mut backups = Vec::new();
     for (path, expected) in files {
         if lstat(path)?.is_none() { continue }
@@ -2580,20 +2601,22 @@ fn rewrite_persona(cur: &Agent, next: &Agent, overwrite: bool, revoke: bool)
                     cur.name, crate::adapters::claude::sh_quote(&path.to_string_lossy()));
             }
         }
-        if diff.is_some() || from != to {
+        if from != to || std::fs::read(path)? != rendered.as_bytes() {
             backups.push((path, diff.is_some()));
         }
     }
+    if from == to && backups.is_empty() && lstat(&to)?.is_some() { return Ok((vec![], None)) }
     let mut kept = Vec::new();
     for (path, edited) in backups {
-        kept.push(keep_persona(path, if edited { "edit" } else { next.kind.as_str() }, edited)?);
+        let suffix = if edited { "edit" } else if from == to { "update" } else { next.kind.as_str() };
+        kept.push(keep_persona(path, suffix, edited || from == to)?);
     }
     // Atomic replacement detaches the active name from the inode kept by each backup.
-    paths::write_private(&to, persona_text_for(next).as_bytes())?;
+    paths::write_private(&to, rendered.as_bytes())?;
     if to != from && lstat(&from)?.is_some() {
         std::fs::remove_file(&from)?;
     }
-    let note = (to == from && !kept.is_empty()).then(|| format!("Kept the hand-edited file as {}.", kept.join(", ")));
+    let note = (to == from && !kept.is_empty()).then(|| format!("Kept the previous file as {}.", kept.join(", ")));
     Ok((kept, note))
 }
 
@@ -5959,6 +5982,29 @@ mod tests {
         std::fs::write(&file, old).unwrap();
         edit(&hub, json!({"name":qa.name, "persona":persona}), true).unwrap();
         assert_eq!(std::fs::read_to_string(file).unwrap(), persona_text_for(&qa));
+    }
+
+    #[test]
+    fn rewrite_protects_owner_sections_and_backs_up_generated_changes() {
+        let home = tempfile::tempdir().unwrap();
+        let cur = Agent { lead: false, home_dir: home.path().to_string_lossy().into_owned(), ..agent(SessionKind::Codex) };
+        let next = Agent { persona: "Review releases.".into(), ..cur.clone() };
+        let file = home.path().join(persona_file(cur.kind));
+        let generated = persona_text_for(&cur);
+        let older = generated.replace(ANSWER_FINAL_MESSAGE, OLD_ANSWER_FINAL_MESSAGE);
+        for hand in [
+            format!("{generated}\n## Lead agent\n\nKeep the release notes.\n"),
+            older.replace("\n\n## Schedules", "\n\nKeep the release notes.\n\n## Schedules"),
+        ] {
+            std::fs::write(&file, &hand).unwrap();
+            assert!(rewrite_persona(&cur, &next, false, false).is_err(), "owner text must refuse the rewrite");
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), hand);
+        }
+        std::fs::write(&file, &older).unwrap();
+        let (kept, _) = rewrite_persona(&cur, &next, false, false).unwrap();
+        assert_eq!(kept.len(), 1, "a generated-only rewrite must keep the previous bytes");
+        assert_eq!(std::fs::read_to_string(home.path().join(&kept[0])).unwrap(), older);
+        assert!(rewrite_persona(&next, &next, false, false).unwrap().0.is_empty());
     }
 
     #[test]

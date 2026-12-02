@@ -532,6 +532,20 @@ async fn dispatch_inner(hub: &Arc<Hub>, who: &Principal, method: &str, params: V
         // `muster config antigravity-messaging [on|off]` (src/agy_switch.rs). No device scope, no
         // MCP tool; on takes the owner, shown by the connection (`owner_proof`: a terminal outside
         // every Muster session, or Muster's window), never just a missing `from_session`.
+        "card_writer.get" => Ok(json!({"writer": crate::card_writer::setting(hub)?})),
+        "card_writer.set" => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct P { writer: String, from_session: Option<SessionId> }
+            let p: P = parse(params)?;
+            if p.from_session.is_some() {
+                return Err(RpcError("only the owner changes card-writer".into()));
+            }
+            owner_proof(hub, who, via).await.map_err(|why| RpcError(format!("only the owner changes card-writer ({why})")))?;
+            if p.writer != "off" { crate::agents::check_name(&p.writer)?; }
+            hub.store().save_runtime("card-writer", &p.writer)?;
+            Ok(json!({"writer": p.writer}))
+        }
         "antigravity_messaging.get" => Ok(json!({ "on": crate::agy_switch::on(hub) })),
         "antigravity_messaging.set" => {
             #[derive(Deserialize)]
@@ -1791,7 +1805,7 @@ fn widening(method: &str) -> bool {
 /// (`prefs.set {antigravity_messaging}`, what the ⋯ menu sends, and `antigravity_messaging.set`).
 fn by_window(method: &str, params: &Value) -> bool {
     widening(method)
-        || method == "antigravity_messaging.set"
+        || matches!(method, "antigravity_messaging.set" | "card_writer.set")
         || (method == "prefs.set" && ["auto_reset", "antigravity_messaging"].iter().any(|k| params.get(*k).is_some()))
 }
 
@@ -4460,6 +4474,23 @@ mod tests {
             let spawn = json!({"channel_id": 1, "kind": "antigravity", "prompt": "build it", "from_session": from});
             assert!(!refused(call(&hub, "session.spawn", spawn).await), "new from {from}");
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn card_writer_setting_requires_the_owner_for_both_values() {
+        let (hub, _st, peer, _cli) = hub_with_cli_connection();
+        let (window, _w) = window_link();
+        hub.claim_window(31, None).unwrap();
+        hub.set_pid_for_test(2, Some(std::process::id()));
+        for writer in ["card-writer", "off"] {
+            let p = json!({"writer":writer});
+            assert!(error_text(&http(&hub,peer,"card_writer.set",p.clone()).await).contains("inside a Muster session"));
+            assert!(error_text(&ws_call(&hub,31,&window,"card_writer.set",p).await).contains("started in one of Muster's sessions"));
+        }
+        hub.set_pid_for_test(2,None);
+        assert_eq!(http(&hub,peer,"card_writer.set",json!({"writer":"card-writer"})).await["result"]["writer"],"card-writer");
+        assert_eq!(ws_call(&hub,31,&window,"card_writer.set",json!({"writer":"off"})).await["result"]["writer"],"off");
     }
 
     /// One call over Muster's WebSocket as `ws_session` routes it (`handle_request`), from

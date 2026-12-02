@@ -356,6 +356,16 @@ pub fn decide(payload: &[u8], config: Option<Config>) -> Value {
     combine(&run_guards(guards, &input, &cwd, answer))
 }
 
+pub(crate) fn card_problems(config: &Config, tool: &str, fields: &Value) -> Vec<String> {
+    let guards = config.guards.iter().filter(|g| matches(&g.matcher, tool)).collect();
+    // The owner's hook can select its full wording checks for this daemon-generated payload.
+    let input = json!({"hook_event_name": "PreToolUse", "muster_card_writer": true,
+        "cwd": config.cwd, "permission_mode": "default", "tool_name": tool, "tool_input": fields});
+    run_guards(guards, &serde_json::to_vec(&input).unwrap(), Path::new(&config.cwd), answer)
+        .into_iter().filter_map(|(decision, reason)| (decision != Decision::Allow)
+            .then(|| reason.unwrap_or_else(|| format!("card guard returned {decision:?}")).chars().take(MAX_REASON).collect())).collect()
+}
+
 fn run_guards(guards: Vec<&Guard>, input: &[u8], cwd: &Path, read_answer: ReadAnswer) -> Vec<(Decision, Option<String>)> {
     std::thread::scope(|s| {
         let runs: Vec<_> = guards.into_iter().map(|g| s.spawn(move || run_guard(g, input, cwd, read_answer))).collect();

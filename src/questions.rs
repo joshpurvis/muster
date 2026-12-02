@@ -50,11 +50,12 @@ pub const LIST_MAX: usize = 200;
 pub const TAB_HOLD: std::time::Duration = std::time::Duration::from_secs(8);
 /// The sender label of an answer given in the Questions tab (as `ask` from the human's window).
 const HUMAN: &str = "human";
-const LETTERS: [&str; 6] = ["a", "b", "c", "d", "e", "f"];
+pub(crate) const LETTERS: [&str; 6] = ["a", "b", "c", "d", "e", "f"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Status {
+    Writing,
     Open,
     Answered,
     Withdrawn,
@@ -63,6 +64,7 @@ pub enum Status {
 impl Status {
     pub fn as_str(self) -> &'static str {
         match self {
+            Status::Writing => "writing",
             Status::Open => "open",
             Status::Answered => "answered",
             Status::Withdrawn => "withdrawn",
@@ -290,6 +292,8 @@ pub struct Answer {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Question {
+    #[serde(flatten)]
+    pub rewrite: crate::card_writer::Rewrite,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub changes: Option<Vec<QuestionRow>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -502,7 +506,11 @@ const PICTURE_EXT: [&str; 6] = ["png", "jpg", "jpeg", "gif", "webp", "svg"];
 /// without asking what it means (context, an example of what changes, lettered options with
 /// the asker's pick first and why), what happens if nobody answers, and the asker's note to
 /// itself. Every problem is listed, so one retry can fix them all.
-pub fn check(mut q: NewQuestion) -> Result<Checked, Vec<String>> {
+pub fn check(q: NewQuestion) -> Result<Checked, Vec<String>> {
+    check_fields(q, false)
+}
+
+pub(crate) fn check_fields(mut q: NewQuestion, copied: bool) -> Result<Checked, Vec<String>> {
     let mut p = Vec::new();
     let question = clean(&q.question);
     let context = clean(&q.context);
@@ -636,7 +644,7 @@ pub fn check(mut q: NewQuestion) -> Result<Checked, Vec<String>> {
             p.push(format!("picture {}: give an absolute path", i + 1));
         } else if !ext.as_deref().is_some_and(|e| PICTURE_EXT.contains(&e)) {
             p.push(format!("picture {}: png, jpg, gif, webp or svg only", i + 1));
-        } else if !std::fs::metadata(&path).is_ok_and(|m| m.is_file()) {
+        } else if !copied && !std::fs::metadata(&path).is_ok_and(|m| m.is_file()) {
             p.push(format!("picture {}: no file at {path}", i + 1));
         }
         if let Some(focus) = &pic.focus { focus.check(&mut p, &format!("picture {}", i + 1)); }
@@ -687,13 +695,14 @@ fn web_address(url: &str) -> bool {
 pub fn post(hub: &Hub, caller: SessionId, args: Value) -> anyhow::Result<Value> {
     let asker = who(hub, caller).context("calling session no longer exists")?;
     anyhow::ensure!(asker.kind != SessionKind::Shell, "only agent sessions post questions");
-    let new: NewQuestion = serde_json::from_value(args).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let new: NewQuestion = serde_json::from_value(args.clone()).map_err(|e| anyhow::anyhow!("{e}"))?;
     let c = check(new).map_err(|problems| anyhow::anyhow!(
         "Muster refused the question. Fix all of these and post it again:\n- {}", problems.join("\n- ")))?;
+    let rewrite = crate::card_writer::prepare(hub, args)?;
     let route = agents::outgoing(hub.agents().prov(caller));
     let now = now_ms();
     let q = Question {
-        id: 0, status: Status::Open, created_at: now, updated_at: now, asker, origin: route.origin, hop: route.hop,
+        id: 0, status: if rewrite.writing.is_some() { Status::Writing } else { Status::Open }, rewrite, created_at: now, updated_at: now, asker, origin: route.origin, hop: route.hop,
         passed_on_by: None, product: c.product, question: c.question, context: c.context, example: c.example,
         kind: c.kind, options: c.options, pick: c.pick, if_no_answer: c.if_no_answer, holding_up: c.holding_up,
         area: c.area, pictures: c.pictures, links: c.links, details: c.details, note_to_self: c.note_to_self,
@@ -708,6 +717,11 @@ pub fn post(hub: &Hub, caller: SessionId, args: Value) -> anyhow::Result<Value> 
             "you have {n} open questions (at most {MAX_OPEN_PER_ASKER}); withdraw some with withdraw_question first"),
         Err(InsertRefusal::Full(n)) => anyhow::bail!("{n} questions are open in Muster (at most {MAX_OPEN}); try again once some are answered"),
     };
+    if q.status == Status::Writing {
+        hub.card_work.notify_one();
+        return Ok(json!({"number":id,"question":format!("Q{id}"),"status":"writing",
+            "note":crate::card_writer::post_note(&format!("Q{id}"))}));
+    }
     if let Ok(Some(stored)) = hub.store().question(id) {
         publish(hub, &stored);
     }
@@ -737,11 +751,12 @@ pub fn withdraw(hub: &Hub, caller: SessionId, number: i64, reason: &str) -> anyh
     anyhow::ensure!((5..=500).contains(&reason.chars().count()), "reason: say in a few words why (5 to 500 characters)");
     let (q, ()) = hub.store().update_question(number, |q| {
         anyhow::ensure!(same(&q.asker, &me), "Q{number} was asked by {}, not you: only the asker withdraws a question", q.asker.label);
-        anyhow::ensure!(q.status == Status::Open, "Q{number} is {} already", q.status.as_str());
+        anyhow::ensure!(matches!(q.status, Status::Open | Status::Writing), "Q{number} is {} already", q.status.as_str());
         q.status = Status::Withdrawn;
         q.withdrawn = Some(Withdrawn { at: now_ms(), reason });
         Ok(())
     })?;
+    crate::card_writer::take_back(hub,false,q.id,1,&q.rewrite)?;
     publish(hub, &q);
     Ok(json!({"number": q.id, "question": format!("Q{}", q.id), "status": q.status}))
 }
@@ -749,6 +764,7 @@ pub fn withdraw(hub: &Hub, caller: SessionId, number: i64, reason: &str) -> anyh
 /// Tell the human's windows that `q` changed (`question_upserted`, the whole question as
 /// `question.get` returns it). Devices don't get it (`rpc::forwarded`).
 pub fn publish(hub: &Hub, q: &Question) {
+    if q.rewrite.writing.is_some() { return }
     hub.emit(crate::hub::ServerEvent::QuestionUpserted(view(hub, q, true)));
 }
 
@@ -828,6 +844,7 @@ pub async fn record(hub: &Arc<Hub>, caller: SessionId, args: Record) -> anyhow::
     };
     let (stored, ()) = hub.store().update_question(args.number, |q| {
         match q.status {
+            Status::Writing => anyhow::bail!("card-writer is still writing this question"),
             Status::Open => {}
             Status::Answered => {
                 let Some(a) = q.answer.as_mut() else { anyhow::bail!("Q{} was answered already", q.id) };
@@ -903,6 +920,7 @@ pub async fn answer_in_tab(hub: &Arc<Hub>, number: i64, pick: Vec<String>, words
     };
     let (q, ()) = hub.store().update_question(number, |q| {
         match q.status {
+            Status::Writing => anyhow::bail!("card-writer is still writing this question"),
             Status::Open => {}
             Status::Answered => anyhow::bail!("Q{} was answered already{}", q.id, answered_by(q.answer.as_ref())),
             Status::Withdrawn => anyhow::bail!("Q{} was withdrawn by {}{}", q.id, q.asker.label,
@@ -997,6 +1015,11 @@ pub fn undo(hub: &Arc<Hub>, number: i64, answered_at: Option<i64>) -> anyhow::Re
     Ok(view(hub, &q, true))
 }
 
+pub(crate) fn picture_file(i: usize, pic: &Picture) -> String {
+    let ext = std::path::Path::new(&pic.path).extension().and_then(|s| s.to_str()).unwrap_or("png");
+    format!("{i}.{ext}")
+}
+
 /// `question.picture`: picture `index` (from 0) of question `number`, as a data URI for the tab.
 /// Read as the image panel reads a file: a regular file (no symlink at the end), at most 8 MiB,
 /// and an image by its content (PNG, JPEG, GIF, WebP, or SVG, which `<img>` shows without running
@@ -1004,9 +1027,11 @@ pub fn undo(hub: &Arc<Hub>, number: i64, answered_at: Option<i64>) -> anyhow::Re
 pub fn picture(hub: &Hub, number: i64, index: usize) -> anyhow::Result<Value> {
     use base64::Engine;
     let q = hub.store().question(number)?.with_context(|| format!("no question Q{number}"))?;
+    anyhow::ensure!(q.rewrite.writing.is_none(), "no question Q{number}");
     let p = q.pictures.get(index).with_context(|| format!("Q{number} has no picture {}", index + 1))?;
-    let rel = p.path.trim_start_matches('/');
-    let (mime, bytes) = crate::panel_apps::read_image(std::path::Path::new("/"), rel)?;
+    let (mime, bytes) = if q.rewrite != Default::default() {
+        crate::panel_apps::read_image(&hub.store().question_dir(number), &picture_file(index,p))?
+    } else { crate::panel_apps::read_image(std::path::Path::new("/"), p.path.trim_start_matches('/'))? };
     Ok(json!({
         "src": format!("data:{mime};base64,{}", base64::engine::general_purpose::STANDARD.encode(&bytes)),
         "caption": p.caption,
@@ -1025,10 +1050,14 @@ fn local_time(ms: i64) -> String {
         .unwrap_or_else(|_| ms.to_string())
 }
 
-fn option_line(q: &Question, o: &Choice) -> String {
-    let pick = if q.pick.contains(&o.letter) { " (your pick)" } else { "" };
-    let why = o.why.as_deref().map(|w| format!(" - {w}")).unwrap_or_default();
-    format!("{}) {}{pick}{why}", o.letter, o.text)
+/// Return both wordings of a selected option, including in the full question repeated below the answer.
+fn answer_option(q: &Question, index: usize, selected: bool) -> String {
+    let option = &q.options[index];
+    let mut line = format!("{}) {}", option.letter, option.text);
+    if selected && let Some(original) = q.rewrite.asked_as.as_ref().and_then(|v| v["options"][index]["text"].as_str()) {
+        line.push_str(&format!(" (you wrote: {original})"));
+    }
+    line
 }
 
 fn picked_comparison(q: &Question, o: &Choice, text: &mut String) {
@@ -1056,8 +1085,8 @@ fn picked_comparison(q: &Question, o: &Choice, text: &mut String) {
 /// question and the asker's note to itself. `note`: why it goes to someone other than the asker.
 pub fn delivered_text(q: &Question, a: &Answer, note: Option<&str>) -> String {
     let mut t = String::new();
-    let chosen: Vec<String> = q.options.iter().filter(|o| a.picked.contains(&o.letter))
-        .map(|o| format!("{}) {}", o.letter, o.text)).collect();
+    let chosen: Vec<String> = q.options.iter().enumerate().filter(|(_, o)| a.picked.contains(&o.letter))
+        .map(|(i, _)| answer_option(q, i, true)).collect();
     t.push_str(&format!("Answer to your question Q{}: ", q.id));
     if chosen.is_empty() {
         t.push_str("in the human's own words (below).\n");
@@ -1088,9 +1117,12 @@ pub fn delivered_text(q: &Question, a: &Answer, note: Option<&str>) -> String {
     t.push_str(&format!("Context: {}\nExample: {}\n", q.context, q.example));
     if !q.options.is_empty() {
         t.push_str("Options:\n");
-        for o in &q.options {
-            t.push_str(&format!("  {}\n", option_line(q, o)));
-            if a.picked.contains(&o.letter) {
+        for (i, o) in q.options.iter().enumerate() {
+            let selected = a.picked.contains(&o.letter);
+            let pick = if q.pick.contains(&o.letter) { " (your pick)" } else { "" };
+            let why = o.why.as_deref().map(|w| format!(" - {w}")).unwrap_or_default();
+            t.push_str(&format!("  {}{pick}{why}\n", answer_option(q, i, selected)));
+            if selected {
                 picked_comparison(q, o, &mut t);
             }
         }
@@ -1333,6 +1365,7 @@ pub fn view(hub: &Hub, q: &Question, full: bool) -> Value {
             "withdrawn": q.withdrawn,
         })
     };
+    if let Some(o) = v.as_object_mut() { o.remove("writing"); }
     v["number"] = json!(format!("Q{}", q.id));
     if q.status == Status::Open {
         v["asker_now"] = asker_now(hub, q);
@@ -1350,6 +1383,7 @@ pub fn view(hub: &Hub, q: &Question, full: bool) -> Value {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Filter {
+    Writing,
     #[default]
     Open,
     Answered,
@@ -1360,6 +1394,7 @@ pub enum Filter {
 impl Filter {
     fn status(self) -> Option<Status> {
         match self {
+            Filter::Writing => Some(Status::Writing),
             Filter::Open => Some(Status::Open),
             Filter::Answered => Some(Status::Answered),
             Filter::Withdrawn => Some(Status::Withdrawn),
@@ -1420,6 +1455,9 @@ pub fn list(hub: &Hub, filter: Filter, mine: Option<&Who>, limit: Option<usize>,
 pub fn get(hub: &Hub, number: i64, viewer: Option<SessionId>) -> anyhow::Result<Value> {
     let missing = || format!("no question Q{number} (see list_questions)");
     let q = hub.store().question(number)?.with_context(missing)?;
+    if q.rewrite.writing.is_some() {
+        anyhow::ensure!(viewer.and_then(|sid| who(hub, sid)).is_some_and(|me| same(&q.asker, &me)), "{}", missing());
+    }
     if let Some(v) = viewer {
         anyhow::ensure!(may_read(hub, v, &q), "Q{number} was asked in another workspace, which yours can't read (see list_questions)");
     }

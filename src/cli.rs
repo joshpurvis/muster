@@ -489,6 +489,15 @@ fn env_session() -> Option<u32> {
 
 /// `muster config <setting> [on|off]`: print the setting, or change it (src/agy_switch.rs).
 pub fn config(d: &Discovery, setting: &str, value: Option<&str>) -> anyhow::Result<()> {
+    if setting == "card-writer" {
+        let r = match value {
+            None => client::rpc(d, "card_writer.get", json!({}))?,
+            Some(v) => client::rpc(d, "card_writer.set", json!({"writer": v, "from_session": env_session()}))?,
+        };
+        println!("card-writer {}", r["writer"].as_str().unwrap_or("off"));
+        return Ok(());
+    }
+    anyhow::ensure!(value.is_none_or(|v| matches!(v, "on" | "off")), "expected on or off");
     anyhow::ensure!(setting == crate::agy_switch::SETTING, "unknown setting `{setting}` (expected antigravity-messaging)");
     let r = match value {
         None => client::rpc(d, "antigravity_messaging.get", json!({}))?,

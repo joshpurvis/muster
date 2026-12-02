@@ -9,6 +9,7 @@ mod assets;
 mod auto_reset;
 mod addon;
 mod cache;
+mod card_writer;
 mod cli;
 mod client;
 mod codex_usage;
@@ -180,17 +181,17 @@ records an answer you typed in chat with `record_answer` (docs/MCP.md, \"Questio
     Statusline {
         agent: String,
     },
-    /// Show or change a Muster-wide setting. `antigravity-messaging` (off by default): whether
+    /// Show or change a Muster-wide setting. `card-writer` (off by default) names the agent that
+    /// rewords question and PR cards. Only the owner changes it. `antigravity-messaging` controls whether
     /// Muster types automated messages (agents' and sessions' messages, schedules, reminders,
     /// triggers, answers, panel events) into Antigravity agents and sessions. Turning it on works
     /// only in a terminal outside Muster (or in Muster's window); off works from anywhere.
     #[command(after_help = "Examples:\n  muster config antigravity-messaging\n  muster config antigravity-messaging off\n  \
 muster config antigravity-messaging on    (in a terminal outside Muster)")]
     Config {
-        #[arg(value_parser = ["antigravity-messaging"])]
+        #[arg(value_parser = ["antigravity-messaging", "card-writer"])]
         setting: String,
-        /// `on` or `off`; leave it out to print the current value.
-        #[arg(value_parser = ["on", "off"])]
+        /// Agent name or off for card-writer, on or off for antigravity-messaging. Omit to read.
         value: Option<String>,
     },
     /// Show whether the daemon is running.
@@ -2045,6 +2046,7 @@ async fn daemon_main(openrouter_key: Option<openrouter::ApiKey>, launch: Option<
     // Publish the helper only after application recovery succeeds. Existing
     // terminals keep this path even when the original build directory is removed.
     release.activate()?;
+    card_writer::resume(&hub)?;
     inject::spawn_tasks(hub.clone());
     panels::spawn(hub.clone());
     detect::spawn(hub.clone());
@@ -2088,6 +2090,7 @@ async fn daemon_main(openrouter_key: Option<openrouter::ApiKey>, launch: Option<
             prs::resume(&hub, cards).await;
         });
     }
+    card_writer::start(&hub);
     // Schedules: finish runs a previous backend left, then fire on time (src/schedules/); the
     // trigger watchers (git refs, GitHub through gh) and the OpenRouter spend sampler.
     schedules::spawn(hub.clone());

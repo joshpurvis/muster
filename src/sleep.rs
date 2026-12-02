@@ -741,15 +741,15 @@ impl Background {
     }
 }
 
-async fn refresh_background(hub: &Arc<Hub>, sid: SessionId) {
+/// Reconcile a nonzero count before a decision. Disk reads use the transcript cursors and
+/// happen outside the hub lock. The result applies only to the run that was scanned.
+pub(crate) fn reconcile_background(hub: &Hub, sid: SessionId) {
     let Some((generation, before)) = hub.background_of(sid) else { return };
     if before.tasks.is_empty() { return }
     let Some(config) = hub.launched_claude_config(sid, generation) else { return };
-    let Ok(Some((before, after))) = tokio::task::spawn_blocking(move || {
-        let mut after = before.clone();
-        after.scan(&Projects::open(&config)?);
-        Some((before, after))
-    }).await else { return };
+    let Some(projects) = Projects::open(&config) else { return };
+    let mut after = before.clone();
+    after.scan(&projects);
     hub.edit_background(sid, generation, |live| {
         if *live == before {
             *live = after;
@@ -762,6 +762,11 @@ async fn refresh_background(hub: &Arc<Hub>, sid: SessionId) {
             live.offsets.clear();
         }
     });
+}
+
+async fn refresh_background(hub: &Arc<Hub>, sid: SessionId) {
+    let hub = Arc::clone(hub);
+    let _ = tokio::task::spawn_blocking(move || reconcile_background(&hub, sid)).await;
 }
 
 /// What `blocker` reads about an agent's session besides its info.
@@ -1697,20 +1702,20 @@ fn wake_record(hub: &Hub, a: &Agent) {
     }
 }
 
-/// Put agents to sleep once their idle time runs out.
+/// Check idle sessions for completions once per sweep, then sleep agents whose timer ran out.
 async fn sweep(hub: &Arc<Hub>) {
     let now = now_ms();
+    let quiet_ms = check_every().as_millis() as i64;
+    for info in hub.sessions() {
+        if info.state == AgentState::Idle && info.background > 0
+            && now - idle_since(&info, human_at(hub, info.id, now)) >= quiet_ms
+        {
+            refresh_background(hub, info.id).await;
+        }
+    }
     for a in hub.agents().list() {
         if a.sleep_after_min.is_none() || a.asleep_at.is_some() {
             continue;
-        }
-        let Some(sid) = a.session_id else { continue };
-        // Background tasks that have finished without a hook saying so, once it is otherwise due.
-        if let Some(info) = hub.session(sid)
-            && info.background > 0
-            && due(&a, &info, human_at(hub, sid, now), now)
-        {
-            refresh_background(hub, sid).await;
         }
         let (info, f) = facts(hub, &a);
         let Some(info) = info else { continue };
@@ -2122,6 +2127,80 @@ mod tests {
         bg.transcript_result(&json!({"type":"user","origin":{"kind":"task-notification"},
             "message":{"role":"user","content":notice},"timestamp":"1970-01-01T00:00:00.009Z"}));
         assert_eq!(bg.running(), 0);
+    }
+
+    fn idle_agent_with_background_shell() -> (Arc<Hub>, Agent, PathBuf) {
+        use crate::terminal::testing::{live, serving_host};
+        let (service, dir, _) = serving_host("background-shell");
+        let hub = hub_with(false, false, Some(("CLAUDE_CONFIG_DIR", &dir)));
+        let edit = serde_json::from_value(json!({"name":"dozy","sleep_after_min":0})).unwrap();
+        let agent = crate::agents::update(&hub, edit, true).unwrap();
+        assert_eq!(agent.sleep_after_min, None);
+        hub.install_terminal_for_test(1, live(&service, 1, 1, &dir));
+        hub.edit_session_for_test(1, |s| {
+            s.state = AgentState::Idle;
+            s.state_since = 1;
+        });
+        let path = dir.join("projects/project/main.jsonl");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        File::create(&path).unwrap();
+        hub.edit_background(1, 1, |bg| {
+            bg.after_hook(Some(2), "PostToolUse", &json!({"tool_name":"Bash","tool_use_id":"call-1",
+                "tool_response":{"backgroundTaskId":"shell-alpha"},"transcript_path":path}));
+            bg.after_hook(Some(3), "Stop", &json!({"background_tasks":[
+                {"id":"shell-alpha","type":"local_bash","status":"running"}]}));
+        });
+        assert_eq!(hub.session(1).unwrap().background, 1);
+        (hub, agent, dir)
+    }
+
+    fn write_shell_finish(dir: &Path) {
+        let row = json!({"type":"user","origin":{"kind":"task-notification"},"message":{"content":
+            "<task-notification><task-id>shell-alpha</task-id><status>completed</status></task-notification>"}});
+        std::fs::write(dir.join("projects/project/main.jsonl"), format!("{row}\n")).unwrap();
+    }
+
+    #[tokio::test]
+    async fn background_shell_sweep_with_sleep_off() {
+        let (hub, a, dir) = idle_agent_with_background_shell();
+        sweep(&hub).await;
+        assert_eq!(hub.session(1).unwrap().background, 1);
+        write_shell_finish(&dir);
+        sweep(&hub).await;
+        assert_eq!(hub.session(1).unwrap().background, 0);
+        assert!(hub.agents().by_id(a.id).unwrap().asleep_at.is_none());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn background_shell_fresh_answer_before_sweep() {
+        use crate::relay::{Verdict, fresh_facts, fresh_verdict};
+        let (hub, a, dir) = idle_agent_with_background_shell();
+        hub.edit_session_for_test(1, |s| s.state_since = now_ms());
+        let facts = || fresh_facts(&hub, &a, hub.session(1).as_ref(), now_ms());
+        let running = facts();
+        assert!(running.working && matches!(fresh_verdict(&running, true), Verdict::Keep(_)));
+        write_shell_finish(&dir);
+        let finished = facts();
+        assert!(!finished.working, "finished shell still reports working");
+        assert!(matches!(fresh_verdict(&finished, true), Verdict::Fresh { .. }));
+        assert_eq!(hub.session(1).unwrap().background, 0);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn background_shell_move_before_sweep() {
+        let (hub, a, dir) = idle_agent_with_background_shell();
+        // A queued prompt keeps the fixture awake once the shell finishes.
+        hub.edit_session_for_test(1, |s| s.queued = 1);
+        let reason = || async {
+            sleep(&hub, &a.name, Why::Move).await.unwrap_err().downcast::<NotNow>().unwrap()
+        };
+        assert!(reason().await.reason().contains("background work still running"));
+        write_shell_finish(&dir);
+        assert_eq!(reason().await.reason(), "it has prompts waiting to be typed");
+        assert_eq!(hub.session(1).unwrap().background, 0);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

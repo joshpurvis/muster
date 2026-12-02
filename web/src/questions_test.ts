@@ -1,5 +1,5 @@
 import {
-  afterAnswer, ageText, choose, draftFor, howText, pickedText, readyToSend, sendsText, sortAnswered, sortOpen, typeWords,
+  afterAnswer, ageText, choose, draftFor, howText, matrixLetters, pickedText, readyToSend, sendsText, sortAnswered, sortOpen, typeWords,
   whatHappened, whoText,
 } from "./questions_model.ts";
 import type { Question, SessionInfo } from "./types.ts";
@@ -132,4 +132,14 @@ Deno.test("an answer's how and what happened, in plain words", () => {
 Deno.test("ages read like the mock", () => {
   equal([ageText(20_000), ageText(25 * 60_000), ageText(153 * 60_000), ageText(120 * 60_000), ageText(50 * 3600_000)],
     ["just now", "25 min", "2 h 33 min", "2 h", "2 d"]);
+});
+
+Deno.test("matrix columns follow the dock on narrow cards and cards with more than four choices", () => {
+  const card = q(1);
+  equal(matrixLetters(card, false, "b"), ["a", "b"]);
+  equal(matrixLetters(card, true, "b"), ["b"]);
+  card.options = [..."abcdef"].map((letter) => ({ letter, text: letter }));
+  equal(matrixLetters(card, false, "e"), ["e"]);
+  equal(matrixLetters(card, true, ""), ["a"]);
+  equal(matrixLetters(q(2, { options: [], kind: "own_words" }), false, ""), ["after"]);
 });

@@ -409,11 +409,21 @@ human"); the **Questions** tab is where the human sees and answers them (`web/sr
   when the backend has questions.
 - **The count**: on the tab, in "needs you" in the status line (sessions that need you plus open
   questions; its tooltip says which), and in the window title.
+- **Matrix questions** open with the usual title, context and one-line example. The table below
+  compares Today with each choice, change by change, followed by the worked example, Time,
+  Money, Usage, Risk and any action needed from you. An amber dashed “not on the card” marks
+  a missing fact. Column heads stick as you scroll. The asker's pick is labelled and the
+  columns you select are tinted. Below 760px of card space, or with five or six options,
+  the table shows Today beside one choice. The dock buttons switch the shown choice and
+  select your answer. An own-words card compares Today with After. The dock keeps your
+  answer box and Send together. Picture pairs show their focus area at natural size;
+  **Enlarge** grows both inside the card so you can scroll them together. Background and
+  technical notes are in **Details**. Cards without change rows keep the original layout.
 - **Layout**: a bar with **Open N** and **Answered N**; the list on the left (340px), "Holding up
   work" first, then "Can wait", oldest first in each, each row its number, the question, product,
   asker and age; the question on the right: its number, product, asker ("passed on by" a lead),
   when it was asked, an amber **Holding up work** tag, the question, its context, **Example**, its
-  pictures (click for full size; Esc or a click closes), the lettered options (each with its why;
+  pictures on the original layout (click for full size; Esc or a click closes), the lettered options (each with its why;
   the asker's pick is marked "<asker>'s pick" and starts out chosen), a box for the human's own
   words (every question; the only box for an "own words" question), then **If you don't answer**,
   **Holding up** and **After you answer** (where the asker is now: working, idle, cold, asleep or
@@ -492,13 +502,19 @@ merges, never a model.
   until it is back.
 - **Reading GitHub**: Muster reads every waiting card's pull request when the tab is shown and every
   2 minutes while it is (never in the background), and the card's **Check again** reads it now.
+- **Matrix PR cards** put Before and After the merge side by side, including in a phone-sized
+  window. Below the summary, the table shows changes, a worked example, picture pairs and
+  the four costs of merging. Missing facts show as amber dashed “not on the card” cells.
+  **Enlarge** grows each picture in the pair in place with linked scrolling. Who notices,
+  tests, undo and after-merge steps follow. Technical notes are folded in **Details**.
+  The GitHub checks and merge controls use the same dock on both layouts.
 - **Layout**: a bar with **Waiting N**, **Merged N** and **All N with titles ▾** (a list grouped
   **Ready to merge**, **Can't merge yet**, **Not now**, oldest first in each; Esc or the keyboard
   leaving it closes it); a strip of pills, one per pull request, each with a mark for its state (✓
   ready, ○ no checks or set aside, … checks running, ! new commits, ✕ refused or a failed check; a set-aside
   pill is dimmed; ← and → move between them); then one
   card fills the tab: repo, number, poster and when it was posted, the title as GitHub has it, a
-  banner when its state has one, what changes, **Who notices**, the pictures (before beside after,
+  banner when its state has one, what changes and (on the original layout) **Who notices**, the pictures (before beside after,
   in posting order), **<agent>'s words** (the tests it ran, how to undo it, what comes after the
   merge: marked as the agent's claim, not Muster's reading) and **Details** (the full commit, the
   agent's details, GitHub's words, the picture paths, the exact merge command).
@@ -543,7 +559,7 @@ merges, never a model.
   returns); they go to the poster and the card leaves the list until it is posted again. **Not now**
   moves it down the list and shows the next waiting card; on a card set aside the button reads
   **Undo Not now**.
-- **Pictures**: a tall picture is shown at most 60% of the window high; click (or Enter) for the
+- **Original-layout pictures**: a tall picture is shown at most 60% of the window high; click (or Enter) for the
   large view, on a solid ground with the rest of the tab out of reach: **Before | After** flips the
   pair in place, ← and → step through before 1, after 1, before 2…, Esc or a click outside the
   picture closes.

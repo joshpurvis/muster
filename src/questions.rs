@@ -27,7 +27,7 @@
 //! yet), `Answer::into` (the asker's current conversation or a fresh start), and the asker's
 //! awake/cold state, computed when listed (`asker_now`).
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
 use anyhow::Context;
@@ -97,8 +97,116 @@ pub enum Area {
     Other,
 }
 
+/// A comparison cell shared by question and pull request cards.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Cell {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub number: Option<String>,
+    pub text: String,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Costs {
+    pub time: String,
+    pub money: String,
+    pub usage: String,
+    pub risk: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Focus {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub x: Option<serde_json::Number>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub y: Option<serde_json::Number>,
+}
+
+impl Focus {
+    pub fn check(&self, problems: &mut Vec<String>, name: &str) {
+        for (axis, value) in [("x", &self.x), ("y", &self.y)] {
+            if !value.as_ref().and_then(serde_json::Number::as_f64).is_some_and(|v| (0.0..=100.0).contains(&v)) {
+                problems.push(format!("{name}.focus.{axis} must be between 0 and 100 percent"));
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QuestionRow {
+    #[serde(default)]
+    pub what: String,
+    #[serde(default)]
+    pub today: Cell,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<BTreeMap<String, Cell>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QuestionExample {
+    #[serde(default)]
+    pub case: String,
+    #[serde(default)]
+    pub today: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<BTreeMap<String, String>>,
+}
+
+/// Apply the same plain-text cleaning and character limits to both kinds of comparison.
+pub fn matrix_text(p: &mut Vec<String>, name: &str, value: &mut String, max: usize) {
+    *value = crate::prs::clean(value);
+    field(p, name, value, 1, max, false, "give a non-empty value");
+}
+
+pub fn matrix_optional(p: &mut Vec<String>, name: &str, value: &mut Option<String>, max: usize) {
+    if let Some(value) = value {
+        matrix_text(p, name, value, max);
+    }
+}
+
+pub fn require_changes(p: &mut Vec<String>, fields: &[(&str, bool)]) {
+    let names: Vec<_> = fields.iter().filter_map(|&(name, present)| present.then_some(name)).collect();
+    if !names.is_empty() {
+        p.push(format!("These fields show only in the before/after table, so send changes too: {}", names.join(", ")));
+    }
+}
+
+impl Cell {
+    fn plain_text(&self) -> String {
+        match &self.number {
+            Some(number) => format!("{number} {}", self.text),
+            None => self.text.clone(),
+        }
+    }
+
+    pub fn check(&mut self, p: &mut Vec<String>, name: &str, max: usize, needs_number: bool) {
+        matrix_text(p, &format!("{name}.text"), &mut self.text, max);
+        matrix_optional(p, &format!("{name}.number"), &mut self.number, 24);
+        if needs_number && self.number.is_none() {
+            p.push(format!("{name}.number is required in row 1"));
+        }
+    }
+}
+
+impl Costs {
+    pub fn check(&mut self, p: &mut Vec<String>, name: &str) {
+        for (slot, value) in [("time", &mut self.time), ("money", &mut self.money),
+                              ("usage", &mut self.usage), ("risk", &mut self.risk)] {
+            matrix_text(p, &format!("{name}.{slot}"), value, 140);
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Choice {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub costs: Option<Costs>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub needs_you: Option<String>,
     pub letter: String,
     pub text: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -107,6 +215,10 @@ pub struct Choice {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Picture {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub side: Option<crate::prs::Side>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focus: Option<Focus>,
     pub path: String,
     pub caption: String,
 }
@@ -178,6 +290,16 @@ pub struct Answer {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Question {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changes: Option<Vec<QuestionRow>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subject: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worked_example: Option<QuestionExample>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub technical: Option<String>,
     /// The number (Q<id>), from the row.
     #[serde(default)]
     pub id: i64,
@@ -258,6 +380,8 @@ impl Letters {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OptionIn {
+    pub costs: Option<Costs>,
+    pub needs_you: Option<String>,
     pub text: String,
     #[serde(default)]
     pub why: Option<String>,
@@ -267,6 +391,11 @@ pub struct OptionIn {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NewQuestion {
+    pub changes: Option<Vec<QuestionRow>>,
+    pub subject: Option<String>,
+    pub worked_example: Option<QuestionExample>,
+    pub background: Option<String>,
+    pub technical: Option<String>,
     pub question: String,
     #[serde(default)]
     pub context: String,
@@ -299,6 +428,11 @@ pub struct NewQuestion {
 /// The fields of a question that passed the check, cleaned (plain text, trimmed).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Checked {
+    pub changes: Option<Vec<QuestionRow>>,
+    pub subject: Option<String>,
+    pub worked_example: Option<QuestionExample>,
+    pub background: Option<String>,
+    pub technical: Option<String>,
     pub question: String,
     pub context: String,
     pub example: String,
@@ -344,13 +478,31 @@ fn optional(problems: &mut Vec<String>, name: &str, value: &Option<String>, max:
     }
 }
 
+/// An empty map on a lettered question is valid: every option then has a visible gap.
+fn after_entries<'a, T>(
+    problems: &mut Vec<String>, name: &str, kind: Kind, options: &[Choice], after: &'a mut Option<BTreeMap<String, T>>,
+) -> &'a mut BTreeMap<String, T> {
+    if let Some(map) = after {
+        if kind == Kind::OwnWords && !map.contains_key("after") {
+            problems.push(format!("{name}.after needs the key after for own_words"));
+        }
+        for key in map.keys() {
+            let known = if kind == Kind::OwnWords { key == "after" } else { options.iter().any(|o| &o.letter == key) };
+            if !known { problems.push(format!("{name}: unknown after key {key:?}")); }
+        }
+    } else {
+        problems.push(format!("{name}.after needs a map of outcomes"));
+    }
+    after.get_or_insert_with(BTreeMap::new)
+}
+
 const PICTURE_EXT: [&str; 6] = ["png", "jpg", "jpeg", "gif", "webp", "svg"];
 
 /// The check every question passes before it is stored: what the human needs to answer it
 /// without asking what it means (context, an example of what changes, lettered options with
 /// the asker's pick first and why), what happens if nobody answers, and the asker's note to
 /// itself. Every problem is listed, so one retry can fix them all.
-pub fn check(q: NewQuestion) -> Result<Checked, Vec<String>> {
+pub fn check(mut q: NewQuestion) -> Result<Checked, Vec<String>> {
     let mut p = Vec::new();
     let question = clean(&q.question);
     let context = clean(&q.context);
@@ -377,13 +529,25 @@ pub fn check(q: NewQuestion) -> Result<Checked, Vec<String>> {
     optional(&mut p, "details", &details, 2000, false);
 
     let mut options = Vec::new();
-    for (i, o) in q.options.iter().enumerate() {
+    let costs_expected = q.options.iter().any(|o| o.costs.is_some());
+    if q.changes.is_none() {
+        require_changes(&mut p, &[("options[].costs", costs_expected),
+            ("options[].needs_you", q.options.iter().any(|o| o.needs_you.is_some())),
+            ("worked_example", q.worked_example.is_some())]);
+    }
+    for (i, o) in q.options.iter_mut().enumerate() {
         let text = clean(&o.text);
         let why = clean_opt(o.why.as_deref());
         let Some(letter) = LETTERS.get(i) else { continue };
         field(&mut p, &format!("option {letter}"), &text, 1, 200, true, "");
         optional(&mut p, &format!("option {letter}'s why"), &why, 300, true);
-        options.push(Choice { letter: letter.to_string(), text, why });
+        if let Some(costs) = &mut o.costs {
+            costs.check(&mut p, &format!("option {letter} costs"));
+        } else if costs_expected {
+            p.push(format!("option {letter} needs costs (time, money, usage, risk) like the other options"));
+        }
+        matrix_optional(&mut p, &format!("option {letter} needs_you"), &mut o.needs_you, 160);
+        options.push(Choice { costs: o.costs.take(), needs_you: o.needs_you.take(), letter: letter.to_string(), text, why });
     }
     let mut pick: Vec<String> = q.pick.map(Letters::into_vec).unwrap_or_default()
         .into_iter().map(|l| l.trim().to_ascii_lowercase()).collect();
@@ -436,6 +600,27 @@ pub fn check(q: NewQuestion) -> Result<Checked, Vec<String>> {
             }
         }
     }
+    if let Some(rows) = &mut q.changes {
+        if !(1..=4).contains(&rows.len()) { p.push("changes needs 1 to 4 rows".into()); }
+        for (i, row) in rows.iter_mut().enumerate() {
+            let name = format!("changes row {}", i + 1);
+            matrix_text(&mut p, &format!("{name}.what"), &mut row.what, 60);
+            row.today.check(&mut p, &format!("{name}.today"), 140, i == 0);
+            for (key, cell) in after_entries(&mut p, &name, q.kind, &options, &mut row.after) {
+                cell.check(&mut p, &format!("{name}.after.{key}"), 140, false);
+            }
+        }
+    }
+    if let Some(ex) = &mut q.worked_example {
+        matrix_text(&mut p, "worked_example.case", &mut ex.case, 160);
+        matrix_text(&mut p, "worked_example.today", &mut ex.today, 300);
+        for (key, value) in after_entries(&mut p, "worked_example", q.kind, &options, &mut ex.after) {
+            matrix_text(&mut p, &format!("worked_example.after.{key}"), value, 300);
+        }
+    }
+    matrix_optional(&mut p, "subject", &mut q.subject, 40);
+    matrix_optional(&mut p, "background", &mut q.background, 1200);
+    matrix_optional(&mut p, "technical", &mut q.technical, 1600);
     if q.pictures.len() > 6 {
         p.push(format!("at most 6 pictures (it has {})", q.pictures.len()));
     }
@@ -454,7 +639,8 @@ pub fn check(q: NewQuestion) -> Result<Checked, Vec<String>> {
         } else if !std::fs::metadata(&path).is_ok_and(|m| m.is_file()) {
             p.push(format!("picture {}: no file at {path}", i + 1));
         }
-        pictures.push(Picture { path, caption });
+        if let Some(focus) = &pic.focus { focus.check(&mut p, &format!("picture {}", i + 1)); }
+        pictures.push(Picture { path, caption, side: pic.side, focus: pic.focus.clone() });
     }
     if q.links.len() > 4 {
         p.push(format!("at most 4 links (it has {})", q.links.len()));
@@ -478,7 +664,8 @@ pub fn check(q: NewQuestion) -> Result<Checked, Vec<String>> {
         return Err(p);
     }
     Ok(Checked { question, context, example, kind: q.kind, options, pick, if_no_answer, note_to_self, holding_up,
-        product, area: q.area, details, pictures, links })
+        product, area: q.area, details, pictures, links,
+        changes: q.changes, subject: q.subject, worked_example: q.worked_example, background: q.background, technical: q.technical })
 }
 
 /// An http(s) address a card may open (as web/src/links.ts `webAddress`): no spaces, control
@@ -510,6 +697,7 @@ pub fn post(hub: &Hub, caller: SessionId, args: Value) -> anyhow::Result<Value> 
         passed_on_by: None, product: c.product, question: c.question, context: c.context, example: c.example,
         kind: c.kind, options: c.options, pick: c.pick, if_no_answer: c.if_no_answer, holding_up: c.holding_up,
         area: c.area, pictures: c.pictures, links: c.links, details: c.details, note_to_self: c.note_to_self,
+        changes: c.changes, subject: c.subject, worked_example: c.worked_example, background: c.background, technical: c.technical,
         default: None, answer: None, withdrawn: None,
     };
     let id = match hub.store().insert_question(&q, MAX_OPEN_PER_ASKER, MAX_OPEN)? {
@@ -843,6 +1031,27 @@ fn option_line(q: &Question, o: &Choice) -> String {
     format!("{}) {}{pick}{why}", o.letter, o.text)
 }
 
+fn picked_comparison(q: &Question, o: &Choice, text: &mut String) {
+    let Some(rows) = &q.changes else { return };
+    let missing = "not on the card";
+    for row in rows {
+        let after = row.after.as_ref().and_then(|cells| cells.get(&o.letter)).map(Cell::plain_text);
+        text.push_str(&format!("    {}: {} -> {}\n", row.what, row.today.plain_text(), after.as_deref().unwrap_or(missing)));
+    }
+    if let Some(ex) = &q.worked_example {
+        let after = ex.after.as_ref().and_then(|cells| cells.get(&o.letter)).map(String::as_str).unwrap_or(missing);
+        text.push_str(&format!("    Example ({}): {} -> {after}\n", ex.case, ex.today));
+    }
+    let costs = o.costs.as_ref();
+    for (label, value) in [("Time", costs.map(|c| &c.time)), ("Money", costs.map(|c| &c.money)),
+                           ("Usage", costs.map(|c| &c.usage)), ("Risk", costs.map(|c| &c.risk))] {
+        text.push_str(&format!("    {label}: {}\n", value.map(String::as_str).unwrap_or(missing)));
+    }
+    if q.options.iter().any(|option| option.needs_you.is_some()) {
+        text.push_str(&format!("    Needs from you: {}\n", o.needs_you.as_deref().unwrap_or(missing)));
+    }
+}
+
 /// The message an answer is delivered with: the answer, who recorded it and how, then the whole
 /// question and the asker's note to itself. `note`: why it goes to someone other than the asker.
 pub fn delivered_text(q: &Question, a: &Answer, note: Option<&str>) -> String {
@@ -881,6 +1090,9 @@ pub fn delivered_text(q: &Question, a: &Answer, note: Option<&str>) -> String {
         t.push_str("Options:\n");
         for o in &q.options {
             t.push_str(&format!("  {}\n", option_line(q, o)));
+            if a.picked.contains(&o.letter) {
+                picked_comparison(q, o, &mut t);
+            }
         }
     }
     t.push_str(&format!("If no answer, you said: {}\n", q.if_no_answer));
@@ -1354,6 +1566,88 @@ mod tests {
     }
 
     #[test]
+    fn comparison_fields_round_trip_and_old_records_keep_their_shape() {
+        let hub = fixture();
+        post(&hub, 3, good()).unwrap();
+        let old = serde_json::to_value(hub.store().question(1).unwrap().unwrap()).unwrap();
+        for key in ["changes", "subject", "worked_example", "background", "technical"] {
+            assert!(old.get(key).is_none());
+        }
+        assert!(old["options"][0].get("costs").is_none());
+        assert_eq!(serde_json::to_value(serde_json::from_value::<Question>(old.clone()).unwrap()).unwrap(), old);
+
+        let mut v = good();
+        v["question"] = json!("How many boxes should the shelf hold?");
+        v["changes"] = json!([{"what":"Boxes","today":{"number":"2","text":"on the shelf"},
+            "after":{"a":{"text":"one extra box"}}}]);
+        v["worked_example"] = json!({"case":"Friday delivery","today":"stack the boxes","after":{"a":"room for all"}});
+        v["subject"] = json!("Shelf space");
+        v["background"] = json!("The shelf fills on Fridays.");
+        v["technical"] = json!("Check the shelf plan.");
+        for option in v["options"].as_array_mut().unwrap() {
+            option["costs"] = json!({"time":"an hour","money":"none","usage":"none","risk":"none"});
+        }
+        v["options"][0]["needs_you"] = json!("Choose a shelf.");
+        let picture = std::env::current_dir().unwrap().join("web/m/icon.svg");
+        v["pictures"] = json!([{"path":picture,"caption":"Shelf today","side":"before","focus":{"x":0,"y":99.5}}]);
+        post(&hub, 3, v.clone()).unwrap();
+        let saved = serde_json::to_value(hub.store().question(2).unwrap().unwrap()).unwrap();
+        for key in ["changes", "worked_example", "subject", "technical", "background", "pictures"] {
+            assert_eq!(saved[key], v[key]);
+        }
+        assert_eq!(saved["options"][0]["costs"], v["options"][0]["costs"]);
+        assert_eq!(saved["options"][0]["needs_you"], v["options"][0]["needs_you"]);
+    }
+
+    #[test]
+    fn decision_fields_require_changes_but_folded_notes_do_not() {
+        let mut base = good();
+        base["background"] = json!("The shelf fills on Fridays.");
+        base["technical"] = json!("Review the shelf plan.");
+        base["subject"] = json!("Shelf space");
+        assert!(checked(base.clone()).is_ok());
+        for fields in [&["options[].costs"][..], &["options[].needs_you"], &["worked_example"],
+                       &["options[].costs", "options[].needs_you", "worked_example"]] {
+            let mut v = base.clone();
+            for &field in fields {
+                match field {
+                    "options[].costs" => for o in v["options"].as_array_mut().unwrap() {
+                        o["costs"] = json!({"time":"an hour","money":"none","usage":"none","risk":"none"});
+                    },
+                    "options[].needs_you" => v["options"][1]["needs_you"] = json!("Choose a shelf."),
+                    "worked_example" => v[field] = json!({"case":"Friday delivery","today":"stack the boxes","after":{}}),
+                    _ => unreachable!(),
+                }
+            }
+            assert_eq!(checked(v).unwrap_err(),
+                [format!("These fields show only in the before/after table, so send changes too: {}", fields.join(", "))]);
+        }
+    }
+
+    #[test]
+    fn comparison_refusals_list_missing_numbers_unknown_letters_limits_and_costs() {
+        let mut v = good();
+        let row = json!({"what":"Rows","today":{"text":"one"},"after":{"z":{"text":"x".repeat(141)}}});
+        v["changes"] = json!(vec![row; 5]);
+        v["options"][0]["costs"] = json!({"time":"", "money":"none"});
+        v["subject"] = json!("é".repeat(41));
+        v["worked_example"] = json!({"case":"case","today":"today","after":{"f":"yesterday"}});
+        v["pictures"] = json!([{"path":"/missing.svg","caption":"Shelf","focus":{"x":101,"y":-1}}]);
+        let problems = checked(v).unwrap_err().join("\n");
+        for part in ["1 to 4", "row 1.today.number", "unknown after key", "row 1.after.z.text", "option b needs costs",
+                     "costs.time", "costs.usage", "costs.risk", "subject", "worked_example", "focus.x", "focus.y"] {
+            assert!(problems.contains(part), "{part}: {problems}");
+        }
+        let mut v = without("options");
+        v.as_object_mut().unwrap().remove("pick");
+        v["kind"] = json!("own_words");
+        v["changes"] = json!([{"what":"Rows","today":{"number":"1","text":"row"},"after":{"after":{"text":"room"}}}]);
+        assert!(checked(v.clone()).is_ok());
+        v["changes"][0]["after"] = json!({});
+        assert!(checked(v).unwrap_err().join(" ").contains("key after"));
+    }
+
+    #[test]
     fn links_are_web_pages_or_muster_links() {
         let with = |urls: &[&str]| {
             let mut v = good();
@@ -1496,6 +1790,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_matrix_answer_repeats_the_picked_options_comparison() {
+        let hub = fixture();
+        let mut v = good();
+        v["question"] = json!("How much space should we reserve for boxes?");
+        v["options"] = json!([{"text":"Keep one shelf","why":"There is no extra work."},{"text":"Reserve two shelves"}]);
+        v["changes"] = json!([
+            {"what":"Capacity","today":{"number":"4","text":"boxes"},"after":{"b":{"number":"8","text":"boxes"}}},
+            {"what":"Overflow","today":{"text":"Stack on floor"},"after":{"a":{"text":"Use spare room"}}}
+        ]);
+        v["worked_example"] = json!({"case":"Friday delivery","today":"Split delivery","after":{"b":"Unload all at once"}});
+        for o in v["options"].as_array_mut().unwrap() {
+            o["costs"] = json!({"time":"one hour","money":"none","usage":"one shelf","risk":"less spare room"});
+        }
+        v["options"][1]["needs_you"] = json!("Approve the shelf plan");
+        post(&hub, 3, v).unwrap();
+        answer_in_tab(&hub, 1, vec!["b".into()], "", TAB_HOLD).await.unwrap();
+        let q = hub.store().question(1).unwrap().unwrap();
+        let text = delivered_text(&q, q.answer.as_ref().unwrap(), None);
+        assert!(text.starts_with("Answer to your question Q1: b) Reserve two shelves."));
+        assert!(text.contains(&[
+            "  a) Keep one shelf (your pick) - There is no extra work.",
+            "  b) Reserve two shelves",
+            "    Capacity: 4 boxes -> 8 boxes",
+            "    Overflow: Stack on floor -> not on the card",
+            "    Example (Friday delivery): Split delivery -> Unload all at once",
+            "    Time: one hour", "    Money: none", "    Usage: one shelf", "    Risk: less spare room",
+            "    Needs from you: Approve the shelf plan",
+        ].join("\n")), "{text}");
+    }
+
+    #[tokio::test]
     async fn the_answer_goes_to_the_asking_agent_by_name_after_a_fresh_start() {
         let hub = fixture();
         let writer = agent(&hub, "writer", SessionKind::Codex, 3);
@@ -1629,7 +1954,7 @@ mod tests {
         agent(&hub, "writer", SessionKind::Codex, 3);
         post(&hub, 3, good()).unwrap();
         let mut q = hub.store().question(1).unwrap().unwrap();
-        q.pictures = vec![Picture { path: evil.to_str().unwrap().into(), caption: "x".into() }];
+        q.pictures = vec![Picture { side: None, focus: None, path: evil.to_str().unwrap().into(), caption: "x".into() }];
         let a = Answer { picked: vec![], words: "ok\u{1b}[201~".into(), how: How::Chat, recorded_by: who(&hub, 2), at: 0,
             prov: None, from_label: None, into: Conversation::Current, delivery: interrupted() };
         let text = delivered_text(&q, &a, None);

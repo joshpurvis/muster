@@ -838,7 +838,19 @@ export interface PrSize {
   height: number;
 }
 
+export interface ComparisonCell {
+  number?: string;
+  text: string;
+}
+export type CardCosts = Record<"time" | "money" | "usage" | "risk", string>;
+export interface PictureFocus { x: number; y: number }
+
 export interface Pr {
+  comparison_rows?: { what: string; before: ComparisonCell; after: ComparisonCell }[];
+  subject?: string;
+  worked_example?: { case: string; before: string; after: string };
+  costs?: CardCosts;
+  technical?: string;
   id: number;
   /** "P3". */
   card: string;
@@ -853,7 +865,7 @@ export interface Pr {
   summary: string;
   who_notices: string;
   /** `too_tall`: left out by post_pr for being too tall to read (its size); `file` is empty then. */
-  pictures?: { path: string; caption: string; side: "before" | "after"; file: string; too_tall?: PrSize }[];
+  pictures?: { path: string; caption: string; side: "before" | "after"; focus?: PictureFocus; file: string; too_tall?: PrSize }[];
   tests: string;
   undo: string;
   after_merge: string;
@@ -888,6 +900,8 @@ export interface QuestionWho {
 }
 
 export interface QuestionChoice {
+  costs?: CardCosts;
+  needs_you?: string;
   letter: string;
   text: string;
   why?: string;
@@ -919,6 +933,11 @@ export interface QuestionAnswer {
 
 /** A question as `question.list {full: true}`, `question.get` and `question_upserted` give it. */
 export interface Question {
+  changes?: { what: string; today: ComparisonCell; after: Record<string, ComparisonCell> }[];
+  subject?: string;
+  worked_example?: { case: string; today: string; after: Record<string, string> };
+  background?: string;
+  technical?: string;
   id: number;
   /** "Q<id>". */
   number: string;
@@ -938,7 +957,7 @@ export interface Question {
   if_no_answer: string;
   holding_up?: string;
   area: "merge" | "money" | "public" | "customer_dns" | "other";
-  pictures?: { path: string; caption: string }[];
+  pictures?: { path: string; caption: string; side?: "before" | "after"; focus?: PictureFocus }[];
   links?: { label: string; url: string }[];
   details?: string;
   note_to_self: string;

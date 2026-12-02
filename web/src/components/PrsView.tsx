@@ -1,5 +1,5 @@
 // The PRs to merge tab (docs/UI.md "PRs to merge"): one pull request an agent wants merged fills
-// the tab, pictures first; a strip of pills switches between them. The dock at the bottom shows
+// the tab, with a comparison table or pictures first; a strip of pills switches between them. The dock at the bottom shows
 // what Muster itself read from GitHub (the four rules) and Merge. A click on Merge starts that
 // card's 5 second countdown with Cancel in Merge's exact place; only then does the window send
 // `pr.merge`, and Muster's own code (never a model) reads the pull request again and merges that
@@ -37,7 +37,7 @@ import { agents, sessions, toast } from "../state.ts";
 import { cardPeeks, closePeek } from "../card_peek.ts";
 import { CardCtx, CardPeek } from "./CardPeek.tsx";
 import { cx } from "../util.ts";
-import { LinkedText, peekTab } from "./QuestionsView.tsx";
+import { costSlots, LinkedText, MatrixBand, MatrixPictures, MatrixRow, MatrixTable, peekTab } from "./QuestionsView.tsx";
 import { PRS_TAB } from "../layout/tree.ts";
 
 const NARROW_PX = 760;
@@ -260,7 +260,7 @@ export function PrsView() {
             <div class="pb-stagewrap">
               <div class="pb-scroll" inert={peeking}>
                 <CardCtx.Provider value={{ tab: PRS_TAB, card: `#${current.number}` }}>
-                  <Stage key={current.id} p={current} now={now} onZoom={(index) => openZoom(current, index)} />
+                  <Stage key={current.id} narrow={narrow} p={current} now={now} onZoom={(index) => openZoom(current, index)} />
                   <Dock key={`dock-${current.id}-${current.post}`} p={current} now={now} order={order} onPick={pick} />
                 </CardCtx.Provider>
               </div>
@@ -270,7 +270,7 @@ export function PrsView() {
           : (
             <div class="qv-empty qv-empty-page">
               {filter === "waiting"
-                ? "No pull requests are waiting for you. When an agent has one ready for your merge, its card shows here with before and after pictures."
+                ? "No pull requests are waiting for you. When an agent has one ready for your merge, its card appears here."
                 : "Nothing merged from here yet."}
             </div>
           )}
@@ -400,13 +400,14 @@ function AllMenu({ list, filter, current, now, onPick, onClose }: {
   );
 }
 
-function Stage({ p, now, onZoom }: { p: Pr; now: number; onZoom: (index: number) => void }) {
+function Stage({ p, now, narrow, onZoom }: { p: Pr; now: number; narrow: boolean; onZoom: (index: number) => void }) {
   const b = banner(p, (at) => clockText(at, now));
   const s = cardState(p);
   const noChecks = p.verdict?.checks === "none";
   return (
     <div class="pb-stage" id="prs-stage" role="tabpanel" aria-labelledby={`prs-pill-${p.id}`}>
       <div class="qv-meta">
+        {!!p.comparison_rows?.length && <span class="qv-qn">{p.card}</span>}
         <span class="qv-prod">{p.repo}</span>
         <span class="qv-qn">#{p.number}</span>
         <span class="qv-who">{p.poster.label}</span>
@@ -423,8 +424,9 @@ function Stage({ p, now, onZoom }: { p: Pr; now: number; onZoom: (index: number)
         </div>
       )}
       <p class="qv-ctx"><LinkedText text={p.summary} /></p>
+      {p.comparison_rows?.length ? <PrMatrix key={p.post} p={p} narrow={narrow} onZoom={onZoom} /> : null}
       <p class="qv-ex"><b>Who notices</b><LinkedText text={p.who_notices} /></p>
-      <Pictures p={p} stale={s === "stale"} onZoom={onZoom} />
+      {!p.comparison_rows?.length && <Pictures p={p} stale={s === "stale"} onZoom={onZoom} />}
       <section class="pm-words" aria-label={`${p.poster.label}'s words`}>
         <div class="pm-h">{p.poster.label}'s words</div>
         <div class="qv-fate">
@@ -440,6 +442,7 @@ function Stage({ p, now, onZoom }: { p: Pr; now: number; onZoom: (index: number)
       <details class="qv-details">
         <summary>Details</summary>
         <p>Posted for commit {p.head_sha}{p.github?.head_sha && p.github.head_sha !== p.head_sha ? `\nGitHub's newest: ${p.github.head_sha}` : ""}</p>
+        {p.technical && <p class="pm-details-text"><b>Technical</b><br /><LinkedText text={p.technical} /></p>}
         {p.details && <p class="pm-details-text"><LinkedText text={p.details} /></p>}
         {p.refused?.github_said && <p>GitHub said: {p.refused.github_said}</p>}
         {p.read_error && <p>The last read failed ({clockText(p.read_error.at, now)}): {p.read_error.text}</p>}
@@ -464,6 +467,32 @@ function MergedBlock({ p, now }: { p: Pr; now: number }) {
       </div>
     </div>
   );
+}
+
+function PrMatrix({ p, narrow, onZoom }: { p: Pr; narrow: boolean; onZoom: (i: number) => void }) {
+  const columns = [{ key: "before", title: "Before" }, { key: "after", title: "After the merge", chosen: true }];
+  const list = p.pictures ?? [];
+  useEffect(() => list.forEach((x, i) => !x.too_tall && loadPrPicture(p, i)), [p.id, p.post, list.length]);
+  const omitted = leftOut(p);
+  const picture = (i: number | null) => {
+    if (i === null) return;
+    const pic = list[i];
+    const got = prPictures.value.get(pictureKey(p, i));
+    if (omitted(i)) return { ...pic, message: leftOutText(pic.caption, pic.too_tall ?? got?.tooTall, p.poster.label, !!pic.too_tall) };
+    return { ...pic, src: got?.src, message: got?.error, stale: cardState(p) === "stale", open: () => onZoom(i) };
+  };
+  const ex = p.worked_example;
+  return <MatrixTable columns={columns} small={narrow} subject={p.subject ?? "What changes"}>
+    {p.comparison_rows?.map((r, i) => <MatrixRow key={i} label={r.what} columns={columns}
+      values={[r.before, r.after]} />)}
+    {ex && <><MatrixBand count={2} label={`Example · ${ex.case}`} />
+      <MatrixRow columns={columns} label="In that case" values={[ex.before, ex.after]} />
+    </>}
+    {pairs(p).map((pair, i) => <MatrixPictures columns={columns} key={i} pair={[picture(pair.before), picture(pair.after)]} />)}
+    <MatrixBand count={2} label="What merging costs" />
+    {costSlots.map((slot) => <MatrixRow key={slot} columns={columns} label={slot[0].toUpperCase() + slot.slice(1)}
+      values={["—", p.costs?.[slot]]} />)}
+  </MatrixTable>;
 }
 
 function Pictures({ p, stale, onZoom }: { p: Pr; stale: boolean; onZoom: (index: number) => void }) {

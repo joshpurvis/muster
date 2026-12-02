@@ -397,6 +397,42 @@ pub fn tool_definitions() -> Vec<Value> {
     tools
 }
 
+fn card_text(max: u32) -> Value {
+    json!({"type":"string","minLength":1,"maxLength":max})
+}
+
+fn card_costs() -> Value {
+    let slot = card_text(140);
+    json!({"type":"object","properties":{"time":slot,"money":slot,"usage":slot,"risk":slot},
+        "required":["time","money","usage","risk"],"additionalProperties":false})
+}
+
+fn picture_focus() -> Value {
+    let percent = json!({"type":"number","minimum":0,"maximum":100});
+    json!({"type":"object","properties":{"x":percent,"y":percent},"required":["x","y"],"additionalProperties":false})
+}
+
+fn after_letters(cell: Value) -> Value {
+    json!({"type":"object","propertyNames":{"enum":["a","b","c","d","e","f","after"]},"additionalProperties":cell})
+}
+
+fn comparison_rows(question: bool) -> Value {
+    let cell = json!({"type":"object","properties":{"number":card_text(24),"text":card_text(if question {140} else {160})},
+        "required":["text"],"additionalProperties":false});
+    let before = if question { "today" } else { "before" };
+    let after = if question { after_letters(cell.clone()) } else { cell.clone() };
+    json!({"type":"array","minItems":1,"maxItems":4,"items":{"type":"object",
+        "properties":{"what":card_text(60),(before):cell,"after":after},
+        "required":["what",before,"after"],"additionalProperties":false}})
+}
+
+fn worked_example(question: bool) -> Value {
+    let before = if question { "today" } else { "before" };
+    let after = if question { after_letters(card_text(300)) } else { card_text(300) };
+    json!({"type":"object","properties":{"case":card_text(160),(before):card_text(300),"after":after},
+        "required":["case",before,"after"],"additionalProperties":false})
+}
+
 /// The pull request tools (src/prs.rs, docs/MCP.md "Pull requests to merge").
 fn pr_definitions() -> Vec<Value> {
     let line = |max: u32, d: &str| json!({"type":"string","maxLength":max,"description":d});
@@ -404,14 +440,16 @@ fn pr_definitions() -> Vec<Value> {
     let number = json!({"type":"integer","minimum":1,"description":"The pull request's number on GitHub."});
     vec![
         tool("post_pr", "Post a pull request for the human to merge",
-            "Put a pull request you want merged in the human's PRs to merge tab, as a card: what changes, before and after pictures, the tests you ran, how to undo it and what comes after. The human merges it there with one click, and Muster's own code merges it (never a model): it reads the pull request from GitHub again and merges only if it is open and not a draft, its newest commit is head_sha, it fits onto its base without conflicts and no GitHub check failed or is still running; then a merge commit (never squash), the branch kept. Returns at once, without calling GitHub. You get a message starting \"Merge result for <repo> #<n>\" (merged as commit X, or not and why) or \"Changes asked on\" with the human's words, by name if you are a named agent (also after a restart or fresh start), else to this session or the one that started it. Push first: if GitHub's newest commit isn't head_sha, the card goes stale, Merge is off and you are told to post it again. Posting the same repo and number again replaces your card (new commit, new pictures). Write for someone who knows the product but not the code: no file names or internal labels in summary or who_notices (put them in details). Pictures: screenshots of what changes, before and after, posted in pairs in order (first before with first after); a new page has an after alone. A picture more than 3 times as tall as it is wide (a full-page phone screenshot, 390 x 8000) is too tall to read and is left out of the card, its place kept: the result lists it under left_out; post one screen (a phone: about 390 x 844), or a few such crops, instead. Muster keeps its own copy of each picture when you post. Refused, with every problem listed, without summary, who_notices, tests, undo or after_merge, or with a bad repo, number, commit id or picture. At most 20 open cards per poster.",
+            "Put a pull request you want merged in the human's PRs to merge tab, as a card: what changes, before and after pictures, the tests you ran, how to undo it and what comes after. The human merges it there with one click, and Muster's own code merges it (never a model): it reads the pull request from GitHub again and merges only if it is open and not a draft, its newest commit is head_sha, it fits onto its base without conflicts and no GitHub check failed or is still running; then a merge commit (never squash), the branch kept. Returns at once, without calling GitHub. You get a message starting \"Merge result for <repo> #<n>\" (merged as commit X, or not and why) or \"Changes asked on\" with the human's words, by name if you are a named agent (also after a restart or fresh start), else to this session or the one that started it. Push first: if GitHub's newest commit isn't head_sha, the card goes stale, Merge is off and you are told to post it again. Posting the same repo and number again replaces your card (new commit, new pictures). Write for someone who knows the product but not the code: no file names or internal labels in summary or who_notices (put them in details). Pictures: screenshots of what changes, before and after, posted in pairs in order (first before with first after); a new page has an after alone. A picture more than 3 times as tall as it is wide (a full-page phone screenshot, 390 x 8000) is too tall to read and is left out of the card, its place kept: the result lists it under left_out; post one screen (a phone: about 390 x 844), or a few such crops, instead. Muster keeps its own copy of each picture when you post. Refused, with every problem listed, without summary, who_notices, tests, undo or after_merge, or with a bad repo, number, commit id or picture. At most 20 open cards per poster. Optional changes show a before/after table with a number on both sides of row 1. Send changes with costs or worked_example because they appear only in the before/after table. You can also add a subject, picture focus and folded technical notes.",
             json!({"type":"object","properties":{
                 "repo":repo,
                 "number":number,
+                "changes":comparison_rows(false), "subject":card_text(40), "worked_example":worked_example(false),
+                "costs":card_costs(), "technical":card_text(1600),
                 "head_sha":{"type":"string","minLength":40,"maxLength":40,"description":"The full 40-character id of the commit you want merged, as pushed (git rev-parse HEAD). Merge merges only this commit."},
                 "summary":line(600, "One to three plain sentences: what changes, and why it matters."),
                 "who_notices":line(300, "Who notices it, and where (\"anyone who opens Settings\")."),
-                "pictures":{"type":"array","maxItems":6,"items":{"type":"object","properties":{"path":{"type":"string","description":"Absolute path of a png, jpg, gif, webp or svg (8 MiB at most; 24 MiB for all the pictures kept). At most 3 times as tall as wide: a taller one is left out."},"caption":line(200, "What it shows."),"side":{"type":"string","enum":["before","after"]}},"required":["path","caption","side"],"additionalProperties":false},"description":"Before and after pictures, in pairs in this order."},
+                "pictures":{"type":"array","maxItems":6,"items":{"type":"object","properties":{"path":{"type":"string","description":"Absolute path of a png, jpg, gif, webp or svg (8 MiB at most; 24 MiB for all the pictures kept). At most 3 times as tall as wide: a taller one is left out."},"caption":line(200, "What it shows."),"focus":picture_focus(),"side":{"type":"string","enum":["before","after"]}},"required":["path","caption","side"],"additionalProperties":false},"description":"Before and after pictures, in pairs in this order."},
                 "tests":line(1000, "The tests you ran and their result, in your own words (the card labels it as yours)."),
                 "undo":line(500, "How to undo it if it goes wrong."),
                 "after_merge":line(500, "What has to happen after the merge and who does it, or \"nothing\"; it comes back to you with the result."),
@@ -430,13 +468,15 @@ fn question_definitions() -> Vec<Value> {
     let letters = json!({"description":"A letter (\"a\") or, for pick_several, a list of letters.","anyOf":[{"type":"string"},{"type":"array","items":{"type":"string"},"maxItems":6}]});
     vec![
         tool("post_question", "Post a question for the human",
-            "Ask the human something without waiting: Muster stores the question and this call returns at once, so your turn goes on and messages to you keep arriving. Use it instead of an interview box or a form. When the human answers, Muster sends you a message starting \"Answer to your question Q<n>\" that repeats the whole question and your note_to_self, addressed to you by name if you are a named agent (it reaches you after a restart or fresh start too), else to this session or, if it has ended, to the session that started it. Usually a lead passes questions on: if a lead started you or you work for one, ask the lead (request_session, ask_agent) unless the human has been talking to you directly. Write for someone who knows the product but not the code: no file names, PR numbers or internal labels in question, context, example or options (put them in details). To point at something, write [label](url) in context, example or an option, with an http(s) address or a Muster link (muster://panel/<id>, the `mention` tools return): the card shows it as a link; or add it to links. Refused, with every problem listed, without: context, a concrete example of what changes, 2-6 options with your pick and its why (a single pick goes first, as a; kind own_words takes no options), if_no_answer, note_to_self. Lettered a-f in the order given. Never ask for a password, key or token: leads and other agents read questions and answers. At most 20 open per asker; the same open question is refused with its number.",
+            "Ask the human something without waiting: Muster stores the question and this call returns at once, so your turn goes on and messages to you keep arriving. Use it instead of an interview box or a form. When the human answers, Muster sends you a message starting \"Answer to your question Q<n>\" that repeats the whole question and your note_to_self, addressed to you by name if you are a named agent (it reaches you after a restart or fresh start too), else to this session or, if it has ended, to the session that started it. Usually a lead passes questions on: if a lead started you or you work for one, ask the lead (request_session, ask_agent) unless the human has been talking to you directly. Write for someone who knows the product but not the code: no file names, PR numbers or internal labels in question, context, example or options (put them in details). To point at something, write [label](url) in context, example or an option, with an http(s) address or a Muster link (muster://panel/<id>, the `mention` tools return): the card shows it as a link; or add it to links. Refused, with every problem listed, without: context, a concrete example of what changes, 2-6 options with your pick and its why (a single pick goes first, as a; kind own_words takes no options), if_no_answer, note_to_self. Lettered a-f in the order given. Never ask for a password, key or token: leads and other agents read questions and answers. At most 20 open per asker; the same open question is refused with its number. Optional changes compare today (a number in row 1) with each option by letter, or after for own_words. Send changes with worked_example, option costs (all four on every option) or needs_you because they appear only in the before/after table. You can also add a subject, picture side/focus and folded background or technical notes.",
             json!({"type":"object","properties":{
+                "changes":comparison_rows(true), "subject":card_text(40), "worked_example":worked_example(true),
+                "background":card_text(1200), "technical":card_text(1600),
                 "question":line(300, "The question, one sentence on one line."),
                 "context":line(1000, "One or two sentences in plain words: what this is about."),
                 "example":line(800, "A concrete example of what changes for a customer or for the human with each answer."),
                 "kind":{"type":"string","enum":["pick_one","yes_no","pick_several","own_words"],"default":"pick_one","description":"pick_one (default); yes_no (exactly two options); pick_several (any number, pick lists those you recommend); own_words (a paste or a value: no options, no pick)."},
-                "options":{"type":"array","maxItems":6,"items":{"type":"object","properties":{"text":line(200, "The option, one line."),"why":line(300, "One line of why; required for your pick.")},"required":["text"],"additionalProperties":false},"description":"Lettered a, b, c... in this order; your pick first."},
+                "options":{"type":"array","maxItems":6,"items":{"type":"object","properties":{"text":line(200, "The option, one line."),"why":line(300, "One line of why; required for your pick."),"costs":card_costs(),"needs_you":card_text(160)},"required":["text"],"additionalProperties":false},"description":"Lettered a, b, c... in this order; your pick first."},
                 "pick":letters,
                 "if_no_answer":line(500, "What you do if the human never answers, and when."),
                 "note_to_self":line(4000, "For you, sent back with the answer: what you will do with each answer and which files to reopen, so you can act on it after a restart."),
@@ -444,7 +484,7 @@ fn question_definitions() -> Vec<Value> {
                 "product":line(60, "The product or project it is about."),
                 "area":{"type":"string","enum":["merge","money","public","customer_dns","other"],"default":"other","description":"merge, money, public (anything published) or customer_dns questions never take a default answer."},
                 "details":line(2000, "File names, job and PR numbers: shown only when the human opens the details."),
-                "pictures":{"type":"array","maxItems":6,"items":{"type":"object","properties":{"path":{"type":"string","description":"Absolute path of a png, jpg, gif, webp or svg."},"caption":line(200, "What it shows.")},"required":["path","caption"],"additionalProperties":false}},
+                "pictures":{"type":"array","maxItems":6,"items":{"type":"object","properties":{"path":{"type":"string","description":"Absolute path of a png, jpg, gif, webp or svg."},"caption":line(200, "What it shows."),"focus":picture_focus(),"side":{"type":"string","enum":["before","after"]}},"required":["path","caption"],"additionalProperties":false}},
                 "links":{"type":"array","maxItems":4,"items":{"type":"object","properties":{"label":line(80, "What it opens, e.g. Open the pull request."),"url":{"type":"string","description":"An http(s) address (opens in the browser), or a Muster link to show in Muster's window: muster://panel/<id>, muster://note/<id>, muster://tab/<id> or muster://agent/<name> (the `link` that panel_open, note_write and the other tools return)."}},"required":["label","url"],"additionalProperties":false}}
             },"required":["question","context","example","if_no_answer","note_to_self"],"additionalProperties":false}), false),
         tool("list_questions", "List questions for the human",

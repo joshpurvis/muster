@@ -135,12 +135,23 @@ export const windowSessions = computed((): SessionInfo[] => {
 export const windowPanels = computed(() => [...panels.value.values()].filter((p) =>
   !p.closed && channelById.value.has(p.channel_id) && (!windowsSupported.value || p.window_id === windowId.value)
 ));
+// Moving a remote panel here for a card loads its live frame. Its tab only enters a
+// layout when explicitly opened. Panels already in a layout keep their existing slot.
+const peekOnlyPanels = signal<ReadonlySet<number>>(new Set());
+export function setPanelPeekOnly(id: number, only: boolean) {
+  if (peekOnlyPanels.peek().has(id) === only) return;
+  const next = new Set(peekOnlyPanels.peek());
+  if (only) next.add(id);
+  else next.delete(id);
+  peekOnlyPanels.value = next;
+}
+const panelTabsHere = computed(() => windowPanels.value.filter((p) => !peekOnlyPanels.value.has(p.id)));
 /** Notes whose tab is in this window. A note whose window is gone is closed. */
 export const windowNotes = computed(() => [...notes.value.values()].filter((n) =>
   n.window_id !== null && (windowsSupported.value ? n.window_id === windowId.value : true)
 ));
 export const hereIds = computed(() => new Set([
-  ...windowSessions.value.map((s) => s.id), ...windowPanels.value.map((p) => panelTab(p.id)),
+  ...windowSessions.value.map((s) => s.id), ...panelTabsHere.value.map((p) => panelTab(p.id)),
   ...windowNotes.value.map((n) => noteTab(n.id)), ...(questionsShown.value ? [QUESTIONS_TAB] : []), ...shownAddons.value.map((a) => addonTab(a.id)),
   ...(prsShown.value ? [PRS_TAB] : []),
 ]));
@@ -648,7 +659,7 @@ export function updateSidebar(change: Partial<SidebarState>) {
 export const windowChannels = computed(() => {
   const ids = new Set([
     ...windowSessions.value.map((s) => s.channel_id),
-    ...windowPanels.value.map((p) => p.channel_id),
+    ...panelTabsHere.value.map((p) => p.channel_id),
     ...windowNotes.value.flatMap((n) => n.channel_id == null ? [] : [n.channel_id]),
   ]);
   return channels.value.filter((c) => !c.archived &&
@@ -769,7 +780,7 @@ const liveTabs = computed((): TabHome[] => {
   const shown = followingChannel(activeChannelId.value, (id) => channelById.value.has(id), unfiled);
   return [
     ...windowSessions.value.map((s) => ({ id: s.id, channel: s.channel_id })),
-    ...windowPanels.value.map((p) => ({ id: panelTab(p.id), channel: p.channel_id, beside: p.session_id })),
+    ...panelTabsHere.value.map((p) => ({ id: panelTab(p.id), channel: p.channel_id, beside: p.session_id })),
     ...notes,
     // In whichever channel is shown, the unfiled note tabs included (never one archived meanwhile:
     // then the channel that takes its place), arriving at that channel's own place, else where the
@@ -1015,6 +1026,7 @@ export function knowPanel(p: Panel) {
   if (p.closed) next.delete(p.id);
   else next.set(p.id, p);
   panels.value = next;
+  if (p.closed || p.window_id !== windowId.peek()) setPanelPeekOnly(p.id, false);
 }
 
 let addonLoad = 0;
@@ -1035,6 +1047,7 @@ export function applyEvent(ev: ServerEvent) {
       const next = new Map(panels.value);
       next.delete(ev.data.id);
       panels.value = next;
+      setPanelPeekOnly(ev.data.id, false);
       break;
     }
     case "note_upserted":

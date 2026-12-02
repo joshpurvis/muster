@@ -2430,6 +2430,14 @@ async function handle(method: string, p: any, ws?: WebSocket): Promise<unknown> 
       }
       return {};
     }
+    case "session.output": {
+      // Like src/rpc.rs: the session's last `lines` rows of output as text (no trailing blank rows).
+      if (!sessions.has(p.id)) throw new Error(`no such session: ${p.id}`);
+      const text = stripAnsi(dec.decode(concat(scrollback.get(p.id) ?? [])));
+      const lines = text.split(/\r?\n/).slice(-Math.min(Math.max(Number(p.lines) || 200, 1), 10_000));
+      while (lines.length && !lines[lines.length - 1].trim()) lines.pop();
+      return { lines };
+    }
     case "session.screen": {
       const sb = scrollback.get(p.id) ?? [];
       const text = stripAnsi(dec.decode(concat(sb.slice(-20))));

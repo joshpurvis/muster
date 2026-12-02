@@ -17,6 +17,9 @@ export function reloadPanel(id: number) {
 }
 
 export const slots = new Map<number, HTMLElement>();
+/** A card's peek showing a panel (components/CardPeek.tsx): while one is registered the panel
+ * draws over it instead of over its tab's slot, whatever channel or group that tab is in. */
+export const peekSlots = new Map<number, HTMLElement>();
 export const slotsChanged = signal(0);
 
 function clip(r: DOMRect, by: DOMRect) {
@@ -39,26 +42,31 @@ export function panelOriginUrl(): string {
 export function usePanelPlacement(id: number, frame: { current: HTMLIFrameElement | null }, tab = panelTab(id), onVisible?: (show: boolean) => void) {
   const ref = useRef<HTMLDivElement>(null);
   const visible = useRef(false);
+  void slotsChanged.value;
+  // Shown in a card's peek: drawn there, and no group of the layout is its own meanwhile (a click
+  // in it focuses none).
+  const peek = peekSlots.get(id);
   const l = layout.value;
-  const pane = l ? paneOfSession(l.root, tab) : null;
+  const pane = l && !peek ? paneOfSession(l.root, tab) : null;
   const paneId = useRef<string | null>(null);
   paneId.current = pane?.id ?? null;
   // A zoomed or fullscreen group is shown alone.
   const alone = shownAlone.value;
-  const active = !!l && !!pane && pane.active === tab && (!alone || alone === pane.id);
+  const active = !!peek || (!!l && !!pane && pane.active === tab && (!alone || alone === pane.id));
   const zoomed = !!pane && alone === pane.id;
-  const split = !!l && l.root.type !== "pane" && !alone;
-  const dim = split && l.focus !== pane?.id;
+  const split = !peek && !!l && l.root.type !== "pane" && !alone;
+  const dim = split && l!.focus !== pane?.id;
   const activeRef = useRef(active);
   activeRef.current = active;
-  void slotsChanged.value;
-  const slot = slots.get(id);
+  const slot = peek ?? slots.get(id);
 
   const place = () => {
     const host = ref.current;
     const layer = host?.parentElement;
     if (!host || !layer) return;
-    const el = slots.get(id);
+    const wasPeek = host.hasAttribute("data-peeking");
+    host.toggleAttribute("data-peeking", peekSlots.has(id));
+    const el = peekSlots.get(id) ?? slots.get(id);
     let r: DOMRect | null = el?.isConnected && activeRef.current ? el.getBoundingClientRect() : null;
     // Split children clip panes squeezed below their floor; clip the panel the same way.
     for (let a = el?.parentElement; r && a && a !== layer.parentElement; a = a.parentElement) {
@@ -75,7 +83,7 @@ export function usePanelPlacement(id: number, frame: { current: HTMLIFrameElemen
     } else if (host.dataset.placed !== undefined) {
       const focused = !!frame.current && document.activeElement === frame.current;
       delete host.dataset.placed;
-      if (focused) focusActiveTerminalSoon();
+      if (focused && !wasPeek) focusActiveTerminalSoon();
     }
     if (visible.current !== show) onVisible?.(show);
     visible.current = show;

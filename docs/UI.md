@@ -424,12 +424,16 @@ human"); the **Questions** tab is where the human sees and answers them (`web/sr
   or cold mark changes, so it matches what the delivery then does), **Send answer**, the question's links and
   **Open <asker>'s tab**. **Details** (closed) has the asker's details, its note to itself (which
   comes back with the answer), the picture paths and what it is about (a merge, money, …).
-- **Links on a card**: a `[label](url)` in the context, the example or an option shows as its
+- **Links on a card**: a `[label](url)` in the context, example, options or details shows as its
   label, underlined, when the url is a Muster link (`muster://panel/393`, `note/`, `tab/`,
   `agent/`; [Links](#links)) or an http(s) address; nothing else from Markdown is read, so any
   other text shows as written. The question's links (under **Send answer**) take the same two
-  kinds. A Muster link shows what it names in this window, as a click in a terminal does (a
-  closed panel or a missing note says so in a short message); a web link opens in the browser
+  kinds. A Muster link opens over the card, in the same tab and channel. A panel stays live.
+  A note shows its text. A tab link, an agent link or **Open Builder's tab** shows recent
+  terminal output you can read. The header names what you opened. **‹ Back to Q339** (with your card's
+  number) or Esc returns to the link, with the card's scroll position, choices and draft intact.
+  **Open as a tab** goes to the item itself. For an item in another channel, the button reads
+  **Open in <channel name>**. A missing item shows a short message. A web link opens in the browser
   (only http(s), with a host and no user name before it). An image (`![alt](url)`) or an escaped
   bracket stays as written. In an option, a click on its link follows the link and leaves the
   option as it was; the keyboard reaches those links again on an "In the options:" line under them. The answer preview ("Sends a) …") shows a link as its label.
@@ -453,7 +457,7 @@ human"); the **Questions** tab is where the human sees and answers them (`web/sr
   "Muster started builder-2 in a new conversation for it, because the old one was cold and large,
   about 216k tokens and idle 3 h.", docs/MCP.md "Questions for the human").
 - **Narrow** (the tab's group under 760px wide): the list and the question take turns; **‹
-  Questions** goes back, and the send button spans the width.
+  Questions** goes back, and the send button spans the width. A peek fills the question area.
 - Later steps add the key sheet and one-key answers, Later and Skip, filters by product and age,
   find, one question at a time, and pasting a picture into an answer.
 
@@ -475,8 +479,8 @@ merges, never a model.
   window was disconnected is new once the list is reloaded after the reconnect. One that arrives
   with the tab on screen is read from GitHub at once. With the tab on screen: when it shows a card
   that is done with (merged, closed, withdrawn) or nothing, the new card takes its place, unless
-  the pointer is on a button of the dock, the keyboard is in the dock or the strip, or the list or
-  a large picture is open; otherwise the bar shows **N new: <title>**, a button that shows it (on
+  the pointer is on a dock button, the keyboard is in the dock or strip, or the reader has
+  opened the list, a large picture or a card link; otherwise the bar shows **N new: <title>**, a button that shows it (on
   a narrow tab, on a line of its own), and the strip scrolls to the new pill, ringed (and flashed
   as it comes) until it is looked at. The card shown, posted again while shown, gets **Posted
   again: <title>** until it is clicked. A screen reader hears each. Elsewhere (another tab in
@@ -498,6 +502,9 @@ merges, never a model.
   in posting order), **<agent>'s words** (the tests it ran, how to undo it, what comes after the
   merge: marked as the agent's claim, not Muster's reading) and **Details** (the full commit, the
   agent's details, GitHub's words, the picture paths, the exact merge command).
+  Muster links in the summary, the agent's words and its details open over the card.
+  The **Open Builder's tab** button uses the poster's name and shows its recent output here. **‹ Back to #245**
+  uses the PR number shown on the card. Esc also returns to the link.
 - **The dock** (at the bottom, always in view): **Read from GitHub by Muster** with when, **Check
   again** and the size; the four rules (open and not a draft; the commit the agent posted; fits onto
   the base without conflicts; checks), each with a mark (✓ ✕ ! … ○), never colour alone; **Ask for
@@ -510,7 +517,7 @@ merges, never a model.
   the background (`web/src/prs_merges.ts`): moving to another card, clicking its Merge, opening a
   picture or the list, going to another tab or hiding the window never stops it, so several cards
   can count down and merge at once. Only that card's Cancel (or Esc in the tab while the card is
-  shown) stops it, or the card changing under it (posted again, no longer mergeable: a toast says
+  shown, with the list, pictures and card links closed) stops it, or the card changing under it (posted again, no longer mergeable: a toast says
   why); its pill and its row in the list show … ("merging soon") until it ends. Nothing is sent
   until the countdown ends, nothing at all if the window has lost its connection then or its timer
   ran over 30 s late (a window asleep), and closing or reloading the window ends every countdown not
@@ -560,7 +567,7 @@ when clicked, instead of a bare number ("your three pairs are in note 91"). The 
 kind and an id, or an agent's name, and nothing else (no token, no window), so it is safe in
 transcripts and pasted elsewhere (src/links.rs, web/src/links.ts):
 
-| Address | Shows |
+| Address | Opens as a tab |
 |---|---|
 | `muster://note/91` | the note: selected here, or opened as a tab of the group the link was clicked in (from closed, or from another window), as Jump does |
 | `muster://panel/3` | the panel, selected here or brought from its window |
@@ -575,9 +582,9 @@ transcripts and pasted elsewhere (src/links.rs, web/src/links.ts):
   that prints a terminal hyperlink (OSC 8) to a Muster address gets the same. Claude Code is not
   asked to print hyperlinks (`FORCE_HYPERLINK`): a terminal redrawn by the daemon (after a resize,
   then a reload or reconnect) drops them, and the title alone would lose its address.
-- **On a question card**: the same Markdown in a question's context, example or options shows as
-  the title, underlined; a plain click shows what it names, and a web link opens in the browser.
-  So do the question's own links ([Questions](#questions), "Links on a card").
+- **On a question or PR card**: click an underlined label to see the live panel, note text or
+  recent terminal output over the card. Back or Esc returns to the card. The question's own
+  links work the same way. Web links open in the browser. See [Links on a card](#questions).
 - **Click in a terminal**: a left click without a modifier follows a Muster link. Muster takes the press and
   release itself, so a program with mouse reporting on gets no click, no selection starts, and a
   middle-click (paste) or a click with a modifier does what it always did. A web address
@@ -589,21 +596,20 @@ transcripts and pasted elsewhere (src/links.rs, web/src/links.ts):
   Ctrl+Enter ("Notes", "Links").
 - **Gone**: a link to a deleted note, a closed panel or tab, or an agent that doesn't exist (or
   has never started) shows a short message saying so.
-- **Only shows**: following a link selects a tab, opens a note's tab or raises a window, nothing
-  else. It never sends a prompt, approves, starts or stops a session or agent, or changes a
-  note's text, so a link in untrusted text (a web page an agent printed) is safe to click.
+- **Only shows**: following a link shows its target over the card or in a tab. It never sends a prompt,
+  approves, starts or stops a session or agent, or changes a note's text, so a link in untrusted text (a web page an agent printed) is safe to click.
 - Agents get the link ready-made: tool and command results that return a note, panel, session or
   agent carry `link` and `mention` (docs/MCP.md "Links"), and `muster link` prints one
   (docs/CLI.md). Every agent's instructions say to mention things this way: the MCP server's
   instructions, and a named agent's CLAUDE.md or AGENTS.md ("Links"; an agent made before this
   gets the section at its next start, unless its file was replaced by hand).
-- **Where**: a link always shows the thing in the window it was clicked in, also with "Jump
-  focuses the other window" on: raising that window would show whatever is selected there. A
-  closed note, or a note, panel or tab moved here from another window, opens as a tab of the group
-  the link was clicked in (the terminal's, the note's or the Questions tab's), never in a new split
-  or the group beside it; a note from a terminal's link also joins that terminal's channel. One
-  already in this window is selected where it is. An agent's `note_open` and `panel_open` still
-  open beside its terminal.
+- **Where**: on a card, the peek fills the card area in its current group. A panel from another
+  window moves here for the peek. From a terminal, a note or the peek's **Open as a tab**
+  button, the target opens in this window even with "Jump focuses the other window" on.
+  A closed note or an item brought here opens in the originating tab's group when it can.
+  A note opened from a terminal also joins that terminal's channel. An item already here is
+  selected in its own channel and group. An agent's `note_open` and `panel_open` open beside
+  its terminal.
 - Not yet: outside Muster's window (another terminal, a browser) the address isn't registered
   with the system, so it does nothing there; the phone UI and Markdown panels show it as plain
   text.

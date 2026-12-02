@@ -82,6 +82,7 @@ import {
   prsShown,
   arriveFromLink,
   linkOrigin,
+  setPanelPeekOnly,
 } from "./state.ts";
 import { drawerHeight, folderChannel, rememberPlace, type TerminalDrawerState } from "./layout/channels.ts";
 import type { ScheduleOverlay } from "./state.ts";
@@ -374,6 +375,7 @@ export async function gotoPanel(id: number, raise = true) {
   const p = panels.value.get(id);
   if (!p) return;
   const tab = panelTab(id);
+  setPanelPeekOnly(id, false);
   pushRecent("p:" + id);
   if (!hereIds.value.has(tab)) {
     const here = windowId.value;
@@ -425,7 +427,7 @@ export async function gotoNote(id: number, group?: string, beside?: SessionId, r
 }
 
 /** Show what Muster link `link` names (links.ts), or say in a short message that it is gone.
- * `origin` is the tab the link was clicked in (a terminal, a note, Questions): a closed note, or
+ * `origin` is the terminal, note or card tab (after “Open as a tab”) that opened the link. A closed note, or
  * a thing from another window, opens as a tab of that tab's group, never in a new split. From a
  * terminal, a closed note also joins that terminal's channel. A thing in another window comes to
  * this one (raising that window, as Jump may, would show whatever is selected there); one already

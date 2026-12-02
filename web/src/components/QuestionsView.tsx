@@ -7,7 +7,7 @@
 //
 // Left for later steps (docs/UI.md): the key sheet and one-key answers, Later and Skip, the
 // product and age filters, find, one question at a time, pasting a picture into an answer.
-import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
+import { useContext, useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import {
   afterAnswer, ageText, answeredQuestions, choose, clockText, type Draft, draftFor, drafts, HOLD_SECONDS, howText,
   loadPicture, openQuestions, pickedText, pictures, questions, questionsFilter, readyToSend, refreshQuestion, selectedQuestion,
@@ -17,8 +17,9 @@ import type { Question } from "../types.ts";
 import { agents, agentsLoaded, dismissToastKey, sessions, toast } from "../state.ts";
 import { isAsleep } from "../agents.ts";
 import { wakeCold } from "../cache.ts";
-import * as A from "../actions.ts";
 import { QUESTIONS_TAB } from "../layout/tree.ts";
+import { cardPeeks, closePeek, peekLink } from "../card_peek.ts";
+import { CardCtx, CardPeek } from "./CardPeek.tsx";
 import { cx } from "../util.ts";
 import { markdownLinks, parseMusterLink, type TextPart, webAddress } from "../links.ts";
 
@@ -86,6 +87,9 @@ export function QuestionsView() {
   const chosen = selectedQuestion.value === null ? undefined : questions.value.get(selectedQuestion.value);
   // The one picked, even just answered (its page shows how it went), else the first of the list.
   const current = chosen && chosen.status !== "withdrawn" ? chosen : list[0];
+  // A peek belongs to the card it was opened from: another card shown closes it.
+  const peeking = cardPeeks.value.has(QUESTIONS_TAB);
+  useLayoutEffect(() => () => closePeek(QUESTIONS_TAB, false), [current?.id]);
 
   const pick = (q: Question) => {
     selectedQuestion.value = q.id;
@@ -115,16 +119,24 @@ export function QuestionsView() {
       </div>
       <div class="qv-body">
         <QuestionList list={list} filter={filter} current={current} now={now} onPick={pick} />
-        <div class="qv-page">
-          {current
-            ? <QuestionPage key={current.id} q={current} now={now} narrow={narrow} onBack={() => setPaging(false)} onZoom={setZoomed} />
-            : (
-              <div class="qv-empty qv-empty-page">
-                {filter === "open"
-                  ? "No open questions. When an agent needs you, its question shows here, and the agent carries on meanwhile."
-                  : "Nothing answered yet."}
-              </div>
-            )}
+        <div class="qv-stage">
+          {/* Under a peek the card stays as it was (scroll, choices, typed answer), out of reach. */}
+          <div class="qv-page" inert={peeking}>
+            {current
+              ? (
+                <CardCtx.Provider value={{ tab: QUESTIONS_TAB, card: current.number }}>
+                  <QuestionPage key={current.id} q={current} now={now} narrow={narrow} onBack={() => setPaging(false)} onZoom={setZoomed} />
+                </CardCtx.Provider>
+              )
+              : (
+                <div class="qv-empty qv-empty-page">
+                  {filter === "open"
+                    ? "No open questions. When an agent needs you, its question shows here, and the agent carries on meanwhile."
+                    : "Nothing answered yet."}
+                </div>
+              )}
+          </div>
+          <CardPeek tab={QUESTIONS_TAB} />
         </div>
       </div>
       {zoomed && <Lightbox {...zoomed} onClose={() => setZoomed(null)} />}
@@ -220,32 +232,41 @@ function Lightbox({ src, caption, onClose }: { src: string; caption: string; onC
 
 type LinkPart = Exclude<TextPart, string>;
 
-/** Follow a link from a card: a Muster link shows what it names in this window (a tab it brings
- * here joins the group of tab `from`, the card's own tab), a web link opens in the browser. */
-export function openLink(url: string, from = QUESTIONS_TAB) {
+/** Follow a link from a card: a Muster link shows what it names in a peek over the card, in the
+ * card's own tab (card_peek.ts: never another channel, tab or terminal); a web link opens in the
+ * browser. `opener` gets the keyboard back when the peek closes. */
+export function openLink(url: string, card: { tab: number; card: string }, opener: HTMLElement | null) {
   const link = parseMusterLink(url);
-  if (link) A.showLink(link, from);
+  if (link) peekLink(link, card.tab, card.card, opener);
   else globalThis.open(url, "_blank", "noopener,noreferrer");
 }
+
+/** The opener of a peek: the control the human used (a link inside an option's button is part
+ * of that button). */
+const opener = (e: Event) => {
+  const el = e.currentTarget as HTMLElement | null;
+  return el?.tagName === "BUTTON" ? el : el?.closest<HTMLElement>("button") ?? el;
+};
 
 /** The asker's text with its `[label](url)` links clickable (links.ts `markdownLinks`: Muster and
  * http(s) links only; nothing else from Markdown is read, so everything else shows as written).
  * A link is a button, never an `<a href>`: the desktop window's "Open Link" menu would otherwise
  * load the address itself. `inButton`: inside an option's button, where a link can't be a control
  * of its own: it looks like one, a click on it follows it instead of choosing the option, and the
- * keyboard reaches it among the card's links (`optionLinks`). `from`: the tab the card is in
- * (Questions, or PRs to merge), whose group a tab the link brings here joins. */
-export function LinkedText({ text, inButton = false, from = QUESTIONS_TAB }: { text: string; inButton?: boolean; from?: number }) {
+ * keyboard reaches it among the card's links (`optionLinks`). The card it is on (its tab, Questions
+ * or PRs to merge, and its number) comes from `CardCtx`: a Muster link peeks over that card. */
+export function LinkedText({ text = "", inButton = false }: { text: string; inButton?: boolean }) {
   const parts = markdownLinks(text);
   if (!parts.some((p) => typeof p !== "string")) return <>{text}</>;
-  return <>{parts.map((p, i) => (typeof p === "string" ? p : <InlineLink key={i} part={p} inButton={inButton} from={from} />))}</>;
+  return <>{parts.map((p, i) => (typeof p === "string" ? p : <InlineLink key={i} part={p} inButton={inButton} />))}</>;
 }
 
-function InlineLink({ part, inButton, from = QUESTIONS_TAB }: { part: LinkPart; inButton: boolean; from?: number }) {
+function InlineLink({ part, inButton }: { part: LinkPart; inButton: boolean }) {
+  const card = useContext(CardCtx);
   const follow = (e: Event) => {
     e.preventDefault();
     e.stopPropagation();
-    openLink(part.url, from);
+    openLink(part.url, card, opener(e));
   };
   return inButton
     ? <span class="qv-inline-link" data-tip={part.url} onClick={follow}>{part.label}</span>
@@ -264,7 +285,7 @@ function optionLinks(q: Question): { label: string; url: string }[] {
   const seen = new Set<string>();
   const out: { label: string; url: string }[] = [];
   for (const o of q.options) {
-    for (const p of markdownLinks(o.text)) {
+    for (const p of markdownLinks([o.text, o.why].filter(Boolean).join("\n"))) {
       if (typeof p === "string" || seen.has(p.url) || (q.links ?? []).some((l) => l.url === p.url)) continue;
       seen.add(p.url);
       out.push({ label: p.label, url: p.url });
@@ -296,9 +317,9 @@ function Details({ q }: { q: Question }) {
   return (
     <details class="qv-details">
       <summary>Details</summary>
-      {q.details && <p>{q.details}</p>}
+      {q.details && <p><LinkedText text={q.details} /></p>}
       <p class="qv-note-head">{q.asker.label}'s note to itself (it comes back with your answer):</p>
-      <p>{q.note_to_self}</p>
+      <p><LinkedText text={q.note_to_self} /></p>
       {(q.pictures ?? []).map((p, i) => <p key={i}>Picture {i + 1}: {p.path}</p>)}
       {q.area !== "other" && <p>About: {q.area.replace("_", " ")}</p>}
     </details>
@@ -313,15 +334,23 @@ function Links({ q }: { q: Question }) {
         .filter((l) => parseMusterLink(l.url) || webAddress(l.url))
         .map((l, i) => (
           <button key={i} type="button" class="qv-link" data-tip={l.url} data-tip-focus aria-description={l.url}
-            onClick={() => openLink(l.url)}>
+            onClick={(e) => openLink(l.url, { tab: QUESTIONS_TAB, card: q.number }, e.currentTarget)}>
             {l.label}
           </button>
         ))}
       {session && (
-        <button type="button" class="qv-link" onClick={() => A.gotoSession(session.id)}>Open {q.asker.label}'s tab</button>
+        <button type="button" class="qv-link"
+          onClick={(e) => peekTab(session.id, { tab: QUESTIONS_TAB, card: q.number }, e.currentTarget)}>
+          Open {q.asker.label}'s tab
+        </button>
       )}
     </span>
   );
+}
+
+/** "Open <asker>'s tab": its recent output in a peek over the card ("Open as a tab" goes there). */
+export function peekTab(sid: number, card: { tab: number; card: string }, from: HTMLElement) {
+  peekLink({ kind: "tab", id: sid }, card.tab, card.card, from);
 }
 
 function OptionLinks({ q }: { q: Question }) {
@@ -409,7 +438,7 @@ function Answering({ q, now }: { q: Question; now: number }) {
                   {many && <span class="qv-box" aria-hidden="true">{on ? "✓" : ""}</span>}
                   <span class="qv-txt">
                     <span class="qv-lbl"><LinkedText text={o.text} inButton /></span>
-                    {o.why && <span class="qv-why">{o.why}</span>}
+                    {o.why && <span class="qv-why"><LinkedText text={o.why} inButton /></span>}
                   </span>
                   {theirs && !many && <span class="qv-pick">{q.asker.label}'s pick</span>}
                   {theirs && many && <span class="qv-pick">picked by {q.asker.label}</span>}
@@ -435,8 +464,8 @@ function Answering({ q, now }: { q: Question; now: number }) {
       </div>
       {q.kind !== "own_words" && sendsText(q, d) && <p class="qv-sends" aria-live="polite">{sendsText(q, d)}</p>}
       <div class="qv-fate">
-        <div><span>If you don't answer</span><span>{q.if_no_answer}</span></div>
-        {q.holding_up && <div><span>Holding up</span><span>{q.holding_up}</span></div>}
+        <div><span>If you don't answer</span><span><LinkedText text={q.if_no_answer} /></span></div>
+        {typeof q.holding_up === "string" && q.holding_up && <div><span>Holding up</span><span><LinkedText text={q.holding_up} /></span></div>}
         <div><span>After you answer</span><span class={cx("qv-dot", after.tone)} aria-live="polite">{after.text}</span></div>
       </div>
       <div class="qv-acts">

@@ -109,6 +109,8 @@ interface Sample {
   repo: string;
   title: string;
   agent: string;
+  /** The poster's session (0: none this window knows; its "Open <poster>'s tab" button is left out). */
+  session?: number;
   age_min: number;
   sha: string;
   files: number;
@@ -209,12 +211,13 @@ const TALL_SAMPLES: Sample[] = [231, 232].map((n): Sample => ({
 }));
 
 /** A ready card posted just now (`mock.pr_post`): `n`, `repo` and `title` as given. */
-function newSample(p: { n?: number; repo?: string; title?: string }): Sample {
+function newSample(p: { n?: number; repo?: string; title?: string; agent?: string; session?: number; summary?: string }): Sample {
   const n = Number(p.n ?? 240);
   return {
-    n, repo: String(p.repo ?? "acme/notes-app"), title: String(p.title ?? "Pin a note to the top of the list"), agent: "builder-4",
+    n, repo: String(p.repo ?? "acme/notes-app"), title: String(p.title ?? "Pin a note to the top of the list"),
+    agent: String(p.agent ?? "builder-4"), session: Number(p.session ?? 0),
     age_min: 0, sha: `${n.toString(16)}d7e1f`.slice(0, 7), files: 2, add: 31, del: 4, kind: "ready", checks: [2, 2, 0, 0],
-    summary: "A note can be pinned: it stays at the top of the notes list until it is unpinned.",
+    summary: String(p.summary ?? "A note can be pinned: it stays at the top of the notes list until it is unpinned."),
     who: "Everyone with more than a screen of notes.", tests: "deno test: 64 passed. Pinned and unpinned three notes by hand.",
     undo: "Revert the merge commit.", after: "Nothing: the next release picks it up.",
     pics: [["before", "The notes list", "list"], ["after", "A pinned note on top", "list"]],
@@ -278,7 +281,7 @@ export function prMock(d: PrDeps) {
       const read = readOf(s, d.now() - 2 * 60_000);
       const p: Pr = {
         id, card: `P${id}`, status: s.kind === "merged" ? "merged" : s.kind === "stale" ? "stale" : s.kind === "closed" ? "closed" : "waiting",
-        created_at: at, updated_at: at + 1, poster: { label: s.agent, session_id: 0, kind: "codex", agent_id: 2000 + id },
+        created_at: at, updated_at: at + 1, poster: { label: s.agent, session_id: s.session ?? 0, kind: "codex", agent_id: 2000 + id },
         repo: s.repo, number: s.n, head_sha: sha(s.sha), summary: s.summary, who_notices: s.who,
         pictures: s.pics.map(([side, caption], i) => {
           const tall = s.leftOut?.find((x) => x.index === i);

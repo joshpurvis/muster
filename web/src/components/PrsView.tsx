@@ -17,7 +17,7 @@
 //
 // A new card (posted, or posted again, while the tab is open: `arrivedPrs`) takes the stage when
 // the tab shows nothing or a card that is done with (merged, closed, withdrawn), unless the pointer
-// or the keyboard is on the dock, the list or a large picture is open. Otherwise the bar says it
+// or the keyboard is on the dock, or the list, a large picture or a card link is open. Otherwise the bar says it
 // came ("1 new: <title>", a button that shows it), and the strip scrolls to its pill, marked until
 // it is looked at; the card shown, posted again, gets "Posted again: <title>". A new card that comes
 // with the tab on screen is read from GitHub at once (prs.ts). Off screen, prs_notice.ts posts a
@@ -34,9 +34,10 @@ import { cancelMerge, clearSettled, failedMerges, mergedHere, queuedMerges, star
 import { ageText, clockText } from "../questions_model.ts";
 import type { Pr } from "../types.ts";
 import { agents, sessions, toast } from "../state.ts";
-import * as A from "../actions.ts";
+import { cardPeeks, closePeek } from "../card_peek.ts";
+import { CardCtx, CardPeek } from "./CardPeek.tsx";
 import { cx } from "../util.ts";
-import { LinkedText } from "./QuestionsView.tsx";
+import { LinkedText, peekTab } from "./QuestionsView.tsx";
 import { PRS_TAB } from "../layout/tree.ts";
 
 const NARROW_PX = 760;
@@ -142,6 +143,8 @@ export function PrsView() {
   const chosen = selectedPr.value === null ? undefined : prs.value.get(selectedPr.value);
   // The one picked, even just merged or closed (its page says how it went), else the first of the list.
   const current = chosen && cardState(chosen) !== "gone" ? chosen : list[0];
+  const peeking = cardPeeks.value.has(PRS_TAB);
+  useLayoutEffect(() => () => closePeek(PRS_TAB, false), [current?.id]);
   // A reorder of the list moves what is under the pointer: Merge ignores clicks for a moment.
   const order = waiting.map((p) => p.id).join(",");
   const inView = prsInView.value;
@@ -171,7 +174,7 @@ export function PrsView() {
     // The pointer resting on the dock after a Merge is fine (no button under it; Merge on the new
     // card ignores clicks for a moment); on a button there ("Next waiting"), or the keyboard in
     // the dock or the strip, it waits.
-    if (zoom || menu || root?.querySelector(".pb-dock button:hover, .pb-dock :focus, .pb-strip :focus")) return;
+    if (zoom || menu || peeking || root?.querySelector(".pb-dock button:hover, .pb-dock :focus, .pb-strip :focus")) return;
     const to = others[0];
     const hadFocus = !!root?.querySelector(".pb-scroll")?.contains(document.activeElement);
     selectedPr.value = to.id;
@@ -254,9 +257,14 @@ export function PrsView() {
         {list.length > 0 && <Strip list={list} current={current} fresh={fresh} onPick={pick} />}
         {current
           ? (
-            <div class="pb-scroll">
-              <Stage key={`${current.id}`} p={current} now={now} onZoom={(index) => openZoom(current, index)} />
-              <Dock key={`dock-${current.id}-${current.post}`} p={current} now={now} order={order} onPick={pick} />
+            <div class="pb-stagewrap">
+              <div class="pb-scroll" inert={peeking}>
+                <CardCtx.Provider value={{ tab: PRS_TAB, card: `#${current.number}` }}>
+                  <Stage key={current.id} p={current} now={now} onZoom={(index) => openZoom(current, index)} />
+                  <Dock key={`dock-${current.id}-${current.post}`} p={current} now={now} order={order} onPick={pick} />
+                </CardCtx.Provider>
+              </div>
+              <CardPeek tab={PRS_TAB} />
             </div>
           )
           : (
@@ -414,25 +422,25 @@ function Stage({ p, now, onZoom }: { p: Pr; now: number; onZoom: (index: number)
           <span>{nb(b.body)}</span>
         </div>
       )}
-      <p class="qv-ctx"><LinkedText from={PRS_TAB} text={p.summary} /></p>
-      <p class="qv-ex"><b>Who notices</b><LinkedText from={PRS_TAB} text={p.who_notices} /></p>
+      <p class="qv-ctx"><LinkedText text={p.summary} /></p>
+      <p class="qv-ex"><b>Who notices</b><LinkedText text={p.who_notices} /></p>
       <Pictures p={p} stale={s === "stale"} onZoom={onZoom} />
       <section class="pm-words" aria-label={`${p.poster.label}'s words`}>
         <div class="pm-h">{p.poster.label}'s words</div>
         <div class="qv-fate">
           <div>
             <span>Tests it ran</span>
-            <span><LinkedText from={PRS_TAB} text={p.tests} />
+            <span><LinkedText text={p.tests} />
               {noChecks && <span class="pm-only">The only test evidence: GitHub runs no checks here.</span>}</span>
           </div>
-          <div><span>How to undo</span><span><LinkedText from={PRS_TAB} text={p.undo} /></span></div>
-          <div><span>After the merge</span><span><LinkedText from={PRS_TAB} text={p.after_merge} /></span></div>
+          <div><span>How to undo</span><span><LinkedText text={p.undo} /></span></div>
+          <div><span>After the merge</span><span><LinkedText text={p.after_merge} /></span></div>
         </div>
       </section>
       <details class="qv-details">
         <summary>Details</summary>
         <p>Posted for commit {p.head_sha}{p.github?.head_sha && p.github.head_sha !== p.head_sha ? `\nGitHub's newest: ${p.github.head_sha}` : ""}</p>
-        {p.details && <p class="pm-details-text">{p.details}</p>}
+        {p.details && <p class="pm-details-text"><LinkedText text={p.details} /></p>}
         {p.refused?.github_said && <p>GitHub said: {p.refused.github_said}</p>}
         {p.read_error && <p>The last read failed ({clockText(p.read_error.at, now)}): {p.read_error.text}</p>}
         {(p.pictures ?? []).map((x, i) => <p key={i}>Picture {i + 1} ({x.side}): {x.path}</p>)}
@@ -564,13 +572,13 @@ function Dock({ p, now, order, onPick }: { p: Pr; now: number; order: string; on
   // paint, so no click lands in between.
   useLayoutEffect(() => { guard.current = performance.now(); }, [p.updated_at, p.head_sha, p.post, order, bump, !!queued]);
 
-  // Esc anywhere in the tab cancels the countdown of the card shown, unless the large view or the
-  // list is open (Esc closes that).
+  // Esc anywhere in the tab cancels the countdown of the card shown, unless a picture, the list
+  // or a card link is open (Esc closes that).
   useEffect(() => {
     if (!counting) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== "Escape" || e.repeat || !(e.target as HTMLElement)?.closest?.(".prs-view")) return;
-      if (document.querySelector(".prs-view .pm-lightbox, .prs-view .pb-menu")) return;
+      if (cardPeeks.peek().has(PRS_TAB) || document.querySelector(".prs-view .pm-lightbox, .prs-view .pb-menu")) return;
       e.preventDefault();
       e.stopPropagation();
       cancel();
@@ -663,7 +671,7 @@ function Dock({ p, now, order, onPick }: { p: Pr; now: number; order: string; on
           Open on GitHub
         </button>
       )}
-      {session && <button type="button" class="qv-link" onClick={() => A.gotoSession(session.id)}>Open {who}'s tab</button>}
+      {session && <button type="button" class="qv-link" onClick={(e) => peekTab(session.id, { tab: PRS_TAB, card: `#${p.number}` }, e.currentTarget)}>Open {who}'s tab</button>}
     </span>
   );
 

@@ -11,8 +11,8 @@ import { PanelSlot, reloadPanel } from "../panels/PanelView.tsx";
 import { NoteView } from "../components/NoteView.tsx";
 import { QuestionsView } from "../components/QuestionsView.tsx";
 import { PrsView } from "../components/PrsView.tsx";
-import { waitingPrCount } from "../prs.ts";
-import { openQuestionCount } from "../questions.ts";
+import { prTabCount } from "../prs.ts";
+import { openQuestionCount, questionTabCount } from "../questions.ts";
 import { notes, notesSupported } from "../notes.ts";
 import type { NoteInfo } from "../types.ts";
 import {
@@ -672,8 +672,10 @@ function PinnedTab({ addon, prs = false, paneId, index, tabsInGroup, active, foc
 }) {
   const id = addon ? addonTab(addon.id) : prs ? PRS_TAB : QUESTIONS_TAB;
   const title = addon ? addonTitle(addon) : prs ? "PRs to merge" : "Questions";
-  const n = addon ? addonLabels.value[addon.id]?.count ?? 0 : prs ? waitingPrCount.value : openQuestionCount.value;
-  const label = prs ? `PRs to merge, ${n} waiting` : pinnedLabel(title, n, !!addon);
+  const n = addon ? addonLabels.value[addon.id]?.count ?? 0 : prs ? prTabCount.value : questionTabCount.value;
+  const label = !addon && !prs && n > openQuestionCount.value
+    ? `Questions, ${openQuestionCount.value} open, ${n - openQuestionCount.value} not delivered`
+    : prs ? `PRs to merge, ${n} need attention` : pinnedLabel(title, n, !!addon);
   const menu: MenuItem[] = [
     { label: "Split right", disabled: tabsInGroup < 2, run: () => A.splitWithTab(id, "right") },
     { label: "Split down", disabled: tabsInGroup < 2, run: () => A.splitWithTab(id, "bottom") },

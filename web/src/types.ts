@@ -884,7 +884,7 @@ export interface Pr {
   stale_told?: boolean;
   withdrawn?: { at: number; reason: string };
   closed?: { at: number; reason: string };
-  outbox?: { kind: "merged" | "refused" | "changes_asked" | "stale"; at: number; from: string; delivery: { status: QuestionDeliveryStatus; note?: string; to?: string } }[];
+  outbox?: { kind: "merged" | "refused" | "changes_asked" | "stale"; at: number; from: string; delivery: { status: QuestionDeliveryStatus; retry_at?: number; note?: string; to?: string } }[];
 }
 
 // ---------------- questions for the human (docs/PROTOCOL.md "Questions") ----------------
@@ -919,6 +919,7 @@ export interface QuestionAnswer {
   at: number;
   delivery: {
     status: QuestionDeliveryStatus;
+    retry_at?: number;
     note?: string;
     /** An agent's name or `session <id>`. */
     to?: string;

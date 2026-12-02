@@ -325,22 +325,27 @@ impl Queues {
         self.edit_with(id, Unsent::Release, change)
     }
 
-    fn persist(&self, previous: &HashMap<SessionId, SessQ>, next: &HashMap<SessionId, SessQ>, unsent: Unsent) -> anyhow::Result<()> {
-        self.store.save_prompt_queues(next, &panel_moves(previous, next, unsent))
+    fn persist(&self, previous: &HashMap<SessionId, SessQ>, next: &HashMap<SessionId, SessQ>, unsent: Unsent, receipt: Option<&crate::relay::Admission>) -> anyhow::Result<()> {
+        self.store.save_prompt_queues(next, &panel_moves(previous, next, unsent), receipt)
     }
 
     fn edit_with<T>(&self, id: SessionId, unsent: Unsent, change: impl FnOnce(&mut SessQ) -> T) -> anyhow::Result<T> {
+        self.edit_with_receipt(id, unsent, None, |q| Ok(change(q)))
+    }
+
+    fn edit_with_receipt<T>(&self, id: SessionId, unsent: Unsent, receipt: Option<&crate::relay::Admission>,
+        change: impl FnOnce(&mut SessQ) -> anyhow::Result<T>) -> anyhow::Result<T> {
         let mut guard = self.inner.lock();
         let previous = guard.get(&id).cloned().unwrap_or_default();
         let mut queue = previous.clone();
-        let result = change(&mut queue);
+        let result = change(&mut queue)?;
         if queue != previous {
             // `busy` is not persisted: flipping it alone needs no database write.
             let durable = |q: &SessQ| SessQ { busy: false, ..q.clone() };
             let persist = durable(&queue) != durable(&previous);
             let mut next = guard.clone();
             next.insert(id, queue);
-            if persist { self.persist(&guard, &next, unsent)?; }
+            if persist { self.persist(&guard, &next, unsent, receipt)?; }
             *guard = next;
         }
         Ok(result)
@@ -357,7 +362,7 @@ impl Queues {
         let mut next = guard.clone();
         let existed = next.remove(&id).is_some();
         if existed {
-            self.persist(&guard, &next, Unsent::Release)?;
+            self.persist(&guard, &next, Unsent::Release, None)?;
             *guard = next;
         }
         Ok(existed)
@@ -1099,6 +1104,13 @@ pub async fn send(
     from: String,
     source: crate::agents::Source,
 ) -> anyhow::Result<SendOutcome> {
+    send_with_receipt(hub, id, text, mode, from, source, None).await
+}
+
+pub(crate) async fn send_with_receipt(
+    hub: &Arc<Hub>, id: SessionId, text: String, mode: SendMode, from: String,
+    source: crate::agents::Source, receipt: Option<&crate::relay::Admission<'_>>,
+) -> anyhow::Result<SendOutcome> {
     anyhow::ensure!(!hub.is_shutting_down(), "application backend is stopping; prompt was not queued");
     let info = hub
         .session(id)
@@ -1157,7 +1169,7 @@ pub async fn send(
     // Deliver right away if nothing is ahead of us and the agent is ready.
     let generation = item.generation;
     let current = hub.pty_generation(id);
-    let deliver_now = hub.injection.edit(id, |q| {
+    let deliver_now = hub.injection.edit_with_receipt(id, Unsent::Release, receipt, |q| {
         anyhow::ensure!(current == generation, "the terminal run changed");
         rebase(q, generation);
         join_parked(hub, q, &item)?;
@@ -1169,7 +1181,7 @@ pub async fn send(
             q.items.push_back(item.clone());
             Ok(false)
         }
-    })??;
+    })?;
     if !deliver_now {
         let n = queue_len(hub, id);
         sync_queued(hub, id);

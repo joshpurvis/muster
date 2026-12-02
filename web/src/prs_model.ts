@@ -14,6 +14,23 @@ export const REFRESH_EVERY_MS = 120_000;
 export const RECENT_MS = 24 * 3600_000;
 
 /** Where a card stands, as the tab shows it. */
+export function resultIssues(p: Pr) {
+  return (p.outbox ?? []).filter(n => n.kind !== "stale" &&
+    (n.delivery.status === "refused" || n.delivery.status === "undelivered"));
+}
+
+export function resultNotDelivered(p: Pr): boolean {
+  return resultIssues(p).some(n => n.delivery.retry_at == null);
+}
+
+export function prBadgeCount(ps: Iterable<Pr>): number {
+  let count = 0;
+  for (const p of ps) {
+    if (p.status === "waiting" || p.status === "merging" || p.status === "stale" || resultNotDelivered(p)) count++;
+  }
+  return count;
+}
+
 export type CardState =
   | "ready" // every rule passes: Merge is on
   | "reading" // not read from GitHub yet
@@ -69,7 +86,7 @@ const GROUP_ORDER: Record<Group, number> = { ready: 0, cant: 1, later: 2 };
  * shown, which keep their places (marked merged), so nothing shifts under the pointer. */
 export function sortWaiting(ps: Iterable<Pr>, kept?: ReadonlySet<number>): Pr[] {
   return [...ps].filter((p) => p.status === "waiting" || p.status === "merging" || p.status === "stale"
-    || (p.status === "merged" && kept?.has(p.id)))
+    || (p.status !== "merged" && resultIssues(p).length > 0) || (p.status === "merged" && kept?.has(p.id)))
     .sort((a, b) => GROUP_ORDER[groupOf(a)] - GROUP_ORDER[groupOf(b)] || a.created_at - b.created_at || a.id - b.id);
 }
 
@@ -82,6 +99,7 @@ export function sortMerged(ps: Iterable<Pr>): Pr[] {
 /** The tab belongs in the strip: something waits, or something merged or closed lately. */
 export function worthShowing(ps: Iterable<Pr>, now: number): boolean {
   for (const p of ps) {
+    if (resultIssues(p).length) return true;
     if (p.status === "waiting" || p.status === "merging" || p.status === "stale") return true;
     if ((p.status === "merged" || p.status === "closed") && now - p.updated_at < RECENT_MS) return true;
   }

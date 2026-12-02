@@ -423,6 +423,15 @@ export function prMock(d: PrDeps) {
           publish(c);
           return c;
         }
+        case "mock.pr_delivery": {
+          const c = get(p.id);
+          const n = c.outbox?.at(-1);
+          if (!n) throw new Error("card needs a result first");
+          n.delivery = p.delivery;
+          touch(c);
+          publish(c);
+          return c;
+        }
         case "mock.pr_seed":
           return { prs: seed() };
         case "mock.pr_seed_tall":

@@ -1,6 +1,6 @@
 import {
   afterAnswer, ageText, choose, draftFor, howText, matrixLetters, pickedText, readyToSend, sendsText, sortAnswered, sortOpen, typeWords,
-  whatHappened, whoText,
+  notDelivered, questionBadgeCount, whatHappened, whoText,
 } from "./questions_model.ts";
 import type { Question, SessionInfo } from "./types.ts";
 
@@ -116,6 +116,13 @@ Deno.test("an answer's how and what happened, in plain words", () => {
     answer: { ...base, how: "tab", delivery: { status: "refused", to: "writer", note: "not delivered to writer: the daily cap" } },
   });
   equal(whatHappened(failed, now), { warn: true, text: "It didn't reach writer: the daily cap. Undo it to answer again." });
+  const retry = q(6, { status: "answered", answer: { ...base, how: "tab",
+    delivery: { status: "refused", to: "writer", note: "daily cap", retry_at: now } } });
+  equal(whatHappened(retry, now), { warn: true, text: "It didn't reach writer: daily cap. Muster tries again at 14:30." });
+  equal(notDelivered(failed.answer?.delivery), true);
+  equal(notDelivered(retry.answer?.delivery), false);
+  equal(questionBadgeCount([q(7), failed, retry, read]), 2);
+  equal(questionBadgeCount([q(7), { ...failed, status: "open", answer: undefined }, read]), 2);
   // Started in a new conversation for it: said first, read or not.
   const fresh = { why: "the old one was cold and large, about 216k tokens and idle 3 h", replaces: "c-1" };
   const started = q(5, {

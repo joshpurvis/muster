@@ -14,7 +14,7 @@
 import { computed, signal } from "@preact/signals";
 import { rpc } from "./rpc.ts";
 import type { Pr, PrSize } from "./types.ts";
-import { type LeftOut, leftOutOf, PostBook, type PrPost, sortMerged, sortWaiting, stillNew } from "./prs_model.ts";
+import { type LeftOut, leftOutOf, PostBook, type PrPost, prBadgeCount, sortMerged, sortWaiting, stillNew } from "./prs_model.ts";
 import type { Seen } from "./prs_merge_queue.ts";
 
 export * from "./prs_model.ts";
@@ -30,7 +30,7 @@ export const prsFilter = signal<"waiting" | "merged">("waiting");
 export const waitingPrs = computed(() => sortWaiting(prs.value.values()));
 export const mergedPrs = computed(() => sortMerged(prs.value.values()));
 /** The count on the tab: cards waiting for the human. */
-export const waitingPrCount = computed(() => (prsSupported.value ? waitingPrs.value.length : 0));
+export const prTabCount = computed(() => prsSupported.value ? prBadgeCount(prs.value.values()) : 0);
 
 let changedDuringLoad: Map<number, Pr> | null = null;
 

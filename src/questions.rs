@@ -818,8 +818,9 @@ pub async fn record(hub: &Arc<Hub>, caller: SessionId, args: Record) -> anyhow::
     let t = target(hub, &current, Some(&me), &live);
     check_reach(hub, caller, &t).map_err(|e| anyhow::anyhow!("{e}"))?;
     if let Target::Agent(a, _) = &t {
-        let recent = hub.store().daily_cap_usage_for(a.id, now_ms() - crate::mcp::guard::AGENT_CAP_WINDOW_MS, route.reply_to)?;
-        agents::route(a, prov, None, recent).map_err(|e| anyhow::anyhow!("not recorded: {e}"))?;
+        // Origin and hop checks precede recording. Delivery checks the daily allowance
+        // after storing the answer, so a full allowance can be retried.
+        agents::route(a, prov, None, 0).map_err(|e| anyhow::anyhow!("not recorded: {e}"))?;
     }
     let answer = Answer {
         picked, words, how: How::Chat, recorded_by: Some(me.clone()), at: now_ms(), prov, into: Conversation::Current,
@@ -832,7 +833,7 @@ pub async fn record(hub: &Arc<Hub>, caller: SessionId, args: Record) -> anyhow::
             Status::Answered => {
                 let Some(a) = q.answer.as_mut() else { anyhow::bail!("Q{} was answered already", q.id) };
                 let by = a.recorded_by.as_ref().map(|w| format!(", recorded by {}", w.label)).unwrap_or_default();
-                let failed = matches!(a.delivery.status, DeliveryStatus::Refused | DeliveryStatus::Undelivered);
+                let failed = a.delivery.retry_at.is_none() && matches!(a.delivery.status, DeliveryStatus::Refused | DeliveryStatus::Undelivered);
                 let mine = a.recorded_by.as_ref().is_some_and(|w| same(w, &me));
                 // The same answer again, by the one who recorded it, after its delivery failed:
                 // send it again (with the recorder's chain now).
@@ -895,7 +896,7 @@ pub async fn answer_in_tab(hub: &Arc<Hub>, number: i64, pick: Vec<String>, words
     } else {
         anyhow::ensure!(!picked.is_empty() || !words.is_empty(), "pick an option or type your answer first");
     }
-    let at = now_ms();
+    let at = now_ms().max(current.updated_at + 1);
     let answer = Answer {
         picked, words, how: How::Tab, recorded_by: None, at, prov: None, from_label: Some(HUMAN.into()),
         into: Conversation::Current,
@@ -1147,32 +1148,36 @@ pub async fn finish(hub: &Arc<Hub>, id: i64) -> anyhow::Result<Question> {
 
 /// `finish`, only for the answer given at `at` when it is given (the tab's hold: an answer taken
 /// back and given again meanwhile waits for its own hold). Claimed in one transaction.
-async fn finish_answer(hub: &Arc<Hub>, id: i64, at: Option<i64>) -> anyhow::Result<Question> {
-    let (q, claimed) = hub.store().update_question(id, |q| {
-        Ok(match q.answer.as_mut() {
-            Some(a) if a.delivery.status == DeliveryStatus::Pending && at.is_none_or(|t| t == a.at) => {
-                a.delivery.status = DeliveryStatus::Delivering;
-                // "Sent in 8 s unless you undo it" (the tab's hold) no longer holds.
-                a.delivery.note = None;
-                true
-            }
-            _ => false,
-        })
+pub(crate) async fn finish_answer(hub: &Arc<Hub>, id: i64, at: Option<i64>) -> anyhow::Result<Question> {
+    let (q, (claimed, expired)) = hub.store().update_question(id, |q| {
+        let Some(a) = q.answer.as_mut().filter(|a| at.is_none_or(|t| t == a.at)) else { return Ok((false, false)) };
+        let now = now_ms();
+        let expired = a.delivery.expire_retry(a.at, now);
+        Ok((a.delivery.claim(now), expired))
     })?;
     if !claimed {
+        if expired { publish(hub, &q); }
         return Ok(q);
     }
     let a = q.answer.clone().context("the answer is gone")?;
-    let done = deliver(hub, &q, &a).await;
+    let mut done = deliver(hub, &q, &a).await;
+    if done.status == DeliveryStatus::Pending {
+        // Leave the durable claim (including any admission receipt) for restart recovery.
+        return hub.store().question(id)?.context("the question is gone");
+    }
+    done.plan_retry(a.at, now_ms());
     let (q, ()) = hub.store().update_question(id, |q| {
-        if let Some(a) = q.answer.as_mut()
-            && a.delivery.status == DeliveryStatus::Delivering
+        if let Some(current) = q.answer.as_mut()
+            && current.at == a.at && current.delivery.status == DeliveryStatus::Delivering
         {
-            a.delivery = done.clone();
+            current.delivery = done.clone();
         }
         Ok(())
     })?;
     publish(hub, &q);
+    if let Some(next) = done.retry_at {
+        crate::relay::Retry::Answer { id, answered_at: a.at }.wake_at(hub, next);
+    }
     Ok(q)
 }
 
@@ -1199,7 +1204,7 @@ fn deliver_with<T>(hub: &Hub, q: &Question, a: &Answer, run: impl FnOnce(&crate:
     let envelope = |from: &str, origin: Origin, hop: u32| answer_envelope(q.id, from, origin, hop);
     let save = |f: Option<&crate::relay::Fresh>| save_fresh(hub, q.id, a.at, f);
     run(&crate::relay::Letter {
-        poster: &q.asker, recorder: a.recorded_by.as_ref(), from, from_session, prov: a.prov,
+        id: crate::relay::LetterId::Answer(q.id, a.at), poster: &q.asker, recorder: a.recorded_by.as_ref(), from, from_session, prov: a.prov,
         text: &text, envelope: &envelope, prefix: session_prefix(q.id),
         fresh: Some(crate::relay::FreshRule {
             asked: a.into == Conversation::Fresh, decided: a.delivery.fresh.as_ref(), save: &save,
@@ -1214,7 +1219,7 @@ async fn deliver(hub: &Arc<Hub>, q: &Question, a: &Answer) -> Delivery {
     let envelope = |from: &str, origin: Origin, hop: u32| answer_envelope(q.id, from, origin, hop);
     let save = |f: Option<&crate::relay::Fresh>| save_fresh(hub, q.id, a.at, f);
     let l = crate::relay::Letter {
-        poster: &q.asker, recorder: a.recorded_by.as_ref(), from, from_session, prov: a.prov,
+        id: crate::relay::LetterId::Answer(q.id, a.at), poster: &q.asker, recorder: a.recorded_by.as_ref(), from, from_session, prov: a.prov,
         text: &text, envelope: &envelope, prefix: session_prefix(q.id),
         fresh: Some(crate::relay::FreshRule {
             asked: a.into == Conversation::Fresh, decided: a.delivery.fresh.as_ref(), save: &save,
@@ -1225,40 +1230,47 @@ async fn deliver(hub: &Arc<Hub>, q: &Question, a: &Answer) -> Delivery {
 
 /// The answers a previous backend stored but didn't finish delivering. Read at daemon start
 /// before the server takes requests, so none of this backend's own deliveries is among them.
-pub fn unfinished(hub: &Hub) -> Vec<i64> {
-    hub.store().unfinished_question_deliveries().unwrap_or_else(|e| {
+pub struct Unfinished {
+    id: i64,
+    updated_at: i64,
+    fresh: bool,
+}
+
+pub fn unfinished(hub: &Hub) -> Vec<Unfinished> {
+    let candidates = hub.store().unfinished_question_deliveries().unwrap_or_else(|e| {
         tracing::warn!("reading unfinished question answers: {e:#}");
         Vec::new()
-    })
+    });
+    candidates.into_iter().filter_map(|id| {
+        let q = hub.store().question(id).ok().flatten()?;
+        let mut a = q.answer?;
+        a.delivery.plan_retry(a.at, now_ms());
+        a.delivery.unfinished().then_some(Unfinished { id, updated_at: q.updated_at, fresh: a.delivery.fresh.is_some() })
+    }).collect()
 }
 
-/// `ids` (`unfinished`) split into the answers that had started an agent in a new conversation
-/// (delivered first at daemon start, before late replies, as that conversation's first message)
-/// and the rest (after late replies, as before).
-pub fn started_first(hub: &Hub, ids: Vec<i64>) -> (Vec<i64>, Vec<i64>) {
-    ids.into_iter().partition(|id| hub.store().question(*id).ok().flatten()
-        .is_some_and(|q| q.answer.is_some_and(|a| a.delivery.fresh.is_some())))
+pub fn started_first(ids: Vec<Unfinished>) -> (Vec<Unfinished>, Vec<Unfinished>) {
+    ids.into_iter().partition(|u| u.fresh)
 }
 
-/// At daemon start: deliver the answers in `ids` (`unfinished`). Those that had started an agent
-/// in a new conversation go first, so no other answer takes that conversation's first message.
-pub async fn resume(hub: &Arc<Hub>, mut ids: Vec<i64>) {
-    let started = |id: &i64| hub.store().question(*id).ok().flatten()
-        .is_some_and(|q| q.answer.is_some_and(|a| a.delivery.fresh.is_some()));
-    ids.sort_by_key(|id| (!started(id), *id));
-    for id in ids {
-        if let Err(e) = resume_one(hub, id).await {
-            tracing::warn!(question = id, "finishing an answer's delivery: {e:#}");
+/// Only recover the record seen before the backend started serving requests. A new answer
+/// or a live delivery claimed since then belongs to this backend.
+pub async fn resume(hub: &Arc<Hub>, mut ids: Vec<Unfinished>) {
+    ids.sort_by_key(|u| (!u.fresh, u.id));
+    for u in ids {
+        if let Err(e) = resume_one(hub, &u).await {
+            tracing::warn!(question = u.id, "finishing an answer's delivery: {e:#}");
         }
     }
 }
 
-async fn resume_one(hub: &Arc<Hub>, id: i64) -> anyhow::Result<()> {
-    let Some(q) = hub.store().question(id)? else { return Ok(()) };
+async fn resume_one(hub: &Arc<Hub>, u: &Unfinished) -> anyhow::Result<()> {
+    let id = u.id;
+    let Some(q) = hub.store().question(id)?.filter(|q| q.updated_at == u.updated_at) else { return Ok(()) };
     let Some(a) = q.answer.clone() else { return Ok(()) };
     if a.delivery.status == DeliveryStatus::Delivering {
         // The restart came while it was being delivered: what got through?
-        let found = deliver_with(hub, &q, &a, |l| crate::relay::found_after_restart(hub, l))?;
+        let found = deliver_with(hub, &q, &a, |l| crate::relay::found_after_restart(hub, l, &a.delivery, a.at))?;
         let (q, ()) = hub.store().update_question(id, |q| {
             if let Some(a) = q.answer.as_mut()
                 && a.delivery.status == DeliveryStatus::Delivering
@@ -1273,7 +1285,21 @@ async fn resume_one(hub: &Arc<Hub>, id: i64) -> anyhow::Result<()> {
         // A window open since sees it settled (`finish` below has nothing left to send).
         publish(hub, &q);
     }
-    finish(hub, id).await?;
+    let (q, ()) = hub.store().update_question(id, |q| {
+        if let Some(a) = q.answer.as_mut() {
+            a.delivery.plan_retry(a.at, now_ms());
+        }
+        Ok(())
+    })?;
+    if let Some(a) = &q.answer
+        && let Some(next) = a.delivery.retry_at.filter(|t| *t > now_ms())
+    {
+        publish(hub, &q);
+        crate::relay::Retry::Answer { id, answered_at: a.at }.wake_at(hub, next);
+        return Ok(());
+    }
+    // A live Undo and re-answer during recovery keeps the new answer's own hold.
+    finish_answer(hub, id, Some(a.at)).await?;
     Ok(())
 }
 
@@ -2095,7 +2121,7 @@ mod tests {
             delivery: Delivery::pending(None),
         };
         hub.store().update_question(1, |q| { q.status = Status::Answered; q.answer = Some(a.clone()); Ok(()) }).unwrap();
-        assert_eq!(unfinished(&hub), vec![1]);
+        assert_eq!(unfinished(&hub).iter().map(|u| u.id).collect::<Vec<_>>(), vec![1]);
         resume(&hub, unfinished(&hub)).await;
         let q = hub.store().question(1).unwrap().unwrap();
         let d = &q.answer.unwrap().delivery;
@@ -2411,7 +2437,121 @@ mod tests {
         }
         let d = answered(&hub, n).await;
         assert_eq!((d.status, d.fresh.clone()), (DeliveryStatus::Refused, None), "{d:?}");
+        assert!(serde_json::to_value(&d).unwrap()["retry_at"].is_i64(),
+            "a daily-cap refusal must persist the next delivery attempt");
         assert_eq!(resume_of(&hub, &a).as_deref(), Some("conv-old"));
+    }
+
+    #[tokio::test]
+    async fn a_capped_answer_resumes_its_timer_and_enters_the_queue_once() {
+        use crate::relay::RETRY_INTERVAL;
+        use crate::terminal::testing::{live, serving_host};
+        use std::time::Duration;
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("retry.db");
+        let (id, slot, due) = {
+            let hub = fixture_on(crate::store::Store::open(&db).unwrap());
+            let asker = agent(&hub, "qa", SessionKind::Claude, 2);
+            let id = ask_n(&hub, 2, 1);
+            let route = agents::Route { origin: Origin::Human, hop: 0, reply_to: None };
+            let msg = agents::message_record(&asker, "lead", None, route, "another message");
+            let mut slot = 0;
+            for _ in 0..crate::mcp::guard::AGENT_DAILY_PROMPT_CAP {
+                slot = hub.store().insert_agent_message(&msg).unwrap();
+            }
+            let d = answered(&hub, id).await;
+            assert_eq!(d.status, DeliveryStatus::Refused);
+            assert_eq!(d.retry_at, Some(d.at.unwrap() + RETRY_INTERVAL));
+            (id, slot, d.retry_at.unwrap())
+        };
+        let hub = fixture_on(crate::store::Store::open(&db).unwrap());
+        let d = || hub.store().question(id).unwrap().unwrap().answer.unwrap().delivery;
+        resume(&hub, unfinished(&hub)).await;
+        assert_eq!(d().retry_at, Some(due), "restart preserves the original wake time");
+        hub.store().delete_agent_message(slot).unwrap();
+        let (service, path, _) = serving_host("answer-retry");
+        hub.install_terminal_for_test(2, live(&service, 2, 1, &path));
+        hub.edit_session_for_test(2, |s| s.state = AgentState::Working);
+        // Model a restart near the end of the ten-minute wait. Two competing wakes must
+        // produce one queue entry, even when both restored snapshots saw the same refusal.
+        hub.store().update_question(id, |q| {
+            q.answer.as_mut().unwrap().delivery.retry_at = Some(now_ms() + 150);
+            Ok(())
+        }).unwrap();
+        let (one, two) = (unfinished(&hub), unfinished(&hub));
+        tokio::join!(resume(&hub, one), resume(&hub, two));
+        tokio::time::timeout(Duration::from_secs(4), async {
+            while d().status != DeliveryStatus::Delivered { tokio::time::sleep(Duration::from_millis(10)).await; }
+        }).await.unwrap();
+        let msg = d().msg_id.unwrap();
+        assert!(crate::inject::holds_message(&hub, msg));
+        assert!(d().retry_at.is_none() && unfinished(&hub).is_empty());
+        // A crash between queue admission and reporting success: the queue receipt is
+        // authoritative when the resumed backend reconciles the delivery.
+        hub.store().update_question(id, |q| { q.answer.as_mut().unwrap().delivery.status = DeliveryStatus::Delivering; Ok(()) }).unwrap();
+        resume(&hub, unfinished(&hub)).await;
+        assert_eq!(d().msg_id, Some(msg));
+        let messages = hub.store().agent_messages(None, None, 300).unwrap();
+        assert_eq!(messages.iter().filter(|m| m.refused.is_none() &&
+            m.text.as_deref().is_some_and(|t| t.contains("Answer to your question"))).count(), 1);
+        assert_eq!(d().status, DeliveryStatus::Delivered);
+    }
+
+    #[tokio::test]
+    async fn recovery_uses_the_queue_receipt_even_if_the_session_ended() {
+        use crate::terminal::testing::{live, serving_host};
+        let hub = fixture();
+        let parent = agent(&hub, "lead", SessionKind::Claude, 2);
+        let (service, path, _) = serving_host("session-receipt");
+        hub.install_terminal_for_test(5, live(&service, 5, 1, &path));
+        hub.edit_session_for_test(5, |s| s.state = AgentState::Working);
+        let n = ask_n(&hub, 5, 1);
+        answer_in_tab(&hub, n, vec!["a".into()], "", std::time::Duration::from_secs(60)).await.unwrap();
+        let (q, ()) = hub.store().update_question(n, |q| {
+            assert!(q.answer.as_mut().unwrap().delivery.claim(now_ms()));
+            Ok(())
+        }).unwrap();
+        // Crash after admitting the prompt but before finish_answer saves the result.
+        assert_eq!(deliver(&hub, &q, q.answer.as_ref().unwrap()).await.status, DeliveryStatus::Delivered);
+        let saved = hub.store().question(n).unwrap().unwrap().answer.unwrap().delivery;
+        assert_eq!((saved.status, saved.session_id), (DeliveryStatus::Delivering, Some(5)));
+        hub.edit_session_for_test(5, |s| s.state = AgentState::Exited);
+        resume(&hub, unfinished(&hub)).await;
+        let d = hub.store().question(n).unwrap().unwrap().answer.unwrap().delivery;
+        assert_eq!((d.status, d.session_id), (DeliveryStatus::Delivered, Some(5)));
+        assert!(hub.store().agent_messages(Some(parent.id), None, 10).unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn expiry_and_permanent_failures_remain_visible_outside_recent_history() {
+        use crate::relay::{RETRY_WINDOW, outcome};
+        let hub = fixture();
+        let asker = agent(&hub, "qa", SessionKind::Claude, 2);
+        let old = ask_n(&hub, 2, 1);
+        let recent = ask_n(&hub, 2, 2);
+        let end = now_ms();
+        let mut temporary = outcome(DeliveryStatus::Refused, "not delivered: queue full".into());
+        temporary.retry_at = Some(end);
+        hub.store().update_question(old, |q| {
+            q.status = Status::Answered;
+            q.answer = Some(Answer { picked: vec!["a".into()], words: String::new(), how: How::Tab, at: end - RETRY_WINDOW,
+                prov: None, recorded_by: None, from_label: Some("human".into()), into: Conversation::Current, delivery: temporary });
+            Ok(())
+        }).unwrap();
+        resume(&hub, unfinished(&hub)).await;
+        let expired = hub.store().question(old).unwrap().unwrap();
+        let expired_delivery = &expired.answer.as_ref().unwrap().delivery;
+        assert_eq!(expired_delivery.status, DeliveryStatus::Undelivered);
+        assert!(expired_delivery.retry_at.is_none() && expired_delivery.note.as_deref().unwrap().contains("24 hours"));
+        assert!(can_undo(&hub, &expired));
+        assert!(hub.store().agent_messages(Some(asker.id), None, 10).unwrap().is_empty());
+        agents::remove(&hub, &asker.name).unwrap();
+        let permanent = answered(&hub, recent).await;
+        assert_eq!(permanent.status, DeliveryStatus::Undelivered);
+        assert!(permanent.retry_at.is_none() && unfinished(&hub).is_empty());
+        let history = list(&hub, Filter::Answered, None, Some(1), None, true).unwrap();
+        assert_eq!(history["questions"].as_array().unwrap().len(), 2);
+        assert_eq!(undo(&hub, old, None).unwrap()["status"], "open");
     }
 
     #[tokio::test]
@@ -2616,6 +2756,7 @@ mod tests {
         let v = record(&hub, 2, rec(1)).await.unwrap();
         assert_eq!((v["delivery"]["status"].as_str(), v["delivery"]["to"].as_str()), (Some("refused"), Some("alpha")), "{v}");
         assert!(v["delivery"]["note"].as_str().unwrap().contains(REFUSAL), "{v}");
+        assert!(v["delivery"]["retry_at"].is_null() && unfinished(&hub).is_empty());
         crate::agy_switch::set(&hub, true, true).unwrap();
         let v = record(&hub, 2, rec(2)).await.unwrap();
         assert!(!v["delivery"]["note"].as_str().unwrap_or("").contains(REFUSAL), "{v}");

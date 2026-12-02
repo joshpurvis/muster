@@ -83,6 +83,9 @@ pub struct Delivery {
     pub session_id: Option<SessionId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub at: Option<i64>,
+    /// Next retry (Unix ms). Kept on the claim until the outcome is durable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_at: Option<i64>,
     /// The new conversation Muster started the recipient in for it (`FreshRule`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fresh: Option<Fresh>,
@@ -103,15 +106,108 @@ pub struct Fresh {
     pub run: Option<u64>,
 }
 
+pub const RETRY_WINDOW: i64 = 24 * 60 * 60_000;
+pub const RETRY_INTERVAL: i64 = 10 * 60_000;
+
+/// Only refusals known to precede acceptance. Other errors may need a human or have an
+/// uncertain outcome. Older records carry the guard's words as their only reason.
+fn temporary_refusal(reason: &str) -> bool {
+    (reason.starts_with("agent ") && reason.contains(" already got ") && reason.contains("messages in the last 24 hours"))
+        || reason == "daily cap reached"
+        || (reason.starts_with("rate limit: ") && reason.contains("per minute"))
+        || reason.rsplit_once(" has ").is_some_and(|(_, count)| count.split_once(' ').is_some_and(|(n, rest)|
+            n.parse::<usize>().is_ok() && (rest == "messages waiting" || rest.starts_with("messages waiting already;"))))
+        || matches!(reason, "queue full" | "queue is full" | "agent queue is full" | "the agent is being started fresh; send it again once it runs")
+        || reason.starts_with("budget: couldn't read today's OpenRouter spend")
+        || (reason.starts_with("budget: ") && reason.contains("daily cap") && reason.contains("OpenRouter"))
+}
+
+#[derive(Clone, Copy)]
+pub enum LetterId {
+    Answer(i64, i64), // question number and answer timestamp
+    Pr(i64, usize),  // card number and immutable outbox index
+}
+
+/// Recorded in the same SQLite transaction that admits the carrying prompt to its queue.
+pub struct Admission<'a> {
+    pub letter: LetterId,
+    pub to: &'a str,
+    pub session: SessionId,
+    pub message: Option<i64>,
+}
+
+pub enum Retry {
+    Answer { id: i64, answered_at: i64 },
+    Pr(i64),
+}
+
+impl Retry {
+    /// The timestamp in the store is authoritative. Each wake competes for the same
+    /// transactional claim, including wakes left behind by Undo or a manual send.
+    pub fn wake_at(self, hub: &Arc<Hub>, at: i64) {
+        let hub = Arc::downgrade(hub);
+        tokio::spawn(async move {
+            while at > now_ms() {
+                tokio::time::sleep(std::time::Duration::from_millis(at.saturating_sub(now_ms()).max(0) as u64)).await;
+            }
+            let Some(hub) = hub.upgrade().filter(|h| !h.is_shutting_down()) else { return };
+            match self {
+                Self::Answer { id, answered_at } => {
+                    if let Err(e) = crate::questions::finish_answer(&hub, id, Some(answered_at)).await {
+                        tracing::warn!(question = id, "retrying answer delivery: {e:#}");
+                    }
+                }
+                Self::Pr(id) => crate::prs::send_notes(&hub, id).await,
+            }
+        });
+    }
+}
+
 impl Delivery {
     /// Not sent yet, with why it waits.
     pub fn pending(note: Option<String>) -> Delivery {
-        Delivery { status: DeliveryStatus::Pending, note, to: None, msg_id: None, session_id: None, at: None, fresh: None }
+        Delivery { status: DeliveryStatus::Pending, note, to: None, msg_id: None, session_id: None, at: None, fresh: None, retry_at: None }
+    }
+
+    /// Set the next attempt from the last refusal, capped by the original answer/note's age.
+    /// Also recovers recent refusals written by a version without retry timestamps.
+    pub fn plan_retry(&mut self, created: i64, now: i64) {
+        if self.retry_at.is_some() || !matches!(self.status, DeliveryStatus::Refused | DeliveryStatus::Undelivered) {
+            return;
+        }
+        let Some(note) = self.note.as_deref() else { return };
+        let reason = note.strip_prefix("not delivered: ").or_else(|| note.strip_prefix("not delivered to ")?.split_once(": ").map(|(_, r)| r));
+        let deadline = created.saturating_add(RETRY_WINDOW);
+        if now < deadline && reason.is_some_and(temporary_refusal) {
+            self.retry_at = Some(self.at.unwrap_or(created).saturating_add(RETRY_INTERVAL).min(deadline));
+        }
+    }
+
+    pub fn expire_retry(&mut self, created: i64, now: i64) -> bool {
+        if self.retry_at.is_some() && self.status != DeliveryStatus::Delivering && now >= created.saturating_add(RETRY_WINDOW) {
+            self.retry_at = None;
+            self.status = DeliveryStatus::Undelivered;
+            self.note = Some(format!("{} (retry period ended after 24 hours)", self.note.as_deref().unwrap_or("not delivered")));
+            return true;
+        }
+        false
+    }
+
+    pub fn claim(&mut self, now: i64) -> bool {
+        if self.status != DeliveryStatus::Delivering && self.retry_at.map_or(self.status == DeliveryStatus::Pending, |at| at <= now) {
+            self.status = DeliveryStatus::Delivering;
+            self.at = Some(now);
+            self.session_id = None;
+            self.msg_id = None;
+            if self.retry_at.is_none() { self.note = None; }
+            return true;
+        }
+        false
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn unfinished(&self) -> bool {
-        matches!(self.status, DeliveryStatus::Pending | DeliveryStatus::Delivering)
+        self.retry_at.is_some() || matches!(self.status, DeliveryStatus::Pending | DeliveryStatus::Delivering)
     }
 }
 
@@ -243,7 +339,7 @@ pub fn check_reach(hub: &Hub, recorder: SessionId, t: &Target) -> Result<(), Str
 }
 
 pub fn outcome(status: DeliveryStatus, note: String) -> Delivery {
-    Delivery { status, note: Some(note), to: None, msg_id: None, session_id: None, at: Some(now_ms()), fresh: None }
+    Delivery { status, note: Some(note), to: None, msg_id: None, session_id: None, at: Some(now_ms()), fresh: None, retry_at: None }
 }
 
 /// A delivery the backend's shutdown cut off before it reached a queue: pending again, so the
@@ -254,6 +350,7 @@ pub fn interrupted() -> Delivery {
 
 /// One message for a poster.
 pub struct Letter<'a> {
+    pub id: LetterId,
     pub poster: &'a Who,
     /// Who recorded the words (None: the human's own click, or Muster).
     pub recorder: Option<&'a Who>,
@@ -664,10 +761,7 @@ async fn send_to_agent(hub: &Arc<Hub>, l: &Letter<'_>, to: &Agent, note: Option<
     // Delivered by name, as late replies are: an agent removed and another made with its name in
     // the moment between `target` and the start would get it (only the human removes and makes
     // agents).
-    let sent = match held {
-        Some(held) => agents::send_checked_held(hub, to, text.clone(), l.from.clone(), l.from_session, l.prov, held).await,
-        None => agents::send_checked(hub, to, text.clone(), l.from.clone(), l.from_session, l.prov, None).await,
-    };
+    let sent = agents::send_relay(hub, to, text.clone(), l.from.clone(), l.from_session, l.prov, held, l.id).await;
     match sent {
         Ok((sent, _)) => {
             d.msg_id = Some(sent.msg_id);
@@ -738,7 +832,8 @@ pub async fn deliver(hub: &Arc<Hub>, l: &Letter<'_>) -> Delivery {
             let mut d = outcome(DeliveryStatus::Delivered, String::new());
             d.to = Some(format!("session {}", s.id));
             d.session_id = Some(s.id);
-            match crate::inject::send(hub, s.id, text, crate::inject::SendMode::Queue, log_from, source).await {
+            let receipt = Admission { letter: l.id, to: d.to.as_deref().unwrap(), session: s.id, message: None };
+            match crate::inject::send_with_receipt(hub, s.id, text, crate::inject::SendMode::Queue, log_from, source, Some(&receipt)).await {
                 Ok(o) => d.note = Some(if o.delivered {
                     format!("typed into session {} ({})", s.id, s.name)
                 } else {
@@ -761,14 +856,39 @@ pub async fn deliver(hub: &Arc<Hub>, l: &Letter<'_>) -> Delivery {
 /// A restart came while `l` was being delivered: what got through? Some(delivery) when it reached
 /// the recipient (or was refused there); None when it must be sent again. A message row recorded
 /// but never queued is dropped first, as a failed delivery's is.
-pub fn found_after_restart(hub: &Arc<Hub>, l: &Letter<'_>) -> anyhow::Result<Option<Delivery>> {
+pub fn found_after_restart(hub: &Arc<Hub>, l: &Letter<'_>, claim: &Delivery, created: i64) -> anyhow::Result<Option<Delivery>> {
+    if let Some(sid) = claim.session_id {
+        let mut result = claim.clone();
+        result.retry_at = None;
+        result.at = Some(now_ms());
+        result.status = DeliveryStatus::Delivered;
+        result.note = Some(format!("accepted by session {sid} before the backend restart"));
+        if let Some(msg) = result.msg_id
+            && let Some(reason) = hub.store().agent_message(msg)?.and_then(|m| m.refused)
+        {
+            result.status = DeliveryStatus::Refused;
+            result.note = Some(format!("not delivered: {reason}"));
+        }
+        return Ok(Some(result));
+    }
+    // Legacy claims have no admission receipt. Look for their carrying message or queue item.
+    let since = claim.at.unwrap_or(created);
+    if l.poster.agent_id.is_none() {
+        let from = l.from_session.map_or_else(|| l.from.clone(), |s| format!("session:{s}"));
+        if let Some(id) = hub.store().admitted_session_prompt(l.poster.session_id, l.poster.parent_id, &l.prefix, &from, since)? {
+            return Ok(Some(Delivery { to: Some(format!("session {id}")), session_id: Some(id),
+                ..outcome(DeliveryStatus::Delivered, format!("accepted by session {id} before the backend restart")) }));
+        }
+    }
     let live: HashSet<SessionId> = hub.live_session_ids().into_iter().collect();
     Ok(match target(hub, l.poster, l.recorder, &live) {
         Target::Agent(to, note) => {
             let fresh = l.fresh.as_ref().and_then(|r| r.decided);
-            match hub.store().find_question_delivery(to.id, &l.from, &letter_text(l, fresh, note.as_deref()))? {
+            let text = crate::mcp::tools::clean_text(&letter_text(l, fresh, note.as_deref()));
+            match hub.store().find_question_delivery(to.id, &l.from, &text)? {
                 None => None,
                 Some(n) => match hub.store().agent_message(n)? {
+                    Some(c) if c.created_at < since => None,
                     Some(c) if c.refused.is_some() => Some(Delivery { msg_id: Some(n), to: Some(to.name.clone()), fresh: fresh.cloned(),
                         ..outcome(DeliveryStatus::Refused, format!("not delivered to {}: {}", to.name, c.refused.unwrap_or_default())) }),
                     Some(c) if c.reply.is_some() || hub.store().agent_message_delivered_at(n)?.is_some()
@@ -788,8 +908,7 @@ pub fn found_after_restart(hub: &Arc<Hub>, l: &Letter<'_>) -> anyhow::Result<Opt
                 },
             }
         }
-        // Still in its queue: it arrives. Otherwise it is sent again (if the restart came just
-        // after it was typed in, the session sees it twice, rather than never).
+        // Older backend stopped between persisting the queue and logging the prompt.
         Target::Session(s, _) if crate::inject::holds_prompt(hub, s.id, &l.prefix) =>
             Some(Delivery { to: Some(format!("session {}", s.id)), session_id: Some(s.id),
                 ..outcome(DeliveryStatus::Delivered, format!("queued for session {} before a backend restart", s.id)) }),
@@ -800,6 +919,30 @@ pub fn found_after_restart(hub: &Arc<Hub>, l: &Letter<'_>) -> anyhow::Result<Opt
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_known_temporary_refusals_get_a_retry_time() {
+        let now = now_ms();
+        for (reason, retry) in [
+            ("agent qa already got 200 messages in the last 24 hours", true),
+            ("agent qa already got 20 unattended (scheduled or triggered) messages in the last 24 hours", true),
+            ("rate limit: at most 20 messages per minute. Try again in 8s.", true),
+            ("qa has 20 messages waiting already; send with wake=true, or use ask_agent if it must act now", true),
+            ("queue is full", true),
+            ("the agent is being started fresh; send it again once it runs", true),
+            ("budget: OpenRouter spend today is $5 of the $5 daily cap for all agents", true),
+            ("budget: couldn't read today's OpenRouter spend (no reading yet)", true),
+            ("budget: this backend has no OpenRouter key", false),
+            ("the recorder's channel no longer exists", false),
+            ("agent message chain too deep", false),
+            ("the agent this was for was removed", false),
+        ] {
+            let mut d = outcome(DeliveryStatus::Refused, format!("not delivered to qa: {reason}"));
+            d.at = Some(now);
+            d.plan_retry(now, now);
+            assert_eq!(d.retry_at, retry.then_some(now + RETRY_INTERVAL), "{reason}");
+        }
+    }
 
     const NOW: i64 = 1_800_000_000_000;
     const HOUR: i64 = 3_600_000;
@@ -922,7 +1065,7 @@ mod tests {
         let save = |_: Option<&Fresh>| Ok(());
         let poster = Who { label: "builder-2".into(), session_id: 2, kind: SessionKind::Claude, agent_id: None,
             agent_created_at: None, parent_id: None, parent_agent_id: None, parent_agent_created_at: None };
-        let l = Letter { poster: &poster, recorder: None, from: "human".into(), from_session: None, prov: None,
+        let l = Letter { id: LetterId::Answer(1, 0), poster: &poster, recorder: None, from: "human".into(), from_session: None, prov: None,
             text: &text, envelope: &envelope, prefix: String::new(),
             fresh: Some(FreshRule { asked: false, decided: None, save: &save }) };
         assert_eq!(letter_text(&l, None, None), "Answer to your question Q1: a.");

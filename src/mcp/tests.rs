@@ -167,6 +167,7 @@ impl Backend for Arc<Mock> {
     fn sessions(&self) -> Vec<SessionInfo> {
         self.d.lock().sessions.values().cloned().collect()
     }
+    fn session_is_live(&self, id: SessionId) -> bool { self.d.lock().live.contains(&id) }
     fn live_session_ids(&self) -> Vec<SessionId> {
         self.d.lock().live.iter().copied().collect()
     }
@@ -342,7 +343,7 @@ fn auth(tok: &str) -> ReqHeaders {
 
 async fn post_bytes(st: &McpState<Arc<Mock>>, h: &ReqHeaders, body: &[u8]) -> Reply {
     match protocol::parse_post(st, h, body) {
-        Ok((caller, msg)) => protocol::dispatch_post(st, h, caller, msg).await,
+        Ok((caller, post)) => protocol::dispatch_post(st, h, caller, post).await,
         Err(reply) => reply,
     }
 }
@@ -390,6 +391,168 @@ fn parse(text: &str) -> Value {
 
 // ----- transport / protocol -----
 
+async fn tool_response(
+    st: &Arc<McpState<Arc<Mock>>>, token: &str, accept: &str, params: Value,
+) -> axum::response::Response {
+    use axum::{body::Bytes, extract::State, http::{HeaderMap, header}};
+    let mut headers = HeaderMap::new();
+    headers.insert(header::AUTHORIZATION, format!("Bearer {token}").parse().unwrap());
+    if !accept.is_empty() {
+        headers.insert(header::ACCEPT, accept.parse().unwrap());
+    }
+    let msg = json!({"jsonrpc":"2.0", "id":17, "method":"tools/call",
+        "params":params});
+    super::handle_post(State(st.clone()), None, headers, Bytes::from(msg.to_string())).await
+}
+
+async fn tool_call_response(
+    st: &Arc<McpState<Arc<Mock>>>, token: &str, accept: &str, meta: Value,
+) -> (String, Vec<Value>) {
+    use axum::{body::to_bytes, http::header};
+    let response = tool_response(st, token, accept, json!({"name":"whoami", "_meta":meta})).await;
+    assert_eq!(response.status(), 200);
+    let mime = response.headers()[header::CONTENT_TYPE].to_str().unwrap().to_owned();
+    let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+    let body = std::str::from_utf8(&bytes).unwrap();
+    let messages = if mime.starts_with("text/event-stream") {
+        body.trim_end().split("\n\n")
+            .map(|frame| parse(frame.strip_prefix("event: message\ndata: ").unwrap()))
+            .collect()
+    } else {
+        vec![parse(body)]
+    };
+    (mime, messages)
+}
+
+#[tokio::test]
+async fn changed_tool_list_precedes_call_result() {
+    let (_, st) = state();
+    let mut st = Arc::new(st);
+    let listed = legacy(&st, "tools/list", json!({})).await;
+    assert!(listed["result"]["tools"].is_array());
+    let accept = "application/json, text/event-stream";
+    let meta = json!({"progressToken":7});
+    let (mime, _) = tool_call_response(&st, "tok1", accept, meta.clone()).await;
+    assert_eq!(mime, "application/json");
+    // Simulate a new catalog while retaining what this session last listed.
+    Arc::get_mut(&mut st).unwrap().tool_list_hash[0] ^= 1;
+    let (mime, messages) = tool_call_response(&st, "tok1", accept, meta.clone()).await;
+    assert_eq!(messages[0]["method"], "notifications/tools/list_changed",
+        "a stale session must receive notifications/tools/list_changed before its tool result");
+    assert!(mime.starts_with("text/event-stream"));
+    assert_eq!(messages.len(), 2);
+    assert_eq!(messages[1]["id"], 17);
+    assert_eq!(messages[1]["result"]["isError"], false);
+    let (mime, _) = tool_call_response(&st, "tok1", accept, meta).await;
+    assert_eq!(mime, "application/json");
+}
+
+#[tokio::test]
+async fn unlisted_session_defers_notification_until_it_accepts_sse() {
+    let (_, st) = state();
+    let st = Arc::new(st);
+    legacy(&st, "tools/list", json!({})).await; // Only tok1 knows the catalog.
+    for accept in ["", "application/json", "application/json, text/event-stream;q=0"] {
+        for meta in [json!({}), json!({"progressToken":7})] {
+            let (mime, messages) = tool_call_response(&st, "tok2", accept, meta).await;
+            assert_eq!(mime, "application/json");
+            assert_eq!(messages[0]["id"], 17);
+            assert_eq!(messages[0]["result"]["isError"], false);
+        }
+    }
+    let accept = "application/json, Text/Event-Stream;q=0.8";
+    let call = || tool_call_response(&st, "tok2", accept, json!({}));
+    let (first, second) = tokio::join!(call(), call());
+    let (sse, plain) = if first.0 == "text/event-stream" { (first, second) } else { (second, first) };
+    assert_eq!(plain.0, "application/json");
+    let (mime, messages) = sse;
+    assert_eq!(mime, "text/event-stream");
+    assert_eq!(messages.len(), 2);
+    assert_eq!(messages[0], json!({"jsonrpc":"2.0","method":"notifications/tools/list_changed"}));
+    assert_eq!(messages[1]["id"], 17);
+    assert_eq!(messages[1]["result"]["isError"], false);
+}
+
+#[tokio::test]
+async fn same_catalogue_after_reload_offers_one_more_legacy_notice() {
+    let (backend, before) = state();
+    legacy(&before, "tools/list", json!({})).await;
+    let after = Arc::new(McpState::new(backend));
+    assert_eq!(before.tool_list_hash, after.tool_list_hash);
+    let accept = "application/json, text/event-stream";
+    let (_, probe) = tool_call_response(&after, "tok1", accept, json!({})).await;
+    assert_eq!(probe[0]["method"], "notifications/tools/list_changed");
+    // A curl probe and the agent share the same token.
+    assert_eq!(tool_call_response(&after, "tok1", accept, json!({})).await.0, "application/json");
+}
+
+#[tokio::test]
+async fn dropped_fast_and_waiting_responses_leave_notice_for_concurrent_call() {
+    use futures::StreamExt;
+    for params in [json!({"name":"whoami"}), json!({"name":"wait_for_state",
+        "arguments":{"session_id":2, "states":["idle"], "timeout_seconds":15}, "_meta":{"progressToken":7}})] {
+        let (m, st) = state();
+        m.update(2, |s| s.state = AgentState::Working);
+        let st = Arc::new(st);
+        let first = tool_response(&st, "tok1", "text/event-stream", params).await;
+        assert_eq!(first.headers()["content-type"], "text/event-stream");
+        let second = tool_response(&st, "tok1", "text/event-stream", json!({"name":"whoami"})).await;
+        drop(first); // Neither response body has been polled.
+        let mut body = second.into_body().into_data_stream();
+        let frame = body.next().await.unwrap().unwrap();
+        assert!(std::str::from_utf8(&frame).unwrap().contains("notifications/tools/list_changed"));
+        drop(body); // The notice was handed to the body, even though the result was dropped.
+        assert_eq!(tool_call_response(&st, "tok1", "text/event-stream", json!({})).await.0, "application/json");
+    }
+}
+
+#[tokio::test]
+async fn removed_sessions_cannot_repopulate_catalogue_even_after_tracker_lag() {
+    for lag in [false, true] {
+        let (m, st) = state();
+        let st = Arc::new(st);
+        super::spawn_tracker(&st);
+        let list = json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}).to_string();
+        let h = auth("tok1");
+        let (caller, pending) = protocol::parse_post(&st, &h, list.as_bytes()).unwrap();
+        legacy(&st, "tools/list", json!({})).await;
+        st.record_tool_list(2, true);
+        m.d.lock().live.remove(&caller);
+        m.d.lock().sessions.remove(&caller);
+        m.tx.send(ServerEvent::SessionRemoved { id: caller }).unwrap();
+        if lag {
+            // Overflow the 64-slot receiver before this single-threaded runtime yields.
+            for _ in 0..65 { m.update(2, |_| {}); }
+        }
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while st.session_tool_lists.lock().contains_key(&caller) {
+                tokio::task::yield_now().await;
+            }
+        }).await.expect("tracker must discard the removed session");
+        protocol::dispatch_post(&st, &h, caller, pending).await;
+        assert!(!st.session_tool_lists.lock().contains_key(&caller));
+        assert!(st.session_tool_lists.lock().contains_key(&2));
+    }
+}
+
+#[tokio::test]
+async fn invalid_modern_call_preserves_status_and_pending_notification() {
+    use axum::{body::Bytes, extract::State, http::HeaderMap};
+    let (_, st) = state();
+    let st = Arc::new(st);
+    let mut headers = HeaderMap::new();
+    headers.insert("authorization", "Bearer tok1".parse().unwrap());
+    headers.insert("accept", "text/event-stream".parse().unwrap());
+    // Valid body, missing the required modern protocol headers.
+    let msg = modern_body("tools/call", json!({"name":"whoami"}));
+    let response = super::handle_post(State(st.clone()), None, headers, Bytes::from(msg.to_string())).await;
+    assert_eq!(response.status(), 400);
+    assert_eq!(response.headers()["content-type"], "application/json");
+    let (mime, messages) = tool_call_response(&st, "tok1", "text/event-stream", json!({})).await;
+    assert_eq!(mime, "text/event-stream");
+    assert_eq!(messages[0]["method"], "notifications/tools/list_changed");
+}
+
 #[tokio::test]
 async fn progress_heartbeats_continue_without_a_state_change() {
     use futures::StreamExt;
@@ -404,7 +567,7 @@ async fn progress_heartbeats_continue_without_a_state_change() {
     let start = Instant::now();
     let token = json!("alpha\nbeta");
     timeout(Duration::from_secs(5), async {
-        let mut body = super::progress_response(call, token.clone(), interval).await
+        let mut body = super::stream_tool_response(call, Some(token.clone()), interval, false, || false).await
             .into_body().into_data_stream();
         for count in 1..=3 {
             let frame = body.next().await.unwrap().unwrap();
@@ -422,6 +585,91 @@ async fn progress_heartbeats_continue_without_a_state_change() {
     }).await.unwrap();
 }
 
+fn modern_http_post(addr: std::net::SocketAddr, body: &Value) -> (String, std::io::BufReader<std::net::TcpStream>) {
+    use std::io::{BufRead, BufReader, Write};
+    let mut socket = std::net::TcpStream::connect(addr).unwrap();
+    socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let data = body.to_string();
+    let method = body["method"].as_str().unwrap();
+    let name = body["params"]["name"].as_str().map(|n| format!("Mcp-Name: {n}\r\n")).unwrap_or_default();
+    // HTTP/1.0 close-delimits SSE, so lines below are actual event lines.
+    write!(socket, "POST /mcp HTTP/1.0\r\nHost: localhost\r\n\
+        Authorization: Bearer alpha-token\r\nContent-Type: application/json\r\n\
+        Accept: application/json, text/event-stream\r\nMCP-Protocol-Version: 2026-07-28\r\n\
+        Mcp-Method: {method}\r\n{name}Content-Length: {}\r\n\r\n{data}", data.len()).unwrap();
+    let mut reader = BufReader::new(socket);
+    let mut headers = String::new();
+    while !headers.ends_with("\r\n\r\n") {
+        assert!(reader.read_line(&mut headers).unwrap() > 0);
+    }
+    assert!(headers.lines().next().unwrap().contains(" 200 "), "{headers}");
+    (headers.to_ascii_lowercase(), reader)
+}
+
+fn http_event(reader: &mut impl std::io::BufRead) -> Value {
+    let mut frame = String::new();
+    while !frame.ends_with("\n\n") {
+        assert!(reader.read_line(&mut frame).unwrap() > 0);
+    }
+    parse(frame.strip_prefix("event: message\ndata: ").unwrap().trim_end())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn modern_tool_subscriptions_over_http() {
+    use std::io::Read;
+    use axum::{Router, routing::post};
+    let (m, st) = state();
+    m.d.lock().tokens.insert("alpha-token".into(), 1);
+    let st = Arc::new(st);
+    let router = Router::new().route("/mcp", post(super::handle_post)).with_state(st.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+    tokio::task::spawn_blocking(move || {
+        let json_post = |method| {
+            let (headers, mut reader) = modern_http_post(addr, &modern_body(method, json!({})));
+            assert!(headers.contains("content-type: application/json"));
+            let mut plain = String::new();
+            reader.read_to_string(&mut plain).unwrap();
+            parse(&plain)
+        };
+        assert_eq!(json_post("server/discover")["result"]["capabilities"]["tools"]["listChanged"], true);
+        let subscribe = |id: Value, requested: Value, honored: Value| {
+            let mut request = modern_body("subscriptions/listen", json!({"notifications":requested}));
+            request["id"] = id.clone();
+            let (headers, mut reader) = modern_http_post(addr, &request);
+            assert!(headers.contains("content-type: text/event-stream"));
+            assert_eq!(http_event(&mut reader), json!({"jsonrpc":"2.0",
+                "method":"notifications/subscriptions/acknowledged", "params":{
+                    "_meta":{"io.modelcontextprotocol/subscriptionId":id}, "notifications":honored}}));
+            reader
+        };
+        let filter = json!({"toolsListChanged":true});
+        let mut opted_out = subscribe(json!(1), json!({"promptsListChanged":true}), json!({}));
+        // Another session listed. This one has only seen a legacy notice, then opens
+        // two successive subscriptions without listing on this backend.
+        st.record_tool_list(2, true);
+        st.record_tool_list(1, false);
+        for id in [json!("listen-a"), json!(3)] {
+            let mut stale = subscribe(id.clone(), filter.clone(), filter.clone());
+            assert_eq!(http_event(&mut stale), json!({"jsonrpc":"2.0",
+                "method":"notifications/tools/list_changed",
+                "params":{"_meta":{"io.modelcontextprotocol/subscriptionId":id}}}));
+        }
+        assert!(json_post("tools/list")["result"]["tools"].is_array());
+        let mut current = subscribe(json!(4), filter.clone(), filter);
+        st.close_subscriptions();
+        // Shutdown is the next event on both quiet streams, followed by EOF.
+        for (id, reader) in [(1, &mut opted_out), (4, &mut current)] {
+            assert_eq!(http_event(reader), json!({"jsonrpc":"2.0","id":id,
+                "result":{"resultType":"complete","_meta":{"io.modelcontextprotocol/subscriptionId":id}}}));
+            assert_eq!(reader.read(&mut [0; 1]).unwrap(), 0);
+        }
+    }).await.unwrap();
+    server.abort();
+}
+
 /// Restore a live session from the same store and host inventory used on daemon reload.
 /// Only the terminal host is a fixture. The TCP listener serves the full daemon router.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -429,8 +677,8 @@ async fn tool_progress_over_http() {
     use crate::hub::{Hub, HubConfig};
     use crate::store::{Store, StoredSession, StoredTerminal};
     use muster_terminal_protocol::{RunId, SpawnSpec, TerminalStatus};
-    use std::io::{BufRead, BufReader, Read, Write};
-    use std::net::{SocketAddr, TcpStream};
+    use std::io::{BufRead, Read};
+    use std::net::SocketAddr;
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -465,45 +713,20 @@ async fn tool_progress_over_http() {
     });
 
     tokio::task::spawn_blocking(move || {
-        let post = |body: &Value| {
-            let mut socket = TcpStream::connect(addr).unwrap();
-            socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-            let data = body.to_string();
-            // HTTP/1.0 close-delimits SSE, so lines below are actual event lines.
-            write!(socket, "POST /mcp HTTP/1.0\r\nHost: localhost\r\n\
-                Authorization: Bearer alpha-token\r\nContent-Type: application/json\r\n\
-                Accept: application/json, text/event-stream\r\nMCP-Protocol-Version: 2026-07-28\r\n\
-                Mcp-Method: tools/call\r\nMcp-Name: wait_for_state\r\nContent-Length: {}\r\n\r\n{data}",
-                data.len()).unwrap();
-            let mut reader = BufReader::new(socket);
-            let mut headers = String::new();
-            while !headers.ends_with("\r\n\r\n") {
-                assert!(reader.read_line(&mut headers).unwrap() > 0);
-            }
-            assert!(headers.lines().next().unwrap().contains(" 200 "), "{headers}");
-            (headers.to_ascii_lowercase(), reader)
-        };
         let mut body = modern_body("tools/call", json!({
             "name":"wait_for_state", "arguments":{"session_id":id, "states":["idle"], "timeout_seconds":15}
         }));
         body["params"]["_meta"]["progressToken"] = json!(0);
-        let (headers, mut reader) = post(&body);
+        let (headers, mut reader) = modern_http_post(addr, &body);
         assert!(headers.contains("content-type: text/event-stream"));
-        let mut event = || {
-            let mut frame = String::new();
-            while !frame.ends_with("\n\n") {
-                assert!(reader.read_line(&mut frame).unwrap() > 0);
-            }
-            parse(frame.strip_prefix("event: message\ndata: ").unwrap().trim_end())
-        };
         for (count, state, next) in [(1, "starting", AgentState::Working), (2, "working", AgentState::Idle)] {
-            assert_eq!(event(), json!({
+            assert_eq!(http_event(&mut reader), json!({
                 "jsonrpc":"2.0","method":"notifications/progress",
                 "params":{"progressToken":0,"progress":count,"message":format!("Waiting for session {id}: {state}")}
             }));
             assert!(hub.set_state_checked(id, StateUpdate::new(next), StateSource::Hook, None));
         }
-        let result = event();
+        let result = http_event(&mut reader);
         assert_eq!(result["id"], body["id"]);
         assert_eq!(result["result"]["resultType"], "complete");
         let outcome = parse(result["result"]["content"][0]["text"].as_str().unwrap());
@@ -514,7 +737,7 @@ async fn tool_progress_over_http() {
         body["params"]["_meta"].as_object_mut().unwrap().remove("progressToken");
         hub.set_state_for_test(id, AgentState::Working);
         body["params"]["arguments"]["timeout_seconds"] = json!(1);
-        let (headers, mut reader) = post(&body);
+        let (headers, mut reader) = modern_http_post(addr, &body);
         assert!(headers.contains("content-type: application/json"));
         let mut plain = String::new();
         reader.read_to_string(&mut plain).unwrap();
@@ -548,7 +771,7 @@ async fn legacy_handshake() {
     let r = legacy(&st, "initialize", json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}})).await;
     assert_eq!(r["result"]["protocolVersion"], "2025-06-18");
     assert_eq!(r["result"]["serverInfo"]["name"], "muster");
-    assert!(r["result"]["capabilities"]["tools"].is_object());
+    assert_eq!(r["result"]["capabilities"]["tools"]["listChanged"], true);
     // The instructions say to mention things by title, as a link, and show the form.
     assert!(r["result"]["instructions"].as_str().unwrap().contains("[Pairs to review](muster://note/91)"));
     let r = legacy(&st, "initialize", json!({"protocolVersion": "1999-01-01"})).await;
@@ -651,6 +874,7 @@ async fn modern_era() {
     assert_eq!(r.status, 200);
     let res = &r.body.as_ref().unwrap()["result"];
     assert_eq!(res["resultType"], "complete");
+    assert_eq!(res["capabilities"]["tools"]["listChanged"], true);
     assert!(
         res["supportedVersions"]
             .as_array()
@@ -1772,7 +1996,7 @@ async fn wait_for_state_stops_streaming_when_access_is_revoked() {
             parse(text.strip_prefix("event: message\ndata: ").unwrap().trim_end())
         };
         tokio::time::timeout(Duration::from_secs(5), async {
-            let response = super::progress_response(call, token, Duration::from_secs(30)).await;
+            let response = super::stream_tool_response(call, Some(token), Duration::from_secs(30), false, || false).await;
             assert_eq!(response.headers()["content-type"], "text/event-stream");
             let mut stream = response.into_body().into_data_stream();
             let first = event(stream.next().await.unwrap().unwrap());

@@ -12,12 +12,25 @@ Code: `src/mcp/` (`protocol.rs` transport + JSON-RPC, `tools.rs` tools, `guard.r
 | | |
 |---|---|
 | URL | `POST {MUSTER_URL}/mcp`, e.g. `http://127.0.0.1:7433/mcp`. No trailing slash: `/mcp/` falls through to the web UI. |
-| Transport | MCP Streamable HTTP. Replies use `application/json`. A pending tool call with a progress token can receive `text/event-stream`. |
+| Transport | MCP Streamable HTTP. Replies use `application/json` or, when accepted, `text/event-stream` for subscriptions and tool calls with progress or a pending legacy notice. |
 | Auth | `Authorization: Bearer <MUSTER_TOKEN>` (the session's own token). Missing/unknown token: `401`. The token identifies the **calling session**. |
 | Origin | If an `Origin` header is present it must be loopback (`127.0.0.1`, `localhost`, `[::1]`, `tauri://`, `wry://`), else `403`. CLI clients send none. |
 | `GET` / `DELETE` | `405 Method Not Allowed` (no standalone SSE stream, no sessions). |
 | Notifications | `202 Accepted`, empty body. |
 | Sessions | None. We never mint `Mcp-Session-Id`; a client-sent one is ignored. |
+
+Both eras advertise `tools.listChanged`. After a backend reload, a modern client opens a new
+`subscriptions/listen` stream with `params.notifications.toolsListChanged: true`. Muster acknowledges
+the subscription, then sends `notifications/tools/list_changed` unless that session has already
+listed this catalogue on this backend. Each message carries the listen request ID in
+`params._meta["io.modelcontextprotocol/subscriptionId"]`. Quiet streams send an SSE keepalive
+comment every 30 seconds. Backend shutdown ends the stream with a completion response. Modern
+tool lists retain their five-minute cache lifetime. [MCP subscriptions](https://modelcontextprotocol.io/specification/2026-07-28/basic/patterns/subscriptions)
+
+A legacy session receives the notice before any progress or result on its next tool call that
+explicitly accepts SSE. Listing the tools or receiving the inline notice suppresses further
+legacy notices for that catalogue until reload. Every backend starts with an empty record, so
+even reloading the same catalogue can cause one more re-list.
 
 ### Progress during long waits
 
@@ -29,9 +42,11 @@ and sends a heartbeat every 30 seconds. This covers `wait_for_state`, `ask_agent
 Each SSE `message` event carries one JSON-RPC message. A `notifications/progress`
 notification echoes the token and gives an increasing `progress` number and a short
 `message`. The last event carries the ordinary response with the original request ID,
-then the stream closes. A call that finishes before the first update returns JSON.
+then the stream closes. A fast call normally returns JSON. A pending legacy notice can make even
+a fast call return SSE with the notice followed by the result. A call that does not accept SSE
+returns JSON even with a progress token and leaves any notice pending.
 
-Clients that omit the token receive one JSON response when the wait ends and may hit
+Clients that omit the token and have no pending tool-list notification receive one JSON response when the wait ends and may hit
 their own idle timeout first. The tool's requested wait and overall time limit still apply.
 
 ### Protocol versions (dual-era)
@@ -42,8 +57,8 @@ The server answers both eras of the spec on the same endpoint:
   `params._meta["io.modelcontextprotocol/protocolVersion"]`. Headers `MCP-Protocol-Version`,
   `Mcp-Method` and, for `tools/call`, `Mcp-Name` (plain, or `=?base64?…?=`) are required and
   must match the body, else `400` + `-32020 HeaderMismatch`. An unknown version gets `400` +
-  `-32022` with `data.supported`. Methods: `server/discover`, `tools/list`, `tools/call`.
-  Unknown methods get `404` + `-32601`. Results include `resultType: "complete"` and
+  `-32022` with `data.supported`. Methods include `server/discover`, `subscriptions/listen`, `tools/list`, and `tools/call`.
+  Unknown methods get `404` + `-32601`. Discovery and tool results include `resultType: "complete"` and
   `_meta["io.modelcontextprotocol/serverInfo"]`; list results include `ttlMs` and `cacheScope`.
   Modern requests inside a JSON-RPC batch are refused, because their headers can't be checked.
   A `2026-07-28` `MCP-Protocol-Version` header on a body without `_meta` gets `-32020`.
@@ -59,6 +74,9 @@ Verified against real clients (2026-09-23): **Claude Code 2.1.280** speaks the m
 (`server/discover` probe, then `tools/list` and `tools/call`, all with `_meta` and the mirrored headers).
 **Codex CLI 0.155.1** speaks legacy `2025-06-18` (`initialize`, `notifications/initialized`,
 `tools/list`, `tools/call`, no session id).
+
+On 2026-12-02, Claude Code 2.1.331 opened `subscriptions/listen` immediately after
+`server/discover` on an isolated daemon, then listed tools and called `whoami`.
 
 Tool failures (bad arguments, guardrail refusals, unknown sessions) come back as normal results
 with `isError: true` and a message the model can act on. An unknown tool name is a JSON-RPC
@@ -91,6 +109,9 @@ curl -s -X POST "$MUSTER_URL/mcp" -H "Authorization: Bearer $MUSTER_TOKEN" \
   -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' \
   -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"whoami","arguments":{}}}'
 ```
+
+This probe uses the session's bearer token and can take that session's pending legacy notice.
+Use `Accept: application/json` to probe without consuming it.
 
 ## Tools
 

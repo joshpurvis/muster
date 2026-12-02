@@ -133,7 +133,7 @@ pub fn codex_agent_thread_key(agent: i64) -> String {
 /// Which daily cap refused a message (`insert_agent_message_capped`), with the count.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CapHit {
-    /// Messages of any origin.
+    /// New messages of any origin, excluding answers to the receiving agent's own messages.
     All(usize),
     /// Unattended messages (any origin but the human's).
     Unattended(usize),
@@ -1856,9 +1856,10 @@ impl Store {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
-    /// `insert_agent_message`, unless the agent already got `cap` messages at or after `since`:
+    /// `insert_agent_message`, unless the agent already got `cap` new messages at or after `since`:
     /// then `Err(count)`. Counted and inserted in one transaction under the store's lock, so
-    /// concurrent asks (MCP or RPC) can't overshoot the cap. Refused messages don't count.
+    /// concurrent asks (MCP or RPC) can't overshoot the cap. Refusals and answers to this agent's
+    /// own messages use no daily allowance.
     pub fn insert_agent_message_capped(
         &self,
         m: &crate::agents::AgentMessage,
@@ -1888,13 +1889,9 @@ impl Store {
                 return Ok(Err(CapHit::Waiting(w)));
             }
         }
-        let n: i64 = tx.query_row(
-            "SELECT COUNT(*) FROM agent_messages WHERE to_agent = ?1 AND created_at >= ?2 AND refused IS NULL",
-            params![m.to_agent, since],
-            |r| r.get(0),
-        )?;
-        let n = n.max(0) as usize;
-        if n >= cap {
+        if let Some(n) = Self::daily_cap_usage_on(&tx, m.to_agent, since, m.reply_to)?
+            && n >= cap
+        {
             return Ok(Err(CapHit::All(n)));
         }
         if let Some(ucap) = unattended_cap {
@@ -2517,14 +2514,33 @@ impl Store {
         ).optional()?)
     }
 
-    /// Messages delivered to agent `agent_id` at or after `since` (unix ms): the daily cap.
+    /// Daily-cap usage for a delivery, or None if its parent was sent by the receiver.
+    /// Agent sessions carry their agent's name in the envelope across session restarts
+    /// (see `agents::sender_label`). A reused name belongs to the newer agent only from
+    /// its creation. A sessionless sender such as the human can also share an agent's name.
+    fn daily_cap_usage_on(conn: &Connection, agent_id: i64, since: i64, reply_to: Option<i64>) -> rusqlite::Result<Option<usize>> {
+        conn.query_row(
+            "WITH own_messages AS NOT MATERIALIZED (
+                 SELECT sent.id FROM agent_messages sent JOIN agents a ON a.name = sent.from_label
+                 WHERE a.id = ?1 AND sent.from_session IS NOT NULL
+                   AND sent.created_at >= a.created_at
+             )
+             SELECT (SELECT COUNT(*) FROM agent_messages received
+                     WHERE received.to_agent = ?1 AND received.created_at >= ?2 AND received.refused IS NULL
+                       AND NOT EXISTS (SELECT 1 FROM own_messages WHERE id = received.reply_to))
+             WHERE NOT EXISTS (SELECT 1 FROM own_messages WHERE id = ?3)",
+            params![agent_id, since, reply_to], |r| r.get(0),
+        ).optional()
+    }
+
+    /// The count to check before delivery. An answer to the agent's own message uses no allowance.
+    pub fn daily_cap_usage_for(&self, agent_id: i64, since: i64, reply_to: Option<i64>) -> anyhow::Result<usize> {
+        Ok(Self::daily_cap_usage_on(&self.conn.lock(), agent_id, since, reply_to)?.unwrap_or(0))
+    }
+
+    /// New messages delivered since the cutoff, excluding answers to this agent's own messages.
     pub fn count_agent_messages_since(&self, agent_id: i64, since: i64) -> anyhow::Result<usize> {
-        let n: i64 = self.conn.lock().query_row(
-            "SELECT COUNT(*) FROM agent_messages WHERE to_agent = ?1 AND created_at >= ?2 AND refused IS NULL",
-            params![agent_id, since],
-            |r| r.get(0),
-        )?;
-        Ok(n.max(0) as usize)
+        self.daily_cap_usage_for(agent_id, since, None)
     }
 
     fn count_unattended_on(conn: &Connection, agent_id: i64, since: i64) -> rusqlite::Result<usize> {
@@ -2762,7 +2778,7 @@ impl Store {
     }
 
     /// Timed runs of `schedule` (not Run now: the schedule's own cap is about its timing; the
-    /// agent's caps count every message) that sent a message and whose slot is in `[from, to)`
+    /// agent's caps also cover Run now) that sent a message and whose slot is in `[from, to)`
     /// (unix ms on the scheduler's clock: the day the run was for, not when its message went out,
     /// so a run sent a little late, or a catch-up after midnight, counts toward its own day),
     /// leaving out message `except` (the one about to be submitted).
@@ -4297,6 +4313,54 @@ mod tests {
         assert_eq!(s.count_agent_messages_since(b.id, 4_000).unwrap(), 1);
         s.delete_agent(b.id).unwrap();
         assert!(s.load_agents().unwrap().is_empty());
+    }
+
+    #[test]
+    fn daily_cap_own_answers_count_only_new_messages() {
+        use crate::agents::{AgentMessage, Origin, Route, message_record};
+
+        let store = Store::open_memory().unwrap();
+        store.conn.lock().execute_batch(
+            "INSERT INTO agents (name, kind, home_dir, created_at, session_id) VALUES
+             ('manager', 'claude', '/manager', 1, 20), ('worker', 'codex', '/worker', 1, 30)",
+        ).unwrap();
+        let agents = store.load_agents().unwrap();
+        let manager = agents.iter().find(|a| a.name == "manager").unwrap();
+        let worker = agents.iter().find(|a| a.name == "worker").unwrap();
+        let new = Route { origin: Origin::Human, hop: 0, reply_to: None };
+        let report = message_record(manager, "worker", Some(30), new, "report");
+        // All three asks predate the window. The first also came from a previous session.
+        for sid in [10, 20, 20] {
+            let mut ask = message_record(worker, "manager", Some(sid), new, "check this");
+            ask.created_at = 100;
+            let id = store.insert_agent_message(&ask).unwrap();
+            store.insert_agent_message(&AgentMessage { reply_to: Some(id), ..report.clone() }).unwrap();
+        }
+        for _ in 0..2 {
+            store.insert_agent_message(&report).unwrap();
+        }
+        store.insert_refused_agent_message(&report, "refused").unwrap();
+        assert_eq!(store.count_agent_messages_since(manager.id, 101).unwrap(), 2);
+
+        let other = store.insert_agent_message(&message_record(worker, "human", None, new, "another ask")).unwrap();
+        store.insert_agent_message(&AgentMessage { reply_to: Some(other), ..report.clone() }).unwrap();
+        assert_eq!(store.count_agent_messages_since(manager.id, 101).unwrap(), 3);
+
+        // The same label alone cannot claim a system message or a former agent's asks.
+        for (session, at) in [(None, 100), (Some(9), 0)] {
+            let mut ask = message_record(worker, "manager", session, new, "check this");
+            ask.created_at = at;
+            let id = store.insert_agent_message(&ask).unwrap();
+            let answer = AgentMessage { reply_to: Some(id), ..report.clone() };
+            assert_eq!(store.insert_agent_message_capped(&answer, 101, 3, None).unwrap(), Err(CapHit::All(3)));
+        }
+
+        // Scheduled answers still consume unattended slots even when the daily cap is full.
+        let own = store.insert_agent_message(&message_record(worker, "manager", Some(20), new, "check again")).unwrap();
+        let answer = AgentMessage { origin: Origin::Schedule, reply_to: Some(own), ..report };
+        assert!(store.insert_agent_message_capped(&answer, 101, 3, Some(1)).unwrap().is_ok());
+        assert_eq!(store.insert_agent_message_capped(&answer, 101, 3, Some(1)).unwrap(), Err(CapHit::Unattended(1)));
+        assert_eq!(store.count_agent_messages_since(manager.id, 101).unwrap(), 3);
     }
 
     #[test]

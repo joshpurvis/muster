@@ -1,0 +1,3 @@
+# Parked review findings: fix/answers-off-daily-cap (2 Dec 2026)
+
+- 2026-12-02 | A queued quiet message handed over when the receiver switches to Antigravity keeps the old sender label with a fresh timestamp; if the sender agent was removed and recreated under the same name in between, an answer to that row reaches the new agent without counting toward its cap. Fix would store the sender's agent id at accept time and keep it through handover. | src/store.rs:2524, src/agents.rs:3638, src/agents.rs:3900 | needs remove + recreate + kind switch in one window; one extra uncounted answer, hop limit still applies

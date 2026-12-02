@@ -52,6 +52,10 @@ import {
   noteTab,
   panelTab,
   panelId,
+  placeOf,
+  putAt,
+  reconcile,
+  removeSession,
   QUESTIONS_TAB,
 } from "./layout/tree.ts";
 import {
@@ -135,12 +139,23 @@ export const windowSessions = computed((): SessionInfo[] => {
 export const windowPanels = computed(() => [...panels.value.values()].filter((p) =>
   !p.closed && channelById.value.has(p.channel_id) && (!windowsSupported.value || p.window_id === windowId.value)
 ));
+// Moving a remote panel here for a card loads its live frame. Its tab only enters a
+// layout when explicitly opened. Panels already in a layout keep their existing slot.
+const peekOnlyPanels = signal<ReadonlySet<number>>(new Set());
+export function setPanelPeekOnly(id: number, only: boolean) {
+  if (peekOnlyPanels.peek().has(id) === only) return;
+  const next = new Set(peekOnlyPanels.peek());
+  if (only) next.add(id);
+  else next.delete(id);
+  peekOnlyPanels.value = next;
+}
+const panelTabsHere = computed(() => windowPanels.value.filter((p) => !peekOnlyPanels.value.has(p.id)));
 /** Notes whose tab is in this window. A note whose window is gone is closed. */
 export const windowNotes = computed(() => [...notes.value.values()].filter((n) =>
   n.window_id !== null && (windowsSupported.value ? n.window_id === windowId.value : true)
 ));
 export const hereIds = computed(() => new Set([
-  ...windowSessions.value.map((s) => s.id), ...windowPanels.value.map((p) => panelTab(p.id)),
+  ...windowSessions.value.map((s) => s.id), ...panelTabsHere.value.map((p) => panelTab(p.id)),
   ...windowNotes.value.map((n) => noteTab(n.id)), ...(questionsShown.value ? [QUESTIONS_TAB] : []), ...shownAddons.value.map((a) => addonTab(a.id)),
   ...(prsShown.value ? [PRS_TAB] : []),
 ]));
@@ -648,7 +663,7 @@ export function updateSidebar(change: Partial<SidebarState>) {
 export const windowChannels = computed(() => {
   const ids = new Set([
     ...windowSessions.value.map((s) => s.channel_id),
-    ...windowPanels.value.map((p) => p.channel_id),
+    ...panelTabsHere.value.map((p) => p.channel_id),
     ...windowNotes.value.flatMap((n) => n.channel_id == null ? [] : [n.channel_id]),
   ]);
   return channels.value.filter((c) => !c.archived &&
@@ -769,7 +784,7 @@ const liveTabs = computed((): TabHome[] => {
   const shown = followingChannel(activeChannelId.value, (id) => channelById.value.has(id), unfiled);
   return [
     ...windowSessions.value.map((s) => ({ id: s.id, channel: s.channel_id })),
-    ...windowPanels.value.map((p) => ({ id: panelTab(p.id), channel: p.channel_id, beside: p.session_id })),
+    ...panelTabsHere.value.map((p) => ({ id: panelTab(p.id), channel: p.channel_id, beside: p.session_id })),
     ...notes,
     // In whichever channel is shown, the unfiled note tabs included (never one archived meanwhile:
     // then the channel that takes its place), arriving at that channel's own place, else where the
@@ -1009,12 +1024,47 @@ export function applyHello(h: HelloResult) {
   }
 }
 
-/** Record a panel change we made before its event arrives. */
+// A move can be a card borrowing the panel. Only its source knows the current (possibly
+// unsaved) split. Keep it until the panel comes back, closes, or moves on to a third window.
+const departedPanels = new Map<number, { window: number; layout: LayoutState }>();
+
+/** A deliberate tab move uses normal arrival placement. A temporary move preserves its slot. */
+export async function movePanel(id: number, to: number, forPeek = false) {
+  const from = panels.peek().get(id)?.window_id;
+  if (!forPeek) departedPanels.delete(id);
+  await rpc.call("panel.move", { id, window_id: to });
+  const latest = panels.peek().get(id);
+  if (latest && latest.window_id === from) knowPanel({ ...latest, window_id: to });
+  if (!forPeek) departedPanels.delete(id);
+}
+
+/** Record a panel change from an event or an RPC reply. */
 export function knowPanel(p: Panel) {
   const next = new Map(panels.value);
+  const previous = next.get(p.id);
+  const here = windowId.peek();
+  const tab = panelTab(p.id);
+  const home = departedPanels.get(p.id);
+  const layout = channelLayout.peek()?.layouts[p.channel_id];
+  const moved = previous && previous.window_id !== p.window_id;
+  if (p.closed || moved) departedPanels.delete(p.id);
+  if (!p.closed && moved && here !== null && previous.window_id === here && layout && placeOf(layout, tab)) {
+    departedPanels.set(p.id, { window: here, layout });
+  }
   if (p.closed) next.delete(p.id);
   else next.set(p.id, p);
-  panels.value = next;
+  batch(() => {
+    panels.value = next;
+    if (p.closed || p.window_id !== here) setPanelPeekOnly(p.id, false);
+    if (!p.closed && moved && home?.window === here && p.window_id === here &&
+        !peekOnlyPanels.peek().has(p.id) && linkOrigin(tab) === undefined) {
+      updateLayout((current) => {
+        if (!layout || JSON.stringify(current) === JSON.stringify(removeSession(home.layout, tab))) return home.layout;
+        // The source changed while the panel was away. Reinsert just its tab.
+        return putAt(reconcile(current, [...allSessions(current.root), tab]), tab, placeOf(home.layout, tab)!);
+      }, [], p.channel_id);
+    }
+  });
 }
 
 let addonLoad = 0;
@@ -1032,9 +1082,11 @@ export function applyEvent(ev: ServerEvent) {
       knowPanel(ev.data);
       break;
     case "panel_removed": {
+      departedPanels.delete(ev.data.id);
       const next = new Map(panels.value);
       next.delete(ev.data.id);
       panels.value = next;
+      setPanelPeekOnly(ev.data.id, false);
       break;
     }
     case "note_upserted":

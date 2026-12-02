@@ -1,5 +1,6 @@
 // Panel apps live in one layer per window, positioned over their tab's slot in the layout
 // (placement.ts). A web preview is drawn by WebPreview.tsx instead of the sandbox proxy.
+import { closePeek, panelPeek } from "../card_peek.ts";
 import { addons } from "../addons.ts";
 import { AddonView } from "./AddonView.tsx";
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
@@ -11,7 +12,7 @@ import { ago, APP_KIND, KitIcon } from "./KitIcon.tsx";
 import { panelChords, runPanelKey } from "../keys.ts";
 import type { Panel, PanelResource } from "../types.ts";
 import { ACTIVATION, PanelBridge } from "./bridge.ts";
-import { panelOriginUrl, panelReloads, reloadPanel, slots, slotsChanged, usePanelPlacement } from "./placement.ts";
+import { panelOriginUrl, panelReloads, peekSlots, reloadPanel, slots, slotsChanged, usePanelPlacement } from "./placement.ts";
 import { WebPreview } from "./WebPreview.tsx";
 import { FullscreenButton } from "./FullscreenButton.tsx";
 
@@ -32,7 +33,13 @@ export function PanelSlot({ id }: { id: number }) {
       slotsChanged.value++;
     };
   }, [id]);
-  return <div class="panel-slot" ref={ref} data-panel-slot={id} />;
+  // Drawn over a card's peek meanwhile (CardPeek.tsx): it comes back here when the peek closes.
+  void slotsChanged.value;
+  return (
+    <div class="panel-slot" ref={ref} data-panel-slot={id}>
+      {peekSlots.has(id) && <div class="panel-slot-away">Shown over a card for now. It comes back here when you go back to the card.</div>}
+    </div>
+  );
 }
 
 /** Every panel of this window, alive whichever group (if any) shows it. */
@@ -207,7 +214,11 @@ function PanelView({ panel }: { panel: Panel }) {
         // Tabs fill their group; app-requested sizes cannot cover the host's controls.
         resized: () => {},
         keys: panelChords,
-        key: (k) => { if (focusedTabId.peek() === tab) runPanelKey(tab, k); },
+        key: (k) => {
+          const peek = panelPeek(panel.id);
+          if (peek && k.code === "Escape" && !k.ctrl && !k.alt && !k.shift && !k.meta) closePeek(peek.tab);
+          else if (!peek && focusedTabId.peek() === tab) runPanelKey(tab, k);
+        },
         appError: (message) => {
           appErrorRef.current = message;
           setAppError(message);

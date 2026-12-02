@@ -4925,7 +4925,7 @@ legend {
   background: var(--bg-1);
   pointer-events: auto;
 }
-.panel-view:not([data-placed]) { display: none; }
+.panel-view:not([data-placed]), .panel-view[data-peeking] .ps-full { display: none; }
 /* Same veil as an unfocused group's body. */
 .panel-view.dim::after {
   content: "";
@@ -6461,6 +6461,60 @@ fieldset.sch-then > legend {
 .qv-empty { padding: 30px 16px; color: var(--text-faint); text-align: center; }
 .qv-empty-page { padding-top: 80px; max-width: 46ch; margin: 0 auto; line-height: 1.5; }
 
+.qv-stage, .pb-stagewrap {
+  position: relative;
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+}
+.pb-stagewrap { flex-direction: column; }
+.card-peek {
+  position: absolute;
+  inset: 0;
+  z-index: 0; /* The live panel layer draws above the card. */
+  display: flex;
+  flex-direction: column;
+  background: var(--bg-2);
+}
+.peek-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 14px;
+  padding: 8px 14px;
+  border-bottom: 1px solid var(--border);
+}
+.peek-back { min-height: 32px; color: var(--accent-strong); font-weight: 500; }
+.peek-back:hover { text-decoration: underline; }
+.peek-what { display: flex; flex: 1 1 8em; min-width: 0; flex-direction: column; }
+.peek-title { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.peek-kind, .peek-empty { color: var(--text-muted); }
+.peek-kind { font-size: 12px; }
+.peek-open { margin-left: auto; max-width: 100%; overflow-wrap: anywhere; }
+.peek-body { flex: 1; min-height: 0; display: flex; }
+.peek-slot, .peek-note, .peek-term { flex: 1; min-width: 0; }
+.peek-note, .peek-term {
+  margin: 0;
+  padding: 12px 16px;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  tab-size: 4;
+  font: 13px/1.55 var(--font-mono);
+  color: var(--term-fg);
+  background: var(--term-bg);
+  user-select: text;
+}
+.panel-slot-away, .peek-gone {
+  display: grid;
+  place-content: center;
+  width: 100%;
+  height: 100%;
+  padding: 16px;
+  text-align: center;
+  color: var(--text-faint);
+}
 .qv-page { flex: 1; min-width: 0; overflow-y: auto; }
 .qv-card { max-width: 760px; margin: 0 auto; padding: 22px 28px 0; }
 .qv-back {
@@ -6696,9 +6750,9 @@ fieldset.sch-then > legend {
 
 /* Narrow (a small group, or a phone-sized window): the list and the question take turns. */
 .questions-view.narrow .qv-list { width: 100%; border-right: 0; }
-.questions-view.narrow .qv-page { display: none; }
+.questions-view.narrow .qv-stage { display: none; }
 .questions-view.narrow.paging .qv-list, .questions-view.narrow.paging .qv-bar { display: none; }
-.questions-view.narrow.paging .qv-page { display: block; }
+.questions-view.narrow.paging .qv-stage { display: flex; }
 .questions-view.narrow .qv-card { padding: 12px 16px 0; }
 .questions-view.narrow .qv-q { font-size: 19px; }
 .questions-view.narrow .qv-row { padding: 12px 16px 13px 14px; }

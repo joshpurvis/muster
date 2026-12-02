@@ -3,6 +3,7 @@
 
 import { addons } from "./addons.ts";
 import { followLink, type MusterLink } from "./links.ts";
+import { endPanelPeek } from "./card_peek.ts";
 import { leaveWithDrafts } from "./leave.ts";
 import { addonTab, isPinnedTab } from "./layout/tree.ts";
 import { batch, signal } from "@preact/signals";
@@ -35,6 +36,7 @@ import {
   focusedTabId,
   fullscreen,
   knowPanel,
+  movePanel,
   panels,
   hereIds,
   holdNewSessions,
@@ -82,6 +84,7 @@ import {
   prsShown,
   arriveFromLink,
   linkOrigin,
+  setPanelPeekOnly,
 } from "./state.ts";
 import { drawerHeight, folderChannel, rememberPlace, type TerminalDrawerState } from "./layout/channels.ts";
 import type { ScheduleOverlay } from "./state.ts";
@@ -332,7 +335,7 @@ export async function moveTabToWindow(sid: SessionId, target: WindowId | "new") 
       knowWindow(w);
       to = w.id;
     } else to = target;
-    if (panel) await rpc.call("panel.move", { id: panel.id, window_id: to });
+    if (panel) await movePanel(panel.id, to);
     else if (note) {
       await flushDraft(note.id);
       knowNote(await rpc.call<Note>("note.open", { id: note.id, window_id: to }));
@@ -371,9 +374,12 @@ export async function gotoSession(sid: SessionId, raise = true) {
  * "Jump focuses the other window", that window is raised instead when it can be, unless `raise`
  * is false). */
 export async function gotoPanel(id: number, raise = true) {
+  const returning = endPanelPeek(id);
+  if (returning) await returning;
   const p = panels.value.get(id);
   if (!p) return;
   const tab = panelTab(id);
+  setPanelPeekOnly(id, false);
   pushRecent("p:" + id);
   if (!hereIds.value.has(tab)) {
     const here = windowId.value;
@@ -384,8 +390,7 @@ export async function gotoPanel(id: number, raise = true) {
       if (raised) return;
     }
     try {
-      await rpc.call("panel.move", { id, window_id: here });
-      knowPanel({ ...p, window_id: here });
+      await movePanel(id, here);
     } catch (e) {
       toast("error", `Couldn't bring the panel here: ${errText(e)}`);
       return;
@@ -425,7 +430,7 @@ export async function gotoNote(id: number, group?: string, beside?: SessionId, r
 }
 
 /** Show what Muster link `link` names (links.ts), or say in a short message that it is gone.
- * `origin` is the tab the link was clicked in (a terminal, a note, Questions): a closed note, or
+ * `origin` is the terminal, note or card tab (after “Open as a tab”) that opened the link. A closed note, or
  * a thing from another window, opens as a tab of that tab's group, never in a new split. From a
  * terminal, a closed note also joins that terminal's channel. A thing in another window comes to
  * this one (raising that window, as Jump may, would show whatever is selected there); one already
@@ -630,6 +635,8 @@ export function focusActiveTerminalSoon() {
 /** Make tab `sid` of this window the active one of its group, and focus that group. */
 export function revealSession(sid: SessionId, focus = true) {
   if (!hereIds.value.has(sid)) return;
+  const panel = panelId(sid);
+  if (panel !== null) endPanelPeek(panel);
   const channel = tabChannel(sid);
   if (channel !== null && channel !== activeChannelId.value) selectChannel(channel);
   if (channel !== null && channelLayout.peek()?.drawers?.[channel]?.session === sid) {

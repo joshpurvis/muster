@@ -13,7 +13,7 @@
 import { signal } from "@preact/signals";
 import { followLink, type MusterLink } from "./links.ts";
 import { rpc } from "./rpc.ts";
-import { activeChannelId, agents, channelById, knowPanel, panels, sessions, setPanelPeekOnly, tabChannel, toast, windowId, windowsSupported } from "./state.ts";
+import { activeChannelId, agents, channelById, movePanel, panels, sessions, setPanelPeekOnly, tabChannel, toast, windowId, windowsSupported } from "./state.ts";
 import { noteTab } from "./layout/tree.ts";
 import { knowNote, notes } from "./notes.ts";
 import * as terms from "./terms.ts";
@@ -21,7 +21,7 @@ import { showLink } from "./actions.ts";
 import type { Note } from "./types.ts";
 
 export type PeekWhat =
-  | { kind: "panel"; id: number }
+  | { kind: "panel"; id: number; borrowedFrom?: number | null }
   | { kind: "note"; id: number }
   | { kind: "session"; id: number; agent?: string };
 
@@ -42,7 +42,7 @@ export const cardPeeks = signal<ReadonlyMap<number, Peek>>(new Map());
 const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
 function set(tab: number, peek: Peek | null) {
-  const next = new Map(cardPeeks.value);
+  const next = new Map(cardPeeks.peek());
   if (peek) next.set(tab, peek);
   else next.delete(tab);
   cardPeeks.value = next;
@@ -76,12 +76,16 @@ export function panelPeek(id: number) {
 }
 
 function openPeek(peek: Peek) {
+  closePeek(peek.tab, false);
   if (peek.what.kind === "panel") {
     const previous = panelPeek(peek.what.id);
     if (previous && previous.tab !== peek.tab) closePeek(previous.tab, false);
   }
   set(peek.tab, peek);
-  if (peek.what.kind === "panel") void bringPanel(peek.what.id);
+  const what = peek.what;
+  if (what.kind === "panel") queuePanelMove(what.id, async () => {
+    if (panelPeek(what.id) === peek) await bringPanel(what);
+  });
   if (peek.what.kind === "note") void readNote(peek.what.id, peek);
 }
 
@@ -90,6 +94,21 @@ export function closePeek(tab: number, refocus = true) {
   const peek = cardPeeks.peek().get(tab);
   if (!peek) return;
   set(tab, null);
+  const what = peek.what;
+  if (what.kind === "panel") queuePanelMove(what.id, async () => {
+    if (what.borrowedFrom === undefined) return;
+    try {
+      const p = panels.peek().get(what.id);
+      if (what.borrowedFrom !== null && p && p.window_id === windowId.peek()) {
+        await movePanel(what.id, what.borrowedFrom, true);
+      }
+    } catch (e) {
+      if (panels.peek().has(what.id)) toast("info", `Couldn't return the panel to its window: ${errText(e)}`);
+    } finally {
+      // A missing source window leaves the panel as a regular tab here.
+      setPanelPeekOnly(what.id, false);
+    }
+  });
   if (refocus) {
     requestAnimationFrame(() => {
       if (peek.opener?.isConnected) peek.opener.focus({ preventScroll: true });
@@ -101,25 +120,44 @@ export function closePeek(tab: number, refocus = true) {
 export function openPeekAsTab(tab: number) {
   const peek = cardPeeks.peek().get(tab);
   if (!peek) return;
+  // The explicit open takes ownership here. gotoPanel waits for a borrow already in flight
+  // and exposes the tab in the group chosen by showLink.
   set(tab, null);
   showLink(peek.link, tab);
 }
 
+// Back, a new peek or ordinary navigation can arrive before the previous move replies.
+const panelMoves = new Map<number, Promise<void>>();
+function queuePanelMove(id: number, run: () => Promise<void>) {
+  const next = (panelMoves.get(id) ?? Promise.resolve()).then(run).finally(() => {
+    if (panelMoves.get(id) === next) panelMoves.delete(id);
+  });
+  panelMoves.set(id, next);
+}
+
+export function endPanelPeek(id: number) {
+  const peek = panelPeek(id);
+  if (peek) closePeek(peek.tab, false);
+  return panelMoves.get(id);
+}
+
 /** A panel shows only in its own window: one elsewhere comes here first (its channel is kept). */
-async function bringPanel(id: number) {
+async function bringPanel(what: Extract<PeekWhat, { kind: "panel" }>) {
+  const id = what.id;
   const p = panels.value.get(id);
   const here = windowId.value;
   if (!p || here === null || !windowsSupported.peek() || p.window_id === here) return;
   setPanelPeekOnly(id, true);
   try {
-    await rpc.call("panel.move", { id, window_id: here });
-    const latest = panels.peek().get(id);
-    if (latest && latest.window_id === p.window_id) knowPanel({ ...latest, window_id: here });
+    await movePanel(id, here, true);
+    what.borrowedFrom = p.window_id;
   } catch (e) {
     setPanelPeekOnly(id, false);
     const peek = panelPeek(id);
-    if (peek) closePeek(peek.tab);
-    toast("error", `Couldn't show the panel here: ${errText(e)}`);
+    if (peek?.what === what) {
+      closePeek(peek.tab);
+      toast("error", `Couldn't show the panel here: ${errText(e)}`);
+    }
   }
 }
 

@@ -52,6 +52,10 @@ import {
   noteTab,
   panelTab,
   panelId,
+  placeOf,
+  putAt,
+  reconcile,
+  removeSession,
   QUESTIONS_TAB,
 } from "./layout/tree.ts";
 import {
@@ -1020,13 +1024,47 @@ export function applyHello(h: HelloResult) {
   }
 }
 
-/** Record a panel change we made before its event arrives. */
+// A move can be a card borrowing the panel. Only its source knows the current (possibly
+// unsaved) split. Keep it until the panel comes back, closes, or moves on to a third window.
+const departedPanels = new Map<number, { window: number; layout: LayoutState }>();
+
+/** A deliberate tab move uses normal arrival placement. A temporary move preserves its slot. */
+export async function movePanel(id: number, to: number, forPeek = false) {
+  const from = panels.peek().get(id)?.window_id;
+  if (!forPeek) departedPanels.delete(id);
+  await rpc.call("panel.move", { id, window_id: to });
+  const latest = panels.peek().get(id);
+  if (latest && latest.window_id === from) knowPanel({ ...latest, window_id: to });
+  if (!forPeek) departedPanels.delete(id);
+}
+
+/** Record a panel change from an event or an RPC reply. */
 export function knowPanel(p: Panel) {
   const next = new Map(panels.value);
+  const previous = next.get(p.id);
+  const here = windowId.peek();
+  const tab = panelTab(p.id);
+  const home = departedPanels.get(p.id);
+  const layout = channelLayout.peek()?.layouts[p.channel_id];
+  const moved = previous && previous.window_id !== p.window_id;
+  if (p.closed || moved) departedPanels.delete(p.id);
+  if (!p.closed && moved && here !== null && previous.window_id === here && layout && placeOf(layout, tab)) {
+    departedPanels.set(p.id, { window: here, layout });
+  }
   if (p.closed) next.delete(p.id);
   else next.set(p.id, p);
-  panels.value = next;
-  if (p.closed || p.window_id !== windowId.peek()) setPanelPeekOnly(p.id, false);
+  batch(() => {
+    panels.value = next;
+    if (p.closed || p.window_id !== here) setPanelPeekOnly(p.id, false);
+    if (!p.closed && moved && home?.window === here && p.window_id === here &&
+        !peekOnlyPanels.peek().has(p.id) && linkOrigin(tab) === undefined) {
+      updateLayout((current) => {
+        if (!layout || JSON.stringify(current) === JSON.stringify(removeSession(home.layout, tab))) return home.layout;
+        // The source changed while the panel was away. Reinsert just its tab.
+        return putAt(reconcile(current, [...allSessions(current.root), tab]), tab, placeOf(home.layout, tab)!);
+      }, [], p.channel_id);
+    }
+  });
 }
 
 let addonLoad = 0;
@@ -1044,6 +1082,7 @@ export function applyEvent(ev: ServerEvent) {
       knowPanel(ev.data);
       break;
     case "panel_removed": {
+      departedPanels.delete(ev.data.id);
       const next = new Map(panels.value);
       next.delete(ev.data.id);
       panels.value = next;

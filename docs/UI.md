@@ -604,7 +604,10 @@ transcripts and pasted elsewhere (src/links.rs, web/src/links.ts):
   instructions, and a named agent's CLAUDE.md or AGENTS.md ("Links"; an agent made before this
   gets the section at its next start, unless its file was replaced by hand).
 - **Where**: on a card, the peek fills the card area in its current group. A panel from another
-  window moves here for the peek. From a terminal, a note or the peek's **Open as a tab**
+  window moves here for the peek and returns to its tab and split when you leave the card or
+  close the peek. If its window is gone, the panel stays here as a regular tab.
+  Following a terminal or note link to a panel closes its peek first.
+  From a terminal, a note or the peek's **Open as a tab**
   button, the target opens in this window even with "Jump focuses the other window" on.
   A closed note or an item brought here opens in the originating tab's group when it can.
   A note opened from a terminal also joins that terminal's channel. An item already here is

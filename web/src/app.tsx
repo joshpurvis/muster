@@ -63,7 +63,8 @@ import { SplitView } from "./layout/SplitView.tsx";
 import { PanelLayer } from "./panels/PanelView.tsx";
 import { DragOverlay } from "./layout/dnd.tsx";
 import { LaunchButtons } from "./layout/Pane.tsx";
-import { focusPane, paneOfSession } from "./layout/tree.ts";
+import { focusPane, paneOfSession, panelId } from "./layout/tree.ts";
+import { endPanelPeek } from "./card_peek.ts";
 import { windowParam } from "./model.ts";
 import { RESTART_WAIT_MS } from "./updates.ts";
 import "./prs_notice.ts";
@@ -164,7 +165,10 @@ terms.onTerminalFocus((sid) => {
 // The focused tab closed or moved to another window while its terminal had focus: focus falls to
 // <body>, so hand it to the tab that took its place (never steal it from a dialog or field).
 effect(() => {
-  void focusedTabId.value;
+  // Cycling tabs or focusing a neighbouring group can select a panel without going through Jump.
+  const tab = focusedTabId.value;
+  const id = tab === null ? null : panelId(tab);
+  if (id !== null) endPanelPeek(id);
   const a = document.activeElement;
   if (!a || a === document.body) A.focusActiveTerminalSoon();
 });

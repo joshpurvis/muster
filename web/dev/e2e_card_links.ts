@@ -12,7 +12,7 @@
 //   deno run --allow-net=127.0.0.1 --allow-run=chromium --allow-read=<shots> --allow-write=<shots>,/tmp \
 //     dev/e2e_card_links.ts http://127.0.0.1:17863/#token=dev <shots-dir>
 import { type Browser, launch } from "./cdp.ts";
-import { allPanes, type Layout, panelTab, QUESTIONS_TAB } from "../src/layout/tree.ts";
+import { allPanes, emptyLayout, type Layout, panelTab, QUESTIONS_TAB, splitPane } from "../src/layout/tree.ts";
 
 const [url, shots = "/tmp/muster-card-links"] = Deno.args;
 if (!url || new URL(url).hostname !== "127.0.0.1") throw new Error("Pass an isolated loopback mock URL");
@@ -271,6 +271,40 @@ try {
   }
   ok(`${clicks.length} clicks on the question card`);
 
+  // Follow a terminal link while the same panel's live frame is over Questions in the other group.
+  const sizesTab = panelTab(panelA);
+  const sizesGroup = allPanes(await root()).find((p) => p.tabs.includes(sizesTab))!.id;
+  const shell = await b.rect(`.tab[data-tab-sid="${shellA}"]`);
+  const strip = await b.rect(`[data-tabstrip="${sizesGroup}"] .tab-new`);
+  await b.drag([shell!.x + 20, shell!.y + shell!.h / 2], [strip!.x - 6, strip!.y + strip!.h / 2]);
+  await b.click(`.tab[data-tab-sid="${shellA}"]`);
+  const uri = `muster://panel/${panelA}`;
+  await R("session.input", { id: shellA, data: `clear; echo '${uri}'\r` });
+  const sizesLink = await mark(`${QV} .qv-links`, ".qv-link", "Sizes panel", "opener");
+  await b.click(sizesLink);
+  await b.wait(`!!document.querySelector('[data-panel-view="${panelA}"][data-peeking][data-placed]')`);
+  const point = `(() => {
+    const t = ${M}.term(${shellA}), buf = t.buffer.active;
+    const r = t.element.querySelector('.xterm-screen').getBoundingClientRect();
+    for (let row = 0; row < t.rows; row++) {
+      if (buf.getLine(buf.viewportY + row)?.translateToString(true) === '${uri}') {
+        return { x: r.x + 4.5 * r.width / t.cols, y: r.y + (row + 0.5) * r.height / t.rows };
+      }
+    }
+  })()`;
+  await b.wait(point);
+  const { x, y } = await b.eval(point);
+  await b.send("Input.dispatchMouseEvent", { type: "mouseMoved", x, y });
+  await b.sleep(300);
+  await b.clickAt(x, y);
+  await b.wait(`!document.querySelector('.card-peek') && !!document.querySelector('[data-tabstrip="${sizesGroup}"] .tab.active[data-tab-sid="${sizesTab}"]')`);
+  await b.wait(`(() => {
+    const slot = document.querySelector('[data-panel-slot="${panelA}"]').getBoundingClientRect();
+    const view = document.querySelector('[data-panel-view="${panelA}"][data-placed]').getBoundingClientRect();
+    return Math.abs(slot.x - view.x) < 2 && Math.abs(slot.y - view.y) < 2 && Math.abs(slot.width - view.width) < 2;
+  })()`);
+  ok("the terminal link closes the peek and shows the live panel in the selected tab");
+
   // ---- The PR card: its summary links to B's panel; "Open Builder's tab" shows B's shell.
   const pr = await R("mock.pr_post", { n: 245, title: "Show the build log on the card", agent: "Builder", session: shellB,
     summary: `The [build log](muster://panel/${panelB}) has the details.` });
@@ -328,8 +362,26 @@ try {
   // Move B's panel away first. Bringing the frame here for the peek must not add its tab
   // or split even in B's background layout. Only the explicit Open action may do that.
   const otherWindow = await R("window.create", { name: "Build reports" });
+  const sourceShell = await R("session.spawn", { channel_id: chanB, kind: "shell", window_id: otherWindow.id });
   await R("panel.move", { id: panelB, window_id: otherWindow.id });
   await b.wait(`${M}.panels.value.get(${panelB})?.window_id === ${otherWindow.id}`);
+  const sourceSplit = splitPane(emptyLayout([sourceShell.id]), "bottom", panelTab(panelB));
+  await R("window.set_layout", { id: otherWindow.id, layout: { v: 2, active: chanB, layouts: { [chanB]: sourceSplit } } });
+  await b.send("Runtime.evaluate", { expression: `globalThis.sourceWindow = window.open(${JSON.stringify(url + "&window=" + otherWindow.id)})`, userGesture: true });
+  const source = "globalThis.sourceWindow";
+  const sourceFrame = `${source}.document.querySelector('[data-panel-view="${panelB}"][data-placed]')`;
+  const sourceLayout = `JSON.stringify(${source}.__muster.layout.value)`;
+  await b.wait(`${source}?.__muster?.windowId.value === ${otherWindow.id} && ${sourceFrame}`);
+  await b.send("Page.bringToFront");
+  const originalSplit = await b.eval(sourceLayout);
+  check(allPanes(JSON.parse(originalSplit).root).some((p) => p.tabs.length === 1 && p.active === panelTab(panelB)),
+    "the source window shows the panel in its own split");
+  const checkSource = async (after: string) => {
+    const restored = `${source}.__muster.panels.value.get(${panelB})?.window_id === ${otherWindow.id} &&
+      ${sourceLayout} === ${JSON.stringify(originalSplit)} && !!${sourceFrame}`;
+    check(await b.wait(restored, 4000).then(() => true, () => false),
+      `${after} returns the panel to its original tab and split in the source window`);
+  };
   const beforeMove = await b.eval(`JSON.stringify(${M}.channelLayout.value.layouts)`);
   let sel = await mark(`${QV} .qv-ctx`, ".qv-inline-link", "build log", "opener");
   await b.click(sel);
@@ -337,9 +389,35 @@ try {
   await b.wait(`${M}.panels.value.get(${panelB})?.window_id === ${win} && !!document.querySelector('[data-panel-view="${panelB}"][data-placed]')`);
   check(beforeMove === await b.eval(`JSON.stringify(${M}.channelLayout.value.layouts)`), "bringing a remote panel for the peek preserved every layout");
   await b.click(`${QV} .peek-back`);
+  await checkSource("Back");
   check(beforeMove === await b.eval(`JSON.stringify(${M}.channelLayout.value.layouts)`), "Back from a remote panel kept every layout");
+  const peekRemote = async () => {
+    const link = await mark(`${QV} .qv-ctx`, ".qv-inline-link", "build log", "opener");
+    await b.click(link);
+    await b.wait(`!!document.querySelector('[data-panel-view="${panelB}"][data-peeking][data-placed]')`);
+  };
+  await peekRemote();
+  await b.key("Escape");
+  await checkSource("Esc");
+  await peekRemote();
+  await b.click(`[data-channel-id="${chanB}"] .channel-select`);
+  await b.wait(`${M}.activeChannelId.value === ${chanB} && !document.querySelector('.card-peek')`);
+  await checkSource("Switching channels");
+  await b.click(`[data-channel-id="${chanA}"] .channel-select`);
+  await b.click(".questions-tab");
+  await peekRemote();
+  await b.key("Alt+W");
+  await b.wait("!document.querySelector('.questions-tab')");
+  await checkSource("Closing the card tab");
+  ok("Back, Esc, switching channels and closing Questions return the panel to its source split");
+  await b.key("Ctrl+Shift+P");
+  await b.type("Questions (what");
+  await b.key("Enter");
+  await b.wait(`!!document.querySelector('${QV} .qv-card')`);
+  sel = await mark(`${QV} .qv-ctx`, ".qv-inline-link", "build log", "opener");
   await b.click(sel);
   await b.wait(`document.activeElement?.matches('.peek-back')`);
+  await b.wait(`${M}.panels.value.get(${panelB})?.window_id === ${win}`);
   const head = await b.eval(`(() => { const p = document.querySelector('${QV} .card-peek');
     return { back: p.querySelector('.peek-back').textContent, title: p.querySelector('.peek-title').textContent,
       kind: p.querySelector('.peek-kind').textContent, open: p.querySelector('.peek-open').textContent,
@@ -351,6 +429,8 @@ try {
   await b.click(`${QV} .card-peek .peek-open`);
   await b.wait(`${M}.activeChannelId.value === ${chanB}`, 4000);
   await b.wait(`!!document.querySelector('.tab.active[data-tab-sid="${panelTab(panelB)}"]')`, 4000);
+  await b.eval(`${source}.close()`);
+  await b.send("Page.bringToFront");
   ok(`the peek's header: "${head.back}", "${head.title}" (${head.kind}), and "${head.open}" switches to B with the panel shown`);
   await b.click(`[data-channel-id="${chanA}"] .channel-select`);
   await b.wait(`${M}.activeChannelId.value === ${chanA}`, 3000);
@@ -366,8 +446,13 @@ try {
     if_no_answer: "Nothing." });
   await R("note.delete", { id: gone.id }).catch(() => {});
   await b.wait(`!${M}.notes.value.has(${gone.id})`, 3000);
+  await R("panel.move", { id: panelB, window_id: otherWindow.id });
+  await b.wait(`${M}.panels.value.get(${panelB})?.window_id === ${otherWindow.id}`);
+  await peekRemote();
   await b.eval(`[...document.querySelectorAll('${QV} .qv-row')].find((r) => r.textContent.includes('A gone link?')).click()`);
   await b.wait(`document.querySelector('${QV} .qv-q')?.textContent.includes('A gone link')`, 3000);
+  await b.wait(`${M}.panels.value.get(${panelB})?.window_id === ${otherWindow.id} && !document.querySelector('.card-peek')`);
+  ok("changing cards returns the borrowed panel to its window");
   sel = await mark(`${QV} .qv-ctx`, ".qv-inline-link", "the old note", "opener");
   await b.click(sel);
   await b.wait(`[...document.querySelectorAll('.toast')].some((t) => t.textContent.includes('no longer exists'))`, 3000);
@@ -393,6 +478,31 @@ try {
   await b.key("Escape");
   await b.wait(`!document.querySelector('${QV} .card-peek') && !!document.querySelector('${QV}.paging .qv-card')`, 3000);
   ok("narrow: the peek fills the card area; Esc returns to the card");
+
+  // The mock removes an unclaimed window when its last panel leaves.
+  const empty = await R("window.create", {});
+  await R("panel.move", { id: panelB, window_id: empty.id });
+  await b.wait(`${M}.panels.value.get(${panelB})?.window_id === ${empty.id}`);
+  await peekRemote();
+  await b.click(`${QV} .peek-back`);
+  const builderLayout = `${M}.channelLayout.value.layouts[${chanB}].root`;
+  const builderTabs = async () => allPanes(await b.eval(builderLayout)).flatMap((p) => p.tabs);
+  await b.click(`[data-channel-id="${chanB}"] .channel-select`);
+  await b.wait(`!!document.querySelector('.panel-tab[data-tab-sid="${panelTab(panelB)}"]')`);
+  await b.click(`[data-channel-id="${chanA}"] .channel-select`);
+  await b.click(".questions-tab");
+  if (!await b.eval(`!!document.querySelector('${QV}.paging')`)) {
+    await b.eval(`[...document.querySelectorAll('${QV} .qv-row')].find(r => r.textContent.includes('Ship the build log')).click()`);
+  }
+  await R("panel.move", { id: panelB, window_id: otherWindow.id });
+  await b.wait(`${M}.panels.value.get(${panelB})?.window_id === ${otherWindow.id}`);
+  await peekRemote();
+  await R("panel.dismiss", { id: panelB });
+  await b.wait(`!!document.querySelector('${QV} .peek-gone')`);
+  await b.click(`${QV} .peek-back`);
+  check(!(await builderTabs()).includes(panelTab(panelB)) && !await b.eval(`${M}.panels.value.has(${panelB})`),
+    "closing a borrowed panel leaves no stale tab");
+  ok("a missing source leaves a normal tab here, and a panel closed during a peek stays closed");
 
   const errors = b.console.filter((l) => /^(error|exception)/i.test(l));
   check(!errors.length, `no console errors:\n  ${errors.join("\n  ")}`);

@@ -20,6 +20,7 @@ export function sortAnswered(qs: Iterable<Question>): Question[] {
 }
 
 export interface Draft {
+  /** Most recently ticked first, followed by any remaining picks from the asker or Undo. */
   pick: string[];
   words: string;
 }
@@ -33,7 +34,7 @@ export function draftFor(q: Question, all: Map<number, Draft>): Draft {
  * it, to answer in words alone). */
 export function choose(q: Question, d: Draft, letter: string): Draft {
   if (q.kind !== "pick_several") return { ...d, pick: d.pick.includes(letter) ? [] : [letter] };
-  const pick = d.pick.includes(letter) ? d.pick.filter((l) => l !== letter) : [...d.pick, letter].sort();
+  const pick = d.pick.includes(letter) ? d.pick.filter((l) => l !== letter) : [letter, ...d.pick];
   return { ...d, pick };
 }
 
@@ -47,7 +48,7 @@ export function typeWords(d: Draft, words: string): Draft {
 /** What Send would send, in words, under the box: options as the card shows them (a link as its
  * label, links.ts `linkLabels`). */
 export function sendsText(q: Question, d: Draft): string {
-  const picked = pickedText(q, d.pick).map(linkLabels);
+  const picked = pickedText(q, [...d.pick].sort()).map(linkLabels);
   const words = d.words.trim();
   if (!picked.length) return words ? "Sends your words only." : "";
   return words ? `Sends ${picked.join(", ")}, with your words.` : `Sends ${picked.join(", ")}.`;

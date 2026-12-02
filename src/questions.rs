@@ -168,7 +168,21 @@ pub fn matrix_optional(p: &mut Vec<String>, name: &str, value: &mut Option<Strin
     }
 }
 
+pub fn require_changes(p: &mut Vec<String>, fields: &[(&str, bool)]) {
+    let names: Vec<_> = fields.iter().filter_map(|&(name, present)| present.then_some(name)).collect();
+    if !names.is_empty() {
+        p.push(format!("These fields show only in the before/after table, so send changes too: {}", names.join(", ")));
+    }
+}
+
 impl Cell {
+    fn plain_text(&self) -> String {
+        match &self.number {
+            Some(number) => format!("{number} {}", self.text),
+            None => self.text.clone(),
+        }
+    }
+
     pub fn check(&mut self, p: &mut Vec<String>, name: &str, max: usize, needs_number: bool) {
         matrix_text(p, &format!("{name}.text"), &mut self.text, max);
         matrix_optional(p, &format!("{name}.number"), &mut self.number, 24);
@@ -516,6 +530,11 @@ pub fn check(mut q: NewQuestion) -> Result<Checked, Vec<String>> {
 
     let mut options = Vec::new();
     let costs_expected = q.options.iter().any(|o| o.costs.is_some());
+    if q.changes.is_none() {
+        require_changes(&mut p, &[("options[].costs", costs_expected),
+            ("options[].needs_you", q.options.iter().any(|o| o.needs_you.is_some())),
+            ("worked_example", q.worked_example.is_some())]);
+    }
     for (i, o) in q.options.iter_mut().enumerate() {
         let text = clean(&o.text);
         let why = clean_opt(o.why.as_deref());
@@ -1012,6 +1031,27 @@ fn option_line(q: &Question, o: &Choice) -> String {
     format!("{}) {}{pick}{why}", o.letter, o.text)
 }
 
+fn picked_comparison(q: &Question, o: &Choice, text: &mut String) {
+    let Some(rows) = &q.changes else { return };
+    let missing = "not on the card";
+    for row in rows {
+        let after = row.after.as_ref().and_then(|cells| cells.get(&o.letter)).map(Cell::plain_text);
+        text.push_str(&format!("    {}: {} -> {}\n", row.what, row.today.plain_text(), after.as_deref().unwrap_or(missing)));
+    }
+    if let Some(ex) = &q.worked_example {
+        let after = ex.after.as_ref().and_then(|cells| cells.get(&o.letter)).map(String::as_str).unwrap_or(missing);
+        text.push_str(&format!("    Example ({}): {} -> {after}\n", ex.case, ex.today));
+    }
+    let costs = o.costs.as_ref();
+    for (label, value) in [("Time", costs.map(|c| &c.time)), ("Money", costs.map(|c| &c.money)),
+                           ("Usage", costs.map(|c| &c.usage)), ("Risk", costs.map(|c| &c.risk))] {
+        text.push_str(&format!("    {label}: {}\n", value.map(String::as_str).unwrap_or(missing)));
+    }
+    if q.options.iter().any(|option| option.needs_you.is_some()) {
+        text.push_str(&format!("    Needs from you: {}\n", o.needs_you.as_deref().unwrap_or(missing)));
+    }
+}
+
 /// The message an answer is delivered with: the answer, who recorded it and how, then the whole
 /// question and the asker's note to itself. `note`: why it goes to someone other than the asker.
 pub fn delivered_text(q: &Question, a: &Answer, note: Option<&str>) -> String {
@@ -1050,6 +1090,9 @@ pub fn delivered_text(q: &Question, a: &Answer, note: Option<&str>) -> String {
         t.push_str("Options:\n");
         for o in &q.options {
             t.push_str(&format!("  {}\n", option_line(q, o)));
+            if a.picked.contains(&o.letter) {
+                picked_comparison(q, o, &mut t);
+            }
         }
     }
     t.push_str(&format!("If no answer, you said: {}\n", q.if_no_answer));
@@ -1557,6 +1600,31 @@ mod tests {
     }
 
     #[test]
+    fn decision_fields_require_changes_but_folded_notes_do_not() {
+        let mut base = good();
+        base["background"] = json!("The shelf fills on Fridays.");
+        base["technical"] = json!("Review the shelf plan.");
+        base["subject"] = json!("Shelf space");
+        assert!(checked(base.clone()).is_ok());
+        for fields in [&["options[].costs"][..], &["options[].needs_you"], &["worked_example"],
+                       &["options[].costs", "options[].needs_you", "worked_example"]] {
+            let mut v = base.clone();
+            for &field in fields {
+                match field {
+                    "options[].costs" => for o in v["options"].as_array_mut().unwrap() {
+                        o["costs"] = json!({"time":"an hour","money":"none","usage":"none","risk":"none"});
+                    },
+                    "options[].needs_you" => v["options"][1]["needs_you"] = json!("Choose a shelf."),
+                    "worked_example" => v[field] = json!({"case":"Friday delivery","today":"stack the boxes","after":{}}),
+                    _ => unreachable!(),
+                }
+            }
+            assert_eq!(checked(v).unwrap_err(),
+                [format!("These fields show only in the before/after table, so send changes too: {}", fields.join(", "))]);
+        }
+    }
+
+    #[test]
     fn comparison_refusals_list_missing_numbers_unknown_letters_limits_and_costs() {
         let mut v = good();
         let row = json!({"what":"Rows","today":{"text":"one"},"after":{"z":{"text":"x".repeat(141)}}});
@@ -1719,6 +1787,37 @@ mod tests {
         third["question"] = json!("Which of the two footers goes on the error pages?");
         assert_eq!(post(&hub, 3, third).unwrap()["number"], 9);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_matrix_answer_repeats_the_picked_options_comparison() {
+        let hub = fixture();
+        let mut v = good();
+        v["question"] = json!("How much space should we reserve for boxes?");
+        v["options"] = json!([{"text":"Keep one shelf","why":"There is no extra work."},{"text":"Reserve two shelves"}]);
+        v["changes"] = json!([
+            {"what":"Capacity","today":{"number":"4","text":"boxes"},"after":{"b":{"number":"8","text":"boxes"}}},
+            {"what":"Overflow","today":{"text":"Stack on floor"},"after":{"a":{"text":"Use spare room"}}}
+        ]);
+        v["worked_example"] = json!({"case":"Friday delivery","today":"Split delivery","after":{"b":"Unload all at once"}});
+        for o in v["options"].as_array_mut().unwrap() {
+            o["costs"] = json!({"time":"one hour","money":"none","usage":"one shelf","risk":"less spare room"});
+        }
+        v["options"][1]["needs_you"] = json!("Approve the shelf plan");
+        post(&hub, 3, v).unwrap();
+        answer_in_tab(&hub, 1, vec!["b".into()], "", TAB_HOLD).await.unwrap();
+        let q = hub.store().question(1).unwrap().unwrap();
+        let text = delivered_text(&q, q.answer.as_ref().unwrap(), None);
+        assert!(text.starts_with("Answer to your question Q1: b) Reserve two shelves."));
+        assert!(text.contains(&[
+            "  a) Keep one shelf (your pick) - There is no extra work.",
+            "  b) Reserve two shelves",
+            "    Capacity: 4 boxes -> 8 boxes",
+            "    Overflow: Stack on floor -> not on the card",
+            "    Example (Friday delivery): Split delivery -> Unload all at once",
+            "    Time: one hour", "    Money: none", "    Usage: one shelf", "    Risk: less spare room",
+            "    Needs from you: Approve the shelf plan",
+        ].join("\n")), "{text}");
     }
 
     #[tokio::test]

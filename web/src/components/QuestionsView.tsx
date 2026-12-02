@@ -126,7 +126,7 @@ export function QuestionsView() {
             {current
               ? (
                 <CardCtx.Provider value={{ tab: QUESTIONS_TAB, card: current.number }}>
-                  <QuestionPage key={current.id} q={current} now={now} narrow={narrow} onBack={() => setPaging(false)} onZoom={setZoomed} />
+                  <QuestionPage key={`${current.id}/${current.answer?.at ?? "open"}`} q={current} now={now} narrow={narrow} onBack={() => setPaging(false)} onZoom={setZoomed} />
                 </CardCtx.Provider>
               )
               : (
@@ -537,7 +537,8 @@ function QuestionPage({ q, now, narrow, onBack, onZoom }: {
 }) {
   const matrix = !!q.changes?.length;
   const picked = q.answer?.picked ?? draftFor(q, drafts.value).pick;
-  const [shown, setShown] = useState(picked[0] ?? "a");
+  const [preview, setPreview] = useState<string>();
+  const shown = preview ?? picked[0] ?? q.pick[0] ?? "a";
   const ref = useRef<HTMLDivElement>(null);
   const [small, setSmall] = useState(narrow);
   useLayoutEffect(() => {
@@ -556,15 +557,15 @@ function QuestionPage({ q, now, narrow, onBack, onZoom }: {
       <Pictures q={q} onZoom={onZoom} />
       {q.status === "answered" ? <>
         {matrix && (small || q.options.length > 4) && <div class="mx-switch">{q.options.map((o) =>
-          <button key={o.letter} type="button" aria-pressed={shown === o.letter} class="qv-btn" onClick={() => setShown(o.letter)}>Show {o.letter}</button>)}</div>}
+          <button key={o.letter} type="button" aria-pressed={shown === o.letter} class="qv-btn" onClick={() => setPreview(o.letter)}>Show {o.letter}</button>)}</div>}
         <Answered q={q} now={now} />
-      </> : <Answering q={q} now={now} onShow={setShown} />}
+      </> : <Answering q={q} now={now} />}
       {(!matrix || q.status === "answered") && <Details q={q} />}
     </div>
   );
 }
 
-function Answering({ q, now, onShow }: { q: Question; now: number; onShow: (letter: string) => void }) {
+function Answering({ q, now }: { q: Question; now: number }) {
   const d = draftFor(q, drafts.value);
   const [busy, setBusy] = useState(false);
   const { agent, gone, session } = askerSession(q);
@@ -623,7 +624,7 @@ function Answering({ q, now, onShow }: { q: Question; now: number; onShow: (lett
               return (
                 <button key={o.letter} type="button" class={cx("qv-opt", on && "on")} role={many ? "checkbox" : undefined}
                   aria-checked={many ? on : undefined} aria-pressed={many ? undefined : on}
-                  onClick={() => { onShow(o.letter); update(choose(q, d, o.letter)); }}>
+                  onClick={() => update(choose(q, d, o.letter))}>
                   <span class="qv-letter" aria-hidden="true">{o.letter}</span>
                   {many && <span class="qv-box" aria-hidden="true">{on ? "✓" : ""}</span>}
                   <span class="qv-txt">

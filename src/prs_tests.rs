@@ -216,6 +216,26 @@ fn comparison_rows_survive_reposting_and_old_records_keep_their_shape() {
 }
 
 #[test]
+fn decision_fields_require_changes_but_folded_notes_do_not() {
+    let mut base = good();
+    base["technical"] = json!("Review the shelf plan.");
+    base["subject"] = json!("Shelf space");
+    assert!(checked(base.clone()).is_ok());
+    for fields in [&["costs"][..], &["worked_example"], &["costs", "worked_example"]] {
+        let mut v = base.clone();
+        for &field in fields {
+            v[field] = match field {
+                "costs" => json!({"time":"one hour","money":"none","usage":"none","risk":"none"}),
+                "worked_example" => json!({"case":"Friday delivery","before":"stack the boxes","after":"room for all"}),
+                _ => unreachable!(),
+            };
+        }
+        assert_eq!(checked(v).unwrap_err(),
+            [format!("These fields show only in the before/after table, so send changes too: {}", fields.join(", "))]);
+    }
+}
+
+#[test]
 fn comparison_refusals_list_both_missing_numbers_limits_and_partial_costs() {
     let row = json!({"what":"Boxes","before":{"text":"one"},"after":{"text":"é".repeat(161)}});
     let e = checked(with(|v| {

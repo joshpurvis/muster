@@ -159,6 +159,8 @@ export function questionMock(d: QuestionDeps) {
   };
 }
 
+const pickupDays = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+
 /** Invented decision cards for mock.matrix_seed. The older shape exercises the original page. */
 export const sampleQuestions = [
   {
@@ -188,4 +190,14 @@ export const sampleQuestions = [
     context: "Orders close at noon on Thursday.", example: "A Wednesday reminder gives people a day to change their box.",
     options: [{ text: "Wednesday", why: "There is time to change an order." }, { text: "Thursday morning" }],
     pick: ["a"], if_no_answer: "Reminders keep going out on Wednesday." },
+  { number: 43, asker_session: 1, asker: "bakery planner", product: "Loaf Box", kind: "pick_several",
+    question: "Which days should the bakery offer pickup?",
+    context: "The counter currently offers pickup on Monday mornings.",
+    example: "A Tuesday pickup lets a household collect its box on the way to work.",
+    options: [{ text: "Monday", why: "Households already collect their boxes on Mondays." },
+      ...pickupDays.slice(1).map((text) => ({ text }))],
+    changes: [{ what: "Pickup window", today: { number: "9–11", text: "on Monday" },
+      after: Object.fromEntries(pickupDays.map((day, i) =>
+        ["abcdef"[i], { text: `9–11 on ${day}` }])) }],
+    pick: ["a"], if_no_answer: "Pickup stays on Monday mornings." },
 ];

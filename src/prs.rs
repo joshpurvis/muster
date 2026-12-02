@@ -22,7 +22,7 @@
 //!   (src/relay.rs): to the posting agent by name, else its session, else its lead; a restart
 //!   finishes it.
 
-use crate::questions::{Cell, Costs, Focus, matrix_optional, matrix_text};
+use crate::questions::{Cell, Costs, Focus, matrix_optional, matrix_text, require_changes};
 use std::sync::Arc;
 
 use anyhow::Context;
@@ -656,6 +656,8 @@ pub fn check(mut c: NewPr) -> Result<Checked, Vec<String>> {
             row.before.check(&mut p, &format!("{name}.before"), 160, i == 0);
             row.after.check(&mut p, &format!("{name}.after"), 160, i == 0);
         }
+    } else {
+        require_changes(&mut p, &[("costs", c.costs.is_some()), ("worked_example", c.worked_example.is_some())]);
     }
     if let Some(ex) = &mut c.worked_example {
         matrix_text(&mut p, "worked_example.case", &mut ex.case, 160);

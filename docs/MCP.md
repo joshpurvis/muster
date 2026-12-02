@@ -12,12 +12,19 @@ Code: `src/mcp/` (`protocol.rs` transport + JSON-RPC, `tools.rs` tools, `guard.r
 | | |
 |---|---|
 | URL | `POST {MUSTER_URL}/mcp`, e.g. `http://127.0.0.1:7433/mcp`. No trailing slash: `/mcp/` falls through to the web UI. |
-| Transport | MCP Streamable HTTP. Replies use `application/json`. A pending tool call with a progress token can receive `text/event-stream`. |
+| Transport | MCP Streamable HTTP. Replies use `application/json` or, for tool calls carrying progress or a tool-list notification, `text/event-stream`. |
 | Auth | `Authorization: Bearer <MUSTER_TOKEN>` (the session's own token). Missing/unknown token: `401`. The token identifies the **calling session**. |
 | Origin | If an `Origin` header is present it must be loopback (`127.0.0.1`, `localhost`, `[::1]`, `tauri://`, `wry://`), else `403`. CLI clients send none. |
 | `GET` / `DELETE` | `405 Method Not Allowed` (no standalone SSE stream, no sessions). |
 | Notifications | `202 Accepted`, empty body. |
 | Sessions | None. We never mint `Mcp-Session-Id`; a client-sent one is ignored. |
+
+After a backend reload, Muster sends `notifications/tools/list_changed` on each running session's next
+tool call with a progress token or an explicit `Accept: text/event-stream`. The notification comes before
+any progress or result so clients with a refresh handler can call `tools/list` again. Listing tools or
+receiving the notification suppresses repeats for that tool-list version. Legacy handshakes advertise
+`tools.listChanged`. Modern discovery keeps it false because modern clients use `subscriptions/listen`
+for advertised changes. Modern tool lists retain their five-minute cache lifetime.
 
 ### Progress during long waits
 
@@ -29,9 +36,9 @@ and sends a heartbeat every 30 seconds. This covers `wait_for_state`, `ask_agent
 Each SSE `message` event carries one JSON-RPC message. A `notifications/progress`
 notification echoes the token and gives an increasing `progress` number and a short
 `message`. The last event carries the ordinary response with the original request ID,
-then the stream closes. A call that finishes before the first update returns JSON.
+then the stream closes. A call that finishes before the first notification returns JSON.
 
-Clients that omit the token receive one JSON response when the wait ends and may hit
+Clients that omit the token and have no pending tool-list notification receive one JSON response when the wait ends and may hit
 their own idle timeout first. The tool's requested wait and overall time limit still apply.
 
 ### Protocol versions (dual-era)

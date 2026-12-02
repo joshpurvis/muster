@@ -390,6 +390,97 @@ fn parse(text: &str) -> Value {
 
 // ----- transport / protocol -----
 
+async fn tool_call_response(
+    st: &Arc<McpState<Arc<Mock>>>, token: &str, accept: &str, meta: Value,
+) -> (String, Vec<Value>) {
+    use axum::{body::{Bytes, to_bytes}, extract::State, http::{HeaderMap, header}};
+    let mut headers = HeaderMap::new();
+    headers.insert(header::AUTHORIZATION, format!("Bearer {token}").parse().unwrap());
+    if !accept.is_empty() {
+        headers.insert(header::ACCEPT, accept.parse().unwrap());
+    }
+    let msg = json!({"jsonrpc":"2.0", "id":17, "method":"tools/call",
+        "params":{"name":"whoami", "_meta":meta}});
+    let response = super::handle_post(State(st.clone()), None, headers, Bytes::from(msg.to_string())).await;
+    assert_eq!(response.status(), 200);
+    let mime = response.headers()[header::CONTENT_TYPE].to_str().unwrap().to_owned();
+    let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+    let body = std::str::from_utf8(&bytes).unwrap();
+    let messages = if mime.starts_with("text/event-stream") {
+        body.trim_end().split("\n\n")
+            .map(|frame| parse(frame.strip_prefix("event: message\ndata: ").unwrap()))
+            .collect()
+    } else {
+        vec![parse(body)]
+    };
+    (mime, messages)
+}
+
+#[tokio::test]
+async fn changed_tool_list_precedes_call_result() {
+    let (_, st) = state();
+    let mut st = Arc::new(st);
+    let listed = legacy(&st, "tools/list", json!({})).await;
+    assert!(listed["result"]["tools"].is_array());
+    let accept = "application/json, text/event-stream";
+    let meta = json!({"progressToken":7});
+    let (mime, _) = tool_call_response(&st, "tok1", accept, meta.clone()).await;
+    assert_eq!(mime, "application/json");
+    // Simulate a new catalog while retaining what this session last listed.
+    Arc::get_mut(&mut st).unwrap().tool_list_hash[0] ^= 1;
+    let (mime, messages) = tool_call_response(&st, "tok1", accept, meta.clone()).await;
+    assert_eq!(messages[0]["method"], "notifications/tools/list_changed",
+        "a stale session must receive notifications/tools/list_changed before its tool result");
+    assert!(mime.starts_with("text/event-stream"));
+    assert_eq!(messages.len(), 2);
+    assert_eq!(messages[1]["id"], 17);
+    assert_eq!(messages[1]["result"]["isError"], false);
+    let (mime, _) = tool_call_response(&st, "tok1", accept, meta).await;
+    assert_eq!(mime, "application/json");
+}
+
+#[tokio::test]
+async fn unlisted_session_defers_notification_until_it_accepts_sse() {
+    let (_, st) = state();
+    let st = Arc::new(st);
+    legacy(&st, "tools/list", json!({})).await; // Only tok1 knows the catalog.
+    for accept in ["", "application/json", "application/json, text/event-stream;q=0"] {
+        let (mime, messages) = tool_call_response(&st, "tok2", accept, json!({})).await;
+        assert_eq!(mime, "application/json");
+        assert_eq!(messages[0]["id"], 17);
+        assert_eq!(messages[0]["result"]["isError"], false);
+    }
+    let accept = "application/json, Text/Event-Stream;q=0.8";
+    let call = || tool_call_response(&st, "tok2", accept, json!({}));
+    let (first, second) = tokio::join!(call(), call());
+    let (sse, plain) = if first.0 == "text/event-stream" { (first, second) } else { (second, first) };
+    assert_eq!(plain.0, "application/json");
+    let (mime, messages) = sse;
+    assert_eq!(mime, "text/event-stream");
+    assert_eq!(messages.len(), 2);
+    assert_eq!(messages[0], json!({"jsonrpc":"2.0","method":"notifications/tools/list_changed"}));
+    assert_eq!(messages[1]["id"], 17);
+    assert_eq!(messages[1]["result"]["isError"], false);
+}
+
+#[tokio::test]
+async fn invalid_modern_call_preserves_status_and_pending_notification() {
+    use axum::{body::Bytes, extract::State, http::HeaderMap};
+    let (_, st) = state();
+    let st = Arc::new(st);
+    let mut headers = HeaderMap::new();
+    headers.insert("authorization", "Bearer tok1".parse().unwrap());
+    headers.insert("accept", "text/event-stream".parse().unwrap());
+    // Valid body, missing the required modern protocol headers.
+    let msg = modern_body("tools/call", json!({"name":"whoami"}));
+    let response = super::handle_post(State(st.clone()), None, headers, Bytes::from(msg.to_string())).await;
+    assert_eq!(response.status(), 400);
+    assert_eq!(response.headers()["content-type"], "application/json");
+    let (mime, messages) = tool_call_response(&st, "tok1", "text/event-stream", json!({})).await;
+    assert_eq!(mime, "text/event-stream");
+    assert_eq!(messages[0]["method"], "notifications/tools/list_changed");
+}
+
 #[tokio::test]
 async fn progress_heartbeats_continue_without_a_state_change() {
     use futures::StreamExt;
@@ -404,7 +495,7 @@ async fn progress_heartbeats_continue_without_a_state_change() {
     let start = Instant::now();
     let token = json!("alpha\nbeta");
     timeout(Duration::from_secs(5), async {
-        let mut body = super::progress_response(call, token.clone(), interval).await
+        let mut body = super::stream_tool_response(call, Some(token.clone()), interval, || false).await
             .into_body().into_data_stream();
         for count in 1..=3 {
             let frame = body.next().await.unwrap().unwrap();
@@ -496,6 +587,7 @@ async fn tool_progress_over_http() {
             }
             parse(frame.strip_prefix("event: message\ndata: ").unwrap().trim_end())
         };
+        assert_eq!(event(), json!({"jsonrpc":"2.0","method":"notifications/tools/list_changed"}));
         for (count, state, next) in [(1, "starting", AgentState::Working), (2, "working", AgentState::Idle)] {
             assert_eq!(event(), json!({
                 "jsonrpc":"2.0","method":"notifications/progress",
@@ -548,7 +640,7 @@ async fn legacy_handshake() {
     let r = legacy(&st, "initialize", json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}})).await;
     assert_eq!(r["result"]["protocolVersion"], "2025-06-18");
     assert_eq!(r["result"]["serverInfo"]["name"], "muster");
-    assert!(r["result"]["capabilities"]["tools"].is_object());
+    assert_eq!(r["result"]["capabilities"]["tools"]["listChanged"], true);
     // The instructions say to mention things by title, as a link, and show the form.
     assert!(r["result"]["instructions"].as_str().unwrap().contains("[Pairs to review](muster://note/91)"));
     let r = legacy(&st, "initialize", json!({"protocolVersion": "1999-01-01"})).await;
@@ -651,6 +743,7 @@ async fn modern_era() {
     assert_eq!(r.status, 200);
     let res = &r.body.as_ref().unwrap()["result"];
     assert_eq!(res["resultType"], "complete");
+    assert_eq!(res["capabilities"]["tools"]["listChanged"], false);
     assert!(
         res["supportedVersions"]
             .as_array()
@@ -1772,7 +1865,7 @@ async fn wait_for_state_stops_streaming_when_access_is_revoked() {
             parse(text.strip_prefix("event: message\ndata: ").unwrap().trim_end())
         };
         tokio::time::timeout(Duration::from_secs(5), async {
-            let response = super::progress_response(call, token, Duration::from_secs(30)).await;
+            let response = super::stream_tool_response(call, Some(token), Duration::from_secs(30), || false).await;
             assert_eq!(response.headers()["content-type"], "text/event-stream");
             let mut stream = response.into_body().into_data_stream();
             let first = event(stream.next().await.unwrap().unwrap());

@@ -147,8 +147,8 @@ fn server_info() -> Value {
     json!({"name": SERVER_NAME, "title": "muster", "version": SERVER_VERSION})
 }
 
-fn capabilities() -> Value {
-    json!({"tools": {"listChanged": false}})
+fn capabilities(list_changed: bool) -> Value {
+    json!({"tools": {"listChanged": list_changed}})
 }
 
 /// Authenticate before decoding the body or choosing a response transport.
@@ -367,7 +367,8 @@ async fn handle_modern<B: Backend>(
         "server/discover" => json!({
             "resultType": "complete",
             "supportedVersions": all_versions(),
-            "capabilities": capabilities(),
+            // Modern clients use subscriptions/listen for advertised list changes.
+            "capabilities": capabilities(false),
             "instructions": instructions(),
             "ttlMs": 300_000,
             "cacheScope": "private",
@@ -375,7 +376,7 @@ async fn handle_modern<B: Backend>(
         }),
         "tools/list" => json!({
             "resultType": "complete",
-            "tools": tools::tool_list(st, caller),
+            "tools": st.list_tools(caller),
             "ttlMs": 300_000,
             "cacheScope": "private",
             "_meta": meta,
@@ -454,16 +455,16 @@ async fn handle_legacy<B: Backend>(
             };
             json!({
                 "protocolVersion": version,
-                "capabilities": capabilities(),
+                "capabilities": capabilities(true),
                 "serverInfo": server_info(),
                 "instructions": instructions(),
             })
         }
         "ping" => json!({}),
-        "tools/list" => json!({"tools": tools::tool_list(st, caller)}),
+        "tools/list" => json!({"tools": st.list_tools(caller)}),
         "server/discover" => json!({
             "supportedVersions": all_versions(),
-            "capabilities": capabilities(),
+            "capabilities": capabilities(true),
             "serverInfo": server_info(),
             "instructions": instructions(),
         }),

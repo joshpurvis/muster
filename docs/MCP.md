@@ -1122,8 +1122,8 @@ the newest 1000.
 
 **Unattended cap.** On a chain a schedule (or later a trigger) started, every message counts
 toward the receiving agent's unattended cap: at most 24 a day by default (the scheduling
-settings), at any hop, on top of the 200-a-day cap. So an agent running a scheduled job can't
-fan out unbounded work to others (docs/PROTOCOL.md "Schedules").
+settings), at any hop. This includes answers exempt from the daily limit of 200 new messages.
+So an agent running a scheduled job can't fan out unbounded work to others (docs/PROTOCOL.md "Schedules").
 
 **Old names.** `ask_bot` (argument `bot` or `agent`) and `list_bots`, the first pass's names
 that older persona files still use, are accepted with the same guards but not listed. The
@@ -1235,7 +1235,7 @@ Rules (every one is checked in the tool, whatever the client):
   floor (every 15 minutes at most) applies as to the human's. Proposals and reminders share the
   post rate limit (30 per minute with note writes, panel updates and posts).
 - **Once made (a reminder) or approved (a proposal), it is an ordinary schedule:** origin
-  `schedule`, so the agent's accepted origins, the unattended cap (24 a day by default), the 200-a-day cap,
+  `schedule`, so the agent's accepted origins, the unattended cap (24 a day by default), the daily cap of 200 new messages,
   the OpenRouter spend caps, quiet hours, a Claude subscription agent's 7-day expiry (from
   approval), the busy rule and the missed-run rule all apply when it runs.
 - A proposal nobody approves is removed after 7 days; a reminder a day after it ran (its message
@@ -1528,7 +1528,7 @@ Default `states`: `idle, needs_approval, asking_question, error, stuck, exited`,
 | Antigravity | While `antigravity-messaging` is off (the default), every automated message to an Antigravity agent or session is refused (see "Messages to Antigravity"). |
 | Agent origins | `ask_agent` is refused unless the agent's `accepts_origins` contains the message's origin. Defaults: Claude and Antigravity agents `human`; Codex agents `human`, `schedule`, `webhook`. A Claude session that isn't a named agent takes `human` only: `send_message` to one, or `spawn_session` of `kind: claude`, from a non-human chain is refused. `lead` (scheduled work a lead agent passed on) is taken like `human` in both, but never as keys or as a message that waits for a later turn (see "Lead agents"). |
 | Agent hops | Max hop **8** (`guard::MAX_AGENT_HOPS`); a message from the human or a trigger is hop 0. A lead agent's messages count too, and the limit also holds for what reaches a plain session (`send_message`, a spawned session's start, keys, a reply typed in: `guard::check_hop`). |
-| Agent daily cap | **200** messages delivered to one agent per rolling 24 hours, any origin (`guard::AGENT_DAILY_PROMPT_CAP`; counted from `agent_messages`, so it survives restarts, and re-checked in the same transaction as the insert, so concurrent asks over MCP and the CLI can't overshoot). |
+| Agent daily cap | **200 new messages** delivered to one agent per rolling 24 hours, from any origin. An answer to a message that agent sent from any of its sessions uses no slot and can arrive at the cap. An answer to another sender's message counts. The store checks `guard::AGENT_DAILY_PROMPT_CAP` against `agent_messages` in the insert transaction so the cap survives restarts and concurrent asks. |
 | Agent messages | Only through `ask_agent` and `tell_agent`: `send_message` to an agent's session is refused. `ask_agent` shares `send_message`'s rate limit, size limit, text cleaning, `!` rule and permission-widening check, against the widest of the agent session's current tab and the agent's own tab (its profile before it has one). An agent only ever runs in its own tab (stored on the agent), never a same-named one. |
 | Message size | 100 000 chars (`send_message`), 20 000 chars (`post_to_channel`); a quiet message (`wake: false`) 6,000 chars and 150 lines |
 | Quiet messages | At most **20** waiting per receiver; expired unshown after **7 days**; Claude receivers only. Every check of the waking path applies first (see "Quiet messages"). |

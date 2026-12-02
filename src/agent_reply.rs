@@ -856,6 +856,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn daily_cap_own_answers_reach_the_asking_agent_at_the_limit() {
+        let hub = fixture();
+        let manager = agent(&hub, "manager", SessionKind::Claude, 2);
+        let worker = agent(&hub, "worker", SessionKind::Codex, 3);
+        let st = Arc::new(crate::mcp::McpState::new(crate::mcp::backend::HubBackend(hub.clone())));
+        hub.set_mcp(Arc::downgrade(&st));
+        let ask = msg(&hub, &worker, "manager", Some(2), Origin::Human, 0, false);
+        for _ in 0..crate::mcp::guard::AGENT_DAILY_PROMPT_CAP {
+            msg(&hub, &manager, "human", None, Origin::Human, 0, false);
+        }
+        let tell = |text| crate::mcp::call_as(&hub, 3, "tell_agent", json!({"agent":"manager", "text":text, "wake":false}));
+        hub.agents().set_prov(3, Some(Prov { msg_id: Some(ask), origin: Origin::Human, hop: 0 })).unwrap();
+        tell("work finished").await.unwrap();
+        let turn = crate::quiet::take(&hub, 2, None).await.unwrap();
+        assert!(turn["context"].as_str().unwrap().contains("work finished"), "{turn}");
+        // Even a reply to the manager's own ask must pass the origin and hop checks.
+        for (origin, hop, reason) in [(Origin::Schedule, 0, "accepts only human"), (Origin::Human, crate::mcp::guard::MAX_AGENT_HOPS, "too deep")] {
+            hub.agents().set_prov(3, Some(Prov { msg_id: Some(ask), origin, hop })).unwrap();
+            let err = tell("work finished").await.unwrap_err();
+            assert!(err.contains(reason), "{err}");
+        }
+        hub.agents().set_prov(3, None).unwrap();
+        let err = tell("new work").await.unwrap_err();
+        assert_eq!(err, "agent manager already got 200 new messages in the last 24 hours (cap 200; answers to its own messages don't count). Try again later or ask the human.");
+    }
+
+    #[tokio::test]
     async fn only_the_receiving_agent_replies_once_to_what_it_received() {
         let hub = fixture();
         let scout = agent(&hub, "scout", SessionKind::Codex, 3);

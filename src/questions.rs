@@ -630,7 +630,7 @@ pub async fn record(hub: &Arc<Hub>, caller: SessionId, args: Record) -> anyhow::
     let t = target(hub, &current, Some(&me), &live);
     check_reach(hub, caller, &t).map_err(|e| anyhow::anyhow!("{e}"))?;
     if let Target::Agent(a, _) = &t {
-        let recent = hub.store().count_agent_messages_since(a.id, now_ms() - crate::mcp::guard::AGENT_CAP_WINDOW_MS)?;
+        let recent = hub.store().daily_cap_usage_for(a.id, now_ms() - crate::mcp::guard::AGENT_CAP_WINDOW_MS, route.reply_to)?;
         agents::route(a, prov, None, recent).map_err(|e| anyhow::anyhow!("not recorded: {e}"))?;
     }
     let answer = Answer {

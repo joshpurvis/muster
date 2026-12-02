@@ -41,6 +41,7 @@ pub trait Backend: Send + Sync + 'static {
     /// Why session `id`'s queued prompts wait, when they do (src/inject.rs `wait_reason`).
     fn queue_waits(&self, _id: SessionId) -> Option<String> { None }
     fn live_session_ids(&self) -> Vec<SessionId>;
+    fn session_is_live(&self, id: SessionId) -> bool;
     fn channel(&self, id: ChannelId) -> Option<Channel>;
     fn channels(&self) -> Vec<Channel>;
     fn workspace(&self, id: WorkspaceId) -> Option<Workspace>;
@@ -168,6 +169,9 @@ impl Backend for HubBackend {
     }
     fn queue_waits(&self, id: SessionId) -> Option<String> {
         crate::inject::wait_reason(&self.0, id).map(|w| w.text)
+    }
+    fn session_is_live(&self, id: SessionId) -> bool {
+        self.0.may_deliver(id)
     }
     fn live_session_ids(&self) -> Vec<SessionId> {
         self.0.live_session_ids()

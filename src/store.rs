@@ -713,6 +713,20 @@ const MIGRATIONS: &[&str] = &[
             AND typeof(json_extract(record, '$.observed_at')) = 'integer'
             AND typeof(json_extract(record, '$.used_percentage')) IN ('integer', 'real');
     "#,
+    // v38: card job attribution lives on the message, independent of its prompt and sender label.
+    r#"
+    ALTER TABLE agents ADD COLUMN card_jobs INTEGER NOT NULL DEFAULT 0;
+    CREATE TRIGGER card_conversation_changed AFTER UPDATE OF resume_id ON agents
+        WHEN OLD.resume_id IS NOT NULL AND NEW.resume_id IS NOT OLD.resume_id
+        BEGIN UPDATE agents SET card_jobs=0 WHERE id=NEW.id; END;
+    ALTER TABLE agent_messages ADD COLUMN card_source TEXT;
+    CREATE UNIQUE INDEX card_source ON agent_messages(card_source) WHERE card_source IS NOT NULL;
+    CREATE TRIGGER count_card_job AFTER UPDATE OF delivered_at ON agent_messages
+        WHEN NEW.card_source IS NOT NULL AND OLD.delivered_at IS NULL AND NEW.delivered_at IS NOT NULL
+        BEGIN UPDATE agents SET card_jobs=card_jobs+1 WHERE id=NEW.to_agent; END;
+    DROP INDEX prs_open;
+    CREATE UNIQUE INDEX prs_open ON prs(repo, number) WHERE status IN ('writing','waiting','merging','stale','changes_asked');
+    "#,
 ];
 
 /// The first non-blank line of `head`, trimmed, at most 120 characters (a note's preview).
@@ -1259,6 +1273,24 @@ impl Store {
 
     // ----- questions (src/questions.rs) -----
 
+    pub fn question_dir(&self, id: i64) -> std::path::PathBuf { self.directory.join("questions").join(id.to_string()) }
+
+    fn copy_question_pictures(&self, id: i64, pictures: &[crate::questions::Picture]) -> anyhow::Result<()> {
+        if pictures.is_empty() { return Ok(()) }
+        let dir = self.question_dir(id);
+        std::fs::create_dir_all(dir.parent().unwrap())?;
+        let staging = tempfile::tempdir_in(dir.parent().unwrap())?;
+        for (i, pic) in pictures.iter().enumerate() {
+            let (_, bytes) = crate::panel_apps::read_image(std::path::Path::new("/"), pic.path.trim_start_matches('/'))?;
+            std::fs::write(staging.path().join(crate::questions::picture_file(i,pic)), bytes)?;
+        }
+        // The transaction owns this newly allocated ID. Only an interrupted, uncommitted
+        // insertion can have left files in its directory.
+        if dir.exists() { std::fs::remove_dir_all(&dir)?; }
+        std::fs::rename(staging.path(), dir)?;
+        Ok(())
+    }
+
     fn row_question(id: i64, record: &str) -> anyhow::Result<crate::questions::Question> {
         let mut q: crate::questions::Question = serde_json::from_str(record).with_context(|| format!("question {id}"))?;
         q.id = id;
@@ -1274,9 +1306,9 @@ impl Store {
         let mut conn = self.conn.lock();
         let tx = conn.transaction()?;
         // The same asker: the same named agent, else the same session.
-        let mine = "status = 'open' AND ((?1 IS NOT NULL AND asker_agent = ?1) OR (?1 IS NULL AND asker_agent IS NULL AND asker_session = ?2))";
+        let mine = "status IN ('open','writing') AND ((?1 IS NOT NULL AND asker_agent = ?1) OR (?1 IS NULL AND asker_agent IS NULL AND asker_session = ?2))";
         let dup: Option<i64> = tx.query_row(
-            &format!("SELECT id FROM questions WHERE {mine} AND json_extract(record, '$.question') = ?3 ORDER BY id LIMIT 1"),
+            &format!("SELECT id FROM questions WHERE {mine} AND CASE WHEN json_valid(record) THEN COALESCE(json_extract(record, '$.asked_as.question'), json_extract(record, '$.question')) END = ?3 ORDER BY id LIMIT 1"),
             params![q.asker.agent_id, q.asker.session_id, q.question], |r| r.get(0)).optional()?;
         if let Some(n) = dup {
             return Ok(Err(InsertRefusal::Duplicate(n)));
@@ -1286,7 +1318,7 @@ impl Store {
         if n as usize >= per_asker {
             return Ok(Err(InsertRefusal::AskerFull(n as usize)));
         }
-        let n: i64 = tx.query_row("SELECT COUNT(*) FROM questions WHERE status = 'open'", [], |r| r.get(0))?;
+        let n: i64 = tx.query_row("SELECT COUNT(*) FROM questions WHERE status IN ('open','writing')", [], |r| r.get(0))?;
         if n as usize >= all {
             return Ok(Err(InsertRefusal::Full(n as usize)));
         }
@@ -1294,6 +1326,7 @@ impl Store {
             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![q.status.as_str(), q.asker.agent_id, q.asker.session_id, q.created_at, q.updated_at, serde_json::to_string(q)?])?;
         let id = tx.last_insert_rowid();
+        if q.rewrite.writing.is_some() { self.copy_question_pictures(id, &q.pictures)?; }
         tx.commit()?;
         Ok(Ok(id))
     }
@@ -1309,7 +1342,8 @@ impl Store {
     pub fn questions(&self, status: Option<crate::questions::Status>, asker: Option<(Option<i64>, SessionId)>, limit: usize)
         -> anyhow::Result<(Vec<crate::questions::Question>, usize)> {
         let conn = self.conn.lock();
-        let filter = "(?1 IS NULL OR status = ?1) AND (?2 = 0 OR (?3 IS NOT NULL AND asker_agent = ?3)
+        let filter = "(?1 IS NULL OR status = ?1 OR (?2 = 1 AND ?1 = 'open' AND status = 'writing'))
+            AND (?2 = 1 OR (status != 'writing' AND CASE WHEN json_valid(record) THEN json_extract(record,'$.writing') IS NULL ELSE 0 END)) AND (?2 = 0 OR (?3 IS NOT NULL AND asker_agent = ?3)
             OR (?3 IS NULL AND asker_agent IS NULL AND asker_session = ?4))";
         let (on, agent, session) = match asker { Some((a, s)) => (1, a, s), None => (0, None, 0) };
         let status = status.map(|s| s.as_str());
@@ -1966,6 +2000,34 @@ impl Store {
         unattended_cap: Option<usize>,
         keep: Option<&crate::quiet::Keep>,
     ) -> anyhow::Result<Result<i64, CapHit>> {
+        self.insert_sourced_message(m, since, cap, unattended_cap, keep, None)
+    }
+
+    pub fn card_jobs(&self, agent: i64) -> anyhow::Result<u32> {
+        Ok(self.conn.lock().query_row("SELECT card_jobs FROM agents WHERE id=?1", [agent], |r| r.get(0))?)
+    }
+
+    pub fn card_message(&self, source: &crate::card_writer::Source) -> anyhow::Result<Option<i64>> {
+        Ok(self.conn.lock().query_row("SELECT id FROM agent_messages WHERE card_source=?1",
+            [serde_json::to_string(source)?], |r| r.get(0)).optional()?)
+    }
+
+    pub fn card_source(&self, msg: i64) -> anyhow::Result<Option<crate::card_writer::Source>> {
+        let raw: Option<String> = self.conn.lock().query_row("SELECT card_source FROM agent_messages WHERE id=?1",
+            [msg], |r| r.get(0)).optional()?.flatten();
+        Ok(raw.as_deref().map(serde_json::from_str).transpose()?)
+    }
+
+    pub fn writing_cards(&self) -> anyhow::Result<Vec<(bool, i64)>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare("SELECT 0, id, created_at FROM questions WHERE status='writing' OR (status='withdrawn' AND CASE WHEN json_valid(record) THEN json_extract(record,'$.writing.return_text') IS NOT NULL END)
+            UNION ALL SELECT 1, id, created_at FROM prs WHERE status='writing' OR (status='withdrawn' AND CASE WHEN json_valid(record) THEN json_extract(record,'$.writing.return_text') IS NOT NULL END) ORDER BY 3, 2, 1")?;
+        Ok(stmt.query_map([], |r| Ok((r.get(0)?,r.get(1)?)))?.collect::<Result<_,_>>()?)
+    }
+
+    pub fn insert_sourced_message(&self, m: &crate::agents::AgentMessage, since: i64, cap: usize,
+        unattended_cap: Option<usize>, keep: Option<&crate::quiet::Keep>, source: Option<&crate::card_writer::Source>)
+        -> anyhow::Result<Result<i64, CapHit>> {
         let mut conn = self.conn.lock();
         let tx = conn.transaction()?;
         if let Some(k) = keep {
@@ -1987,6 +2049,9 @@ impl Store {
         }
         Self::insert_agent_message_on(&tx, m, None)?;
         let id = tx.last_insert_rowid();
+        if let Some(source) = source {
+            tx.execute("UPDATE agent_messages SET card_source=?2 WHERE id=?1", params![id, serde_json::to_string(source)?])?;
+        }
         if let Some(k) = keep {
             tx.execute("UPDATE agent_messages SET width = ?2 WHERE id = ?1", params![id, k.width])?;
             if let crate::quiet::Carrier::Final(question) = k.carrier {

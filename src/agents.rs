@@ -4054,12 +4054,18 @@ fn unattended_cap(hub: &Hub, route: Route) -> Option<u32> {
 /// transaction), and send it (envelope first) through the injection queue. A cap refusal is a
 /// `Refused` error.
 pub async fn deliver(hub: &Arc<Hub>, out: Outgoing) -> anyhow::Result<Delivery> {
-    deliver_inner(hub, out, None, None).await
+    deliver_inner(hub, out, None, None, None).await
 }
 
 /// `deliver` with the start lock held by the caller (`held`): the agent is started, if needed,
 /// under that hold.
-async fn deliver_inner(hub: &Arc<Hub>, mut out: Outgoing, held: Option<&StartHeld<'_>>, letter: Option<crate::relay::LetterId>) -> anyhow::Result<Delivery> {
+pub(crate) async fn deliver_inner(
+    hub: &Arc<Hub>,
+    mut out: Outgoing,
+    held: Option<&StartHeld<'_>>,
+    letter: Option<crate::relay::LetterId>,
+    card: Option<&crate::card_writer::Source>,
+) -> anyhow::Result<Delivery> {
     // Plain text only, whoever built it (a schedule's prompt quotes stored replies): no control
     // character, such as the end of a bracketed paste, reaches the agent's input.
     out.text = crate::mcp::tools::clean_text(&out.text);
@@ -4108,11 +4114,11 @@ async fn deliver_inner(hub: &Arc<Hub>, mut out: Outgoing, held: Option<&StartHel
     msg.to_session = Some(sid);
     let now = msg.created_at;
     let ucap = unattended_cap(hub, out.route);
-    let msg_id = match hub.store().insert_agent_message_capped(
+    let msg_id = match hub.store().insert_sourced_message(
         &msg,
         now - guard::AGENT_CAP_WINDOW_MS,
         guard::AGENT_DAILY_PROMPT_CAP,
-        ucap.map(|c| c as usize),
+        ucap.map(|c| c as usize), None, card,
     )? {
         Ok(id) => id,
         Err(hit) => {
@@ -4304,14 +4310,14 @@ pub(crate) async fn send_relay(
     from_session: Option<SessionId>,
     prov: Option<Prov>,
     held: Option<&StartHeld<'_>>,
-    letter: crate::relay::LetterId,
+    letter: Option<crate::relay::LetterId>,
 ) -> anyhow::Result<(Delivery, Route)> {
     if crate::spend::applies(hub, agent, proposed_route(prov, None).origin) {
         hub.spend.ensure_fresh(hub).await;
     }
     let route = precheck(hub, agent, &text, &from, from_session, prov, None)?;
     let out = Outgoing { agent: agent.name.clone(), agent_id: Some(agent.id), text, from, from_session, route };
-    let d = deliver_inner(hub, out, held, Some(letter)).await?;
+    let d = deliver_inner(hub, out, held, letter, None).await?;
     Ok((d, route))
 }
 
@@ -4326,11 +4332,17 @@ pub fn precheck(
     prov: Option<Prov>,
     forced: Option<Origin>,
 ) -> anyhow::Result<Route> {
+    precheck_route(hub, agent, text, from, from_session, proposed_route(prov, forced))
+}
+
+/// Check an already determined route, including Muster notices that stay on the recipient's hop.
+pub(crate) fn precheck_route(hub: &Hub, agent: &Agent, text: &str, from: &str,
+    from_session: Option<SessionId>, proposed: Route) -> anyhow::Result<Route> {
     let since = now_ms() - guard::AGENT_CAP_WINDOW_MS;
-    let proposed = proposed_route(prov, forced);
     let recent = hub.store().daily_cap_usage_for(agent.id, since, proposed.reply_to)?;
     // `antigravity-messaging` first (src/agy_switch.rs): the reason the sender needs then.
-    let mut checked = crate::agy_switch::check_agent(hub, agent).and_then(|()| route(agent, prov, forced, recent));
+    let mut checked = crate::agy_switch::check_agent(hub, agent).and_then(|()|
+        guard::check_agent_delivery(&agent.name, &agent.accepts_origins, proposed.origin, proposed.hop, recent));
     // The unattended cap, before the agent is started for a message that would be refused
     // (`deliver` checks it again with the insert).
     if checked.is_ok()
@@ -4349,7 +4361,7 @@ pub fn precheck(
         checked = Err(why);
     }
     match checked {
-        Ok(r) => Ok(r),
+        Ok(()) => Ok(proposed),
         Err(why) => {
             record_refused(hub, &message_record(agent, from, from_session, proposed, text), &why);
             Err(Refused(why).into())

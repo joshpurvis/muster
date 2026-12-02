@@ -4,7 +4,7 @@
 //! - **Modern** (2026-07-28): stateless. Every request carries
 //!   `params._meta["io.modelcontextprotocol/protocolVersion"]`; HTTP headers
 //!   `MCP-Protocol-Version`, `Mcp-Method` and (for tools/call) `Mcp-Name` must mirror the body.
-//!   Methods: server/discover, tools/list, tools/call. Results carry `resultType`.
+//!   Methods: server/discover, subscriptions/listen, tools/list, tools/call. Results carry `resultType`.
 //! - **Legacy** (2025-11-25, 2025-06-18, 2025-03-26): `initialize` handshake,
 //!   `notifications/initialized`, `ping`, tools/list, tools/call. We never mint
 //!   `Mcp-Session-Id` (auth is the bearer token; the server is stateless), which the legacy
@@ -78,7 +78,7 @@ pub struct Reply {
 }
 
 impl Reply {
-    fn json(status: u16, body: Value) -> Self {
+    pub(super) fn json(status: u16, body: Value) -> Self {
         Self {
             status,
             body: Some(body),
@@ -148,13 +148,13 @@ fn server_info() -> Value {
 }
 
 fn capabilities() -> Value {
-    json!({"tools": {"listChanged": false}})
+    json!({"tools": {"listChanged": true}})
 }
 
 /// Authenticate before decoding the body or choosing a response transport.
 pub(super) fn parse_post<B: Backend>(
     st: &McpState<B>, h: &ReqHeaders, body: &[u8],
-) -> Result<(SessionId, Value), Reply> {
+) -> Result<(SessionId, Post), Reply> {
     if let Some(o) = &h.origin
         && !origin_allowed(o)
     {
@@ -172,45 +172,64 @@ pub(super) fn parse_post<B: Backend>(
     let msg = serde_json::from_slice(body).map_err(|e| Reply::json(
         400, error_obj(Value::Null, PARSE_ERROR, format!("Parse error: {e}"), None),
     ))?;
-    Ok((caller, msg))
+    Ok((caller, prepare_post(h, msg)?))
 }
 
-pub(super) async fn dispatch_post<B: Backend>(
-    st: &McpState<B>, h: &ReqHeaders, caller: SessionId, msg: Value,
-) -> Reply {
+pub(super) enum Post {
+    Batch(Vec<Value>),
+    Single(Request),
+}
+
+pub(super) struct Request {
+    pub id: Value,
+    pub method: String,
+    pub params: Map<String, Value>,
+    pub modern: bool,
+}
+
+fn prepare_post(h: &ReqHeaders, msg: Value) -> Result<Post, Reply> {
     match msg {
-        Value::Array(items) => {
-            if items.is_empty() {
-                return Reply::json(
-                    400,
-                    error_obj(Value::Null, INVALID_REQUEST, "Empty batch", None),
-                );
-            }
-            let mut out = Vec::new();
-            for item in items {
-                if let Some(body) = handle_message(st, h, caller, item, true).await.body {
-                    out.push(body);
-                }
-            }
-            if out.is_empty() {
-                Reply::accepted()
-            } else {
-                Reply::json(200, Value::Array(out))
-            }
-        }
-        other => handle_message(st, h, caller, other, false).await,
+        Value::Array(items) if items.is_empty() => Err(Reply::json(
+            400, error_obj(Value::Null, INVALID_REQUEST, "Empty batch", None),
+        )),
+        Value::Array(items) => Ok(Post::Batch(items)),
+        other => parse_message(h, other, false).map(Post::Single),
     }
 }
 
-async fn handle_message<B: Backend>(
-    st: &McpState<B>,
-    h: &ReqHeaders,
-    caller: SessionId,
-    msg: Value,
-    in_batch: bool,
+pub(super) async fn dispatch_post<B: Backend>(
+    st: &McpState<B>, h: &ReqHeaders, caller: SessionId, post: Post,
 ) -> Reply {
-    let Value::Object(m) = msg else {
-        return Reply::json(
+    match post {
+        Post::Batch(items) => {
+            let mut out = Vec::new();
+            for item in items {
+                let reply = match parse_message(h, item, true) {
+                    Ok(request) => dispatch_request(st, h, caller, request).await,
+                    Err(reply) => reply,
+                };
+                out.extend(reply.body);
+            }
+            if out.is_empty() { Reply::accepted() } else { Reply::json(200, Value::Array(out)) }
+        }
+        Post::Single(request) => dispatch_request(st, h, caller, request).await,
+    }
+}
+
+async fn dispatch_request<B: Backend>(
+    st: &McpState<B>, h: &ReqHeaders, caller: SessionId, request: Request,
+) -> Reply {
+    let Request { id, method, params, modern } = request;
+    if modern {
+        handle_modern(st, caller, id, &method, &params).await
+    } else {
+        handle_legacy(st, h, caller, id, &method, &params).await
+    }
+}
+
+fn parse_message(h: &ReqHeaders, msg: Value, in_batch: bool) -> Result<Request, Reply> {
+    let Value::Object(mut m) = msg else {
+        return Err(Reply::json(
             400,
             error_obj(
                 Value::Null,
@@ -218,11 +237,11 @@ async fn handle_message<B: Backend>(
                 "Invalid Request: expected a JSON-RPC object",
                 None,
             ),
-        );
+        ));
     };
-    let id = m.get("id").cloned();
+    let id = m.remove("id");
     if m.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
-        return Reply::json(
+        return Err(Reply::json(
             400,
             error_obj(
                 id.unwrap_or(Value::Null),
@@ -230,14 +249,14 @@ async fn handle_message<B: Backend>(
                 "Invalid Request: jsonrpc must be \"2.0\"",
                 None,
             ),
-        );
+        ));
     }
     let Some(method) = m.get("method").and_then(Value::as_str).map(str::to_string) else {
         // A JSON-RPC response from the client: we never send requests, so just accept it.
         if id.is_some() && (m.contains_key("result") || m.contains_key("error")) {
-            return Reply::accepted();
+            return Err(Reply::accepted());
         }
-        return Reply::json(
+        return Err(Reply::json(
             400,
             error_obj(
                 id.unwrap_or(Value::Null),
@@ -245,14 +264,14 @@ async fn handle_message<B: Backend>(
                 "Invalid Request: missing method",
                 None,
             ),
-        );
+        ));
     };
     let Some(id) = id else {
         // Notification (notifications/initialized, notifications/cancelled, ...): accept.
-        return Reply::accepted();
+        return Err(Reply::accepted());
     };
     if !(id.is_string() || id.is_number()) {
-        return Reply::json(
+        return Err(Reply::json(
             400,
             error_obj(
                 Value::Null,
@@ -260,108 +279,92 @@ async fn handle_message<B: Backend>(
                 "Invalid Request: id must be a string or number",
                 None,
             ),
-        );
+        ));
     }
-    let empty = Map::new();
-    let params = match m.get("params") {
-        None | Some(Value::Null) => &empty,
+    let params = match m.remove("params") {
+        None | Some(Value::Null) => Map::new(),
         Some(Value::Object(p)) => p,
         Some(_) => {
-            return Reply::json(
+            return Err(Reply::json(
                 200,
                 error_obj(id, INVALID_PARAMS, "params must be an object", None),
-            );
+            ));
         }
     };
-    let modern = params
-        .get("_meta")
-        .and_then(|meta| meta.get(META_VERSION))
-        .and_then(Value::as_str)
-        .map(str::to_string);
-
-    match modern {
-        // Batching was removed after 2025-03-26; modern requests must come one per POST so
-        // their mirrored headers can be checked.
-        Some(_) if in_batch => Reply::json(
-            200,
-            error_obj(
-                id,
-                INVALID_REQUEST,
-                "JSON-RPC batches are not supported for protocol 2026-07-28; send one request per POST",
-                None,
-            ),
-        ),
-        Some(ver) if method != "initialize" => {
-            handle_modern(st, h, caller, id, &method, params, &ver).await
-        }
-        _ => handle_legacy(st, h, caller, id, &method, params).await,
+    let version = params.get("_meta").and_then(|meta| meta.get(META_VERSION)).and_then(Value::as_str);
+    if version.is_some() && in_batch {
+        return Err(Reply::json(200, error_obj(id, INVALID_REQUEST,
+            "JSON-RPC batches are not supported for protocol 2026-07-28; send one request per POST", None)));
     }
+    let modern = if let Some(ver) = version.filter(|_| method != "initialize") {
+        validate_modern(h, &id, &method, &params, ver)?;
+        true
+    } else { false };
+    Ok(Request { id, method, params, modern })
 }
 
-async fn handle_modern<B: Backend>(
-    st: &McpState<B>,
-    h: &ReqHeaders,
-    caller: SessionId,
-    id: Value,
-    method: &str,
-    params: &Map<String, Value>,
-    ver: &str,
-) -> Reply {
+fn validate_modern(
+    h: &ReqHeaders, id: &Value, method: &str, params: &Map<String, Value>, ver: &str,
+) -> Result<(), Reply> {
     if !MODERN_VERSIONS.contains(&ver) {
-        return Reply::json(
+        return Err(Reply::json(
             400,
             error_obj(
-                id,
+                id.clone(),
                 UNSUPPORTED_VERSION,
                 "Unsupported protocol version",
                 Some(json!({"supported": all_versions(), "requested": ver})),
             ),
-        );
+        ));
     }
-    {
-        let mismatch = |what: String| {
-            Reply::json(
-                400,
-                error_obj(
-                    id.clone(),
-                    HEADER_MISMATCH,
-                    format!("Header mismatch: {what}"),
-                    None,
-                ),
-            )
-        };
-        match h.protocol_version.as_deref() {
-            Some(v) if v == ver => {}
-            Some(v) => {
-                return mismatch(format!(
-                    "MCP-Protocol-Version header '{v}' does not match body '{ver}'"
-                ));
-            }
-            None => return mismatch("missing MCP-Protocol-Version header".into()),
+    let mismatch = |what: String| {
+        Reply::json(
+            400,
+            error_obj(
+                id.clone(),
+                HEADER_MISMATCH,
+                format!("Header mismatch: {what}"),
+                None,
+            ),
+        )
+    };
+    match h.protocol_version.as_deref() {
+        Some(v) if v == ver => {}
+        Some(v) => {
+            return Err(mismatch(format!(
+                "MCP-Protocol-Version header '{v}' does not match body '{ver}'"
+            )));
         }
-        match h.mcp_method.as_deref() {
-            Some(v) if v == method => {}
-            Some(v) => {
-                return mismatch(format!(
-                    "Mcp-Method header '{v}' does not match body '{method}'"
-                ));
-            }
-            None => return mismatch("missing Mcp-Method header".into()),
+        None => return Err(mismatch("missing MCP-Protocol-Version header".into())),
+    }
+    match h.mcp_method.as_deref() {
+        Some(v) if v == method => {}
+        Some(v) => {
+            return Err(mismatch(format!(
+                "Mcp-Method header '{v}' does not match body '{method}'"
+            )));
         }
-        if method == "tools/call" {
-            let body_name = params.get("name").and_then(Value::as_str).unwrap_or("");
-            match h.mcp_name.as_deref().map(decode_header_value) {
-                Some(Some(v)) if v == body_name => {}
-                Some(Some(v)) => {
-                    return mismatch(format!(
-                        "Mcp-Name header '{v}' does not match body '{body_name}'"
-                    ));
-                }
-                Some(None) => return mismatch("malformed Mcp-Name header".into()),
-                None => return mismatch("missing Mcp-Name header".into()),
+        None => return Err(mismatch("missing Mcp-Method header".into())),
+    }
+    if method == "tools/call" {
+        let body_name = params.get("name").and_then(Value::as_str).unwrap_or("");
+        match h.mcp_name.as_deref().map(decode_header_value) {
+            Some(Some(v)) if v == body_name => {}
+            Some(Some(v)) => {
+                return Err(mismatch(format!(
+                    "Mcp-Name header '{v}' does not match body '{body_name}'"
+                )));
             }
+            Some(None) => return Err(mismatch("malformed Mcp-Name header".into())),
+            None => return Err(mismatch("missing Mcp-Name header".into())),
         }
     }
+    Ok(())
+}
+
+async fn handle_modern<B: Backend>(
+    st: &McpState<B>, caller: SessionId, id: Value, method: &str, params: &Map<String, Value>,
+) -> Reply {
     let meta = json!({META_SERVER_INFO: server_info()});
     let result = match method {
         "server/discover" => json!({
@@ -375,7 +378,7 @@ async fn handle_modern<B: Backend>(
         }),
         "tools/list" => json!({
             "resultType": "complete",
-            "tools": tools::tool_list(st, caller),
+            "tools": st.list_tools(caller),
             "ttlMs": 300_000,
             "cacheScope": "private",
             "_meta": meta,
@@ -460,7 +463,7 @@ async fn handle_legacy<B: Backend>(
             })
         }
         "ping" => json!({}),
-        "tools/list" => json!({"tools": tools::tool_list(st, caller)}),
+        "tools/list" => json!({"tools": st.list_tools(caller)}),
         "server/discover" => json!({
             "supportedVersions": all_versions(),
             "capabilities": capabilities(),

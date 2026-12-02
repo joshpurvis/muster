@@ -8,13 +8,16 @@
 //! - `wait`: wait_for_state staleness rules (pure) + event waiting.
 //! - `backend`: the `Backend` trait (hub surface we use) and `HubBackend`.
 
+use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
 use std::sync::Arc;
 use std::time::Duration;
 
 use axum::response::sse::{Event, Sse};
-use futures::{StreamExt, stream};
+use futures::{FutureExt, Stream, StreamExt, stream};
+use serde::Deserialize;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tokio::sync::watch;
 
 use axum::Router;
@@ -25,6 +28,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 
 use crate::hub::{Hub, ServerEvent};
+use crate::model::SessionId;
 
 pub mod backend;
 pub mod communication;
@@ -39,8 +43,22 @@ mod tests;
 use backend::{Backend, HubBackend};
 use protocol::ReqHeaders;
 
+/// A legacy notice suppresses further inline notices. Only a listing makes a new
+/// modern subscription current, even if a previous stream delivered a notice.
+struct SeenCatalogue {
+    hash: [u8; 32],
+    listed: bool,
+}
+
+const HEARTBEAT: Duration = Duration::from_secs(30);
+
 /// Shared state for all MCP requests.
 pub struct McpState<B> {
+    /// Fingerprint of the shared tool definitions, before any caller-specific load hints.
+    tool_list_hash: [u8; 32],
+    /// Last catalog listed or announced to each authenticated session. Empty after reload.
+    session_tool_lists: parking_lot::Mutex<HashMap<SessionId, SeenCatalogue>>,
+    subscriptions_closing: watch::Sender<bool>,
     pub backend: B,
     pub limits: guard::Limits,
     pub guard: parking_lot::Mutex<guard::GuardState>,
@@ -70,8 +88,45 @@ impl<B: Backend> McpState<B> {
             restored.spawned_depth.insert(session.id, depth);
         }
         if let Some(store) = &guard_store { store.save_runtime("mcp-guards", &restored)?; }
-        Ok(Self { backend, limits, guard: parking_lot::Mutex::new(restored),
-            guard_store, spawn_lock: Default::default() })
+        let definitions = serde_json::to_vec(&tools::tool_definitions())?;
+        Ok(Self {
+            backend, limits, guard_store,
+            guard: parking_lot::Mutex::new(restored),
+            spawn_lock: Default::default(),
+            tool_list_hash: Sha256::digest(definitions).into(),
+            session_tool_lists: Default::default(),
+            subscriptions_closing: watch::channel(false).0,
+        })
+    }
+
+    fn list_tools(&self, caller: SessionId) -> Vec<Value> {
+        let tools = tools::tool_list(self, caller);
+        self.record_tool_list(caller, true);
+        tools
+    }
+
+    fn needs_tool_list(&self, caller: SessionId, listed_only: bool) -> bool {
+        let seen = self.session_tool_lists.lock();
+        self.backend.session_is_live(caller) && !seen.get(&caller).is_some_and(|entry|
+            entry.hash == self.tool_list_hash && (!listed_only || entry.listed))
+    }
+
+    fn record_tool_list(&self, caller: SessionId, listed: bool) -> bool {
+        let mut seen = self.session_tool_lists.lock();
+        if !self.backend.session_is_live(caller) {
+            seen.remove(&caller);
+            return false;
+        }
+        if let Some(entry) = seen.get_mut(&caller) && entry.hash == self.tool_list_hash {
+            entry.listed |= listed;
+            return false;
+        }
+        seen.insert(caller, SeenCatalogue { hash: self.tool_list_hash, listed });
+        true
+    }
+
+    pub(crate) fn close_subscriptions(&self) {
+        self.subscriptions_closing.send_replace(true);
     }
 
     /// Publish guard mutations only after they are durable. A failed write refuses
@@ -102,12 +157,21 @@ pub fn spawn_tracker<B: Backend>(st: &Arc<McpState<B>>) {
     rt.spawn(async move {
         use tokio::sync::broadcast::error::RecvError;
         loop {
-            let ev = match rx.recv().await {
+            let received = rx.recv().await;
+            let Some(st) = weak.upgrade() else { return };
+            let ev = match received {
                 Ok(ev) => ev,
-                Err(RecvError::Lagged(_)) => continue,
+                Err(RecvError::Lagged(_)) => {
+                    let mut seen = st.session_tool_lists.lock();
+                    let live: HashSet<_> = st.backend.live_session_ids().into_iter().collect();
+                    seen.retain(|id, _| live.contains(id));
+                    continue;
+                }
                 Err(RecvError::Closed) => return,
             };
-            let Some(st) = weak.upgrade() else { return };
+            if let ServerEvent::SessionRemoved { id } = &ev {
+                st.session_tool_lists.lock().remove(id);
+            }
             let result = st.edit_guard(|guard| match ev {
                 ServerEvent::SessionUpserted(info) => guard.observe_session(&info, crate::model::now_ms()),
                 ServerEvent::SessionRemoved { id } => guard.forget(id),
@@ -161,6 +225,18 @@ fn header_str(h: &HeaderMap, name: &str) -> Option<String> {
         .map(str::to_string)
 }
 
+fn accepts_event_stream(headers: &HeaderMap) -> bool {
+    headers.get_all(header::ACCEPT).iter().filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(',')).any(|range| {
+            let mut parts = range.split(';');
+            parts.next().unwrap_or_default().trim().eq_ignore_ascii_case("text/event-stream")
+                && parts.filter_map(|p| p.trim().split_once('=')).all(|(key, value)| {
+                    !key.trim().eq_ignore_ascii_case("q")
+                        || value.trim().parse::<f32>().is_ok_and(|q| q > 0.0 && q <= 1.0)
+                })
+        })
+}
+
 pub fn extract_headers(h: &HeaderMap) -> ReqHeaders {
     ReqHeaders {
         authorization: header_str(h, "authorization"),
@@ -177,29 +253,82 @@ tokio::task_local! {
     pub static PEER: Option<std::net::SocketAddr>;
 }
 
-async fn handle_post(
-    State(st): State<Arc<McpState<HubBackend>>>,
+async fn handle_post<B: Backend>(
+    State(st): State<Arc<McpState<B>>>,
     peer: Option<axum::Extension<crate::server::Peer>>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
     let peer = peer.and_then(|p| p.0.addr);
+    let accepts_sse = accepts_event_stream(&headers);
     let headers = extract_headers(&headers);
-    let (caller, msg) = match protocol::parse_post(&st, &headers, &body) {
+    let (caller, post) = match protocol::parse_post(&st, &headers, &body) {
         Ok(request) => request,
         Err(reply) => return json_response(reply),
     };
-    let token = msg.pointer("/params/_meta/progressToken")
-        .filter(|t| t.is_string() || t.is_i64() || t.is_u64())
-        .filter(|_| msg["method"] == "tools/call")
-        .cloned();
-    let call = PEER.scope(peer, async move {
-        protocol::dispatch_post(&st, &headers, caller, msg).await
-    });
-    match token {
-        Some(token) => progress_response(call, token, Duration::from_secs(30)).await,
-        None => json_response(call.await),
+    if let protocol::Post::Single(request) = &post {
+        tracing::debug!(method = %request.method, modern = request.modern, "MCP request");
+        if request.modern && request.method == "subscriptions/listen" {
+            return subscription_response(st, caller, request, accepts_sse);
+        }
+        if accepts_sse && request.method == "tools/call" {
+            let token = request.params.get("_meta").and_then(|meta| meta.get("progressToken"))
+                .filter(|t| t.is_string() || t.is_i64() || t.is_u64()).cloned();
+            let notice_due = !request.modern && st.needs_tool_list(caller, false);
+            if token.is_some() || notice_due {
+                let state = st.clone();
+                let call = PEER.scope(peer, async move {
+                    protocol::dispatch_post(&state, &headers, caller, post).await
+                });
+                return stream_tool_response(call, token, HEARTBEAT, notice_due,
+                    move || st.record_tool_list(caller, false)).await;
+            }
+        }
     }
+    json_response(PEER.scope(peer, protocol::dispatch_post(&st, &headers, caller, post)).await)
+}
+
+/// The catalogue is immutable for the lifetime of this backend. Recheck it after
+/// acknowledgment in case tools/list raced the opening of this subscription.
+fn subscription_response<B: Backend>(
+    st: Arc<McpState<B>>, caller: SessionId, request: &protocol::Request, accepts_sse: bool,
+) -> Response {
+    let id = &request.id;
+    let error = |status, message| json_response(protocol::Reply::json(status,
+        protocol::error_obj(id.clone(), protocol::INVALID_PARAMS, message, None)));
+    if !accepts_sse {
+        return error(406, "subscriptions/listen requires Accept: text/event-stream");
+    }
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Filter {
+        #[serde(default)]
+        tools_list_changed: bool,
+    }
+    let Some(filter) = request.params.get("notifications").filter(|v| v.is_object())
+        .and_then(|v| Filter::deserialize(v).ok()) else {
+        return error(200, "subscriptions/listen requires a valid notifications filter");
+    };
+    let tools = filter.tools_list_changed;
+    let meta = json!({"io.modelcontextprotocol/subscriptionId": id});
+    let ack = sse_message(json!({"jsonrpc":"2.0", "method":"notifications/subscriptions/acknowledged",
+        "params":{"_meta":meta, "notifications": if tools { json!({"toolsListChanged":true}) } else { json!({}) }}}));
+    let complete = sse_message(json!({"jsonrpc":"2.0", "id":id,
+        "result":{"resultType":"complete", "_meta":meta}}));
+    let mut closing = st.subscriptions_closing.subscribe();
+    let notice = stream::iter([()]).filter_map(move |_| {
+        let due = tools && !*st.subscriptions_closing.borrow() && st.needs_tool_list(caller, true);
+        std::future::ready(due.then(|| sse_message(json!({"jsonrpc":"2.0",
+            "method":"notifications/tools/list_changed", "params":{"_meta":meta}}))))
+    });
+    let end = stream::once(async move {
+        let _ = closing.wait_for(|stopping| *stopping).await;
+        complete
+    });
+    let messages = stream::iter([ack]).chain(notice).chain(end);
+    let sse = Sse::new(messages.map(Ok::<_, Infallible>))
+        .keep_alive(axum::response::sse::KeepAlive::new().interval(HEARTBEAT));
+    ([("x-accel-buffering", "no")], sse).into_response()
 }
 
 tokio::task_local! {
@@ -219,7 +348,7 @@ fn report_progress(message: impl FnOnce() -> String) {
 }
 
 struct Progress {
-    token: Value,
+    token: Option<Value>,
     updates: watch::Receiver<String>,
     ticks: tokio::time::Interval,
     count: u64,
@@ -227,6 +356,7 @@ struct Progress {
 
 impl Progress {
     async fn next(&mut self) -> Event {
+        let Some(token) = &self.token else { return std::future::pending().await };
         tokio::select! {
             _ = self.ticks.tick() => {}
             _ = self.updates.changed() => {}
@@ -234,29 +364,49 @@ impl Progress {
         self.count += 1;
         sse_message(json!({
             "jsonrpc": "2.0", "method": "notifications/progress",
-            "params": {"progressToken": self.token, "progress": self.count,
+            "params": {"progressToken": token, "progress": self.count,
                        "message": *self.updates.borrow_and_update()}
         }))
     }
 }
 
 /// Own the tool future in the HTTP body. Disconnecting drops it (including its audit and
-/// wait guards). A fast result or validation error keeps its original HTTP status and body.
-async fn progress_response(
+/// wait guards). Let protocol validation run before committing to SSE and marking the catalog.
+async fn stream_tool_response(
     call: impl Future<Output = protocol::Reply> + Send + 'static,
-    token: Value,
+    token: Option<Value>,
     interval: Duration,
+    notice_due: bool,
+    claim_change: impl FnOnce() -> bool + Send + 'static,
 ) -> Response {
     let (tx, updates) = watch::channel("Waiting for the tool".to_owned());
-    let mut call = Box::pin(PROGRESS.scope(tx, call));
+    let mut call = Box::pin(if token.is_some() {
+        PROGRESS.scope(tx, call).left_future()
+    } else {
+        call.right_future()
+    });
+    // Claim on the poll that returns the frame to the HTTP body. A response dropped
+    // before that poll leaves another concurrent response free to deliver the notice.
+    let notice = stream::once(async move { notice_due && claim_change() })
+        .filter_map(|claimed| std::future::ready(claimed.then(list_changed)));
+    if let Some(reply) = call.as_mut().now_or_never() {
+        if reply.status == 200 && notice_due {
+            let result = sse_message(reply.body.expect("tool call response"));
+            return sse_events(notice.chain(stream::iter([result])));
+        }
+        return json_response(reply);
+    }
     let mut ticks = tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut progress = Progress { token, updates, ticks, count: 0 };
-    let first = tokio::select! {
-        biased;
-        reply = &mut call => return json_response(reply),
-        event = progress.next() => event,
-    };
+    let mut first_progress = None;
+    if !notice_due {
+        tokio::select! {
+            biased;
+            reply = &mut call => return json_response(reply),
+            event = progress.next() => first_progress = Some(event),
+        }
+    }
     let rest = stream::unfold(Some((call, progress)), |state| async move {
         let (mut call, mut progress) = state?;
         tokio::select! {
@@ -265,7 +415,15 @@ async fn progress_response(
             event = progress.next() => Some((event, Some((call, progress)))),
         }
     });
-    Sse::new(stream::once(async { first }).chain(rest).map(Ok::<_, Infallible>)).into_response()
+    sse_events(notice.chain(stream::iter(first_progress)).chain(rest))
+}
+
+fn list_changed() -> Event {
+    sse_message(json!({"jsonrpc":"2.0", "method":"notifications/tools/list_changed"}))
+}
+
+fn sse_events(events: impl Stream<Item = Event> + Send + 'static) -> Response {
+    Sse::new(events.map(Ok::<_, Infallible>)).into_response()
 }
 
 fn sse_message(value: Value) -> Event {

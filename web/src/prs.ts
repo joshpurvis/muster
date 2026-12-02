@@ -46,7 +46,7 @@ const book = new PostBook();
 let listed = false;
 
 function noteArrival(p: Pr) {
-  if (!book.note(p) || !listed || p.status !== "waiting") return;
+  if (p.status === "writing" || !book.note(p) || !listed || p.status !== "waiting") return;
   const keep = new Set(stillNew(newPosts.peek(), prs.peek()).map((x) => x.id));
   newPosts.value = [...newPosts.peek().filter((a) => a.id !== p.id && keep.has(a.id)), { id: p.id, post: p.post }];
   // Muster reads a card from GitHub only while the tab is on screen (its title, the rules,

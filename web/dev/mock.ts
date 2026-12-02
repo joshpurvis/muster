@@ -973,7 +973,7 @@ function packingList(pinned: boolean) {
 }
 
 const samplePrs = [
-  { n: 51, title: "Keep the packing list at the top", repo: "bakery/notebook",
+  { n: 51, rewritten: {fallback: "card-writer didn't answer in 10 minutes"}, title: "Keep the packing list at the top", repo: "bakery/notebook",
     summary: "Pin the packing list so the morning shift can find it when new notes arrive.",
     who_notices: "Anyone opening the bakery notebook.", subject: "Finding a pinned note",
     changes: [{ what: "Position in the list", before: { number: "4th", text: "after three newer notes" },

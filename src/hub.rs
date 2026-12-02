@@ -551,6 +551,8 @@ pub struct Hub {
     devices: crate::devices::Registry,
     /// Agents (PLAN.md §10): records, and every session's provenance and active agent message.
     agents: crate::agents::Registry,
+    /// Wake the card worker on a new post or a writer reply.
+    pub(crate) card_work: tokio::sync::Notify,
     /// The agent messages an ask is waiting for (a late `reply` goes to it; src/agent_reply.rs).
     pub(crate) replies: crate::agent_reply::Waiters,
     pub(crate) injection: crate::inject::Queues,
@@ -1033,6 +1035,7 @@ impl Hub {
             cfg,
             devices,
             agents,
+            card_work: Default::default(),
             replies: Default::default(),
             injection,
             mcp: Mutex::new(None),
@@ -5270,6 +5273,7 @@ impl Hub {
     /// Only the explicit full-stop CLI operation shuts down the terminal host.
     pub async fn shutdown(&self) {
         self.shutting_down.store(true, Ordering::SeqCst);
+        if let Some(mcp) = self.mcp() { mcp.close_subscriptions(); }
         self.human_input.wake.notify_all();
         // Let already-started submissions reach a recorded outcome. No new queued
         // delivery starts while stopping. A timeout leaves its durable in-flight
@@ -5814,6 +5818,7 @@ pub fn derive_name(
 #[cfg(test)]
 mod tests {
     mod agy_messaging;
+    mod card_writer;
     mod quiet_depth;
     mod reply_loss;
     use super::*;

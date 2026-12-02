@@ -1,3 +1,4 @@
+import { RewriteLine, RewriteDetails } from "./CardRewrite.tsx";
 // The Questions tab (docs/UI.md "Questions"): the open questions agents asked the human,
 // holding-up-work first, beside the question shown whole (a comparison matrix when supplied, context, example, pictures, lettered
 // options with the asker's pick, the human's own words, what happens if nobody answers). Send
@@ -329,6 +330,7 @@ function Details({ q }: { q: Question }) {
   return (
     <details class="qv-details">
       <summary>Details</summary>
+        <RewriteDetails card={q} />
       {q.background && <p><b>Background</b><br /><LinkedText text={q.background} /></p>}
       {q.technical && <p><b>Technical</b><br /><LinkedText text={q.technical} /></p>}
       {q.details && <p><LinkedText text={q.details} /></p>}
@@ -552,6 +554,7 @@ function QuestionPage({ q, now, narrow, onBack, onZoom }: {
   }, [matrix]);
   return (
     <div ref={ref} class={cx("qv-card", matrix && "mx-card", small && matrix && "mx-small")}>
+      <RewriteLine card={q} />
       <Head q={q} now={now} narrow={narrow} onBack={onBack} />
       {matrix && <QuestionMatrix q={q} narrow={small} shown={shown} picked={picked} />}
       <Pictures q={q} onZoom={onZoom} />

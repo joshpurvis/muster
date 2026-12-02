@@ -475,6 +475,12 @@ human"); the **Questions** tab is where the human sees and answers them (`web/sr
 - Later steps add the key sheet and one-key answers, Later and Skip, filters by product and age,
   find, one question at a time, and pasting a picture into an answer.
 
+When the owner enables card writing, a pending question or pull request stays out of the
+lists, counts and arrival notices until its wording is ready. A rewritten card has an
+**Asker's own words** fold in Details. If Muster publishes the original wording, the grey
+**Not rewritten** line gives the reason, and Details lists any guard problems with the original.
+A late reply leaves the displayed card as it was.
+
 ### PRs to merge
 
 Agents that want a pull request merged post a card for it (docs/MCP.md "Pull requests to merge");

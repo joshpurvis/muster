@@ -397,7 +397,8 @@ pub fn interrupted() -> Delivery {
 
 /// One message for a poster.
 pub struct Letter<'a> {
-    pub id: LetterId,
+    /// The stored answer or PR note it carries (None: a notice that keeps no receipt).
+    pub id: Option<LetterId>,
     pub poster: &'a Who,
     /// Who recorded the words (None: the human's own click, or Muster).
     pub recorder: Option<&'a Who>,
@@ -886,8 +887,8 @@ pub async fn deliver(hub: &Arc<Hub>, l: &Letter<'_>) -> Delivery {
             let mut d = outcome(DeliveryStatus::Delivered, String::new());
             d.to = Some(format!("session {}", s.id));
             d.session_id = Some(s.id);
-            let receipt = Admission { letter: l.id, to: d.to.as_deref().unwrap(), session: s.id, message: None };
-            match crate::inject::send_with_receipt(hub, s.id, text, crate::inject::SendMode::Queue, log_from, source, Some(&receipt)).await {
+            let receipt = l.id.map(|letter| Admission { letter, to: d.to.as_deref().unwrap(), session: s.id, message: None });
+            match crate::inject::send_with_receipt(hub, s.id, text, crate::inject::SendMode::Queue, log_from, source, receipt.as_ref()).await {
                 Ok(o) => d.note = Some(if o.delivered {
                     format!("typed into session {} ({})", s.id, s.name)
                 } else {
@@ -939,8 +940,10 @@ pub fn found_after_restart(hub: &Arc<Hub>, l: &Letter<'_>, claim: &Delivery, cre
         return Ok(Some(result));
     }
     // Legacy claims have no admission receipt. Look for their carrying message or queue item.
+    // A notice that never keeps a receipt (`id` None: card-writer's return) skips the prompt-log
+    // check: its prompt is sent again unless still queued, as before receipts.
     let since = claim.at.unwrap_or(created);
-    if l.poster.agent_id.is_none() {
+    if l.id.is_some() && l.poster.agent_id.is_none() {
         let from = l.from_session.map_or_else(|| l.from.clone(), |s| format!("session:{s}"));
         if let Some(id) = hub.store().admitted_session_prompt(l.poster.session_id, l.poster.parent_id, &l.prefix, &from, since)? {
             let (status, note) = if crate::inject::holds_prompt(hub, id, &l.prefix) {
@@ -1136,7 +1139,7 @@ mod tests {
         let save = |_: Option<&Fresh>| Ok(());
         let poster = Who { label: "builder-2".into(), session_id: 2, kind: SessionKind::Claude, agent_id: None,
             agent_created_at: None, parent_id: None, parent_agent_id: None, parent_agent_created_at: None };
-        let l = Letter { id: LetterId::Answer(1, 0), poster: &poster, recorder: None, from: "human".into(), from_session: None, prov: None,
+        let l = Letter { id: Some(LetterId::Answer(1, 0)), poster: &poster, recorder: None, from: "human".into(), from_session: None, prov: None,
             text: &text, envelope: &envelope, prefix: String::new(),
             fresh: Some(FreshRule { asked: false, decided: None, save: &save }) };
         assert_eq!(letter_text(&l, None, None), "Answer to your question Q1: a.");

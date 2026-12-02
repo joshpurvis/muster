@@ -49,7 +49,7 @@ export function cardState(p: Pr): CardState {
     case "merging": return "merging";
     case "stale": return "stale";
     case "closed": return "closed";
-    case "withdrawn": case "changes_asked": return "gone";
+    case "writing": case "withdrawn": case "changes_asked": return "gone";
   }
   if (p.refused) return "refused";
   if (!p.verdict) return "reading";

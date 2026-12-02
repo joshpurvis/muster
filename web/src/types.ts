@@ -793,7 +793,7 @@ export interface SchedulePreview {
 
 // ---------------- pull requests to merge (docs/PROTOCOL.md "Pull requests to merge") ----------------
 
-export type PrStatus = "waiting" | "merging" | "merged" | "stale" | "changes_asked" | "withdrawn" | "closed";
+export type PrStatus = "writing" | "waiting" | "merging" | "merged" | "stale" | "changes_asked" | "withdrawn" | "closed";
 /** One of the four rules: passed, failed, not failed but Merge is off, GitHub still working, nothing to check. */
 export type PrMark = "pass" | "fail" | "warn" | "wait" | "none";
 
@@ -845,7 +845,12 @@ export interface ComparisonCell {
 export type CardCosts = Record<"time" | "money" | "usage" | "risk", string>;
 export interface PictureFocus { x: number; y: number }
 
-export interface Pr {
+export interface CardRewrite {
+  asked_as?: Record<string, unknown>;
+  rewritten?: { by: string; at: number } | { fallback: string; problems?: string[] };
+}
+
+export interface Pr extends CardRewrite {
   comparison_rows?: { what: string; before: ComparisonCell; after: ComparisonCell }[];
   subject?: string;
   worked_example?: { case: string; before: string; after: string };
@@ -933,7 +938,7 @@ export interface QuestionAnswer {
 }
 
 /** A question as `question.list {full: true}`, `question.get` and `question_upserted` give it. */
-export interface Question {
+export interface Question extends CardRewrite {
   changes?: { what: string; today: ComparisonCell; after: Record<string, ComparisonCell> }[];
   subject?: string;
   worked_example?: { case: string; today: string; after: Record<string, string> };

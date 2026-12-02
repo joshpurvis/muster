@@ -634,7 +634,11 @@ pub fn holds_prompt(hub: &Hub, id: SessionId, prefix: &str) -> bool {
 /// and then requeued (a dialog or a subagent's view came up before Enter), whose text may still
 /// sit in the input box (`last_sent`), where Enter would send it after all.
 fn untyped<'a>(q: &'a SessQ) -> impl Iterator<Item = &'a Item> + 'a {
-    q.items.iter().filter(move |i| q.last_sent.as_deref() != Some(i.text.as_str()))
+    q.items.iter().filter(move |i| never_typed(q, i))
+}
+
+fn never_typed(queue: &SessQ, item: &Item) -> bool {
+    queue.last_sent.as_deref() != Some(item.text.as_str())
 }
 
 /// Is agent message `msg` waiting in a prompt queue, never typed in yet (`take_back_message`
@@ -2210,6 +2214,14 @@ async fn deliver(hub: &Arc<Hub>, id: SessionId, mut item: Item) -> anyhow::Resul
                 return requeue(item);
             }
         }
+    }
+
+    if crate::card_writer::waits_for_reset(hub, id, item.source)?
+        && hub.injection.inner.lock().get(&id).is_some_and(|queue| never_typed(queue, &item))
+    {
+        let result = requeue(item);
+        hub.card_work.notify_one();
+        return result;
     }
 
     // 2. Type, pause, submit.

@@ -7096,3 +7096,7 @@ fieldset.sch-then > legend {
 .mx-dock .qv-hint { grid-column: 1 / -1; margin: 0; }
 .mx-dock:has(.qv-hint) .qv-btn.primary { grid-row: 3; }
 .pb-scroll:has(.mx-table) .pb-dock { z-index: 2; }
+
+.cw-line { color: var(--text-muted); margin: 0 0 8px; font-size: 0.85rem; }
+.cw-original dt { font-weight: 600; text-transform: capitalize; }
+.cw-original dd { margin: 0 0 0.5em 1em; white-space: pre-wrap; overflow-wrap: anywhere; }

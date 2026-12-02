@@ -63,7 +63,7 @@ export function questionMock(d: QuestionDeps) {
         ...(p.named ? { agent_id: 1000 + p.asker_session } : {}) },
       product: p.product, question: p.question, context: p.context, example: p.example, kind: p.kind ?? "pick_one",
       options: (p.options ?? []).map((o: any, i: number) => ({ letter: "abcdef"[i], text: o.text, costs: o.costs, needs_you: o.needs_you, ...(o.why ? { why: o.why } : {}) })),
-      changes: p.changes, worked_example: p.worked_example, subject: p.subject, background: p.background, technical: p.technical,
+      asked_as: p.asked_as, rewritten: p.rewritten, changes: p.changes, worked_example: p.worked_example, subject: p.subject, background: p.background, technical: p.technical,
       pick: p.pick ?? [], if_no_answer: p.if_no_answer, holding_up: p.holding_up, area: p.area ?? "other",
       pictures: p.pictures ?? (p.picture ? [{ path: "/home/user/shots/card.svg", caption: p.picture }] : undefined),
       links: p.links, details: p.details, note_to_self: p.note_to_self ?? "On a: update the card and rebuild the recipe pages.",
@@ -174,7 +174,7 @@ const pickupDays = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Sat
 /** Invented decision cards for mock.matrix_seed. The older shape exercises the original page. */
 export const sampleQuestions = [
   {
-    number: 41, asker_session: 1, asker: "bakery planner", product: "Loaf Box", question: "How should people choose their Friday bread?",
+    number: 41, asked_as: { question: "Which Friday mix goes in the weekly box?" }, rewritten: { by: "card-writer", at: 1 }, asker_session: 1, asker: "bakery planner", product: "Loaf Box", question: "How should people choose their Friday bread?",
     context: "The weekly box comes with three loaves chosen by the bakery.",
     example: "A household that likes rye can request a different mix before Thursday.",
     subject: "Inside the bread box", changes: [

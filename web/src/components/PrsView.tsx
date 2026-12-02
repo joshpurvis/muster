@@ -1,3 +1,4 @@
+import { RewriteLine, RewriteDetails } from "./CardRewrite.tsx";
 // The PRs to merge tab (docs/UI.md "PRs to merge"): one pull request an agent wants merged fills
 // the tab, with a comparison table or pictures first; a strip of pills switches between them. The dock at the bottom shows
 // what Muster itself read from GitHub (the four rules) and Merge. A click on Merge starts that
@@ -407,6 +408,7 @@ function Stage({ p, now, narrow, onZoom }: { p: Pr; now: number; narrow: boolean
   const noChecks = p.verdict?.checks === "none";
   return (
     <div class="pb-stage" id="prs-stage" role="tabpanel" aria-labelledby={`prs-pill-${p.id}`}>
+      <RewriteLine card={p} />
       <div class="qv-meta">
         {!!p.comparison_rows?.length && <span class="qv-qn">{p.card}</span>}
         <span class="qv-prod">{p.repo}</span>
@@ -449,6 +451,7 @@ function Stage({ p, now, narrow, onZoom }: { p: Pr; now: number; narrow: boolean
       </section>
       <details class="qv-details">
         <summary>Details</summary>
+        <RewriteDetails card={p} />
         <p>Posted for commit {p.head_sha}{p.github?.head_sha && p.github.head_sha !== p.head_sha ? `\nGitHub's newest: ${p.github.head_sha}` : ""}</p>
         {p.technical && <p class="pm-details-text"><b>Technical</b><br /><LinkedText text={p.technical} /></p>}
         {p.details && <p class="pm-details-text"><LinkedText text={p.details} /></p>}

@@ -59,6 +59,7 @@ pub const MAX_TALL: u32 = 3;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Status {
+    Writing,
     /// In the tab, waiting for the human.
     Waiting,
     /// The human's click claimed it; Muster is reading and merging it.
@@ -75,11 +76,12 @@ pub enum Status {
 }
 
 /// The statuses of an open card: one per pull request (`prs_open`), posting again replaces it.
-pub const OPEN_STATUSES: [Status; 4] = [Status::Waiting, Status::Merging, Status::Stale, Status::ChangesAsked];
+pub const OPEN_STATUSES: [Status; 5] = [Status::Writing, Status::Waiting, Status::Merging, Status::Stale, Status::ChangesAsked];
 
 impl Status {
     pub fn as_str(self) -> &'static str {
         match self {
+            Status::Writing => "writing",
             Status::Waiting => "waiting",
             Status::Merging => "merging",
             Status::Merged => "merged",
@@ -303,6 +305,8 @@ pub struct Note {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Pr {
+    #[serde(flatten)]
+    pub rewrite: crate::card_writer::Rewrite,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub comparison_rows: Option<Vec<PrRow>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -621,7 +625,11 @@ fn ext_of(mime: &str) -> &'static str {
 /// The check every card passes before it is stored: which pull request and commit, what changes
 /// and who notices, the tests the agent ran, how to undo it, what comes after the merge, and
 /// pictures that are images. Every problem is listed, so one retry can fix them all.
-pub fn check(mut c: NewPr) -> Result<Checked, Vec<String>> {
+pub fn check(c: NewPr) -> Result<Checked, Vec<String>> {
+    check_fields(c, false)
+}
+
+pub(crate) fn check_fields(mut c: NewPr, copied: bool) -> Result<Checked, Vec<String>> {
     let mut p = Vec::new();
     let repo = c.repo.trim().to_string();
     if crate::pr::split_repo(&repo).is_none() {
@@ -692,6 +700,7 @@ pub fn check(mut c: NewPr) -> Result<Checked, Vec<String>> {
             p.push(format!("picture {}: png, jpg, gif, webp or svg only", i + 1));
             continue;
         }
+        if copied { continue } // The same immutable pictures passed the file checks at post time.
         // Read as the image panel reads a file: a regular file, at most 8 MiB, and an image by
         // its content. Not a symlink: the picture is the file the agent names, nothing it points to.
         if std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
@@ -731,9 +740,10 @@ pub fn check(mut c: NewPr) -> Result<Checked, Vec<String>> {
 pub fn post(hub: &Hub, caller: SessionId, args: Value) -> anyhow::Result<Value> {
     let poster = crate::relay::who(hub, caller).context("calling session no longer exists")?;
     anyhow::ensure!(poster.kind != SessionKind::Shell, "only agent sessions post pull requests");
-    let new: NewPr = serde_json::from_value(args).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let new: NewPr = serde_json::from_value(args.clone()).map_err(|e| anyhow::anyhow!("{e}"))?;
     let c = check(new).map_err(|problems| anyhow::anyhow!(
         "Muster refused the card. Fix all of these and post it again:\n- {}", problems.join("\n- ")))?;
+    let rewrite = crate::card_writer::prepare(hub, args)?;
     let route = agents::outgoing(hub.agents().prov(caller));
     let now = now_ms();
     let pictures_of = |post: u32| c.pictures.iter().enumerate().map(|(i, x)| Picture {
@@ -741,7 +751,7 @@ pub fn post(hub: &Hub, caller: SessionId, args: Value) -> anyhow::Result<Value> 
         file: if x.too_tall.is_some() { String::new() } else { format!("{post}/{i}.{}", ext_of(x.mime)) },
     }).collect::<Vec<_>>();
     let card = Pr {
-        id: 0, status: Status::Waiting, created_at: now, updated_at: now, poster: poster.clone(), origin: route.origin.clone(),
+        id: 0, status: if rewrite.writing.is_some() { Status::Writing } else { Status::Waiting }, rewrite, created_at: now, updated_at: now, poster: poster.clone(), origin: route.origin.clone(),
         hop: route.hop, repo: c.repo.clone(), number: c.number, head_sha: c.head_sha.clone(), summary: c.summary.clone(),
         who_notices: c.who_notices.clone(), pictures: pictures_of(1), tests: c.tests.clone(), undo: c.undo.clone(),
         comparison_rows: c.changes.clone(), subject: c.subject.clone(), worked_example: c.worked_example.clone(),
@@ -757,12 +767,12 @@ pub fn post(hub: &Hub, caller: SessionId, args: Value) -> anyhow::Result<Value> 
     // Whether the caller may post over the open card is worked out before the store's lock is
     // taken (it looks up sessions and agents, whose locks are taken in the other order elsewhere),
     // then checked to be for the same card, post and poster inside the transaction.
-    let allowed = hub.store().open_pr(&c.repo, c.number)?.map(|o| (o.id, o.post, o.poster.clone(), may_act(hub, &o.poster, &poster)));
+    let allowed = hub.store().open_pr(&c.repo, c.number)?.map(|o| (o.id, o.post, o.poster.clone(), may_act(hub, &o.poster, &poster),o.rewrite));
     let stored = hub.store().post_pr(&card, MAX_OPEN_PER_POSTER, MAX_OPEN, |old| {
         if old.status == Status::Merging {
             return Err(PostRefusal::Merging(old.id));
         }
-        let Some((id, post, who, may)) = &allowed else { return Err(PostRefusal::Changed) };
+        let Some((id, post, who, may, _)) = &allowed else { return Err(PostRefusal::Changed) };
         if *id != old.id || *post != old.post || !crate::relay::same(who, &old.poster) {
             return Err(PostRefusal::Changed);
         }
@@ -789,8 +799,13 @@ pub fn post(hub: &Hub, caller: SessionId, args: Value) -> anyhow::Result<Value> 
         Err(PostRefusal::Full(n)) => anyhow::bail!("{n} cards are waiting in Muster (at most {MAX_OPEN}); try again once some are merged"),
         Err(PostRefusal::Changed) => anyhow::bail!("{} #{}'s card changed while you posted; post it again", c.repo, c.number),
     };
+    if let Some((id,post,_,_,r)) = allowed { crate::card_writer::take_back(hub,true,id,post,&r)?; }
     forget_old_pictures(hub, &pr);
-    publish(hub, &pr);
+    if pr.status == Status::Writing {
+        hub.card_work.notify_one();
+        // A repost removes the old version from any window already showing it.
+        if replaced { hub.emit(crate::hub::ServerEvent::PrUpserted(json!({"id":pr.id,"updated_at":pr.updated_at,"status":"writing"}))); }
+    } else { publish(hub, &pr); }
     let to = match (pr.poster.agent_id, hub.agents().by_session(caller)) {
         (Some(_), Some(a)) => format!("you, the agent {}, by name: also after a restart or a fresh start", a.name),
         _ => match pr.poster.parent_id {
@@ -817,6 +832,7 @@ pub fn post(hub: &Hub, caller: SessionId, args: Value) -> anyhow::Result<Value> 
             pictures); withdraw_pr takes it back.",
             if replaced { "Posted again" } else { "Posted" }, pr.id, &pr.head_sha[..7], pr.repo, pr.number),
     });
+    if pr.status == Status::Writing { out["note"] = json!(crate::card_writer::post_note(&format!("P{}", pr.id))); }
     if !left_out.is_empty() {
         out["note"] = json!(format!("{} {} of your pictures left out (see left_out): the human sees a line saying so in \
             its place.", out["note"].as_str().unwrap_or_default(), left_out.len()));
@@ -896,6 +912,7 @@ pub fn withdraw(hub: &Hub, caller: SessionId, repo: &str, number: u64, reason: &
         p.withdrawn = Some(Ended { at: now_ms(), reason });
         Ok(())
     })?;
+    crate::card_writer::take_back(hub,true,pr.id,pr.post,&pr.rewrite)?;
     // A withdrawn card is never shown again: its pictures go (posting and withdrawing again and
     // again can't fill the disk).
     let _ = std::fs::remove_dir_all(hub.store().pr_dir(pr.id));
@@ -927,6 +944,7 @@ pub fn tool(hub: &Arc<Hub>, caller: SessionId, name: &str, args: Value) -> anyho
 /// Tell the human's windows that `pr` changed (`pr_upserted`, the card as `pr.get` returns it).
 /// Devices don't get it (`rpc::forwarded`), as with questions.
 pub fn publish(hub: &Hub, pr: &Pr) {
+    if pr.rewrite.writing.is_some() { return }
     hub.emit(crate::hub::ServerEvent::PrUpserted(view(pr)));
 }
 
@@ -960,6 +978,7 @@ pub fn list(hub: &Hub) -> anyhow::Result<Value> {
 
 pub fn get(hub: &Hub, id: i64) -> anyhow::Result<Value> {
     let pr = hub.store().pr(id)?.with_context(|| format!("no pull request card P{id}"))?;
+    anyhow::ensure!(pr.rewrite.writing.is_none(), "no pull request card P{id}");
     Ok(view(&pr))
 }
 
@@ -968,6 +987,7 @@ pub fn get(hub: &Hub, id: i64) -> anyhow::Result<Value> {
 pub fn picture(hub: &Hub, id: i64, post: u32, index: usize) -> anyhow::Result<Value> {
     use base64::Engine;
     let pr = hub.store().pr(id)?.with_context(|| format!("no pull request card P{id}"))?;
+    anyhow::ensure!(pr.rewrite.writing.is_none(), "no pull request card P{id}");
     anyhow::ensure!(pr.post == post, "card P{id} was posted again since: look at it again");
     let p = pr.pictures.get(index).with_context(|| format!("card P{id} has no picture {}", index + 1))?;
     // Too tall to read: never sent, whether post_pr left it out or the card was stored before that
@@ -1308,7 +1328,7 @@ pub fn merge(hub: &Arc<Hub>, gh: Arc<Gh>, id: i64, sha: &str, base: &str, post: 
                 p.repo, p.number),
             Status::ChangesAsked => anyhow::bail!("you asked for changes on {} #{}: it comes back when it is posted again",
                 p.repo, p.number),
-            Status::Withdrawn | Status::Closed => anyhow::bail!("{} #{} is no longer waiting ({})", p.repo, p.number, p.status.as_str()),
+            Status::Writing | Status::Withdrawn | Status::Closed => anyhow::bail!("{} #{} is no longer waiting ({})", p.repo, p.number, p.status.as_str()),
         }
         anyhow::ensure!(p.post == post && p.head_sha == sha,
             "the card for {} #{} changed since you looked (it was posted again): look at it again", p.repo, p.number);
@@ -1531,7 +1551,7 @@ fn letter<T>(pr: &Pr, index: usize, run: impl FnOnce(&crate::relay::Letter<'_>) 
     let id = pr.id;
     let envelope = move |from: &str, origin: Origin, hop: u32| note_envelope(id, index, from, origin, hop);
     run(&crate::relay::Letter {
-        id: crate::relay::LetterId::Pr(id, index), poster: note_to(pr, n), recorder: None, from: n.from.clone(), from_session: None, prov: note_prov(pr, n),
+        id: Some(crate::relay::LetterId::Pr(id, index)), poster: note_to(pr, n), recorder: None, from: n.from.clone(), from_session: None, prov: note_prov(pr, n),
         text: &text, envelope: &envelope, prefix: note_prefix(pr.id, index),
         // The cold-answer rule covers answers to questions only (src/relay.rs).
         fresh: None,
@@ -1565,7 +1585,7 @@ pub async fn send_notes(hub: &Arc<Hub>, id: i64) {
             let text = |note: Option<&str>| note_text(&pr, n, note);
             let envelope = |from: &str, origin: Origin, hop: u32| note_envelope(id, index, from, origin, hop);
             let l = crate::relay::Letter {
-                id: crate::relay::LetterId::Pr(id, index), poster: note_to(&pr, n), recorder: None, from: n.from.clone(), from_session: None, prov: note_prov(&pr, n),
+                id: Some(crate::relay::LetterId::Pr(id, index)), poster: note_to(&pr, n), recorder: None, from: n.from.clone(), from_session: None, prov: note_prov(&pr, n),
                 text: &text, envelope: &envelope, prefix: note_prefix(id, index), fresh: None,
             };
             // A stale notice goes to the poster itself or nowhere: it carries the poster's own words,

@@ -3969,12 +3969,12 @@ fn unattended_cap(hub: &Hub, route: Route) -> Option<u32> {
 /// transaction), and send it (envelope first) through the injection queue. A cap refusal is a
 /// `Refused` error.
 pub async fn deliver(hub: &Arc<Hub>, out: Outgoing) -> anyhow::Result<Delivery> {
-    deliver_inner(hub, out, None).await
+    deliver_inner(hub, out, None, None).await
 }
 
 /// `deliver` with the start lock held by the caller (`held`): the agent is started, if needed,
 /// under that hold.
-async fn deliver_inner(hub: &Arc<Hub>, mut out: Outgoing, held: Option<&StartHeld<'_>>) -> anyhow::Result<Delivery> {
+pub(crate) async fn deliver_inner(hub: &Arc<Hub>, mut out: Outgoing, held: Option<&StartHeld<'_>>, card: Option<&crate::card_writer::Source>) -> anyhow::Result<Delivery> {
     // Plain text only, whoever built it (a schedule's prompt quotes stored replies): no control
     // character, such as the end of a bracketed paste, reaches the agent's input.
     out.text = crate::mcp::tools::clean_text(&out.text);
@@ -4023,11 +4023,11 @@ async fn deliver_inner(hub: &Arc<Hub>, mut out: Outgoing, held: Option<&StartHel
     msg.to_session = Some(sid);
     let now = msg.created_at;
     let ucap = unattended_cap(hub, out.route);
-    let msg_id = match hub.store().insert_agent_message_capped(
+    let msg_id = match hub.store().insert_sourced_message(
         &msg,
         now - guard::AGENT_CAP_WINDOW_MS,
         guard::AGENT_DAILY_PROMPT_CAP,
-        ucap.map(|c| c as usize),
+        ucap.map(|c| c as usize), None, card,
     )? {
         Ok(id) => id,
         Err(hit) => {
@@ -4223,7 +4223,7 @@ pub(crate) async fn send_checked_held(
     }
     let route = precheck(hub, agent, &text, &from, from_session, prov, None)?;
     let out = Outgoing { agent: agent.name.clone(), agent_id: Some(agent.id), text, from, from_session, route };
-    let d = deliver_inner(hub, out, Some(held)).await?;
+    let d = deliver_inner(hub, out, Some(held), None).await?;
     Ok((d, route))
 }
 

@@ -861,7 +861,7 @@ pub fn due(agent: &Agent, info: &SessionInfo, human_at: Option<i64>, now: i64) -
 /// was taken) isn't cut off. Other sleeps check `due` or are the human's own.
 fn typed_just_now(why: Why, human_at: Option<i64>, now: i64) -> bool {
     let quiet = match why {
-        Why::Reset => HUMAN_QUIET_MS,
+        Why::Reset | Why::Card => HUMAN_QUIET_MS,
         Why::Move => MOVE_QUIET_MS,
         _ => return false,
     };
@@ -910,6 +910,8 @@ pub enum Why {
     /// An idle agent reset (src/auto_reset.rs) stops it before forgetting its conversation; it
     /// says so in its own words, so this sleep logs nothing of its own.
     Reset,
+    /// Fresh conversation for the owner-configured card writer.
+    Card,
     /// A move to another account or a kind switch applied now (`agents::restart_moved`,
     /// `agents::restart_switched`): stopped only to be started at once on the new account or CLI,
     /// so this sleep logs nothing of its own either.
@@ -1023,12 +1025,12 @@ pub(crate) async fn sleep_held(hub: &Arc<Hub>, name: &str, why: Why, _held: &cra
     }
     let a = hub.agents().by_id(a.id).ok_or_else(|| anyhow::anyhow!("{name} was removed"))?;
     crate::agents::publish(hub, &a);
-    if matches!(why, Why::Reset | Why::Move) {
+    if matches!(why, Why::Reset | Why::Card | Why::Move) {
         return Ok(a);
     }
     let idle = now - idle_since(&info, human_at(hub, info.id, now));
     let text = match why {
-        Why::Manual | Why::Reset | Why::Move => format!("{} is asleep. A message sent with wake on wakes it.", a.name),
+        Why::Manual | Why::Reset | Why::Card | Why::Move => format!("{} is asleep. A message sent with wake on wakes it.", a.name),
         Why::Idle => format!(
             "{} fell asleep after {} idle. A message sent with wake on wakes it.",
             a.name,

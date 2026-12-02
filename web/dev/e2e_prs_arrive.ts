@@ -17,7 +17,7 @@ const before = mode === "before";
 const M = "globalThis.__muster";
 const js = JSON.stringify;
 const profile = await Deno.makeTempDir({ prefix: "muster-prs-arrive-" });
-const a = await launch(9381, profile);
+const a = await launch(new URL(url).port === "17864" ? 17863 : 17864, profile);
 let step = 0;
 const failed: string[] = [];
 const ok = (m: string) => console.log(`✓ ${++step}. ${m}`);

@@ -551,6 +551,8 @@ pub struct Hub {
     devices: crate::devices::Registry,
     /// Agents (PLAN.md §10): records, and every session's provenance and active agent message.
     agents: crate::agents::Registry,
+    /// Wake the card worker on a new post or a writer reply.
+    pub(crate) card_work: tokio::sync::Notify,
     /// The agent messages an ask is waiting for (a late `reply` goes to it; src/agent_reply.rs).
     pub(crate) replies: crate::agent_reply::Waiters,
     pub(crate) injection: crate::inject::Queues,
@@ -1033,6 +1035,7 @@ impl Hub {
             cfg,
             devices,
             agents,
+            card_work: Default::default(),
             replies: Default::default(),
             injection,
             mcp: Mutex::new(None),
@@ -5814,6 +5817,7 @@ pub fn derive_name(
 #[cfg(test)]
 mod tests {
     mod agy_messaging;
+    mod card_writer;
     mod quiet_depth;
     mod reply_loss;
     use super::*;

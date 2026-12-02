@@ -1247,6 +1247,29 @@ The same from an agent's shell: `muster schedule propose …` and `muster schedu
 its session run `propose_schedule` and `set_reminder` as that agent, and `muster schedule pause`
 and `muster schedule rm` run `pause_schedule` and `delete_schedule` (docs/CLI.md "Schedules").
 
+### Optional card writing
+
+The owner can run `muster config card-writer <agent-name>` in a terminal outside Muster. Read
+the setting with `muster config card-writer`. Its initial value is `off`. Both enabling and
+disabling it require the owner's terminal or window.
+
+With a writer configured, `post_question` and `post_pr` return the card number with status
+`writing` as soon as Muster accepts the facts. The asker can use `list_questions mine=true`
+or withdraw a pending card. Muster sends the writer the facts and picture paths. The asker's
+private `note_to_self` stays with the question. The writer uses `reply` on the message from
+`muster`, with `CARD` on the first line, a JSON object of written fields and an optional
+`CHECK:` line. Missing fields keep their posted values. Options and pictures keep their order. To change a single caption, send e.g.
+`"pictures":[{"index":0,"caption":"The Friday order form"}]`.
+Use `MISSING:`, `SPLIT:` or `NOT A CARD:` to send the post back to its asker.
+
+Muster checks the rewritten fields, compares numbers against the facts and runs the matching
+PreToolUse guards. The writer gets one retry. The owner's card shows the original words if
+delivery fails, the writer fails the checks twice, the reply takes ten minutes after delivery
+or the job waits thirty minutes in the queue. A late reply stays in the message log. After a
+backend restart Muster can resend a pending job once. Answers and merge results still go to
+the original poster. When the writer is resting, Muster starts a fresh conversation before
+its next card after ten delivered jobs or a reported context above 60,000 tokens.
+
 ### Questions for the human
 
 An agent that needs the human posts a question and carries on: nothing waits on it, its turn

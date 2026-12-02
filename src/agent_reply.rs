@@ -481,10 +481,18 @@ pub async fn finish(hub: &Arc<Hub>, msg_id: i64) -> anyhow::Result<Answer> {
         return current(hub, msg_id).ok_or_else(|| anyhow::anyhow!("message {msg_id} is gone"));
     };
     let m = hub.store().agent_message(msg_id)?.ok_or_else(|| anyhow::anyhow!("message {msg_id} is gone"))?;
-    let done = deliver(hub, &m, a).await;
+    let card = hub.store().card_source(msg_id)?;
+    let done = if let Some(source) = &card {
+        let mut a = a;
+        a.status = AnswerStatus::Returned;
+        a.note = Some(crate::card_writer::receipt(hub, source, msg_id, a.at)?);
+        a
+    } else { deliver(hub, &m, a).await };
     hub.store().update_agent_answer(msg_id, &[AnswerStatus::Delivering], |x| *x = done.clone())?;
     agents::publish_message(hub, msg_id);
-    if done.status == AnswerStatus::Returned {
+    if card.is_some() {
+        hub.card_work.notify_one();
+    } else if done.status == AnswerStatus::Returned {
         // Taken by a schedule run after it stopped waiting: its note and its history line.
         crate::schedules::on_reply(hub, msg_id);
     }

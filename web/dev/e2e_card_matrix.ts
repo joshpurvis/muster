@@ -29,6 +29,12 @@ try {
   await b.key("Alt+g");
   await b.click(".questions-tab");
   await b.wait(`${columns} === 4`);
+  await b.eval("document.querySelector('.qv-card .qv-details > summary').click()");
+  await b.eval("document.querySelector('.qv-card .cw-original > summary').click()");
+  await b.wait("document.querySelector('.cw-original[open]')?.textContent.includes('Which Friday mix')");
+  assert(await b.eval("document.querySelector('.cw-original > summary').textContent === \"Asker's own words\""), "Original words fold");
+  await b.eval("document.querySelector('.qv-card .qv-details > summary').click()");
+  console.log("✓ the rewritten question keeps the asker's words in Details");
   assert(await b.eval(`document.querySelector('${table} .mx-hole')?.textContent === 'not on the card'`), "Show the missing fact");
   await b.click(".mx-dock .qv-opt:nth-child(2)");
   await b.wait(active("b"));
@@ -99,6 +105,8 @@ try {
   await b.click(".prs-tab");
   await b.click(`#prs-pill-${seeded.prs[0].id}`);
   await b.wait("document.querySelectorAll('.pb-stage .mx-crop img').length === 2");
+  await b.wait("document.querySelector('.pb-stage .cw-line')?.textContent.includes('Not rewritten: card-writer')");
+  console.log("✓ the fallback PR shows why its words were kept");
   const channel = await b.eval(`${M}.activeChannelId.value`);
   const widths = () => b.eval<number[]>("Array.from(document.querySelectorAll('.pb-stage .mx-crop img'), img => img.width)");
   const before = await widths();

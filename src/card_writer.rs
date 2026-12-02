@@ -359,7 +359,7 @@ fn numbers(text: &str, out: &mut BTreeSet<String>) {
         while let Some(&next) = chars.peek() {
             if next.is_ascii_digit() {
                 n.push(chars.next().unwrap());
-            } else if ",.:/-".contains(next) && chars.clone().nth(1).is_some_and(|v| v.is_ascii_digit()) {
+            } else if ",.:/".contains(next) && chars.clone().nth(1).is_some_and(|v| v.is_ascii_digit()) {
                 chars.next();
             } else {
                 break;
@@ -369,12 +369,65 @@ fn numbers(text: &str, out: &mut BTreeSet<String>) {
     }
 }
 
-fn collect(v: &Value, out: &mut BTreeSet<String>) {
+fn number_words(text: &str, out: &mut BTreeSet<String>) {
+    let lower = text.to_ascii_lowercase();
+    // Whitespace can join "a dozen". Punctuation starts a new phrase.
+    for phrase in lower.split(|c: char| !(c.is_alphanumeric() || c == '_' || c.is_whitespace())) {
+        let mut after_a = false;
+        for word in phrase.split_whitespace() {
+            let n = match word {
+                "zero" => "0",
+                "one" => "1",
+                "two" => "2",
+                "three" => "3",
+                "four" => "4",
+                "five" => "5",
+                "six" => "6",
+                "seven" => "7",
+                "eight" => "8",
+                "nine" => "9",
+                "ten" => "10",
+                "eleven" => "11",
+                "twelve" => "12",
+                "thirteen" => "13",
+                "fourteen" => "14",
+                "fifteen" => "15",
+                "sixteen" => "16",
+                "seventeen" => "17",
+                "eighteen" => "18",
+                "nineteen" => "19",
+                "twenty" => "20",
+                "thirty" => "30",
+                "forty" => "40",
+                "fifty" => "50",
+                "sixty" => "60",
+                "seventy" => "70",
+                "eighty" => "80",
+                "ninety" => "90",
+                "hundred" => "100",
+                "dozen" if after_a => "12",
+                _ => {
+                    after_a = word == "a";
+                    continue;
+                }
+            };
+            out.insert(n.into());
+            after_a = false;
+        }
+    }
+}
+
+fn collect(v: &Value, out: &mut BTreeSet<String>, include_words: bool) {
     match v {
-        Value::String(s) => numbers(s, out),
+        Value::String(s) => {
+            numbers(s, out);
+            if include_words {
+                number_words(s, out);
+            }
+        }
         Value::Number(n) => numbers(&n.to_string(), out),
-        Value::Array(a) => a.iter().for_each(|v| collect(v, out)),
-        Value::Object(o) => o.values().for_each(|v| collect(v, out)),
+        Value::Array(a) => a.iter().for_each(|v| collect(v, out, include_words)),
+        Value::Object(o) => o.values().for_each(|v| collect(v, out, include_words)),
         _ => {}
     }
 }
@@ -566,8 +619,21 @@ fn checked(card: &Card, patch: Value, config: &agy_guard::Config) -> Result<Word
     for (key, value) in fields.as_object_mut().unwrap() {
         *value = canonical[key].clone();
     }
-    let mut facts = BTreeSet::new();
-    collect(&card.pack(), &mut facts);
+    for n in missing_numbers(&card.pack(), &fields) {
+        errors.push(format!("number {n} is missing from the fact pack"));
+    }
+    errors.extend(agy_guard::card_problems(config, card.tool(), &fields));
+    if errors.is_empty() { Ok(words) } else { Err(errors) }
+}
+
+fn missing_numbers(pack: &Value, fields: &Value) -> Vec<String> {
+    let mut facts = BTreeSet::from([String::from("0")]);
+    collect(pack, &mut facts, true);
+    for key in ["options", "pictures"] {
+        if let Some(items) = pack[key].as_array() {
+            facts.insert(items.len().to_string());
+        }
+    }
     let mut written = BTreeSet::new();
     for k in [
         "question",
@@ -581,13 +647,9 @@ fn checked(card: &Card, patch: Value, config: &agy_guard::Config) -> Result<Word
         "subject",
         "costs",
     ] {
-        collect(&fields[k], &mut written);
+        collect(&fields[k], &mut written, false);
     }
-    for n in written.difference(&facts) {
-        errors.push(format!("number {n} is missing from the fact pack"));
-    }
-    errors.extend(agy_guard::card_problems(config, card.tool(), &fields));
-    if errors.is_empty() { Ok(words) } else { Err(errors) }
+    written.difference(&facts).cloned().collect()
 }
 
 pub fn receipt(hub: &Hub, source: &Source, msg: i64, at: i64) -> Result<String> {
@@ -976,4 +1038,72 @@ pub(crate) async fn step(hub: &Arc<Hub>, pr: bool, id: i64, now: i64, resume: bo
     advance(hub, Card::load(hub, pr, id).unwrap(), now, Some(guards))
         .await
         .unwrap()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn missing(pack: Value, summary: &str) -> Vec<String> {
+        missing_numbers(&pack, &json!({ "summary": summary }))
+    }
+
+    #[test]
+    fn four_rules_can_be_written_as_digits() {
+        assert!(missing(json!({"context": "Four rules"}), "4 rules").is_empty());
+    }
+
+    #[test]
+    fn two_weeks_can_be_written_as_digits() {
+        assert!(missing(json!({"options": [{"text": "two weeks"}]}), "2 weeks").is_empty());
+    }
+
+    #[test]
+    fn day_range_supplies_both_endpoints() {
+        let pack = json!({"context": "12-16 days"});
+        assert!(missing(pack.clone(), "12 to 16 days").is_empty());
+        assert_eq!(missing(pack, "1216 days"), ["1216"]);
+    }
+
+    #[test]
+    fn time_range_supplies_both_times() {
+        let pack = json!({"context": "03:00-04:30"});
+        assert!(missing(pack.clone(), "03:00 to 04:30").is_empty());
+        assert_eq!(missing(pack, "03:30"), ["0330"]);
+    }
+
+    #[test]
+    fn zero_cost_is_always_allowed() {
+        assert!(missing(json!({"costs": "$0.31"}), "$0").is_empty());
+    }
+
+    #[test]
+    fn picture_count_supports_screenshot_total() {
+        let pictures = vec![json!({"caption": "Preview"}); 6];
+        assert!(missing(json!({"pictures": pictures}), "6 screenshots").is_empty());
+    }
+
+    #[test]
+    fn invented_number_is_rejected() {
+        assert_eq!(missing(json!({"context": "Rows"}), "42 rows"), ["42"]);
+    }
+
+    #[test]
+    fn seventy_rows_does_not_support_seventeen() {
+        let pack = json!({"context": "seventy rows"});
+        assert!(missing(pack.clone(), "70 rows").is_empty());
+        assert_eq!(missing(pack, "17 rows"), ["17"]);
+    }
+
+    #[test]
+    fn only_option_and_picture_counts_are_facts() {
+        let pack = json!({"options": [{"text": "Yes"}, {"text": "No"}], "links": ["url"]});
+        assert_eq!(missing(pack, "2 options and 1 link"), ["1"]);
+    }
+
+    #[test]
+    fn number_words_must_be_whole_and_only_count_in_facts() {
+        let pack = json!({"context": "A DOZEN boxes, someone ate eighteen_fourths."});
+        assert_eq!(missing(pack, "12 boxes, 1 of 18, fifty left"), ["1", "18"]);
+    }
 }

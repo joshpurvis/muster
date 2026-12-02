@@ -26,6 +26,28 @@ const CARD_SVG = `<svg xmlns="http://www.w3.org/2000/svg" width="920" height="34
 <rect x="58" y="200" width="132" height="44" rx="6" fill="#f2c46d"/><text x="76" y="228" font-family="Inter, sans-serif" font-size="16" font-weight="600" fill="#2b1d12">Order a box</text>
 <text x="58" y="290" font-family="Inter, sans-serif" font-size="14" fill="#6b5a4a">Delivered in town · Pause any week · Loaves change with the season</text></svg>`;
 
+/** Desktop order overview and the full single-column order sheet for the sample cards. */
+function orderSheet(tall: boolean) {
+  const w = tall ? 450 : 800, h = tall ? 1250 : 450;
+  const loaves = ["Country sourdough", "Seeded rye", "Spelt tin", "Olive loaf", "Walnut levain", "Oat cob"];
+  const rows = loaves.map((loaf, i) => {
+    const x = tall ? 24 : 24 + (i % 3) * 254;
+    const y = tall ? 184 + i * 173 : 178 + Math.floor(i / 3) * 110;
+    return `<rect x="${x}" y="${y}" width="${tall ? 402 : 240}" height="${tall ? 151 : 96}" rx="6" fill="#fffdf8" stroke="#dbd3be"/>
+      <text x="${x + 16}" y="${y + 36}" font-size="19">${loaf}</text>
+      <text x="${x + 16}" y="${y + 68}" font-size="14" fill="#635c4c">${tall ? "Add to Friday’s box" : "Friday bake"}</text>`;
+  }).join("");
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="${w * 2}" height="${h * 2}" viewBox="0 0 ${w} ${h}" font-family="sans-serif" fill="#313424">
+    <rect width="${w}" height="${h}" fill="#f2efdf"/><rect width="${w}" height="50" fill="#354533"/>
+    <text x="24" y="32" font-size="18" fill="#fff">Loaf Box</text>
+    <text x="24" y="106" font-family="serif" font-size="34">Friday’s bread box</text>
+    <text x="24" y="143" font-size="16">Orders close Thursday at noon.</text>${rows}</svg>`;
+}
+const orderPictures = [
+  { path: "/sample/friday-overview.svg", side: "before", caption: "Friday order overview" },
+  { path: "/sample/friday-sheet.svg", side: "after", caption: "The full order sheet" },
+];
+
 export function questionMock(d: QuestionDeps) {
   const all = new Map<number, Question>();
   let next = 1;
@@ -104,7 +126,9 @@ export function questionMock(d: QuestionDeps) {
         case "question.picture": {
           const q = get(p.id);
           if (!q.pictures?.[p.index]) throw new Error(`Q${q.id} has no picture ${Number(p.index) + 1}`);
-          const body = q.pictures[p.index].side === "after" ? CARD_SVG.replace("Order a box", "Choose loaves") : CARD_SVG;
+          const sample = orderPictures.find((pic) => pic.path === q.pictures![p.index].path);
+          const body = sample ? orderSheet(sample.side === "after")
+            : q.pictures[p.index].side === "after" ? CARD_SVG.replace("Order a box", "Choose loaves") : CARD_SVG;
           return { src: `data:image/svg+xml;charset=utf-8,${encodeURIComponent(body)}`, caption: q.pictures[p.index].caption };
         }
         case "question.answer": {
@@ -182,12 +206,12 @@ export const sampleQuestions = [
       { text: "Choose each loaf", needs_you: "Approve the order form", costs: { time: "Two mornings", money: "none", usage: "Six shelf labels", risk: "Slower packing" } },
       { text: "Keep one mix", needs_you: "none", costs: { time: "none", money: "none", usage: "none", risk: "Requests can be missed" } },
     ],
-    pictures: ["before", "after"].map((side) => ({ path: `/sample/${side}.svg`, side, caption: side === "before" ? "Order a fixed box" : "Choose the loaves", focus: { x: 14, y: 65 } })),
+    pictures: orderPictures.map((p) => ({ ...p, focus: { x: 18, y: 25 } })),
     pick: ["a"], if_no_answer: "The bakery keeps packing the same mix.", holding_up: "Friday’s order form",
     background: "Several households have asked for more rye.", technical: "The order form stores the chosen mix.",
   },
   { number: 42, asker_session: 1, asker: "bakery planner", product: "Loaf Box", question: "Which day should the bakery send its reminder?",
-    context: "Orders close at noon on Thursday.", example: "A Wednesday reminder gives people a day to change their box.",
+    pictures: orderPictures.map(({ path, caption }) => ({ path, caption })), context: "Orders close at noon on Thursday.", example: "A Wednesday reminder gives people a day to change their box.",
     options: [{ text: "Wednesday", why: "There is time to change an order." }, { text: "Thursday morning" }],
     pick: ["a"], if_no_answer: "Reminders keep going out on Wednesday." },
   { number: 43, asker_session: 1, asker: "bakery planner", product: "Loaf Box", kind: "pick_several",

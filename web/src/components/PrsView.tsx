@@ -1,3 +1,4 @@
+import { PictureViewer } from "./PictureViewer.tsx";
 import { RewriteLine, RewriteDetails } from "./CardRewrite.tsx";
 // The PRs to merge tab (docs/UI.md "PRs to merge"): one pull request an agent wants merged fills
 // the tab, with a comparison table or pictures first; a strip of pills switches between them. The dock at the bottom shows
@@ -278,7 +279,7 @@ export function PrsView() {
         {menu && <AllMenu list={list} filter={filter} current={current} now={now} onPick={pick} onClose={closeMenu} />}
       </div>
       {zoom && zoomed && (
-        <Lightbox p={zoomed} index={zoom.index} onStep={(index) => setZoom({ ...zoom, index })}
+        <PrPictureViewer p={zoomed} index={zoom.index} onStep={(index) => setZoom({ ...zoom, index })}
           onClose={() => { setZoom(null); guardBump.value++; }} />
       )}
     </div>
@@ -858,68 +859,25 @@ function Dock({ p, now, order, onPick }: { p: Pr; now: number; order: string; on
   );
 }
 
-function Lightbox({ p, index, onStep, onClose }: { p: Pr; index: number; onStep: (i: number) => void; onClose: () => void }) {
-  const box = useRef<HTMLDivElement>(null);
-  useEffect(() => {
-    const opener = document.activeElement as HTMLElement | null;
-    box.current?.querySelector<HTMLElement>(".qv-lightbox-close")?.focus();
-    return () => opener?.isConnected && opener.focus();
-  }, []);
-  const x = (p.pictures ?? [])[index];
-  if (!x) return null;
-  const got = prPictures.value.get(pictureKey(p, index));
+function PrPictureViewer({ p, index, onStep, onClose }: {
+  p: Pr; index: number; onStep: (i: number) => void; onClose: () => void;
+}) {
   const out = leftOut(p);
   const other = otherSide(p, index, out);
-  const seg = (side: "before" | "after") => {
-    const on = x.side === side;
-    return (
-      <button type="button" class={cx(on && "on")} aria-pressed={on} disabled={!on && other === null}
-        onClick={() => { if (!on && other !== null) onStep(other); }}>
-        {side === "before" ? "Before" : "After"}
-      </button>
-    );
-  };
-  const onKey = (e: KeyboardEvent) => {
-    if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); onClose(); }
-    else if (e.key === "ArrowRight" || e.key === "ArrowLeft") {
-      e.preventDefault();
-      onStep(stepPicture(p, index, e.key === "ArrowRight" ? 1 : -1, out));
-    } else if (e.key === "Tab") {
-      // The keyboard stays inside the dialog.
-      const all = [...(box.current?.querySelectorAll<HTMLElement>("button:not(:disabled)") ?? [])];
-      const i = all.indexOf(document.activeElement as HTMLElement);
-      e.preventDefault();
-      all[(i + (e.shiftKey ? -1 : 1) + all.length) % all.length]?.focus();
-    }
-  };
-  // A click anywhere but the picture and the controls closes it.
-  const stop = (e: Event) => e.stopPropagation();
-  return (
-    <div class="qv-lightbox pm-lightbox" role="dialog" aria-modal="true" aria-label={`${x.side === "before" ? "Before" : "After"}: ${x.caption}`}
-      ref={box} onClick={onClose} onKeyDown={onKey}>
-      <div class="pm-box-bar" onClick={stop}>
-        <span class="pm-seg" role="group" aria-label="Which picture">{seg("before")}{seg("after")}</span>
-        <span class="pm-box-text">{target(p)} · {pairText(p, index)} · ← → switch</span>
-      </div>
-      <div class="pm-zoomed">
-        {got?.src
-          ? <img src={got.src} alt={x.caption} onClick={stop} />
-          : (
-            <div class="qv-shot-missing" onClick={stop}>
-              {got?.tooTall || x.too_tall
-                ? leftOutText(x.caption, x.too_tall ?? got?.tooTall, p.poster.label, !!x.too_tall)
-                : got?.error ?? "Loading the picture…"}
-            </div>
-          )}
-      </div>
-      <div class="pm-box-bar" onClick={stop}>
-        <span class="pm-box-text pm-cap">{x.caption}</span>
-      </div>
-      <div class="pm-box-bar" onClick={stop}>
-        <button type="button" class="qv-btn" onClick={() => onStep(stepPicture(p, index, -1, out))}>‹ Previous</button>
-        <button type="button" class="qv-btn" onClick={() => onStep(stepPicture(p, index, 1, out))}>Next ›</button>
-        <button type="button" class="qv-btn qv-lightbox-close" onClick={onClose}>Close (Esc)</button>
-      </div>
-    </div>
-  );
+  const list = (p.pictures ?? []).map((x, i) => {
+    const got = prPictures.value.get(pictureKey(p, i));
+    return { caption: x.caption, side: x.side, src: got?.src, message: out(i)
+      ? leftOutText(x.caption, x.too_tall ?? got?.tooTall, p.poster.label, !!x.too_tall) : got?.error };
+  });
+  const segment = <span class="pm-seg" role="group" aria-label="Which picture">
+    {(["before", "after"] as const).map((side) => {
+      const on = list[index].side === side;
+      return <button key={side} type="button" class={cx(on && "on")} aria-pressed={on} disabled={!on && other === null}
+        onClick={() => { if (!on && other !== null) onStep(other); }}>{side === "before" ? "Before" : "After"}</button>;
+    })}
+  </span>;
+  return <PictureViewer pictures={list} index={index} segment={segment}
+    description={<>{target(p)} · {pairText(p, index)} · ← → switch</>}
+    ariaLabel={`${list[index].side === "before" ? "Before" : "After"}: ${list[index].caption}`}
+    onStep={(dir) => onStep(stepPicture(p, index, dir, out))} onClose={onClose} />;
 }

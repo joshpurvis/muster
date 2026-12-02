@@ -972,6 +972,31 @@ function packingList(pinned: boolean) {
   return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
 }
 
+/** Desktop overview and the full printed notebook for the original-layout sample. */
+function notebookPrintout(pinned: boolean) {
+  const w = pinned ? 450 : 800, h = pinned ? 1250 : 450;
+  const deliveries = ["Flour delivery", "New rye order", "Friday pickup"];
+  const names = pinned ? ["Packing list", ...deliveries] : [...deliveries, "Packing list"];
+  const notes: Record<string, string[]> = {
+    "Packing list": ["Set out twelve Friday boxes", "Fold the liners", "Label the rye and oat loaves"],
+    "Flour delivery": ["Two sacks of wholemeal", "One sack of spelt", "Store by the mixing bench"],
+    "New rye order": ["Six seeded loaves", "Slice two for pickup", "Leave four whole"],
+    "Friday pickup": ["Open the side counter at eight", "Set out the order book", "Check off each collection"],
+  };
+  const rows = names.map((name, i) => {
+    const x = pinned ? 24 : 24 + i % 2 * 382;
+    const y = pinned ? 140 + i * 270 : 128 + Math.floor(i / 2) * 146;
+    return `<rect x="${x}" y="${y}" width="${pinned ? 402 : 368}" height="${pinned ? 242 : 134}" rx="6" fill="#fffdf6" stroke="#d9d8ca"/>
+      <text x="${x + 16}" y="${y + 34}" font-size="20" font-weight="600">${name}</text>
+      ${notes[name].map((line, n) => `<text x="${x + 16}" y="${y + 61 + n * (pinned ? 56 : 24)}" font-size="15">${line}</text>`).join("")}`;
+  }).join("");
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${w * 2}" height="${h * 2}" viewBox="0 0 ${w} ${h}" font-family="sans-serif" fill="#283637">
+    <rect width="${w}" height="${h}" fill="#f5f3e9"/><rect width="${w}" height="48" fill="#314943"/>
+    <text x="24" y="31" fill="white" font-size="17">Bakery notebook</text>
+    <text x="24" y="99" font-family="serif" font-size="32">Morning shift</text>${rows}</svg>`;
+  return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
+}
+
 const samplePrs = [
   { n: 51, rewritten: {fallback: "card-writer didn't answer in 10 minutes"}, title: "Keep the packing list at the top", repo: "bakery/notebook",
     summary: "Pin the packing list so the morning shift can find it when new notes arrive.",
@@ -985,7 +1010,9 @@ const samplePrs = [
       { side: "after", caption: "Packing list pinned first", focus: { x: 14, y: 28 }, src: packingList(true) }],
   },
   { n: 52, title: "Show the notebook title on printouts", repo: "bakery/notebook",
-    summary: "Printed notes include the notebook title so the team can return them to the right shelf." },
+    summary: "Printed notes include the notebook title so the team can return them to the right shelf.",
+    pictures: [{ side: "before", caption: "Morning shift overview", src: notebookPrintout(false) },
+      { side: "after", caption: "Full notebook printout", src: notebookPrintout(true) }] },
 ];
 
 type MockPrCard = Partial<Pick<Pr, "repo" | "card" | "summary" | "who_notices" | "tests" | "undo" | "after_merge" | "details" |

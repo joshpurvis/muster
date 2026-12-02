@@ -2,7 +2,7 @@
 // page, with no signals, RPC or DOM, so tests import it alone. questions.ts re-exports it.
 
 import { linkLabels } from "./links.ts";
-import type { AgentState, Question, SessionInfo } from "./types.ts";
+import type { AgentState, Question, QuestionAnswer, SessionInfo } from "./types.ts";
 
 /** How long an answer waits before it is sent (`questions::TAB_HOLD`), for the words on screen. */
 export const HOLD_SECONDS = 8;
@@ -151,6 +151,25 @@ export function howText(q: Question, now: number = Date.now()): string {
   return `You told ${by} in chat ("${a.words}"); ${by} recorded it here, ${when}.`;
 }
 
+/** A refusal stays amber while a retry is scheduled. Old failed deliveries have no timer. */
+export function notDelivered(d?: Pick<QuestionAnswer["delivery"], "status" | "retry_at">): boolean {
+  return (d?.status === "refused" || d?.status === "undelivered") && d.retry_at == null;
+}
+
+export function questionBadgeCount(qs: Iterable<Question>): number {
+  let n = 0;
+  for (const q of qs) {
+    if (q.status === "open" || (q.status === "answered" && notDelivered(q.answer?.delivery))) n++;
+  }
+  return n;
+}
+
+/** The last wake at the 24-hour deadline expires the answer without sending again. */
+export function retryText(next: number, created: number, now: number): string {
+  const action = next >= created + 24 * 60 * 60_000 ? "The retry period ends" : "Muster tries again";
+  return `${action} at ${clockText(next, now)}.`;
+}
+
 /** "What happened": where the answer is on its way to the asker. `warn`: it didn't arrive. */
 export function whatHappened(q: Question, now: number = Date.now()): { text: string; warn?: boolean } {
   const a = q.answer;
@@ -175,7 +194,7 @@ export function whatHappened(q: Question, now: number = Date.now()): { text: str
       return {
         warn: true,
         text: `${fresh}It didn't reach ${to}: ${(a.delivery.note ?? "no reason given").replace(/^not delivered( to [^:]+)?: /, "")}.` +
-          (q.can_undo ? " Undo it to answer again." : ""),
+          (a.delivery.retry_at != null ? ` ${retryText(a.delivery.retry_at, a.at, now)}` : q.can_undo ? " Undo it to answer again." : ""),
       };
   }
 }

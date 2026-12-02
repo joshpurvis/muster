@@ -10,7 +10,7 @@
 import { computed, signal } from "@preact/signals";
 import { rpc } from "./rpc.ts";
 import type { Question } from "./types.ts";
-import { type Draft, draftFor as draftIn, sortAnswered, sortOpen } from "./questions_model.ts";
+import { type Draft, draftFor as draftIn, questionBadgeCount, sortAnswered, sortOpen } from "./questions_model.ts";
 
 export * from "./questions_model.ts";
 
@@ -30,6 +30,8 @@ export const openQuestions = computed(() => sortOpen(questions.value.values()));
 export const answeredQuestions = computed(() => sortAnswered(questions.value.values()));
 /** The count on the tab and in "needs you". */
 export const openQuestionCount = computed(() => (questionsSupported.value ? openQuestions.value.length : 0));
+
+export const questionTabCount = computed(() => questionsSupported.value ? questionBadgeCount(questions.value.values()) : 0);
 
 /** Questions that changed (events, replies) while a load was on its way: kept over the load. */
 let changedDuringLoad: Map<number, Question> | null = null;

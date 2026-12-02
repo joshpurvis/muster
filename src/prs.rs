@@ -287,6 +287,8 @@ pub enum NoteKind {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Note {
     pub kind: NoteKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub post: Option<u32>,
     pub at: i64,
     /// The sender label: `muster` for Muster's results, `human` for the human's own words.
     pub from: String,
@@ -778,9 +780,12 @@ pub fn post(hub: &Hub, caller: SessionId, args: Value) -> anyhow::Result<Value> 
             return Err(PostRefusal::Theirs(old.poster.label.clone(), old.id));
         }
         // Posted again: the new commit, words and pictures; what Muster read for the old one,
-        // and what the human did with it, start over. Messages still on their way keep going.
+        // and what the human did with it, start over. Retire any outstanding result from the old post.
         let post = old.post + 1;
-        Ok(Pr { id: old.id, created_at: now, pictures: pictures_of(post), post, outbox: old.outbox.clone(), ..card.clone() })
+        let mut next = Pr { id: old.id, created_at: now, pictures: pictures_of(post), post, outbox: old.outbox.clone(), ..card.clone() };
+        for n in &mut next.outbox { n.post.get_or_insert(old.post); }
+        retire_old_results(&mut next);
+        Ok(next)
     }, write).map_err(|e| anyhow::anyhow!("the card was not posted: {e:#}"))?;
     let (pr, replaced) = match stored {
         Ok(x) => x,
@@ -961,7 +966,14 @@ pub fn view(pr: &Pr) -> Value {
 pub fn list(hub: &Hub) -> anyhow::Result<Value> {
     let open = hub.store().prs(&[Status::Waiting, Status::Merging, Status::Stale], MAX_OPEN)?;
     let done = hub.store().prs(&[Status::Merged, Status::Closed], DONE_LIMIT)?;
-    Ok(json!({"prs": open.iter().chain(done.iter()).map(view).collect::<Vec<_>>()}))
+    let mut cards: Vec<_> = open.into_iter().chain(done).collect();
+    let listed: std::collections::HashSet<_> = cards.iter().map(|p| p.id).collect();
+    for id in hub.store().prs_with_failed_results()? {
+        if !listed.contains(&id) && let Some(p) = hub.store().pr(id)? {
+            cards.push(p);
+        }
+    }
+    Ok(json!({"prs": cards.iter().map(view).collect::<Vec<_>>()}))
 }
 
 pub fn get(hub: &Hub, id: i64) -> anyhow::Result<Value> {
@@ -1172,7 +1184,26 @@ fn push(p: &mut Pr, kind: NoteKind, from: &str, text: String) {
     // origin human, hop 0); a stale notice, which no click caused, carries the poster's own
     // provenance from when it posted.
     let route = (kind == NoteKind::Stale).then_some(crate::agents::Prov { origin: p.origin, hop: p.hop, msg_id: None });
-    p.outbox.push(Note { kind, at: now_ms(), from: from.into(), text, delivery: Delivery::pending(None), to: Some(p.poster.clone()), route });
+    p.outbox.push(Note { kind, post: Some(p.post), at: now_ms(), from: from.into(), text, delivery: Delivery::pending(None), to: Some(p.poster.clone()), route });
+    retire_old_results(p);
+}
+
+/// Keep immutable outbox indices for admission receipts and restart recovery. Only the
+/// last result for this post can still need sending. Older records predate the post field.
+pub(crate) fn current_result(p: &Pr) -> Option<usize> {
+    p.outbox.iter().rposition(|n| n.kind != NoteKind::Stale
+        && n.post.map_or(p.post == 1 || n.at >= p.created_at, |post| post == p.post))
+}
+
+pub(crate) fn retire_old_results(p: &mut Pr) {
+    let current = current_result(p);
+    for (i, n) in p.outbox.iter_mut().enumerate() {
+        if n.kind != NoteKind::Stale && Some(i) != current
+            && !matches!(n.delivery.status, DeliveryStatus::Delivered | DeliveryStatus::NotNeeded)
+        {
+            n.delivery = crate::relay::outcome(DeliveryStatus::NotNeeded, "superseded by a newer result or post".into());
+        }
+    }
 }
 
 fn short(sha: &str) -> &str { &sha[..sha.len().min(7)] }
@@ -1483,7 +1514,7 @@ pub fn later(hub: &Hub, id: i64, post: u32, on: bool) -> anyhow::Result<Value> {
 // ----- messages to the poster -----
 
 /// The prefix of note `index`'s first line in a session that isn't a named agent.
-fn note_prefix(id: i64, index: usize) -> String {
+pub(crate) fn note_prefix(id: i64, index: usize) -> String {
     format!("[muster pull request P{id} note {index} from ")
 }
 
@@ -1520,7 +1551,7 @@ fn letter<T>(pr: &Pr, index: usize, run: impl FnOnce(&crate::relay::Letter<'_>) 
     let id = pr.id;
     let envelope = move |from: &str, origin: Origin, hop: u32| note_envelope(id, index, from, origin, hop);
     run(&crate::relay::Letter {
-        poster: note_to(pr, n), recorder: None, from: n.from.clone(), from_session: None, prov: note_prov(pr, n),
+        id: Some(crate::relay::LetterId::Pr(id, index)), poster: note_to(pr, n), recorder: None, from: n.from.clone(), from_session: None, prov: note_prov(pr, n),
         text: &text, envelope: &envelope, prefix: note_prefix(pr.id, index),
         // The cold-answer rule covers answers to questions only (src/relay.rs).
         fresh: None,
@@ -1531,25 +1562,30 @@ fn letter<T>(pr: &Pr, index: usize, run: impl FnOnce(&crate::relay::Letter<'_>) 
 pub async fn send_notes(hub: &Arc<Hub>, id: i64) {
     loop {
         let claimed = hub.store().update_pr(id, |p| {
-            Ok(p.outbox.iter().position(|n| n.delivery.status == DeliveryStatus::Pending).inspect(|&i| {
-                p.outbox[i].delivery.status = DeliveryStatus::Delivering;
-                p.outbox[i].delivery.note = None;
-            }))
+            retire_old_results(p);
+            let now = now_ms();
+            let mut expired = false;
+            for n in &mut p.outbox {
+                expired |= n.delivery.expire_retry(n.at, now);
+            }
+            let index = p.outbox.iter_mut().position(|n| n.delivery.claim(now));
+            Ok((index, expired))
         });
-        let (pr, index) = match claimed {
-            Ok((pr, Some(i))) => (pr, i),
-            Ok(_) => return,
+        let (pr, (index, expired)) = match claimed {
+            Ok(result) => result,
             Err(e) => {
                 tracing::warn!(card = id, "claiming a message for a card's poster: {e:#}");
                 return;
             }
         };
-        let done = {
+        if expired { publish(hub, &pr); }
+        let Some(index) = index else { return };
+        let mut done = {
             let n = &pr.outbox[index];
             let text = |note: Option<&str>| note_text(&pr, n, note);
             let envelope = |from: &str, origin: Origin, hop: u32| note_envelope(id, index, from, origin, hop);
             let l = crate::relay::Letter {
-                poster: note_to(&pr, n), recorder: None, from: n.from.clone(), from_session: None, prov: note_prov(&pr, n),
+                id: Some(crate::relay::LetterId::Pr(id, index)), poster: note_to(&pr, n), recorder: None, from: n.from.clone(), from_session: None, prov: note_prov(&pr, n),
                 text: &text, envelope: &envelope, prefix: note_prefix(id, index), fresh: None,
             };
             // A stale notice goes to the poster itself or nowhere: it carries the poster's own words,
@@ -1566,7 +1602,12 @@ pub async fn send_notes(hub: &Arc<Hub>, id: i64) {
                 crate::relay::deliver(hub, &l).await
             }
         };
-        let interrupted = done.status == DeliveryStatus::Pending;
+        if done.status == DeliveryStatus::Pending {
+            // Shutdown: recovery must see the claim and any durable admission receipt.
+            return;
+        }
+        let n = &pr.outbox[index];
+        if n.kind != NoteKind::Stale { done.plan_retry(n.at, now_ms()); }
         match hub.store().update_pr(id, |p| {
             if let Some(n) = p.outbox.get_mut(index)
                 && n.delivery.status == DeliveryStatus::Delivering
@@ -1575,15 +1616,16 @@ pub async fn send_notes(hub: &Arc<Hub>, id: i64) {
             }
             Ok(())
         }) {
-            Ok((pr, ())) => publish(hub, &pr),
+            Ok((pr, ())) => {
+                publish(hub, &pr);
+                if let Some(next) = done.retry_at {
+                    crate::relay::Retry::Pr(id).wake_at(hub, next);
+                }
+            }
             Err(e) => {
                 tracing::warn!(card = id, "recording a message's delivery: {e:#}");
                 return;
             }
-        }
-        // A shutdown cut it off: the next backend sends it.
-        if interrupted {
-            return;
         }
     }
 }
@@ -1607,7 +1649,12 @@ pub fn unfinished(hub: &Hub) -> Vec<Unfinished> {
         Vec::new()
     });
     ids.into_iter().filter_map(|id| {
-        let p = hub.store().pr(id).ok().flatten()?;
+        let mut p = hub.store().pr(id).ok().flatten()?;
+        let unfinished = p.outbox.iter_mut().any(|n| {
+            if n.kind != NoteKind::Stale { n.delivery.plan_retry(n.at, now_ms()); }
+            n.delivery.unfinished()
+        });
+        if !unfinished && p.status != Status::Merging { return None }
         Some(Unfinished {
             id,
             delivering: p.outbox.iter().enumerate()
@@ -1682,7 +1729,7 @@ async fn resume_one(hub: &Arc<Hub>, gh: &Arc<Gh>, u: &Unfinished) -> anyhow::Res
     let pr = hub.store().pr(id)?.context("the card is gone")?;
     for &i in &u.delivering {
         if pr.outbox.get(i).is_none_or(|n| n.delivery.status != DeliveryStatus::Delivering) { continue }
-        let found = letter(&pr, i, |l| crate::relay::found_after_restart(hub, l))?;
+        let found = letter(&pr, i, |l| crate::relay::found_after_restart(hub, l, &pr.outbox[i].delivery, pr.outbox[i].at))?;
         hub.store().update_pr(id, |p| {
             if let Some(n) = p.outbox.get_mut(i)
                 && n.delivery.status == DeliveryStatus::Delivering
@@ -1695,6 +1742,17 @@ async fn resume_one(hub: &Arc<Hub>, gh: &Arc<Gh>, u: &Unfinished) -> anyhow::Res
             Ok(())
         })?;
     }
+    let (pr, ()) = hub.store().update_pr(id, |p| {
+        retire_old_results(p);
+        for n in &mut p.outbox {
+            if n.kind != NoteKind::Stale { n.delivery.plan_retry(n.at, now_ms()); }
+        }
+        Ok(())
+    })?;
+    for next in pr.outbox.iter().filter_map(|n| n.delivery.retry_at).filter(|t| *t > now_ms()) {
+        crate::relay::Retry::Pr(id).wake_at(hub, next);
+    }
+    publish(hub, &pr);
     send_notes(hub, id).await;
     Ok(())
 }

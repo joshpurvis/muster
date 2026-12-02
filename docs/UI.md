@@ -403,12 +403,11 @@ human"); the **Questions** tab is where the human sees and answers them (`web/sr
   place; only when every group it was next to is gone does it go where that channel's place says in
   those general terms. When it leaves a channel, the group it had alone there closes; when it
   comes back it is put at that channel's place again, so it is never lost or doubled. Pin icon,
-  "Questions" and the number of open questions in an amber badge. It doesn't rename or close: its
+  "Questions" and an amber badge counting open questions plus answers marked **Not delivered**. It doesn't rename or close: its
   menu (and Alt+W) **Hide Questions tab**, which the window remembers; the palette's
   **Questions**, Alt+J or the status line's "needs you" shows it again, wherever it is. Shown only
   when the backend has questions.
-- **The count**: on the tab, in "needs you" in the status line (sessions that need you plus open
-  questions; its tooltip says which), and in the window title.
+- The status line and window title count open questions alongside sessions that need you.
 - **Matrix questions** open with the usual title, context and one-line example. The table below
   compares Today with each choice, change by change, followed by the worked example, Time,
   Money, Usage, Risk and any action needed from you. An amber dashed “not on the card” marks
@@ -465,7 +464,12 @@ human"); the **Questions** tab is where the human sees and answers them (`web/sr
   answer kept to change. Each answer's toast takes back that answer only, never one given after it.
   Once the asker has it, or it was typed into the asker's box (a dialog then put it back in the
   queue), Undo is refused.
-- **Answered**: the 50 answered last; each page shows **Your answer** (or "The answer" when a lead
+- **Answered** includes the 50 most recent answers and all outstanding delivery failures. A temporary
+  refusal leaves an amber line on the card, for example “Muster tries again at 05:40.” Muster
+  retries every ten minutes for up to 24 hours, including after a backend restart. A permanent
+  failure or an expired retry shows a red **Not delivered** mark on the row and counts in the
+  Questions tab badge. Delivery clears the mark. Undo returns a tab answer to Open.
+  Each page shows **Your answer** (or "The answer" when a lead
   recorded it from chat), what was not chosen, **How** (here, or told to a lead in chat) and
   **What happened** (on its way, waiting for the asker's current step, read at a time, or why it
   didn't arrive; first, when Muster started the asker in a new conversation for it, that and why:
@@ -491,7 +495,10 @@ merges, never a model.
 
 - **The tab**: one per window, in whichever channel is shown, placed, moved, remembered per channel
   and hidden like an add-on tab (pinned key `prs` in the saved layout). Pin icon, "PRs to merge" and
-  the number waiting in an amber badge. Shown while a card waits, or one was merged or closed in the
+  an amber badge counting waiting cards and cards with a **Not delivered** result, once per card.
+  A delayed merge result or change request shows the next retry time. If delivery fails permanently
+  or times out, the card and its list row show a red mark. The tab stays available while a result
+  has a delivery problem. It is also shown while a card waits, or one was merged or closed in the
   last day, and the human hasn't hidden it; its menu (and Alt+W) **Hide PRs to merge tab**; the
   palette's **PRs to merge** shows it again. Not on the phone.
 - **A new card**: a card an agent posts, or posts again, while the window is open is new until

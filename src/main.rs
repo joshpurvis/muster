@@ -2067,7 +2067,7 @@ async fn daemon_main(openrouter_key: Option<openrouter::ApiKey>, launch: Option<
         let unfinished = agent_reply::unfinished(&hub);
         let finals = hub.store().pending_final_messages()?;
         // Answers to questions for the human likewise (src/questions.rs).
-        let (answers_first, answers) = questions::started_first(&hub, questions::unfinished(&hub));
+        let (answers_first, answers) = questions::started_first(questions::unfinished(&hub));
         // Pull request cards likewise: a merge a restart cut off, results on their way (src/prs.rs).
         let cards = prs::unfinished(&hub);
         tokio::spawn(async move {

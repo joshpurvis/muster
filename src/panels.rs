@@ -1165,7 +1165,7 @@ mod tests {
         let events = hub.store().panel_events(&p).unwrap();
         hub.store().fail_runtime_writes_for_test();
         let moves = crate::store::PanelEventMoves { claim: events, ..Default::default() };
-        assert!(hub.store().save_prompt_queues(&json!({"queue":"new"}), &moves).is_err());
+        assert!(hub.store().save_prompt_queues(&json!({"queue":"new"}), &moves, None).is_err());
         assert_eq!(hub.store().panel_events(&p).unwrap().len(), 1);
         assert!(hub.store().load_runtime::<Value>("prompt-queues").is_err());
         archive(&hub, 1).unwrap();

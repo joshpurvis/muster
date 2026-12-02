@@ -156,6 +156,135 @@ fn agent(hub: &Hub, name: &str, kind: SessionKind, sid: SessionId) -> Agent {
     hub.agents().by_id(a.id).unwrap()
 }
 
+#[tokio::test]
+async fn a_refused_pr_result_retries_the_note_only_after_restart() {
+    use crate::terminal::testing::{live, serving_host};
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("pr.db");
+    {
+        let hub = fixture_on(crate::store::Store::open(&db).unwrap());
+        let a = agent(&hub, "qa", SessionKind::Claude, 2);
+        post(&hub, 2, good()).unwrap();
+        let route = agents::Route { origin: Origin::Human, hop: 0, reply_to: None };
+        let msg = agents::message_record(&a, "lead", None, route, "another message");
+        let mut slot = 0;
+        for _ in 0..crate::mcp::guard::AGENT_DAILY_PROMPT_CAP { slot = hub.store().insert_agent_message(&msg).unwrap(); }
+        ask_changes(&hub, 1, 1, "Include the test report.").await.unwrap();
+        send_notes(&hub, 1).await;
+        let p = hub.store().pr(1).unwrap().unwrap();
+        assert_eq!(p.outbox[0].delivery.status, DeliveryStatus::Refused);
+        assert_eq!(p.outbox[0].delivery.retry_at, Some(p.outbox[0].delivery.at.unwrap() + crate::relay::RETRY_INTERVAL));
+        assert_eq!(list(&hub).unwrap()["prs"][0]["status"], "changes_asked");
+        hub.store().delete_agent_message(slot).unwrap();
+        hub.store().update_pr(1, |p| { p.outbox[0].delivery.retry_at = Some(now_ms() - 1); Ok(()) }).unwrap();
+    }
+    let hub = fixture_on(crate::store::Store::open(&db).unwrap());
+    let (service, path, _) = serving_host("pr-result-retry");
+    hub.install_terminal_for_test(2, live(&service, 2, 1, &path));
+    hub.edit_session_for_test(2, |s| s.state = AgentState::Working);
+    resume(&hub, unfinished(&hub)).await;
+    send_notes(&hub, 1).await;
+    let p = hub.store().pr(1).unwrap().unwrap();
+    assert_eq!(p.status, Status::ChangesAsked);
+    assert_eq!(p.outbox.len(), 1);
+    let d = &p.outbox[0].delivery;
+    assert_eq!(d.status, DeliveryStatus::Delivered);
+    assert!(crate::inject::holds_message(&hub, d.msg_id.unwrap()));
+    assert!(d.retry_at.is_none() && list(&hub).unwrap()["prs"].as_array().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_new_result_or_repost_cancels_the_previous_retry() {
+    use crate::terminal::testing::{live, serving_host};
+    for repost in [false, true] {
+        let hub = fixture();
+        let (service, path, host) = serving_host("superseded-result");
+        *host.screen.lock() = crate::adapters::tui::testutil::snap(include_str!("adapters/fixtures/claude_idle_fresh.txt"));
+        hub.install_terminal_for_test(2, live(&service, 2, 1, &path));
+        hub.edit_session_for_test(2, |s| s.state = AgentState::Working);
+        let a = agent(&hub, "qa", SessionKind::Claude, 2);
+        post(&hub, 2, good()).unwrap();
+        hub.store().update_pr(1, |p| {
+            push(p, NoteKind::Refused, "muster", "Merge outcome unknown.".into());
+            let mut d = crate::relay::outcome(DeliveryStatus::Refused, "not delivered: queue full".into());
+            d.retry_at = Some(now_ms() - 1);
+            p.outbox[0].delivery = d;
+            if !repost { push(p, NoteKind::Merged, "muster", "Merge confirmed.".into()); }
+            Ok(())
+        }).unwrap();
+        if repost { post(&hub, 2, with(|v| v["head_sha"] = json!(OTHER))).unwrap(); }
+        send_notes(&hub, 1).await;
+        let messages = hub.store().agent_messages(Some(a.id), None, 10).unwrap();
+        assert_eq!(messages.len(), usize::from(!repost), "only the current result may reach the poster");
+        assert!(messages.iter().all(|m| m.text.as_deref().unwrap().contains("Merge confirmed.")));
+        if !repost {
+            // The current result made it into the busy poster's queue. A repost before
+            // typing supersedes this one too.
+            post(&hub, 2, with(|v| v["head_sha"] = json!(OTHER))).unwrap();
+            let msg = messages[0].id;
+            crate::inject::spawn_tasks(hub.clone());
+            hub.edit_session_for_test(2, |s| s.state = AgentState::Idle);
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while hub.store().agent_message(msg).unwrap().unwrap().refused.is_none() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }).await.expect("a repost must retire the admitted result before typing");
+            assert!(host.inputs.lock().is_empty());
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_spend_refusal_at_submission_schedules_the_stored_result() {
+    use crate::terminal::testing::{live, serving_host};
+    let hub = fixture();
+    let (service, path, host) = serving_host("queued-spend");
+    *host.screen.lock() = crate::adapters::tui::testutil::snap(include_str!("adapters/fixtures/claude_idle_fresh.txt"));
+    hub.install_terminal_for_test(2, live(&service, 2, 1, &path));
+    hub.edit_session_for_test(2, |s| s.state = AgentState::Working);
+    let a = agent(&hub, "qa", SessionKind::Claude, 2);
+    hub.agents().update(hub.store(), a.id, |a| {
+        a.accepts_origins.push(Origin::Schedule);
+        a.provider = crate::openrouter::Provider::OpenRouter;
+    }).unwrap();
+    let dollars = Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let spend = dollars.clone();
+    hub.spend.set_fetcher(Some(Arc::new(move || {
+        let n = f64::from(spend.load(std::sync::atomic::Ordering::Relaxed));
+        Box::pin(async move { Ok(crate::spend::KeyUsage { usage: n, usage_daily: n }) })
+    })), Arc::new(now_ms));
+    hub.spend.refresh(&hub).await;
+    post(&hub, 2, good()).unwrap();
+    hub.store().update_pr(1, |p| {
+        push(p, NoteKind::Merged, "muster", "Merge confirmed.".into());
+        p.outbox[0].route = Some(agents::Prov { origin: Origin::Schedule, hop: 0, msg_id: None });
+        Ok(())
+    }).unwrap();
+    send_notes(&hub, 1).await;
+    let queued = hub.store().pr(1).unwrap().unwrap().outbox.remove(0).delivery;
+    assert_eq!(queued.status, DeliveryStatus::Delivered, "{queued:?}");
+    let msg = queued.msg_id.unwrap();
+    assert!(crate::inject::holds_message(&hub, msg));
+
+    dollars.store(100, std::sync::atomic::Ordering::Relaxed);
+    hub.spend.refresh(&hub).await;
+    let mut events = hub.subscribe();
+    crate::inject::spawn_tasks(hub.clone());
+    hub.edit_session_for_test(2, |s| s.state = AgentState::Idle);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let crate::hub::ServerEvent::PrUpserted(p) = events.recv().await.unwrap()
+                && p["outbox"][0]["delivery"]["retry_at"].is_i64() { break }
+        }
+    }).await.expect("the submission-time spend refusal must publish the retry");
+    let d = hub.store().pr(1).unwrap().unwrap().outbox.remove(0).delivery;
+    assert_eq!(d.status, DeliveryStatus::Refused);
+    assert_eq!(d.retry_at, Some(d.at.unwrap() + crate::relay::RETRY_INTERVAL));
+    assert!(d.note.unwrap().contains("daily cap"));
+    assert!(hub.store().agent_message(msg).unwrap().unwrap().refused.is_some());
+    assert!(host.inputs.lock().is_empty());
+}
+
 fn temp_dir(what: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("muster-prs-{what}-{}-{:x}", std::process::id(), rand::random::<u64>()));
     std::fs::create_dir_all(&dir).unwrap();

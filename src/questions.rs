@@ -1050,10 +1050,14 @@ fn local_time(ms: i64) -> String {
         .unwrap_or_else(|_| ms.to_string())
 }
 
-fn option_line(q: &Question, o: &Choice) -> String {
-    let pick = if q.pick.contains(&o.letter) { " (your pick)" } else { "" };
-    let why = o.why.as_deref().map(|w| format!(" - {w}")).unwrap_or_default();
-    format!("{}) {}{pick}{why}", o.letter, o.text)
+/// Return both wordings of a selected option, including in the full question repeated below the answer.
+fn answer_option(q: &Question, index: usize, selected: bool) -> String {
+    let option = &q.options[index];
+    let mut line = format!("{}) {}", option.letter, option.text);
+    if selected && let Some(original) = q.rewrite.asked_as.as_ref().and_then(|v| v["options"][index]["text"].as_str()) {
+        line.push_str(&format!(" (you wrote: {original})"));
+    }
+    line
 }
 
 fn picked_comparison(q: &Question, o: &Choice, text: &mut String) {
@@ -1081,8 +1085,8 @@ fn picked_comparison(q: &Question, o: &Choice, text: &mut String) {
 /// question and the asker's note to itself. `note`: why it goes to someone other than the asker.
 pub fn delivered_text(q: &Question, a: &Answer, note: Option<&str>) -> String {
     let mut t = String::new();
-    let chosen: Vec<String> = q.options.iter().filter(|o| a.picked.contains(&o.letter))
-        .map(|o| format!("{}) {}", o.letter, o.text)).collect();
+    let chosen: Vec<String> = q.options.iter().enumerate().filter(|(_, o)| a.picked.contains(&o.letter))
+        .map(|(i, _)| answer_option(q, i, true)).collect();
     t.push_str(&format!("Answer to your question Q{}: ", q.id));
     if chosen.is_empty() {
         t.push_str("in the human's own words (below).\n");
@@ -1113,9 +1117,12 @@ pub fn delivered_text(q: &Question, a: &Answer, note: Option<&str>) -> String {
     t.push_str(&format!("Context: {}\nExample: {}\n", q.context, q.example));
     if !q.options.is_empty() {
         t.push_str("Options:\n");
-        for o in &q.options {
-            t.push_str(&format!("  {}\n", option_line(q, o)));
-            if a.picked.contains(&o.letter) {
+        for (i, o) in q.options.iter().enumerate() {
+            let selected = a.picked.contains(&o.letter);
+            let pick = if q.pick.contains(&o.letter) { " (your pick)" } else { "" };
+            let why = o.why.as_deref().map(|w| format!(" - {w}")).unwrap_or_default();
+            t.push_str(&format!("  {}{pick}{why}\n", answer_option(q, i, selected)));
+            if selected {
                 picked_comparison(q, o, &mut t);
             }
         }

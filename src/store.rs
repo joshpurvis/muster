@@ -1929,7 +1929,7 @@ impl Store {
 
     pub fn card_source(&self, msg: i64) -> anyhow::Result<Option<crate::card_writer::Source>> {
         let raw: Option<String> = self.conn.lock().query_row("SELECT card_source FROM agent_messages WHERE id=?1",
-            [msg], |r| r.get(0))?;
+            [msg], |r| r.get(0)).optional()?.flatten();
         Ok(raw.as_deref().map(serde_json::from_str).transpose()?)
     }
 

@@ -6,11 +6,11 @@ export function RewriteLine({ card }: { card: CardRewrite }) {
 }
 
 // Keep the structure and ordering of the fact pack, including optional fields and option costs.
-function Original({ value }: { value: unknown }) {
-  if (Array.isArray(value)) return <ol>{value.map((v, i) => <li key={i}><Original value={v} /></li>)}</ol>;
+function Original({ value, field }: { value: unknown; field?: string }) {
+  if (Array.isArray(value)) return <ol type={field === "options" ? "a" : "1"}>{value.map((v, i) => <li key={i}><Original value={v} /></li>)}</ol>;
   if (value && typeof value === "object") {
     return <dl>{Object.entries(value).map(([k, v]) => <div key={k}><dt>{k.replaceAll("_", " ")}</dt>
-      <dd><Original value={v} /></dd></div>)}</dl>;
+      <dd><Original value={v} field={k} /></dd></div>)}</dl>;
   }
   return <>{value == null ? "" : String(value)}</>;
 }

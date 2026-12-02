@@ -4238,11 +4238,17 @@ pub fn precheck(
     prov: Option<Prov>,
     forced: Option<Origin>,
 ) -> anyhow::Result<Route> {
+    precheck_route(hub, agent, text, from, from_session, proposed_route(prov, forced))
+}
+
+/// Check an already determined route, including Muster notices that stay on the recipient's hop.
+pub(crate) fn precheck_route(hub: &Hub, agent: &Agent, text: &str, from: &str,
+    from_session: Option<SessionId>, proposed: Route) -> anyhow::Result<Route> {
     let since = now_ms() - guard::AGENT_CAP_WINDOW_MS;
-    let proposed = proposed_route(prov, forced);
     let recent = hub.store().daily_cap_usage_for(agent.id, since, proposed.reply_to)?;
     // `antigravity-messaging` first (src/agy_switch.rs): the reason the sender needs then.
-    let mut checked = crate::agy_switch::check_agent(hub, agent).and_then(|()| route(agent, prov, forced, recent));
+    let mut checked = crate::agy_switch::check_agent(hub, agent).and_then(|()|
+        guard::check_agent_delivery(&agent.name, &agent.accepts_origins, proposed.origin, proposed.hop, recent));
     // The unattended cap, before the agent is started for a message that would be refused
     // (`deliver` checks it again with the insert).
     if checked.is_ok()
@@ -4261,7 +4267,7 @@ pub fn precheck(
         checked = Err(why);
     }
     match checked {
-        Ok(r) => Ok(r),
+        Ok(()) => Ok(proposed),
         Err(why) => {
             record_refused(hub, &message_record(agent, from, from_session, proposed, text), &why);
             Err(Refused(why).into())

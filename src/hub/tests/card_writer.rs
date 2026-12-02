@@ -7,13 +7,14 @@ use serde_json::{Value, json};
 
 struct Fx {
     hub: Arc<Hub>,
+    input: Arc<crate::terminal::testing::Received>,
     writer: i64,
     asker: i64,
 }
 
 impl Fx {
     fn new() -> Self {
-        let (host, directory, _) = serving_host("card-writer");
+        let (host, directory, input) = serving_host("card-writer");
         let hub = fixture(Some(host.clone()));
         for (sid, kind, name) in [
             (1, SessionKind::Antigravity, "card-writer"),
@@ -31,7 +32,7 @@ impl Fx {
         let asker = hub.agents.get("planner").unwrap().id;
         crate::agy_switch::set(&hub, true, true).unwrap();
         hub.store.save_runtime("card-writer", &"card-writer").unwrap();
-        Self { hub, writer, asker }
+        Self { hub, input, writer, asker }
     }
 
     fn post(&self) -> Value {
@@ -103,6 +104,44 @@ async fn written_question_keeps_original_and_answer_goes_to_asker() {
             .iter()
             .any(|m| m.text.as_ref().unwrap().contains("9987"))
     );
+}
+
+#[tokio::test]
+async fn answer_quotes_each_selected_original_in_the_pick_and_the_repeated_question() {
+    let f = Fx::new();
+    let mut q = facts();
+    q["kind"] = json!("pick_several");
+    questions::post(&f.hub, 2, q).unwrap();
+    f.write(r#"CARD
+{"options":[{"text":"Stick with white bread"},{"text":"Switch to rye"}]}"#).await;
+    questions::answer_in_tab(&f.hub, 1, vec!["a".into(), "b".into()], "", Duration::ZERO).await.unwrap();
+    questions::finish(&f.hub, 1).await.unwrap();
+    let rows = f.rows(f.asker);
+    let text = rows[0].text.as_deref().unwrap();
+    for pair in ["a) Stick with white bread (you wrote: Choose rye)", "b) Switch to rye (you wrote: Keep white bread)"] {
+        assert_eq!(text.matches(pair).count(), 2, "{text}");
+    }
+}
+
+#[tokio::test]
+async fn links_in_any_written_field_need_the_exact_target_in_the_public_facts() {
+    let f = Fx::new();
+    let mut q = facts();
+    q["details"] = json!("See https://bakery.example/orders and [menu](muster://agent/baker).");
+    q["note_to_self"] = json!("Read https://private.example before changing the order book.");
+    questions::post(&f.hub, 2, q).unwrap();
+    f.write(r#"CARD
+{"options":[{"why":"See [orders](https://bakery.example/order)."},{}],"technical":"Use https://private.example or muster://agent/cook."}"#).await;
+    let retry = f.dispatch().await;
+    let rows = f.rows(f.writer);
+    let note = rows[0].text.as_deref().unwrap();
+    for missing in ["https://bakery.example/order", "https://private.example", "muster://agent/cook"] {
+        assert!(note.contains(&format!("link {missing} is missing")), "{note}");
+    }
+    f.reply(retry, r#"CARD
+{"context":"Compare [Friday orders](https://bakery.example/orders) with muster://agent/baker."}"#).await;
+    f.tick(now_ms()).await;
+    assert!(f.q().rewrite.asked_as.is_some());
 }
 
 #[tokio::test]
@@ -257,6 +296,32 @@ async fn hop_nine_card_is_written_at_hop_eight() {
 }
 
 #[tokio::test]
+async fn hop_nine_missing_reaches_the_asker_on_its_original_hop() {
+    let f = Fx::new();
+    f.hub.agents.set_prov(2, Some(agents::Prov { origin: agents::Origin::Human, hop: 8, msg_id: None })).unwrap();
+    f.post();
+    f.write("MISSING: Which orders are affected?").await;
+    let rows = f.rows(f.asker);
+    assert_eq!((f.q().hop, rows[0].hop), (9, 8));
+    assert_eq!(rows[0].text.as_deref(), Some("Card-writer sent Q1 back: MISSING: Which orders are affected?"));
+    assert!(f.hub.store.agent_message_delivered_at(rows[0].id).unwrap().is_some());
+    assert_eq!(f.q().status, questions::Status::Withdrawn);
+}
+
+#[tokio::test]
+async fn refused_return_publishes_the_original_card() {
+    let f = Fx::new();
+    f.post();
+    f.hub.agents.update(f.hub.store(), f.asker, |a| a.accepts_origins.clear()).unwrap();
+    f.write("SPLIT: Ask about each delivery separately.").await;
+    let q = f.q();
+    assert_eq!(q.status, questions::Status::Open);
+    assert!(q.withdrawn.is_none());
+    assert_eq!(json!(q.question), facts()["question"]);
+    assert_eq!(json!(q.rewrite.rewritten)["fallback"], "card-writer sent it back, and the note couldn't reach the asker");
+}
+
+#[tokio::test]
 async fn webhook_falls_back_before_dispatch() {
     let f = Fx::new();
     f.hub
@@ -386,6 +451,53 @@ async fn context_resets_at_ten_deliveries() {
 }
 
 #[tokio::test]
+async fn queued_eleventh_job_waits_for_a_new_conversation_before_paste() {
+    let f = Fx::new();
+    let hub = &f.hub;
+    hub.agents.update(hub.store(), f.writer, |a| a.resume_id = Some("previous-conversation".into())).unwrap();
+    let a = hub.agents.by_id(f.writer).unwrap();
+    let message = agents::message_record(&a, "muster", None, agents::outgoing(None), "write PR card");
+    let mut tenth = 0;
+    for id in 1..=10 {
+        let source = writer::Source::Card { kind: writer::Kind::Pr, id, post: 1, retry: false, resumed: false };
+        let msg = hub.store.insert_sourced_message(&message, 0, 200, None, None, Some(&source)).unwrap().unwrap();
+        if id < 10 { hub.store.set_agent_message_delivered(msg, now_ms()).unwrap(); } else { tenth = msg; }
+    }
+
+    // Job eleven enters the real injection queue before the tenth delivery is accounted for.
+    hub.set_state_for_test(1, AgentState::Working);
+    f.post();
+    let queued = f.dispatch().await;
+    assert!(crate::inject::waits_message(hub, queued));
+    hub.store.set_agent_message_delivered(tenth, now_ms()).unwrap();
+    assert_eq!(hub.store.card_jobs(f.writer).unwrap(), 10);
+    hub.card_work.notified().await; // consume the post notification
+    *f.input.screen.lock() = crate::adapters::tui::testutil::snap(include_str!("../../adapters/fixtures/antigravity_idle_auto.txt"));
+    hub.set_state_for_test(1, AgentState::Idle);
+    crate::inject::kick_initial(hub, 1);
+    // The ready terminal could accept a paste. Injection yields this job to the card worker instead.
+    tokio::time::timeout(Duration::from_secs(5), hub.card_work.notified()).await.unwrap();
+    assert!(f.input.inputs.lock().is_empty());
+    f.tick(now_ms()).await;
+    assert!(!crate::inject::holds_message(hub, queued));
+
+    // The fixture host has no stop/launch commands. Supply the resting state from sleep,
+    // then observe the saved conversation at the instant the fixture terminal receives the job.
+    hub.agents.set_asleep(hub.store(), f.writer, Some(now_ms()), None).unwrap();
+    let on_paste = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let observed = on_paste.clone();
+    let registry = hub.clone();
+    *f.input.on_input.lock() = Some(Box::new(move |data, _| {
+        if String::from_utf8_lossy(data).contains("write question card Q1") {
+            observed.lock().push(registry.agents.get("card-writer").unwrap().resume_id);
+        }
+    }));
+    f.tick(now_ms()).await;
+    assert_eq!(*on_paste.lock(), vec![None]);
+    assert_eq!(hub.store.card_jobs(f.writer).unwrap(), 1);
+}
+
+#[tokio::test]
 async fn context_resets_above_sixty_thousand_tokens() {
     let f = Fx::new();
     let hub = &f.hub;
@@ -446,6 +558,27 @@ async fn pr_repost_preserves_new_head_and_only_accepts_its_current_job() {
     assert_eq!(result["head_sha"], p["head_sha"]);
     assert_eq!(result["asked_as"]["summary"], p["summary"]);
     assert_eq!(result["summary"], "Families can now order rye bread online.");
+}
+
+#[tokio::test]
+async fn added_markdown_target_in_pr_summary_falls_back_after_retry() {
+    let f = Fx::new();
+    let summary = "Households can add rye to the Friday box.";
+    let post = json!({"repo":"bakery/notebook","number":12,"head_sha":"a".repeat(40),"summary":summary,
+        "who_notices":"Households placing a bread order.","tests":"Reviewed https://bakery.example/menu.",
+        "undo":"Revert the commit.","after_merge":"Reload the order form."});
+    prs::post(&f.hub, 2, post).unwrap();
+    let tick = || writer::step(&f.hub, true, 1, now_ms(), false, Default::default());
+    for _ in 0..2 {
+        tick().await;
+        let msg = f.rows(f.writer)[0].id;
+        f.reply(msg, r#"CARD
+{"summary":"Households can order [rye](https://bakery.example/menu?)."}"#).await;
+        tick().await;
+    }
+    let result = prs::get(&f.hub, 1).unwrap();
+    assert_eq!(result["summary"], summary);
+    assert!(result["rewritten"]["fallback"].as_str().unwrap().contains("link https://bakery.example/menu? is missing"));
 }
 
 #[tokio::test]

@@ -179,7 +179,7 @@ impl Card {
         };
         Route {
             origin,
-            hop: hop.min(8),
+            hop,
             reply_to: None,
         }
     }
@@ -213,8 +213,7 @@ impl Card {
                     job.resumed = true;
                     job.since = now;
                 }
-                Outcome::Return(text) => job.return_text = Some(text.clone()),
-                Outcome::ReturnSent => job.return_text = None,
+                Outcome::Return(_) => job.return_text = None,
                 Outcome::Fallback(reason, problems) => {
                     r.rewritten = Some(Mark::Fallback {
                         fallback: reason.clone(),
@@ -254,6 +253,7 @@ impl Card {
                     }
                     next_rewrite(&mut q.rewrite);
                     if q.rewrite.writing.is_none() {
+                        q.withdrawn = None;
                         q.status = questions::Status::Open
                     }
                     Ok(true)
@@ -277,6 +277,7 @@ impl Card {
                     }
                     next_rewrite(&mut p.rewrite);
                     if p.rewrite.writing.is_none() {
+                        p.withdrawn = None;
                         p.status = prs::Status::Waiting
                     }
                     Ok(true)
@@ -299,7 +300,6 @@ enum Outcome {
     Retry(Vec<String>),
     Resume,
     Return(String),
-    ReturnSent,
     Fallback(String, Vec<String>),
 }
 
@@ -428,6 +428,70 @@ fn collect(v: &Value, out: &mut BTreeSet<String>, include_words: bool) {
         Value::Number(n) => numbers(&n.to_string(), out),
         Value::Array(a) => a.iter().for_each(|v| collect(v, out, include_words)),
         Value::Object(o) => o.values().for_each(|v| collect(v, out, include_words)),
+        _ => {}
+    }
+}
+
+fn starts_address(text: &str) -> bool {
+    ["https://", "http://", "muster://"].iter()
+        .any(|scheme| text.get(..scheme.len()).is_some_and(|prefix| prefix.eq_ignore_ascii_case(scheme)))
+}
+
+// A Markdown destination keeps its final punctuation. A bare address ends at surrounding
+// punctuation, but keeps brackets it opened (for example a Wikipedia page name).
+fn collect_text_links<'a>(text: &'a str, links: &mut BTreeSet<&'a str>) {
+    let mut rest = text;
+    while !rest.is_empty() {
+        let markdown = rest.starts_with("](");
+        if !markdown && !starts_address(rest) {
+            rest = &rest[rest.chars().next().unwrap().len_utf8()..];
+            continue;
+        }
+        let target = if markdown { &rest[2..] } else { rest };
+        let mut brackets = Vec::new();
+        let end = target.char_indices().find_map(|(i, c)| {
+            let stop = match c {
+                '(' => { brackets.push(')'); false }
+                '[' if !markdown => { brackets.push(']'); false }
+                '{' if !markdown => { brackets.push('}'); false }
+                ')' => brackets.pop() != Some(c),
+                ']' | '}' if !markdown => brackets.pop() != Some(c),
+                ',' | ';' if !markdown => starts_address(&target[i + 1..]),
+                _ => c.is_whitespace() || (!markdown && matches!(c, '<' | '>' | '"' | '`')),
+            };
+            stop.then_some(i)
+        }).unwrap_or(target.len());
+        if markdown && !target[end..].starts_with(')') {
+            rest = target;
+            continue;
+        }
+        let mut url = &target[..end];
+        if !markdown {
+            url = url.trim_end_matches(['.', ',', ';', ':', '!', '?', '\'']);
+            let before = &text[..text.len() - rest.len()];
+            for c in before.chars().rev().take_while(|c| "*_~".contains(*c)) {
+                let Some(unwrapped) = url.strip_suffix(c) else { break };
+                url = unwrapped;
+            }
+        }
+        if !url.is_empty() { links.insert(url); }
+        rest = &target[end + usize::from(markdown)..];
+    }
+}
+
+fn collect_links<'a>(value: &'a Value, links: &mut BTreeSet<&'a str>) {
+    match value {
+        Value::String(s) => collect_text_links(s, links),
+        Value::Array(items) => items.iter().for_each(|v| collect_links(v, links)),
+        Value::Object(fields) => {
+            for (key, value) in fields {
+                if key == "url" && let Some(url) = value.as_str() {
+                    links.insert(url);
+                } else if key != "note_to_self" {
+                    collect_links(value, links);
+                }
+            }
+        }
         _ => {}
     }
 }
@@ -619,7 +683,15 @@ fn checked(card: &Card, patch: Value, config: &agy_guard::Config) -> Result<Word
     for (key, value) in fields.as_object_mut().unwrap() {
         *value = canonical[key].clone();
     }
-    for n in missing_numbers(&card.pack(), &fields) {
+    let pack = card.pack();
+    let mut supplied = BTreeSet::new();
+    collect_links(&pack, &mut supplied);
+    let mut written = BTreeSet::new();
+    collect_links(&fields, &mut written);
+    for url in written.difference(&supplied) {
+        errors.push(format!("link {url} is missing from the fact pack"));
+    }
+    for n in missing_numbers(&pack, &fields) {
         errors.push(format!("number {n} is missing from the fact pack"));
     }
     errors.extend(agy_guard::card_problems(config, card.tool(), &fields));
@@ -669,29 +741,41 @@ pub fn receipt(hub: &Hub, source: &Source, msg: i64, at: i64) -> Result<String> 
     }
 }
 
-pub(crate) async fn reset_if_due(hub: &Arc<Hub>, agent: &agents::Agent, held: &agents::StartHeld<'_>) -> Result<()> {
-    let Some(sid) = agent.session_id else { return Ok(()) };
-    let Some(conv) = &agent.resume_id else { return Ok(()) };
-    if hub.store().card_jobs(agent.id)? < 10
-        && hub.agents().context_size(agent, hub.session_run(sid)).unwrap_or(0) <= 60_000
-    {
-        return Ok(());
-    }
+fn reset_due(hub: &Hub, agent: &agents::Agent) -> Result<bool> {
+    let Some(sid) = agent.session_id else { return Ok(false) };
+    Ok(agent.resume_id.is_some() && (hub.store().card_jobs(agent.id)? >= 10
+        || hub.agents().context_size(agent, hub.session_run(sid)).unwrap_or(0) > 60_000))
+}
+
+/// The threshold can change while a card waits behind another turn. Leave an untyped job
+/// in the queue until the card worker can take it back and dispatch into the new conversation.
+pub(crate) fn waits_for_reset(hub: &Hub, sid: crate::model::SessionId, source: agents::Source) -> Result<bool> {
+    let agents::Source::Chain(agents::Prov { msg_id: Some(msg), .. }) = source else { return Ok(false) };
+    let Some(agent) = hub.agents().by_session(sid) else { return Ok(false) };
+    Ok(agent.resume_id.is_some() && hub.store().card_source(msg)?.is_some()
+        && hub.store().agent_message_delivered_at(msg)?.is_none() && reset_due(hub, &agent)?)
+}
+
+/// False while another turn or pending input holds the old conversation.
+pub(crate) async fn reset_if_due(hub: &Arc<Hub>, agent: &agents::Agent, held: &agents::StartHeld<'_>) -> Result<bool> {
+    if !reset_due(hub, agent)? { return Ok(true) }
+    let sid = agent.session_id.expect("reset requires a saved session");
+    let conv = agent.resume_id.as_ref().expect("reset requires a conversation");
     if !crate::inject::queue_idle(hub, sid)
         || hub.store().quiet_count_agent(agent.id, crate::quiet::after(now_ms()))? != 0
     {
-        return Ok(());
+        return Ok(false);
     }
     if agent.asleep_at.is_none() && hub.live_session_ids().contains(&sid) {
         match crate::sleep::sleep_held(hub, &agent.name, crate::sleep::Why::Card, held).await {
             Ok(_) => (),
-            Err(e) if e.is::<crate::sleep::NotNow>() => return Ok(()),
+            Err(e) if e.is::<crate::sleep::NotNow>() => return Ok(false),
             Err(e) => return Err(e),
         }
     }
     let (_, rest) = crate::sleep::facts(hub, agent);
     if rest.deliveries > 0 || rest.waking || !rest.queue_idle {
-        return Ok(());
+        return Ok(false);
     }
     let fence = hub.fence_stopped_run(sid);
     match hub.agents().forget_conversation(hub.store(), agent.id, conv) {
@@ -702,9 +786,10 @@ pub(crate) async fn reset_if_due(hub: &Arc<Hub>, agent: &agents::Agent, held: &a
         result => {
             hub.unfence_conversation(sid, fence);
             result?;
+            return Ok(false);
         }
     }
-    Ok(())
+    Ok(true)
 }
 
 fn available(hub: &Hub, writer: &str, now: i64) -> Result<agents::Agent> {
@@ -734,7 +819,8 @@ fn available(hub: &Hub, writer: &str, now: i64) -> Result<agents::Agent> {
 
 async fn send(hub: &Arc<Hub>, card: &Card, now: i64) -> Result<()> {
     let job = card.job();
-    let route = card.route();
+    let posted = card.route();
+    let route = Route { hop: posted.hop.min(crate::mcp::guard::MAX_AGENT_HOPS), ..posted };
     anyhow::ensure!(route.origin != Origin::Webhook, "posted from a webhook turn");
     let agent = available(hub, &job.writer, now)?;
     let count = hub
@@ -783,7 +869,10 @@ async fn send(hub: &Arc<Hub>, card: &Card, now: i64) -> Result<()> {
     }
     crate::mcp::guard::check_agent_delivery(&current.name, &current.accepts_origins, route.origin, route.hop, count)
         .map_err(anyhow::Error::msg)?;
-    reset_if_due(hub, &current, &held).await?;
+    if !reset_if_due(hub, &current, &held).await? {
+        // The writing card is its durable queue entry until the writer comes to rest.
+        return Ok(());
+    }
     let out = agents::Outgoing {
         agent: agent.name,
         agent_id: Some(agent.id),
@@ -804,13 +893,15 @@ async fn send(hub: &Arc<Hub>, card: &Card, now: i64) -> Result<()> {
     Ok(())
 }
 
-async fn return_to_asker(hub: &Arc<Hub>, card: &Card, answer: &str) -> Result<()> {
+async fn send_return(hub: &Arc<Hub>, card: &Card, answer: &str) -> Result<()> {
     let label = card.label();
     let text = format!("Card-writer sent {label} back: {answer}");
     let prefix = format!("[muster card {label} returned ");
     let envelope =
         |from: &str, origin: Origin, hop: u32| format!("{prefix}from {from} origin={} hop={hop}]", origin.as_str());
-    let route = card.route();
+    let posted = card.route();
+    // Posting advanced the asker's chain once. This notice returns to the turn that posted it.
+    let route = Route { hop: posted.hop.saturating_sub(1), ..posted };
     // A request for missing facts belongs to its author, even if its parent is still running.
     let recipient = relay::Who {
         parent_id: None,
@@ -821,35 +912,56 @@ async fn return_to_asker(hub: &Arc<Hub>, card: &Card, answer: &str) -> Result<()
         recorder: None,
         from: "muster".into(),
         from_session: None,
-        prov: Some(agents::Prov {
-            origin: route.origin,
-            hop: route.hop,
-            msg_id: None,
-        }),
+        prov: None,
         text: &|_| text.clone(),
         prefix: prefix.clone(),
         envelope: &envelope,
         fresh: None,
     };
-    let delivery = match relay::found_after_restart(hub, &letter)? {
-        Some(d) => d,
-        None => relay::deliver(hub, &letter).await,
-    };
-    if delivery.status != relay::DeliveryStatus::Pending {
-        hub.log_event(None,None,EventKind::System,json!({"text":format!("{label} return to asker: {}", delivery.note.as_deref().unwrap_or("finished")),"delivery":delivery}));
-        card.save(hub, Outcome::ReturnSent, now_ms())?;
+    if let Some(previous) = relay::found_after_restart(hub, &letter)? {
+        anyhow::ensure!(previous.status == relay::DeliveryStatus::Delivered, "{}", previous.note.unwrap_or_default());
+        return Ok(());
+    }
+    let live = hub.live_session_ids().into_iter().collect();
+    match relay::target(hub, &recipient, None, &live) {
+        relay::Target::Agent(agent, _) => {
+            if crate::spend::applies(hub, &agent, route.origin) {
+                hub.spend.ensure_fresh(hub).await;
+            }
+            agents::precheck_route(hub, &agent, &text, "muster", None, route)?;
+            agents::deliver(hub, agents::Outgoing {
+                agent: agent.name, agent_id: Some(agent.id), text: text.clone(),
+                from: "muster".into(), from_session: None, route,
+            }).await?;
+        }
+        relay::Target::Session(s, _) => {
+            anyhow::ensure!(s.kind != SessionKind::Shell, "asking session is a shell");
+            crate::mcp::guard::check_session_route(s.kind, route.origin, route.hop).map_err(anyhow::Error::msg)?;
+            let header = envelope("muster", route.origin, route.hop);
+            crate::inject::send(hub, s.id, format!("{header}\n{text}"), crate::inject::SendMode::Queue,
+                "muster".into(), agents::Source::Chain(route.prov(None))).await?;
+        }
+        relay::Target::Gone(why) | relay::Target::NotNeeded(why) => anyhow::bail!(why),
+    }
+    Ok(())
+}
+
+/// The message row already holds the writer's return across a restart. Keep the card in
+/// writing until the asker has the note, or publish the original if the note cannot be sent.
+async fn return_to_asker(hub: &Arc<Hub>, card: Card, text: String, now: i64, config: Option<agy_guard::Config>) -> Result<()> {
+    match send_return(hub, &card, &text).await {
+        Ok(()) => { card.save(hub, Outcome::Return(text), now)?; }
+        Err(e) if e.is::<crate::inject::DeliveryPending>() || hub.is_shutting_down() => {}
+        Err(e) => {
+            hub.log_event(None, None, EventKind::System, json!({"text":format!("{} return to asker failed: {e:#}", card.label())}));
+            publish_fallback(hub, card, "card-writer sent it back, and the note couldn't reach the asker".into(), now, config).await?;
+        }
     }
     Ok(())
 }
 
 fn reply_outcome(card: &Card, text: &str, config: &agy_guard::Config) -> Outcome {
     let text = text.trim();
-    if ["MISSING:", "SPLIT:", "NOT A CARD:"]
-        .iter()
-        .any(|k| text.starts_with(k))
-    {
-        return Outcome::Return(text.into());
-    }
     let parsed = (|| {
         let (first, body) = text.split_once('\n').context("expected CARD then a JSON object")?;
         anyhow::ensure!(first.trim() == "CARD", "expected CARD, MISSING:, SPLIT: or NOT A CARD:");
@@ -886,8 +998,9 @@ fn fallback(card: &Card, reason: String, config: &agy_guard::Config) -> Outcome 
 // 'now' is the test clock. Once published, a card can leave this loop only through a new post.
 async fn advance(hub: &Arc<Hub>, card: Card, now: i64, config: Option<agy_guard::Config>) -> Result<()> {
     if !card.active() {
-        if let Some(text) = card.rewrite().writing.as_ref().and_then(|j| j.return_text.as_deref()) {
-            return_to_asker(hub, &card, text).await?;
+        // Older backends marked these withdrawn before attempting delivery.
+        if let Some(text) = card.rewrite().writing.as_ref().and_then(|j| j.return_text.clone()) {
+            return return_to_asker(hub, card, text, now, config).await;
         }
         return Ok(());
     }
@@ -907,8 +1020,11 @@ async fn advance(hub: &Arc<Hub>, card: Card, now: i64, config: Option<agy_guard:
     } else if let Some(a) = answer
         && at.is_some_and(|t| a.at < t + ANSWER_MS)
     {
+        let text = a.text.trim().to_owned();
+        if ["MISSING:", "SPLIT:", "NOT A CARD:"].iter().any(|prefix| text.starts_with(prefix)) {
+            return return_to_asker(hub, card, text, now, config).await;
+        }
         let config = config.unwrap_or_else(|| guard_config(&card, hub));
-        let text = a.text.clone();
         let (card, outcome) = tokio::task::spawn_blocking(move || {
             let outcome = match reply_outcome(&card, &text, &config) {
                 Outcome::Fallback(reason, _) => fallback(&card, reason, &config),
@@ -936,6 +1052,16 @@ async fn advance(hub: &Arc<Hub>, card: Card, now: i64, config: Option<agy_guard:
             crate::inject::take_back_message(hub, id)?;
         }
         e.to_string()
+    } else if let Some(msg) = msg
+        && at.is_none()
+        && let Some(agent) = hub.agents().get(&job.writer)
+        && reset_due(hub, &agent)?
+        && crate::inject::take_back_message(hub, msg)?
+    {
+        // The threshold was crossed after enqueue. The card keeps its original queue deadline.
+        hub.store().delete_agent_message(msg)?;
+        hub.card_work.notify_one();
+        return Ok(());
     } else if msg.is_none() {
         match send(hub, &card, now).await {
             Ok(()) => return Ok(()),
@@ -945,6 +1071,10 @@ async fn advance(hub: &Arc<Hub>, card: Card, now: i64, config: Option<agy_guard:
     } else {
         return Ok(());
     };
+    publish_fallback(hub, card, reason, now, config).await
+}
+
+async fn publish_fallback(hub: &Hub, card: Card, reason: String, now: i64, config: Option<agy_guard::Config>) -> Result<()> {
     let config = config.unwrap_or_else(|| guard_config(&card, hub));
     let (card, outcome) = tokio::task::spawn_blocking(move || {
         let outcome = fallback(&card, reason, &config);

@@ -568,6 +568,16 @@ pub struct SessionInfo {
     pub cache_basis: crate::cache::CacheBasis,
 }
 
+impl SessionInfo {
+    /// Delegated sessions reach from their agent's home workspace.
+    pub fn reach_channel(&self, agent_channel: impl FnOnce(i64) -> Option<ChannelId>) -> Option<ChannelId> {
+        match self.delegated_by {
+            Some(id) => agent_channel(id),
+            None => Some(self.channel_id),
+        }
+    }
+}
+
 /// A closed tab, kept for the "Archived sessions" list (docs/UI.md): what it was, where and when,
 /// never its output. Written when `Hub::remove_session` removes the session, in the same
 /// transaction (`Store::retire_session`); the newest `ENDED_SESSIONS_KEPT` are kept.

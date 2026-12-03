@@ -920,9 +920,9 @@ pub fn proposed_route(prov: Option<Prov>, forced: Option<Origin>) -> Route {
 /// Decide a message's route from the sender's provenance and check the agent's policy (the cap
 /// here is a first look; `deliver` re-checks it atomically). `forced`: an origin given by the
 /// daemon itself (schedules and webhooks later; tests now), which starts a new chain.
-pub fn route(agent: &Agent, prov: Option<Prov>, forced: Option<Origin>, recent: usize) -> Result<Route, String> {
+pub fn route(agent: &Agent, prov: Option<Prov>, forced: Option<Origin>, recent: crate::store::DailyUsage, sender: Option<&str>) -> Result<Route, String> {
     let r = proposed_route(prov, forced);
-    guard::check_agent_delivery(&agent.name, &agent.accepts_origins, r.origin, r.hop, recent)?;
+    guard::check_agent_delivery(&agent.name, &agent.accepts_origins, r.origin, r.hop, recent, sender)?;
     Ok(r)
 }
 
@@ -3707,7 +3707,10 @@ fn hand_over_quiet(hub: &Arc<Hub>, agent: &Agent) {
             Err(e) => return tracing::warn!(agent = name, "reading its waiting messages: {e:#}"),
         };
         for m in waiting {
-            if let Err(why) = crate::mcp::guard::check_agent_delivery(&name, &agent.accepts_origins, m.origin, m.hop, 0) {
+            let route = Route { origin: m.origin, hop: m.hop, reply_to: m.reply_to };
+            if let Err(why) = guard::check_agent_delivery(
+                &name, &agent.accepts_origins, m.origin, m.hop, Default::default(), hub.store().hop_sender(route).as_deref(),
+            ) {
                 tracing::info!(agent = name, msg = m.id, "a waiting message stays waiting: {why}");
                 continue;
             }
@@ -4123,11 +4126,10 @@ pub(crate) async fn deliver_inner(
         Ok(id) => id,
         Err(hit) => {
             let why = match hit {
-                crate::store::CapHit::All(n) => {
-                    guard::check_agent_delivery(&bs.agent.name, &bs.agent.accepts_origins, out.route.origin, out.route.hop, n)
-                        .err()
-                        .unwrap_or_else(|| "daily cap reached".into())
-                }
+                crate::store::CapHit::All(usage) => guard::check_agent_delivery(
+                    &bs.agent.name, &bs.agent.accepts_origins, out.route.origin, out.route.hop, usage,
+                    hub.store().hop_sender(out.route).as_deref(),
+                ).err().unwrap_or_else(|| "daily cap reached".into()),
                 crate::store::CapHit::Unattended(n) => guard::unattended_cap_refusal(&bs.agent.name, n, ucap.unwrap_or(0)),
                 // Only quiet messages have a waiting cap (`quiet`).
                 crate::store::CapHit::Waiting(n) => format!("{} has {n} messages waiting", bs.agent.name),
@@ -4232,7 +4234,10 @@ pub(crate) async fn quiet_carrier(hub: &Hub, out: Outgoing, width: Option<i64>, 
     let late = carrier != crate::quiet::Carrier::Message;
     crate::quiet::check_message(&text, late).map_err(|e| anyhow::anyhow!(e))?;
     // The origin rule and hop limit of the waking path (`route`); the daily cap is counted below.
-    if let Err(why) = guard::check_agent_delivery(&a.name, &a.accepts_origins, out.route.origin, carrier.guard_hop(out.route.hop), 0) {
+    if let Err(why) = guard::check_agent_delivery(
+        &a.name, &a.accepts_origins, out.route.origin, carrier.guard_hop(out.route.hop),
+        Default::default(), hub.store().hop_sender(out.route).as_deref(),
+    ) {
         return Err(refuse(why));
     }
     if crate::spend::applies(hub, &a, out.route.origin) {
@@ -4262,9 +4267,7 @@ pub(crate) async fn quiet_carrier(hub: &Hub, out: Outgoing, width: Option<i64>, 
         Ok(id) => id,
         Err(hit) => {
             let why = match hit {
-                crate::store::CapHit::All(n) => guard::check_agent_delivery(&a.name, &a.accepts_origins, out.route.origin, carrier.guard_hop(out.route.hop), n)
-                    .err()
-                    .unwrap_or_else(|| "daily cap reached".into()),
+                crate::store::CapHit::All(n) => guard::daily_cap_refusal(&a.name, n),
                 crate::store::CapHit::Unattended(n) => guard::unattended_cap_refusal(&a.name, n, ucap.unwrap_or(0)),
                 crate::store::CapHit::Waiting(n) => format!(
                     "{} has {n} messages waiting already; send with wake=true, or use ask_agent if it must act now",
@@ -4342,7 +4345,7 @@ pub(crate) fn precheck_route(hub: &Hub, agent: &Agent, text: &str, from: &str,
     let recent = hub.store().daily_cap_usage_for(agent.id, since, proposed.reply_to)?;
     // `antigravity-messaging` first (src/agy_switch.rs): the reason the sender needs then.
     let mut checked = crate::agy_switch::check_agent(hub, agent).and_then(|()|
-        guard::check_agent_delivery(&agent.name, &agent.accepts_origins, proposed.origin, proposed.hop, recent));
+        guard::check_agent_delivery(&agent.name, &agent.accepts_origins, proposed.origin, proposed.hop, recent, hub.store().hop_sender(proposed).as_deref()));
     // The unattended cap, before the agent is started for a message that would be refused
     // (`deliver` checks it again with the insert).
     if checked.is_ok()
@@ -5432,7 +5435,7 @@ mod tests {
         a.name = "alpha".into();
         let origin = Origin::parse("addon:counter").unwrap();
         a.accepts_origins.push(origin);
-        let route = route(&a, None, Some(origin), 0).unwrap();
+        let route = route(&a, None, Some(origin), Default::default(), None).unwrap();
         let m = message_record(&a, "addon:counter", None, route, "hello");
         assert_eq!((m.from.as_str(), m.origin.as_str(), m.hop), ("addon:counter", "addon:counter", 0));
         assert_eq!(envelope(1, &m.from, m.origin, m.hop), "[muster msg 1 from addon:counter origin=addon:counter hop=0]");
@@ -5442,7 +5445,7 @@ mod tests {
         assert_eq!((stored.origin, stored.hop), (origin, 0));
         let mut prov = route.prov(Some(id));
         prov.hop = guard::MAX_AGENT_HOPS;
-        assert!(super::route(&a, Some(prov), None, 0).is_err());
+        assert!(super::route(&a, Some(prov), None, Default::default(), None).is_err());
     }
 
     #[test]
@@ -5595,23 +5598,23 @@ mod tests {
         let codex = agent(SessionKind::Codex);
         // Human-rooted (no provenance): hop 0, accepted by both.
         assert_eq!(
-            route(&claude, None, None, 0),
+            route(&claude, None, None, Default::default(), None),
             Ok(Route { origin: Origin::Human, hop: 0, reply_to: None })
         );
         // A session handling a scheduled message passes its origin on, one hop further.
         let sched = Prov { msg_id: Some(4), origin: Origin::Schedule, hop: 1 };
         assert_eq!(
-            route(&codex, Some(sched), None, 0),
+            route(&codex, Some(sched), None, Default::default(), None),
             Ok(Route { origin: Origin::Schedule, hop: 2, reply_to: Some(4) })
         );
-        assert!(route(&claude, Some(sched), None, 0).unwrap_err().contains("accepts only human"));
+        assert!(route(&claude, Some(sched), None, Default::default(), None).unwrap_err().contains("accepts only human"));
         // A forced origin starts a new chain.
-        assert!(route(&claude, None, Some(Origin::Schedule), 0).is_err());
-        assert_eq!(route(&codex, Some(sched), Some(Origin::Webhook), 0).unwrap().hop, 0);
+        assert!(route(&claude, None, Some(Origin::Schedule), Default::default(), None).is_err());
+        assert_eq!(route(&codex, Some(sched), Some(Origin::Webhook), Default::default(), None).unwrap().hop, 0);
         // Hop limit and daily cap.
         let deep = Prov { msg_id: None, origin: Origin::Human, hop: guard::MAX_AGENT_HOPS };
-        assert!(route(&claude, Some(deep), None, 0).unwrap_err().contains("too deep"));
-        assert!(route(&claude, None, None, guard::AGENT_DAILY_PROMPT_CAP).is_err());
+        assert!(route(&claude, Some(deep), None, Default::default(), None).unwrap_err().contains("too deep"));
+        assert!(route(&claude, None, None, crate::store::DailyUsage { count: guard::AGENT_DAILY_PROMPT_CAP, oldest: 1 }, None).is_err());
     }
 
     #[test]

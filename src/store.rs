@@ -130,11 +130,18 @@ pub fn codex_agent_thread_key(agent: i64) -> String {
     format!("codex-agent-thread:{agent}")
 }
 
+/// The counted rows and the timestamp at the beginning of their rolling window.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct DailyUsage {
+    pub count: usize,
+    pub oldest: i64, // zero when the window is empty
+}
+
 /// Which daily cap refused a message (`insert_agent_message_capped`), with the count.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CapHit {
     /// New messages of any origin, excluding answers to the receiving agent's own messages.
-    All(usize),
+    All(DailyUsage),
     /// Unattended messages (any origin but the human's).
     Unattended(usize),
     /// Quiet messages still waiting for the receiver's next turn (src/quiet.rs).
@@ -2037,7 +2044,7 @@ impl Store {
             }
         }
         if let Some(n) = Self::daily_cap_usage_on(&tx, m.to_agent, since, m.reply_to)?
-            && n >= cap
+            && n.count >= cap
         {
             return Ok(Err(CapHit::All(n)));
         }
@@ -2664,33 +2671,41 @@ impl Store {
         ).optional()?)
     }
 
+    /// The sender of the parent message, looked up only for a hop-limit refusal.
+    pub fn hop_sender(&self, route: crate::agents::Route) -> Option<String> {
+        if route.hop <= crate::mcp::guard::MAX_AGENT_HOPS { return None; }
+        let id = route.reply_to?;
+        self.conn.lock().query_row("SELECT from_label FROM agent_messages WHERE id = ?1", [id], |row| row.get(0)).ok()
+    }
+
     /// Daily-cap usage for a delivery, or None if its parent was sent by the receiver.
     /// Agent sessions carry their agent's name in the envelope across session restarts
     /// (see `agents::sender_label`). A reused name belongs to the newer agent only from
     /// its creation. A sessionless sender such as the human can also share an agent's name.
-    fn daily_cap_usage_on(conn: &Connection, agent_id: i64, since: i64, reply_to: Option<i64>) -> rusqlite::Result<Option<usize>> {
+    fn daily_cap_usage_on(conn: &Connection, agent_id: i64, since: i64, reply_to: Option<i64>) -> rusqlite::Result<Option<DailyUsage>> {
         conn.query_row(
             "WITH own_messages AS NOT MATERIALIZED (
                  SELECT sent.id FROM agent_messages sent JOIN agents a ON a.name = sent.from_label
                  WHERE a.id = ?1 AND sent.from_session IS NOT NULL
                    AND sent.created_at >= a.created_at
              )
-             SELECT (SELECT COUNT(*) FROM agent_messages received
-                     WHERE received.to_agent = ?1 AND received.created_at >= ?2 AND received.refused IS NULL
-                       AND NOT EXISTS (SELECT 1 FROM own_messages WHERE id = received.reply_to))
-             WHERE NOT EXISTS (SELECT 1 FROM own_messages WHERE id = ?3)",
-            params![agent_id, since, reply_to], |r| r.get(0),
+             SELECT COUNT(*), COALESCE(MIN(received.created_at), 0) FROM agent_messages received
+             WHERE received.to_agent = ?1 AND received.created_at >= ?2 AND received.refused IS NULL
+               AND NOT EXISTS (SELECT 1 FROM own_messages WHERE id = received.reply_to)
+             HAVING NOT EXISTS (SELECT 1 FROM own_messages WHERE id = ?3)",
+            params![agent_id, since, reply_to], |r| Ok(DailyUsage { count: r.get(0)?, oldest: r.get(1)? }),
         ).optional()
     }
 
     /// The count to check before delivery. An answer to the agent's own message uses no allowance.
-    pub fn daily_cap_usage_for(&self, agent_id: i64, since: i64, reply_to: Option<i64>) -> anyhow::Result<usize> {
-        Ok(Self::daily_cap_usage_on(&self.conn.lock(), agent_id, since, reply_to)?.unwrap_or(0))
+    pub fn daily_cap_usage_for(&self, agent_id: i64, since: i64, reply_to: Option<i64>) -> anyhow::Result<DailyUsage> {
+        Ok(Self::daily_cap_usage_on(&self.conn.lock(), agent_id, since, reply_to)?.unwrap_or_default())
     }
 
     /// New messages delivered since the cutoff, excluding answers to this agent's own messages.
+    #[cfg(test)]
     pub fn count_agent_messages_since(&self, agent_id: i64, since: i64) -> anyhow::Result<usize> {
-        self.daily_cap_usage_for(agent_id, since, None)
+        Ok(self.daily_cap_usage_for(agent_id, since, None)?.count)
     }
 
     fn count_unattended_on(conn: &Connection, agent_id: i64, since: i64) -> rusqlite::Result<usize> {
@@ -4469,7 +4484,7 @@ mod tests {
         // The cap is checked with the insert.
         let fresh = AgentMessage { created_at: 5_000, ..m.clone() };
         assert_eq!(s.insert_agent_message_capped(&fresh, 4_000, 1, None).unwrap().map(|_| ()), Ok(()));
-        assert_eq!(s.insert_agent_message_capped(&fresh, 4_000, 1, None).unwrap(), Err(CapHit::All(1)));
+        assert_eq!(s.insert_agent_message_capped(&fresh, 4_000, 1, None).unwrap(), Err(CapHit::All(DailyUsage { count: 1, oldest: 5_000 })));
         assert_eq!(s.count_agent_messages_since(b.id, 4_000).unwrap(), 1);
         s.delete_agent(b.id).unwrap();
         assert!(s.load_agents().unwrap().is_empty());
@@ -4512,7 +4527,7 @@ mod tests {
             ask.created_at = at;
             let id = store.insert_agent_message(&ask).unwrap();
             let answer = AgentMessage { reply_to: Some(id), ..report.clone() };
-            assert_eq!(store.insert_agent_message_capped(&answer, 101, 3, None).unwrap(), Err(CapHit::All(3)));
+            assert_eq!(store.insert_agent_message_capped(&answer, 101, 3, None).unwrap(), Err(CapHit::All(DailyUsage { count: 3, oldest: report.created_at })));
         }
 
         // Scheduled answers still consume unattended slots even when the daily cap is full.
@@ -4574,7 +4589,7 @@ mod tests {
         r.created_at = 300;
         let rid = s.insert_refused_agent_message(&r, "Ada accepts only human").unwrap();
         assert_eq!(s.count_agent_messages_since(3, 0).unwrap(), 2);
-        assert_eq!(s.insert_agent_message_capped(&r, 0, 2, None).unwrap(), Err(CapHit::All(2)));
+        assert_eq!(s.insert_agent_message_capped(&r, 0, 2, None).unwrap(), Err(CapHit::All(DailyUsage { count: 2, oldest: 100 })));
         // Newest first, filtered, paged.
         let ids = |v: Vec<crate::agents::AgentMessage>| v.into_iter().map(|m| m.id).collect::<Vec<_>>();
         assert_eq!(ids(s.agent_messages(None, None, 10).unwrap()), vec![rid, 2, 1]);

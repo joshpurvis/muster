@@ -384,8 +384,8 @@ async fn a_reply_starts_the_next_step_one_hop_further() {
     assert_eq!(prov, Prov { origin: Origin::Schedule, hop: 0, msg_id: Some(msg) });
     assert_eq!(crate::agents::outgoing(Some(prov)).hop, 1, "the step goes one hop further");
     // A step at hop 8 is the last the guard lets through.
-    assert!(crate::mcp::guard::check_agent_delivery("x", &[Origin::Schedule], Origin::Schedule, 8, 0).is_ok());
-    assert!(crate::mcp::guard::check_agent_delivery("x", &[Origin::Schedule], Origin::Schedule, 9, 0).is_err());
+    assert!(crate::mcp::guard::check_agent_delivery("x", &[Origin::Schedule], Origin::Schedule, 8, Default::default(), None).is_ok());
+    assert!(crate::mcp::guard::check_agent_delivery("x", &[Origin::Schedule], Origin::Schedule, 9, Default::default(), None).is_err());
     // A skip starts nothing; a failure takes the failure branch (notify: no run).
     let before = f.runs(s.id).len();
     let mut skipped = Run::new(s.id, 2, RunKind::Scheduled, 2);

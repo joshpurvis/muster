@@ -128,7 +128,7 @@ pub fn unattended_cap_refusal(agent: &str, recent: usize, cap: u32) -> String {
 
 /// May a message with `origin` at `hop` be delivered to agent `agent` (which accepts `accepts`
 /// and has daily-cap usage `recent` for this delivery)?
-pub fn check_agent_delivery(agent: &str, accepts: &[Origin], origin: Origin, hop: u32, recent: usize) -> Result<(), String> {
+pub fn check_agent_delivery(agent: &str, accepts: &[Origin], origin: Origin, hop: u32, recent: crate::store::DailyUsage, sender: Option<&str>) -> Result<(), String> {
     if !accepts.contains(&origin.accepted_as()) {
         let list: Vec<&str> = accepts.iter().map(|o| o.as_str()).collect();
         let lead = if origin == Origin::Schedule { ", or to make the sending agent a lead agent" } else { "" };
@@ -141,17 +141,21 @@ pub fn check_agent_delivery(agent: &str, accepts: &[Origin], origin: Origin, hop
             origin.as_str()
         ));
     }
-    if hop > MAX_AGENT_HOPS {
-        return Err(format!(
-            "agent message chain too deep: this would be hop {hop} and the maximum is {MAX_AGENT_HOPS}. Answer with what you have, or ask the human."
-        ));
-    }
-    if recent >= AGENT_DAILY_PROMPT_CAP {
-        return Err(format!(
-            "agent {agent} already got {recent} new messages in the last 24 hours (cap {AGENT_DAILY_PROMPT_CAP}; answers to its own messages don't count). Try again later or ask the human."
-        ));
+    check_hop(hop, sender)?;
+    if recent.count >= AGENT_DAILY_PROMPT_CAP {
+        return Err(daily_cap_refusal(agent, recent));
     }
     Ok(())
+}
+
+pub fn daily_cap_refusal(agent: &str, usage: crate::store::DailyUsage) -> String {
+    // The cutoff is inclusive: the oldest row still counts at its 24-hour mark.
+    let cutoff = usage.oldest.saturating_add(AGENT_CAP_WINDOW_MS);
+    let time = jiff::Timestamp::from_millisecond(cutoff)
+        .map(|t| t.to_zoned(jiff::tz::TimeZone::system()).strftime("%F %T%.3f %Z").to_string())
+        .unwrap_or_else(|_| cutoff.to_string());
+    let count = usage.count;
+    format!("agent {agent} already got {count} new messages in the last 24 hours (cap {AGENT_DAILY_PROMPT_CAP}; answers to its own messages don't count). Retry after {time}, or use note_append to leave an update in a shared note that {agent} reads.")
 }
 
 /// Claude agents that aren't agents (no accepts list of their own) take human-rooted work only,
@@ -176,19 +180,20 @@ pub fn check_claude_origin(kind: SessionKind, origin: Origin) -> Result<(), Stri
 /// The hop limit for what reaches a session without an agent's accept list (a spawned session's
 /// start, `send_message`, keys, a reply typed into a session): a turn there may not start deeper
 /// than an agent message could.
-pub fn check_hop(hop: u32) -> Result<(), String> {
+pub fn check_hop(hop: u32, sender: Option<&str>) -> Result<(), String> {
     if hop > MAX_AGENT_HOPS {
+        let sender = sender.unwrap_or("whoever sent the message you're handling");
         return Err(format!(
-            "agent message chain too deep: this would be hop {hop} and the maximum is {MAX_AGENT_HOPS}. Answer with what you have, or ask the human."
+            "agent message chain too deep: this would be hop {hop} and the maximum is {MAX_AGENT_HOPS}. Put your answer in this turn's final message for {sender}: a waiting ask_agent gets it, and a Claude sender can get it as a quiet note after tell_agent(wake=true). For others, use note_append on a shared note or ask the human with post_to_channel (the human's next message starts at hop 0)."
         ));
     }
     Ok(())
 }
 
 /// `check_claude_origin` and `check_hop` for a route into a session.
-pub fn check_session_route(kind: SessionKind, origin: Origin, hop: u32) -> Result<(), String> {
+pub fn check_session_route(kind: SessionKind, origin: Origin, hop: u32, sender: Option<&str>) -> Result<(), String> {
     check_claude_origin(kind, origin)?;
-    check_hop(hop)
+    check_hop(hop, sender)
 }
 
 /// Number of ancestors of `id` (0 for a human-started session). Cycle-safe.
@@ -566,12 +571,12 @@ mod tests {
         use Origin::*;
         let claude = [Human];
         let codex = [Human, Schedule, Webhook];
-        assert!(check_agent_delivery("a", &claude, Human, 0, 0).is_ok());
-        let e = check_agent_delivery("a", &claude, Schedule, 1, 0).unwrap_err();
+        assert!(check_agent_delivery("a", &claude, Human, 0, Default::default(), None).is_ok());
+        let e = check_agent_delivery("a", &claude, Schedule, 1, Default::default(), None).unwrap_err();
         assert!(e.contains("accepts only human") && e.contains("origin=schedule"), "{e}");
-        assert!(check_agent_delivery("a", &claude, Webhook, 0, 0).is_err());
-        assert!(check_agent_delivery("b", &codex, Schedule, 0, 0).is_ok());
-        assert!(check_agent_delivery("b", &[], Human, 0, 0).unwrap_err().contains("accepts only no"));
+        assert!(check_agent_delivery("a", &claude, Webhook, 0, Default::default(), None).is_err());
+        assert!(check_agent_delivery("b", &codex, Schedule, 0, Default::default(), None).is_ok());
+        assert!(check_agent_delivery("b", &[], Human, 0, Default::default(), None).unwrap_err().contains("accepts only no"));
         // Claude sessions that aren't named agents: human-rooted work only; Codex and shells aren't limited.
         assert!(check_claude_origin(SessionKind::Claude, Human).is_ok());
         assert!(check_claude_origin(SessionKind::Claude, Webhook).is_err());
@@ -583,15 +588,16 @@ mod tests {
         let all = [Origin::Human];
         // Eight hops pass, the ninth is refused.
         assert_eq!(MAX_AGENT_HOPS, 8);
-        assert!(check_agent_delivery("a", &all, Origin::Human, 8, 0).is_ok());
-        let e = check_agent_delivery("a", &all, Origin::Human, 9, 0).unwrap_err();
+        assert!(check_agent_delivery("a", &all, Origin::Human, 8, Default::default(), None).is_ok());
+        let e = check_agent_delivery("a", &all, Origin::Human, 9, Default::default(), None).unwrap_err();
         assert!(e.contains("hop 9") && e.contains("maximum is 8"), "{e}");
-        assert!(check_agent_delivery("a", &all, Origin::Human, MAX_AGENT_HOPS, 0).is_ok());
-        let e = check_agent_delivery("a", &all, Origin::Human, MAX_AGENT_HOPS + 1, 0).unwrap_err();
+        assert!(check_agent_delivery("a", &all, Origin::Human, MAX_AGENT_HOPS, Default::default(), None).is_ok());
+        let e = check_agent_delivery("a", &all, Origin::Human, MAX_AGENT_HOPS + 1, Default::default(), None).unwrap_err();
         assert!(e.contains("too deep"), "{e}");
-        assert!(check_agent_delivery("a", &all, Origin::Human, 0, AGENT_DAILY_PROMPT_CAP - 1).is_ok());
-        let e = check_agent_delivery("a", &all, Origin::Human, 0, AGENT_DAILY_PROMPT_CAP).unwrap_err();
-        assert!(e.contains("cap 200"), "{e}");
+        assert!(check_agent_delivery("a", &all, Origin::Human, 0, crate::store::DailyUsage { count: AGENT_DAILY_PROMPT_CAP - 1, oldest: 1_800_000_012_345 }, None).is_ok());
+        let e = check_agent_delivery("a", &all, Origin::Human, 0, crate::store::DailyUsage { count: AGENT_DAILY_PROMPT_CAP, oldest: 1_800_000_012_345 }, None).unwrap_err();
+        let cutoff = jiff::Timestamp::from_millisecond(1_800_086_412_345).unwrap().to_zoned(jiff::tz::TimeZone::system());
+        assert_eq!(e, format!("agent a already got 200 new messages in the last 24 hours (cap 200; answers to its own messages don't count). Retry after {}, or use note_append to leave an update in a shared note that a reads.", cutoff.strftime("%F %T%.3f %Z")));
     }
 
     #[test]

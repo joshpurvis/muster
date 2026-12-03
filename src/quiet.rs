@@ -614,12 +614,8 @@ pub(crate) fn send_session_carrier(hub: &Hub, to: &SessionInfo, from: String, fr
     crate::agy_switch::check(hub, to.kind).map_err(|e| anyhow::anyhow!(e))?;
     check_receiver(to.kind, &format!("session {}", to.id)).map_err(|e| anyhow::anyhow!(e))?;
     check_quiet_origin(route.origin).map_err(|e| anyhow::anyhow!(e))?;
-    if carrier.guard_hop(route.hop) > crate::mcp::guard::MAX_AGENT_HOPS {
-        anyhow::bail!(
-            "agent message chain too deep: this would be hop {} and the maximum is {}. Answer with what you have, or ask the human.",
-            route.hop, crate::mcp::guard::MAX_AGENT_HOPS
-        );
-    }
+    crate::mcp::guard::check_hop(carrier.guard_hop(route.hop), hub.store().hop_sender(route).as_deref())
+        .map_err(anyhow::Error::msg)?;
     crate::mcp::guard::check_claude_origin(to.kind, route.origin).map_err(|e| anyhow::anyhow!(e))?;
     check_message(&text, carrier != Carrier::Message).map_err(|e| anyhow::anyhow!(e))?;
     // What waits for a session goes when its process ends: one that ended takes none.
@@ -1000,7 +996,11 @@ mod tests {
     async fn a_reply_before_the_turns_first_tool_hook_is_accepted() {
         let (hub, _, beta, _) = hub();
         let q = agents::quiet(&hub, out(&beta, "PR link", 1)).await.unwrap();
+        let id = q.msg_id;
+        let early = crate::agent_reply::reply(&hub, 2, id, "read".into(), false).await.unwrap_err();
+        assert_eq!(early.to_string(), format!("message {id} hasn't reached you yet (it is still waiting in your input queue). Watch for [muster msg {id} …] at the start of a turn that can take it, then call reply with msg_id {id}."));
         let t = take(&hub, 2, None).await.unwrap();
+        assert!(t["context"].as_str().unwrap().contains(&format!("[muster msg {id} ")));
         prompt(&hub, 2, json!({"prompt": "next", PAYLOAD_KEY: t["quiet"]}));
         crate::agent_reply::reply(&hub, 2, q.msg_id, "read".into(), false).await.unwrap();
     }

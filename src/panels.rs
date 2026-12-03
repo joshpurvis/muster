@@ -353,9 +353,15 @@ pub fn get(hub: &Hub, id: PanelId) -> anyhow::Result<Panel> {
 }
 
 fn own(hub: &Hub, session: SessionId, id: PanelId) -> anyhow::Result<Panel> {
-    let (_, ch) = caller(hub, session)?;
+    let (me, ch) = caller(hub, session)?;
     let p = get(hub, id)?;
-    ensure!(p.channel_id == ch.id, "panel belongs to another task");
+    if p.channel_id != ch.id {
+        let home = me.reach_channel(|id| hub.agents().by_id(id)?.channel_id).and_then(|id| hub.channel(id));
+        let task = hub.channel(p.channel_id)
+            .filter(|other| home.is_some_and(|c| c.workspace_id == other.workspace_id))
+            .map_or_else(|| "another workspace's task".to_string(), |c| format!("task {}", json!(c.name)));
+        anyhow::bail!("panel belongs to another task ({task}). A session working in that task can change or close it, or the human can close it with the x on its tab in Muster's window. list_panels shows your task's panels.");
+    }
     Ok(p)
 }
 
@@ -369,6 +375,29 @@ fn remove_dir(path: &Path) {
         // The startup sweep retries it.
         Err(e) => tracing::warn!("removing panel files {}: {e}", path.display()),
     }
+}
+
+fn check_open_limit(open: &[Panel], channel: ChannelId) -> anyhow::Result<()> {
+    let mut mine: Vec<_> = open.iter().filter(|p| p.channel_id == channel).collect();
+    let count = mine.len();
+    let reason = if count >= MAX_OPEN_PER_TASK {
+        format!("this task already has {MAX_OPEN_PER_TASK} open panels")
+    } else if open.len() >= MAX_OPEN_TOTAL {
+        format!("Muster already has {MAX_OPEN_TOTAL} open panels; this task has {count}")
+    } else {
+        return Ok(());
+    };
+    mine.sort_by_key(|p| (p.created_at, p.id));
+    let Some(first) = mine.first() else {
+        anyhow::bail!("{reason}. Ask the human to close a panel with the x on its tab in Muster's window.");
+    };
+    let panels = mine.iter().map(|p| {
+        let mut chars = p.title.chars();
+        let mut title: String = chars.by_ref().take(40).collect();
+        if chars.next().is_some() { title.push('…'); }
+        format!("{} {}", p.id, json!(title))
+    }).collect::<Vec<_>>().join(", ");
+    anyhow::bail!("{reason}: {panels}. Close one with panel_close(panel_id={}), using the id you choose.", first.id)
 }
 
 pub fn open(hub: &Hub, session: SessionId, args: Open) -> anyhow::Result<PanelId> {
@@ -395,9 +424,7 @@ pub fn open(hub: &Hub, session: SessionId, args: Open) -> anyhow::Result<PanelId
         let _op = hub.panels.operations.lock();
         let (s, ch) = caller_in(hub, session, ch.id)?;
         let open: Vec<Panel> = list(hub)?.into_iter().filter(|p| !p.closed).collect();
-        ensure!(open.iter().filter(|p| p.channel_id == ch.id).count() < MAX_OPEN_PER_TASK,
-            "this task already has {MAX_OPEN_PER_TASK} open panels; close one with panel_close first");
-        ensure!(open.len() < MAX_OPEN_TOTAL, "Muster already has {MAX_OPEN_TOTAL} open panels; close some first");
+        check_open_limit(&open, ch.id)?;
         let now = now_ms();
         let mut panel = Panel { id: 0, channel_id: ch.id, session_id: s.id, window_id: s.window_id.or(ch.window_id),
             title, app: args.app, csp, revision: 1, data_revision: 1, html_revision: 1, kit: args.kit == Some(true),
@@ -984,12 +1011,16 @@ mod tests {
     fn fixture() -> Arc<Hub> { fixture_with(SessionKind::Shell) }
 
     /// Each task's session is an idle agent of `kind`.
-    fn fixture_with(kind: SessionKind) -> Arc<Hub> {
+    fn fixture_with(kind: SessionKind) -> Arc<Hub> { fixture_workspaces(kind, false) }
+
+    fn fixture_workspaces(kind: SessionKind, separate: bool) -> Arc<Hub> {
         let store = Store::open_memory().unwrap();
         store.insert_workspace("test", "/tmp", false, 0).unwrap();
         store.upsert_window(1, "1", 0, 0).unwrap();
+        let second = if separate { store.insert_workspace("docs", "/tmp/docs", false, 0).unwrap() } else { 1 };
         for ch in 1..=2 {
             let mut channel = crate::mcp::guard::test_channel(ch);
+            if ch == 2 { channel.workspace_id = second; }
             channel.window_id = Some(1);
             store.insert_channel(&channel).unwrap();
             let mut info = crate::mcp::guard::test_session(0, None);
@@ -1329,12 +1360,61 @@ mod tests {
         archive(&hub, 1).unwrap();
     }
 
+    #[tokio::test]
+    async fn only_name_the_panels_task_in_the_callers_workspace() {
+        for (separate, task) in [(false, r#"task "c1""#), (true, "another workspace's task")] {
+            let hub = fixture_workspaces(SessionKind::Claude, separate);
+            let id = markdown(&hub);
+            let args = json!({"panel_id":id});
+            let denied = tool(&hub, 2, "panel_close", args.clone()).await.unwrap_err();
+            assert_eq!(denied.to_string(), format!("panel belongs to another task ({task}). A session working in that task can change or close it, or the human can close it with the x on its tab in Muster's window. list_panels shows your task's panels."));
+            assert_eq!(tool(&hub, 2, "list_panels", json!({})).await.unwrap()["panels"], json!([]));
+            assert_eq!(tool(&hub, 1, "list_panels", json!({})).await.unwrap()["panels"][0]["id"], id);
+            tool(&hub, 1, "panel_update", json!({"panel_id":id,"title":"Reviewed"})).await.unwrap();
+            tool(&hub, 1, "panel_close", args).await.unwrap();
+            let other = markdown(&hub);
+            close(&hub, None, other, true).unwrap();
+            assert!(get(&hub, other).unwrap().closed);
+        }
+    }
+
+    #[test]
+    fn the_total_panel_limit_identifies_only_places_the_caller_can_free() {
+        let hub = fixture();
+        let id = markdown(&hub);
+        let mut p = get(&hub, id).unwrap();
+        for n in 1..MAX_OPEN_TOTAL {
+            p.channel_id = 2 + (n / MAX_OPEN_PER_TASK) as i64;
+            p.title = "Other task".into();
+            hub.store().create_panel(&mut p, |_| Ok(())).unwrap();
+        }
+        let more = || open(&hub, 1, Open { title: "More".into(), app: "markdown".into(), data: None,
+            html: None, html_path: None, csp: None, kit: None, notify_on_close: None });
+        assert_eq!(more().unwrap_err().to_string(), r#"Muster already has 128 open panels; this task has 1: 1 "Review". Close one with panel_close(panel_id=1), using the id you choose."#);
+        close(&hub, Some(1), id, false).unwrap();
+        let replacement = more().unwrap();
+        close(&hub, Some(1), replacement, false).unwrap();
+        hub.store().create_panel(&mut p, |_| Ok(())).unwrap();
+        assert_eq!(more().unwrap_err().to_string(), "Muster already has 128 open panels; this task has 0. Ask the human to close a panel with the x on its tab in Muster's window.");
+        close(&hub, None, p.id, true).unwrap();
+        more().unwrap();
+        archive(&hub, 1).unwrap();
+    }
+
     #[test]
     fn open_panels_per_task_are_bounded() {
         let hub = fixture();
-        for _ in 0..MAX_OPEN_PER_TASK { markdown(&hub); }
+        for n in 1..=MAX_OPEN_PER_TASK {
+            let id = markdown(&hub);
+            let mut panel = get(&hub, id).unwrap();
+            panel.created_at = 1_000 - n as i64;
+            panel.title = if n == 16 { "界".repeat(42) } else { format!("Review {n}") };
+            hub.store().save_panel(&panel).unwrap();
+        }
         let err = open(&hub, 1, Open { title: "One more".into(), app: "markdown".into(), data: None, html: None, html_path: None, csp: None, kit: None, notify_on_close: None }).unwrap_err();
-        assert!(err.to_string().contains("open panels"), "{err}");
+        let mut expected = vec![format!(r#"16 "{}…""#, "界".repeat(40))];
+        expected.extend((1..16).rev().map(|n| format!(r#"{n} "Review {n}""#)));
+        assert_eq!(err.to_string(), format!("this task already has 16 open panels: {}. Close one with panel_close(panel_id=16), using the id you choose.", expected.join(", ")));
         // Another task has its own allowance; closing one frees a slot.
         open(&hub, 2, Open { title: "Other".into(), app: "markdown".into(), data: None, html: None, html_path: None, csp: None, kit: None, notify_on_close: None }).unwrap();
         close(&hub, Some(1), 1, false).unwrap();

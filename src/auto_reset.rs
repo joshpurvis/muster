@@ -119,9 +119,9 @@ fn verdict(hub: &Hub, a: &Agent, now: i64) -> Verdict {
 /// waiting quiet messages)?
 fn note_allowed(hub: &Hub, a: &Agent, now: i64) -> Result<(), String> {
     let store = hub.store();
-    let recent = store.count_agent_messages_since(a.id, now - crate::mcp::guard::AGENT_CAP_WINDOW_MS)
+    let recent = store.daily_cap_usage_for(a.id, now - crate::mcp::guard::AGENT_CAP_WINDOW_MS, None)
         .map_err(|e| format!("{e:#}"))?;
-    crate::mcp::guard::check_agent_delivery(&a.name, &a.accepts_origins, Origin::Human, 0, recent)?;
+    crate::mcp::guard::check_agent_delivery(&a.name, &a.accepts_origins, Origin::Human, 0, recent, None)?;
     let waiting = store.quiet_count_agent(a.id, crate::quiet::after(now)).map_err(|e| format!("{e:#}"))?;
     if waiting >= crate::quiet::WAITING_MAX {
         return Err(format!("{waiting} quiet messages wait for it already"));

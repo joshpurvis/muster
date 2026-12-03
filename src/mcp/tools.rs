@@ -381,11 +381,11 @@ pub fn tool_definitions() -> Vec<Value> {
     remind.insert("tz".into(), json!({"type":"string"}));
     remind.insert("name".into(), json!({"type":"string","maxLength":80}));
     tools.extend([
-        tool("list_schedules", "List schedules", "List the schedules that run on you or that you made (proposals, reminders): id, agent, name, prompt, when, status (proposed: waiting for the human's approval; active, paused, expired, done), next run, who made it, and the last run's outcome. Also whether you take scheduled work at all (the human sets that).",
+        tool("list_schedules", "List schedules", "List the schedules that run on you or that you made (proposals, reminders): id, agent, name, prompt, when, status (proposed: waiting for the human's approval; active, paused, expired, done), next run, who made it, and the last run's outcome. counts_toward_limit marks the schedules included in limits.live_schedules_you_made. Done one-offs with no pending run do not count. Also whether you take scheduled work at all (the human sets that).",
             empty_schema(), true),
-        tool("propose_schedule", "Propose schedule", "Propose a schedule (recurring with cron, or a one-off with at or in_minutes) for you or another agent that takes scheduled work. It does NOT run until the human approves it with a click in Muster's sidebar, where they see the prompt, the timing, the agent, your reason and the estimated use; they may edit or dismiss it. Each run is a message marked as scheduled, under every limit the human set (per-agent daily caps, spend caps, quiet hours, a Claude subscription agent's 7-day expiry). Refused while you handle scheduled or triggered work. Limits: 3 proposals waiting, 10 a day, 5 live schedules you made. Triggers and \"Then\" steps are the human's to set up. Replacing a schedule? Pass replaces: approving pauses the old one in the same click.",
+        tool("propose_schedule", "Propose schedule", "Propose a schedule (recurring with cron, or a one-off with at or in_minutes) for you or another agent that takes scheduled work. It does NOT run until the human approves it with a click in Muster's sidebar, where they see the prompt, the timing, the agent, your reason and the estimated use; they may edit or dismiss it. Each run is a message marked as scheduled, under every limit the human set (per-agent daily caps, spend caps, quiet hours, a Claude subscription agent's 7-day expiry). Refused while you handle scheduled or triggered work. Limits: 3 proposals waiting, 10 a day, 5 live schedules you made. Done one-offs with no pending run do not count. Triggers and \"Then\" steps are the human's to set up. Replacing a schedule? Pass replaces: approving pauses the old one in the same click.",
             json!({"type":"object","properties":Value::Object(propose),"required":["prompt","reason"],"additionalProperties":false}), false),
-        tool("set_reminder", "Set reminder", "Have Muster send you a prompt once, 5 minutes to 24 hours from now (\"check CI again in 20 minutes\"), without asking the human: a one-off for yourself only, delivered as scheduled work into your current conversation. You must take scheduled work (the human sets that). Refused while you handle scheduled or triggered work, so a reminder can't set the next one. At most 3 waiting, 15 minutes apart, 10 a day. For anything recurring, later or for another agent, use propose_schedule.",
+        tool("set_reminder", "Set reminder", "Have Muster send you a prompt once, 5 minutes to 24 hours from now (\"check CI again in 20 minutes\"), without asking the human: a one-off for yourself only, delivered as scheduled work into your current conversation. You must take scheduled work (the human sets that). Refused while you handle scheduled or triggered work, so a reminder can't set the next one. At most 3 waiting, 15 minutes apart, 10 a day, within the 5 live schedules you made. Done one-offs with no pending run do not count. For anything recurring, later or for another agent, use propose_schedule.",
             json!({"type":"object","properties":Value::Object(remind),"required":["prompt"],"additionalProperties":false}), false),
         tool("pause_schedule", "Pause schedule", "Pause a schedule so it skips its runs. A lead agent (in any turn), or any session whose current work is the human's (the human typed it, or it came from an agent the human or a lead set going), may pause any schedule; in scheduled or triggered work, only one that runs on you or that you made. Muster tells the human who paused what. Only the human can resume it.",
             json!({"type":"object","properties":{"schedule_id":schedule_id},"required":["schedule_id"],"additionalProperties":false}), false),
@@ -931,13 +931,8 @@ pub(super) fn caller_prov<B: Backend>(st: &McpState<B>, caller: SessionId) -> Op
 /// children reach and never the other sessions of the workspace it was started in.
 pub(super) fn caller_workspace<B: Backend>(st: &McpState<B>, caller: SessionId) -> Option<WorkspaceId> {
     let me = st.backend.session(caller)?;
-    match me.delegated_by {
-        Some(id) => {
-            let a = st.backend.agents().into_iter().find(|a| a.id == id)?;
-            st.backend.channel(a.channel_id?).map(|c| c.workspace_id)
-        }
-        None => st.backend.channel(me.channel_id).map(|c| c.workspace_id),
-    }
+    let channel = me.reach_channel(|id| st.backend.agents().into_iter().find(|a| a.id == id)?.channel_id)?;
+    st.backend.channel(channel).map(|c| c.workspace_id)
 }
 
 /// Is channel `ch` reachable for `caller`? Also a channel that holds a session its agent started
@@ -1229,7 +1224,7 @@ async fn spawn_session<B: Backend>(st: &McpState<B>, caller: SessionId, a: &Args
     // One route for the check and the child's provenance: a lead flag changed meanwhile can't
     // start a child the check didn't pass. The child starts at that hop: no deeper than a message.
     let route = caller_route(st, caller);
-    guard::check_session_route(kind, route.origin, route.hop)?;
+    guard::check_session_route(kind, route.origin, route.hop, st.backend.hop_sender(route).as_deref())?;
     let me = caller_session(st, caller)?;
     let target_channel = match new_channel {
         Some(_) => None,
@@ -1453,7 +1448,7 @@ async fn send_message<B: Backend>(st: &McpState<B>, caller: SessionId, a: &Args<
     }
     // One route for the checks and the message (quiet or typed in).
     let route = caller_route(st, caller);
-    guard::check_session_route(info.kind, route.origin, route.hop)?;
+    guard::check_session_route(info.kind, route.origin, route.hop, st.backend.hop_sender(route).as_deref())?;
     let mut width = None;
     if let (Some(me), Some(ch)) = (
         st.backend.session(caller),
@@ -1771,10 +1766,11 @@ fn agent_send<B: Backend>(st: &McpState<B>, caller: SessionId, name: &str, text:
     for kind in crate::agents::reach_kinds(&agent, session.as_ref()) {
         check_perms_not_wider(st, &me, &perms, kind, &format!("agent {}'s tab", agent.name)).map_err(refused)?;
     }
+    let proposed = crate::agents::outgoing(prov);
     let recent = st
         .backend
-        .daily_cap_usage_for(agent.id, now_ms() - guard::AGENT_CAP_WINDOW_MS, crate::agents::outgoing(prov).reply_to);
-    let route = crate::agents::route(&agent, prov, None, recent).map_err(refused)?;
+        .daily_cap_usage_for(agent.id, now_ms() - guard::AGENT_CAP_WINDOW_MS, proposed.reply_to).map_err(|e| e.to_string())?;
+    let route = crate::agents::route(&agent, prov, None, recent, st.backend.hop_sender(proposed).as_deref()).map_err(refused)?;
     if !wake {
         crate::quiet::check_quiet_origin(route.origin)?;
     }

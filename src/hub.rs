@@ -6056,7 +6056,7 @@ mod tests {
         let source: Source = serde_json::from_value(item["source"].clone()).unwrap();
         hub.agents.on_delivered(2, source, now_ms()).unwrap();
         let prov = hub.agents.prov(2);
-        let send = crate::agents::route(&a, prov, None, 0);
+        let send = crate::agents::route(&a, prov, None, Default::default(), None);
         assert!(send.is_ok(), "first prompt {:?}, source {prov:?}, send {send:?}", item["text"]);
         assert_eq!(prov, Some(Prov { origin: Origin::Human, hop: 0, msg_id: None }));
         assert!(item["text"].as_str().unwrap().contains("origin=human hop=0]"));

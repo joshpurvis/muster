@@ -877,7 +877,7 @@ pub async fn deliver(hub: &Arc<Hub>, l: &Letter<'_>) -> Delivery {
             if s.kind == SessionKind::Shell {
                 return outcome(DeliveryStatus::Refused, format!("not delivered: session {} is a shell", s.id));
             }
-            if let Err(why) = crate::mcp::guard::check_session_route(s.kind, route.origin, route.hop) {
+            if let Err(why) = crate::mcp::guard::check_session_route(s.kind, route.origin, route.hop, hub.store().hop_sender(route).as_deref()) {
                 return outcome(DeliveryStatus::Refused, format!("not delivered to session {}: {why}", s.id));
             }
             let text = format!("{}\n{}", (l.envelope)(&l.from, route.origin, route.hop), (l.text)(note.as_deref()));

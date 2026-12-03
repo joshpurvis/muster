@@ -903,7 +903,7 @@ async fn dispatch_inner(hub: &Arc<Hub>, who: &Principal, method: &str, params: V
                     crate::agy_switch::check(hub, target.kind).map_err(RpcError)?;
                     let source = shell_source(hub, s);
                     if let crate::agents::Source::Chain(prov) = source {
-                        crate::mcp::guard::check_session_route(target.kind, prov.origin, prov.hop).map_err(RpcError)?;
+                        crate::mcp::guard::check_session_route(target.kind, prov.origin, prov.hop, None).map_err(RpcError)?;
                         if let Some(b) = hub.agents().by_session(p.id) {
                             return Err(RpcError(format!("session {} is the agent {}: use `muster ask {}`", p.id, b.name, b.name)));
                         }
@@ -1162,7 +1162,7 @@ async fn dispatch_inner(hub: &Arc<Hub>, who: &Principal, method: &str, params: V
                             r.origin.as_str()
                         )));
                     }
-                    crate::mcp::guard::check_session_route(target.kind, r.origin, r.hop).map_err(RpcError)?;
+                    crate::mcp::guard::check_session_route(target.kind, r.origin, r.hop, hub.store().hop_sender(r).as_deref()).map_err(RpcError)?;
                     // Keys can start a turn as well as a prompt can: an OpenRouter session's
                     // spend caps apply to unattended keys too.
                     if r.origin != crate::agents::Origin::Human && target.provider == crate::openrouter::Provider::OpenRouter {
@@ -2150,7 +2150,7 @@ fn spawn_prov(
         Caller::Agent(s) => crate::agents::outgoing(hub.agents().send_prov(s)),
     };
     if let Some(k) = kind {
-        crate::mcp::guard::check_session_route(k, route.origin, route.hop).map_err(RpcError)?;
+        crate::mcp::guard::check_session_route(k, route.origin, route.hop, hub.store().hop_sender(route).as_deref()).map_err(RpcError)?;
     }
     Ok(Some(route.prov(None)))
 }

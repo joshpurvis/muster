@@ -128,29 +128,83 @@ fn attended(hub: &Hub, caller: SessionId) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Schedules `agent` made that are still live: waiting for approval, to run, paused, or with a
-/// run still to happen (a one-off whose run was claimed keeps no next run, but may still wait
-/// behind a turn of the human's). Not done or expired. Each with the time it runs at, for a
-/// one-off: its next run, or the slot of its run still pending.
-/// The schedules and the pending runs are read together, under the scheduler's claim lock
-/// (`Schedules::with_pending`): a reminder whose run is being claimed can't slip between them.
-fn live_made(hub: &Hub, agent: i64) -> anyhow::Result<Vec<(Schedule, Option<i64>)>> {
+/// One schedule visible to an agent, with its slot (including a run already
+/// claimed) and whether it occupies one of the agent's five places.
+struct AgentSchedule {
+    schedule: Schedule,
+    runs_at: Option<i64>,
+    counts: bool,
+}
+
+impl AgentSchedule {
+    fn reminder(&self) -> bool {
+        self.schedule.made_by.as_ref().is_some_and(|m| m.kind == MadeKind::Reminder)
+    }
+
+    fn proposed(&self) -> bool {
+        self.schedule.made_by.as_ref().is_some_and(MadeBy::waiting)
+    }
+
+    fn label(&self) -> String {
+        let s = &self.schedule;
+        let state = if s.waiting_approval() {
+            "waiting for approval".into()
+        } else if s.paused {
+            "paused".into()
+        } else if self.reminder() && let Some(at) = self.runs_at {
+            format!("reminder, runs {}", local(s, at))
+        } else if matches!(s.when, When::Once { .. }) {
+            "one-off, approved by the human".into()
+        } else {
+            "repeating, approved by the human".into()
+        };
+        format!("#{} {} ({state})", s.id, json!(s.name))
+    }
+}
+
+fn is_live(hub: &Hub, s: &Schedule, runs_at: Option<i64>, now: i64) -> bool {
+    if s.waiting_approval() { return true; }
+    if runs_at.is_none() && !s.when.is_trigger() { return false; }
+    let Some(a) = hub.agents().by_id(s.agent_id) else { return false };
+    plan::expires_at(s, &super::facts_for(hub, &a, s)).is_none_or(|end| now < end)
+}
+
+/// Read one snapshot under the scheduler's claim lock for both the list and its count.
+fn agent_schedules(hub: &Hub, agent: i64) -> anyhow::Result<Vec<AgentSchedule>> {
     let now = hub.schedules.now();
     let (list, pending) = hub.schedules.with_pending().context("reading the schedules")?;
     let pending: HashMap<i64, i64> = pending.into_iter().map(|r| (r.schedule_id, r.slot)).collect();
-    Ok(list
-        .into_iter()
-        .filter(|s| s.made_by.as_ref().is_some_and(|m| m.agent_id == agent))
-        .filter_map(|s| {
-            let runs_at = s.next_run.or_else(|| pending.get(&s.id).copied());
-            if s.waiting_approval() {
-                return Some((s, None));
-            }
-            let a = hub.agents().by_id(s.agent_id)?;
-            let expired = plan::expires_at(&s, &super::facts_for(hub, &a, &s)).is_some_and(|e| now >= e);
-            (!expired && (runs_at.is_some() || s.when.is_trigger())).then_some((s, runs_at))
-        })
-        .collect())
+    let mut result = Vec::new();
+    for s in list {
+        let made = s.made_by.as_ref().is_some_and(|m| m.agent_id == agent);
+        if !made && s.agent_id != agent { continue; }
+        let runs_at = if s.waiting_approval() { None } else { s.next_run.or_else(|| pending.get(&s.id).copied()) };
+        let counts = made && is_live(hub, &s, runs_at, now);
+        result.push(AgentSchedule { schedule: s, runs_at, counts });
+    }
+    Ok(result)
+}
+
+fn live_made(hub: &Hub, agent: i64) -> anyhow::Result<Vec<AgentSchedule>> {
+    Ok(agent_schedules(hub, agent)?.into_iter().filter(|s| s.counts).collect())
+}
+
+fn places_full(what: String, schedules: &[&AgentSchedule]) -> String {
+    let listed = schedules.iter().map(|s| s.label()).collect::<Vec<_>>().join(", ");
+    let action = if schedules.iter().any(|s| s.reminder()) {
+        "Use delete_schedule on one of your reminders to free a place; ask the human before deleting a schedule they approved."
+    } else if schedules.iter().any(|s| s.proposed()) {
+        "Use delete_schedule on a proposal waiting for approval to free a place; ask the human before deleting a schedule they approved."
+    } else {
+        "Ask the human before using delete_schedule on a schedule they approved to free a place."
+    };
+    format!("{what}: {listed}. {action}")
+}
+
+fn check_live_limit(mine: &[AgentSchedule]) -> anyhow::Result<()> {
+    ensure!(mine.len() < AGENT_MADE_MAX, "{}", places_full(
+        format!("you already have {AGENT_MADE_MAX} schedules you made"), &mine.iter().collect::<Vec<_>>()));
+    Ok(())
 }
 
 /// When, as an agent gives it: exactly one of a cron line, a one-off time (`YYYY-MM-DDTHH:MM`
@@ -190,7 +244,7 @@ fn local(s: &Schedule, ms: i64) -> String {
 }
 
 /// A schedule as the agent tools show it.
-fn brief(hub: &Hub, s: &Schedule) -> Value {
+fn brief(hub: &Hub, s: &Schedule, counts: bool) -> Value {
     let full = super::schedule_json(hub, s);
     json!({
         "schedule_id": s.id,
@@ -201,6 +255,7 @@ fn brief(hub: &Hub, s: &Schedule) -> Value {
         "status": full["status"],
         "next_run": s.next_run.map(|t| local(s, t)),
         "made_by": s.made_by.as_ref().map(|m| json!({"agent": m.agent, "kind": m.kind, "approved": m.approved_at.is_some()})),
+        "counts_toward_limit": counts,
         "last_run": full["last_run"].get("outcome"),
     })
 }
@@ -222,13 +277,9 @@ pub fn tool(hub: &Hub, caller: SessionId, name: &str, args: Value) -> anyhow::Re
     match name {
         "list_schedules" => {
             ensure!(args.as_object().is_none_or(|o| o.is_empty()), "list_schedules takes no arguments");
-            let list: Vec<Value> = hub
-                .schedules
-                .list()
-                .iter()
-                .filter(|s| s.agent_id == me.id || s.made_by.as_ref().is_some_and(|m| m.agent_id == me.id))
-                .map(|s| brief(hub, s))
-                .collect();
+            let schedules = agent_schedules(hub, me.id)?;
+            let live = schedules.iter().filter(|s| s.counts).count();
+            let list: Vec<_> = schedules.iter().map(|s| brief(hub, &s.schedule, s.counts)).collect();
             Ok(json!({
                 "schedules": list,
                 "takes_scheduled_work": me.accepts_origins.contains(&Origin::Schedule),
@@ -237,6 +288,7 @@ pub fn tool(hub: &Hub, caller: SessionId, name: &str, args: Value) -> anyhow::Re
                     "proposals": "the human approves each one in Muster's sidebar (Needs you)",
                     "reminders_waiting_max": REMINDERS_WAITING_MAX,
                     "proposals_waiting_max": PROPOSALS_WAITING_MAX,
+                    "live_schedules_you_made": live,
                     "live_schedules_you_made_max": AGENT_MADE_MAX,
                 },
             }))
@@ -269,17 +321,14 @@ pub fn tool(hub: &Hub, caller: SessionId, name: &str, args: Value) -> anyhow::Re
             // From the first check to the record of it: one call at a time.
             let _making = hub.schedules.made.making.lock();
             let mine = live_made(hub, me.id)?;
-            let waiting: Vec<i64> = mine
-                .iter()
-                .filter(|(s, _)| s.made_by.as_ref().is_some_and(|m| m.kind == MadeKind::Reminder))
-                .filter_map(|(_, at)| *at)
-                .collect();
-            ensure!(waiting.len() < REMINDERS_WAITING_MAX, "you already have {} reminders waiting (at most {REMINDERS_WAITING_MAX}): delete one first", waiting.len());
+            let waiting: Vec<_> = mine.iter().filter(|s| s.reminder() && s.runs_at.is_some()).collect();
+            ensure!(waiting.len() < REMINDERS_WAITING_MAX, "{}", places_full(
+                format!("you already have {} reminders waiting (at most {REMINDERS_WAITING_MAX})", waiting.len()), &waiting));
             ensure!(
-                waiting.iter().all(|t| (t - at).abs() >= plan::MIN_GAP_MS),
+                waiting.iter().filter_map(|s| s.runs_at).all(|t| (t - at).abs() >= plan::MIN_GAP_MS),
                 "another of your reminders runs within 15 minutes of that time: reminders are at least 15 minutes apart"
             );
-            ensure!(mine.len() < AGENT_MADE_MAX, "you already have {AGENT_MADE_MAX} schedules you made: delete one first");
+            check_live_limit(&mine)?;
             let today = made_today(hub, me.id, MadeKind::Reminder, now);
             ensure!(today < REMINDERS_PER_DAY, "you set {today} reminders in the last 24 hours (at most {REMINDERS_PER_DAY})");
             // Quiet hours: on by default for a Claude subscription agent, and not for the agent to
@@ -366,9 +415,9 @@ pub fn tool(hub: &Hub, caller: SessionId, name: &str, args: Value) -> anyhow::Re
             };
             let _making = hub.schedules.made.making.lock();
             let mine = live_made(hub, me.id)?;
-            let waiting = mine.iter().filter(|(s, _)| s.made_by.as_ref().is_some_and(MadeBy::waiting)).count();
+            let waiting = mine.iter().filter(|s| s.proposed()).count();
             ensure!(waiting < PROPOSALS_WAITING_MAX, "{waiting} of your proposals are already waiting for the human (at most {PROPOSALS_WAITING_MAX})");
-            ensure!(mine.len() < AGENT_MADE_MAX, "you already have {AGENT_MADE_MAX} schedules you made: delete one first");
+            check_live_limit(&mine)?;
             let today = made_today(hub, me.id, MadeKind::Proposal, now);
             ensure!(today < PROPOSALS_PER_DAY, "you made {today} proposals in the last 24 hours (at most {PROPOSALS_PER_DAY})");
             if let Some(n) = p.note_id {

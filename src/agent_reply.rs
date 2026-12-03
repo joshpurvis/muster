@@ -368,7 +368,8 @@ pub async fn reply(hub: &Arc<Hub>, caller: SessionId, msg_id: i64, text: String,
         crate::quiet::check_text(&text).map_err(|e| anyhow::anyhow!(e))?;
     }
     if !received(hub, caller, &m)? {
-        anyhow::bail!("message {msg_id} hasn't reached you yet (it is still waiting in your input queue)");
+        let arrival = if m.quiet { "at the start of a turn that can take it" } else { "when Muster starts its turn from the queue" };
+        anyhow::bail!("message {msg_id} hasn't reached you yet (it is still waiting in your input queue). Watch for [muster msg {msg_id} …] {arrival}, then call reply with msg_id {msg_id}.");
     }
     // The agent this session is now, its lead flag and its provenance, read together: a lead flag
     // turned off meanwhile can't lift newer scheduled work.
@@ -533,7 +534,7 @@ async fn deliver(hub: &Arc<Hub>, m: &AgentMessage, mut a: Answer) -> Answer {
             let text = delivered_text(m, &a);
             // The route carries one origin: the asker must accept every one the reply is rooted in.
             if let Some(why) = a.origins.iter().find_map(|o| {
-                crate::mcp::guard::check_agent_delivery(&to.name, &to.accepts_origins, *o, guard_hop, 0).err()
+                crate::mcp::guard::check_agent_delivery(&to.name, &to.accepts_origins, *o, guard_hop, Default::default(), Some(&m.from)).err()
             }) {
                 let route = Route { origin: a.origin, hop: a.hop, reply_to: Some(m.id) };
                 let sender = hub.agents().by_id(m.to_agent).and_then(|r| r.session_id).unwrap_or(a.from_session);
@@ -596,7 +597,7 @@ async fn deliver(hub: &Arc<Hub>, m: &AgentMessage, mut a: Answer) -> Answer {
                 return a;
             }
             let claude = std::iter::once(a.origin).chain(a.origins.iter().copied());
-            if let Some(why) = claude.map(|o| crate::mcp::guard::check_session_route(s.kind, o, guard_hop)).find_map(Result::err) {
+            if let Some(why) = claude.map(|o| crate::mcp::guard::check_session_route(s.kind, o, guard_hop, Some(&m.from))).find_map(Result::err) {
                 set(&mut a, AnswerStatus::Refused, format!("not delivered to session {}: {why}", s.id));
                 return a;
             }
@@ -871,8 +872,11 @@ mod tests {
         let st = Arc::new(crate::mcp::McpState::new(crate::mcp::backend::HubBackend(hub.clone())));
         hub.set_mcp(Arc::downgrade(&st));
         let ask = msg(&hub, &worker, "manager", Some(2), Origin::Human, 0, false);
-        for _ in 0..crate::mcp::guard::AGENT_DAILY_PROMPT_CAP {
-            msg(&hub, &manager, "human", None, Origin::Human, 0, false);
+        let oldest = now_ms() - 3_600_000;
+        let mut prompt = agents::message_record(&manager, "human", None, agents::outgoing(None), "Review");
+        for i in 0..crate::mcp::guard::AGENT_DAILY_PROMPT_CAP {
+            prompt.created_at = oldest + i as i64;
+            hub.store().insert_agent_message(&prompt).unwrap();
         }
         let tell = |text| crate::mcp::call_as(&hub, 3, "tell_agent", json!({"agent":"manager", "text":text, "wake":false}));
         hub.agents().set_prov(3, Some(Prov { msg_id: Some(ask), origin: Origin::Human, hop: 0 })).unwrap();
@@ -887,7 +891,20 @@ mod tests {
         }
         hub.agents().set_prov(3, None).unwrap();
         let err = tell("new work").await.unwrap_err();
-        assert_eq!(err, "agent manager already got 200 new messages in the last 24 hours (cap 200; answers to its own messages don't count). Try again later or ask the human.");
+        let cutoff = oldest + crate::mcp::guard::AGENT_CAP_WINDOW_MS;
+        let time = jiff::Timestamp::from_millisecond(cutoff).unwrap().to_zoned(jiff::tz::TimeZone::system());
+        assert_eq!(err, format!("agent manager already got 200 new messages in the last 24 hours (cap 200; answers to its own messages don't count). Retry after {}, or use note_append to leave an update in a shared note that manager reads.", time.strftime("%F %T%.3f %Z")));
+        let call = |sid, name, args| crate::mcp::call_as(&hub, sid, name, args);
+        let note: Value = serde_json::from_str(&call(2, "note_write", json!({"title":"Reports","text":"Today"})).await.unwrap()).unwrap();
+        let id = &note["note_id"];
+        call(3, "note_append", json!({"note_id":id, "text":"Review complete"})).await.unwrap();
+        let read: Value = serde_json::from_str(&call(2, "note_read", json!({"note_id":id})).await.unwrap()).unwrap();
+        assert_eq!(read["text"].as_str().unwrap().lines().last(), Some("Review complete"));
+        // At the reported instant the oldest row still counts. One millisecond later it drops out.
+        let store = hub.store();
+        let cap = crate::mcp::guard::AGENT_DAILY_PROMPT_CAP;
+        assert!(store.insert_agent_message_capped(&prompt, oldest, cap, None).unwrap().is_err());
+        assert!(store.insert_agent_message_capped(&prompt, oldest + 1, cap, None).unwrap().is_ok());
     }
 
     #[tokio::test]

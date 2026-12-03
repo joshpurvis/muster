@@ -825,8 +825,8 @@ async fn send(hub: &Arc<Hub>, card: &Card, now: i64) -> Result<()> {
     let agent = available(hub, &job.writer, now)?;
     let count = hub
         .store()
-        .count_agent_messages_since(agent.id, now - crate::mcp::guard::AGENT_CAP_WINDOW_MS)?;
-    crate::mcp::guard::check_agent_delivery(&agent.name, &agent.accepts_origins, route.origin, route.hop, count)
+        .daily_cap_usage_for(agent.id, now - crate::mcp::guard::AGENT_CAP_WINDOW_MS, None)?;
+    crate::mcp::guard::check_agent_delivery(&agent.name, &agent.accepts_origins, route.origin, route.hop, count, None)
         .map_err(anyhow::Error::msg)?;
     let kind = match card {
         Card::Question(_) => "question",
@@ -867,7 +867,7 @@ async fn send(hub: &Arc<Hub>, card: &Card, now: i64) -> Result<()> {
     if !current_card.active() || current_card.source() != card.source() {
         return Ok(());
     }
-    crate::mcp::guard::check_agent_delivery(&current.name, &current.accepts_origins, route.origin, route.hop, count)
+    crate::mcp::guard::check_agent_delivery(&current.name, &current.accepts_origins, route.origin, route.hop, count, None)
         .map_err(anyhow::Error::msg)?;
     if !reset_if_due(hub, &current, &held).await? {
         // The writing card is its durable queue entry until the writer comes to rest.
@@ -939,7 +939,7 @@ async fn send_return(hub: &Arc<Hub>, card: &Card, answer: &str) -> Result<()> {
         }
         relay::Target::Session(s, _) => {
             anyhow::ensure!(s.kind != SessionKind::Shell, "asking session is a shell");
-            crate::mcp::guard::check_session_route(s.kind, route.origin, route.hop).map_err(anyhow::Error::msg)?;
+            crate::mcp::guard::check_session_route(s.kind, route.origin, route.hop, hub.store().hop_sender(route).as_deref()).map_err(anyhow::Error::msg)?;
             let header = envelope("muster", route.origin, route.hop);
             crate::inject::send(hub, s.id, format!("{header}\n{text}"), crate::inject::SendMode::Queue,
                 "muster".into(), agents::Source::Chain(route.prov(None))).await?;

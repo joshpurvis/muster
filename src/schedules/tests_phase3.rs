@@ -156,10 +156,12 @@ fn proposal_limits_count_waiting_live_and_daily() {
     }
     tool(&f, 41, "propose_schedule", p(4)).unwrap();
     tool(&f, 41, "propose_schedule", p(5)).unwrap();
-    assert!(err(tool(&f, 41, "propose_schedule", p(6))).contains("5 schedules you made"));
+    let refusal = err(tool(&f, 41, "propose_schedule", p(6)));
+    assert!(refusal.contains("5 schedules you made") && refusal.contains("Use delete_schedule on a proposal waiting for approval"), "{refusal}");
     // Deleting gives the room back, but not the day's allowance.
     for n in 0..5 {
-        let id = f.hub.schedules.list().into_iter().find(|s| s.made_by.is_some()).unwrap().id;
+        let list = f.hub.schedules.list();
+        let id = list.iter().find(|s| s.waiting_approval()).or_else(|| list.iter().find(|s| s.made_by.is_some())).unwrap().id;
         tool(&f, 41, "delete_schedule", json!({"schedule_id": id})).unwrap();
         let new = tool(&f, 41, "propose_schedule", p(10 + n)).unwrap()["schedule_id"].as_i64().unwrap();
         approve(&f.hub, new, None).unwrap();
@@ -167,6 +169,48 @@ fn proposal_limits_count_waiting_live_and_daily() {
     let id = f.hub.schedules.list().into_iter().find(|s| s.made_by.is_some()).unwrap().id;
     tool(&f, 41, "delete_schedule", json!({"schedule_id": id})).unwrap();
     assert!(err(tool(&f, 41, "propose_schedule", p(20))).contains("10 proposals in the last 24 hours"));
+}
+
+#[test]
+fn schedule_caps_list_exactly_what_counts_and_deleting_a_reminder_frees_a_place() {
+    let t0 = at(LONDON, "2026-10-19T10:00");
+    let f = Fixture::new(t0);
+    as_agent(&f, "worker", 41);
+    let remind = |name, minutes| tool(&f, 41, "set_reminder", json!({
+        "name": name, "prompt": "Check progress", "in_minutes": minutes, "tz": LONDON
+    }));
+    let propose = |name| tool(&f, 41, "propose_schedule", json!({
+        "name": name, "prompt": "Check progress", "cron": "0 9 * * 1", "reason": "Weekly report", "tz": LONDON
+    }));
+    let list = || tool(&f, 41, "list_schedules", json!({})).unwrap();
+    let remove = |id| tool(&f, 41, "delete_schedule", json!({"schedule_id":id})).unwrap();
+    remind("First check", 5).unwrap();
+    f.set(t0 + 5 * MIN);
+    let mut run = f.tick().pop().unwrap();
+    assert_eq!(list()["limits"]["live_schedules_you_made"], 1);
+    run::finish(&f.hub, &f.hub.schedules.get(1).unwrap(), &mut run, Outcome::Replied, None).unwrap();
+    for (name, minutes) in [("Build", 15), ("Review", 35), ("Publish", 55)] {
+        remind(name, minutes).unwrap();
+    }
+    let advice = "Use delete_schedule on one of your reminders to free a place; ask the human before deleting a schedule they approved.";
+    assert_eq!(err(remind("Another", 75)), format!(r#"you already have 3 reminders waiting (at most 3): #2 "Build" (reminder, runs Mon 19 Oct 2026 10:20 BST), #3 "Review" (reminder, runs Mon 19 Oct 2026 10:40 BST), #4 "Publish" (reminder, runs Mon 19 Oct 2026 11:00 BST). {advice}"#));
+    remove(3);
+    remind("Follow up", 75).unwrap();
+    remove(2);
+    for name in ["Weekly", "Monthly", "Proposed"] { propose(name).unwrap(); }
+    approve(&f.hub, 6, None).unwrap();
+    approve(&f.hub, 7, None).unwrap();
+    set_paused(&f.hub, 7, true, None).unwrap();
+    let expected = format!(r#"you already have 5 schedules you made: #4 "Publish" (reminder, runs Mon 19 Oct 2026 11:00 BST), #5 "Follow up" (reminder, runs Mon 19 Oct 2026 11:20 BST), #6 "Weekly" (repeating, approved by the human), #7 "Monthly" (paused), #8 "Proposed" (waiting for approval). {advice}"#);
+    assert_eq!(err(remind("Another", 95)), expected);
+    assert_eq!(err(propose("Another")), expected);
+    let listed = list();
+    assert_eq!(listed["limits"]["live_schedules_you_made"], 5);
+    let counted: Vec<_> = listed["schedules"].as_array().unwrap().iter()
+        .map(|s| (s["schedule_id"].as_i64().unwrap(), s["counts_toward_limit"].as_bool().unwrap())).collect();
+    assert_eq!(counted, [(1,false), (4,true), (5,true), (6,true), (7,true), (8,true)]);
+    remove(5);
+    remind("Another", 95).unwrap();
 }
 
 #[test]

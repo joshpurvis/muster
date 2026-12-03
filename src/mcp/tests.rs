@@ -276,8 +276,9 @@ impl Backend for Arc<Mock> {
     fn prov(&self, caller: SessionId) -> Option<crate::agents::Prov> {
         self.d.lock().prov.get(&caller).copied()
     }
-    fn daily_cap_usage_for(&self, agent_id: i64, since: i64, reply_to: Option<i64>) -> usize {
-        self.store.daily_cap_usage_for(agent_id, since, reply_to).unwrap()
+    fn hop_sender(&self, route: crate::agents::Route) -> Option<String> { self.store.hop_sender(route) }
+    fn daily_cap_usage_for(&self, agent_id: i64, since: i64, reply_to: Option<i64>) -> anyhow::Result<crate::store::DailyUsage> {
+        self.store.daily_cap_usage_for(agent_id, since, reply_to)
     }
     async fn agent_quiet(&self, out: crate::agents::Outgoing, width: i64) -> anyhow::Result<crate::agents::QuietSent> {
         let mut d = self.d.lock();

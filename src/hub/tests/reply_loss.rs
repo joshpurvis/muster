@@ -187,6 +187,96 @@ async fn only_a_timed_out_ask_gets_a_quiet_final_message() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hop_eight_final_reaches_a_waiting_ask_or_returns_as_a_quiet_note() {
+    for tool in ["ask_agent", "tell_agent"] {
+        let replay = Replay::new().await;
+        let hub = &replay.hub;
+        let beta = hub.agents.get("beta").unwrap();
+        hub.agents.set_prov(1, Some(agents::Prov { origin: Origin::Human, hop: 7, msg_id: None })).unwrap();
+        let mut args = json!({"agent": "beta", "text": "Status?"});
+        if tool == "tell_agent" { args["wake"] = json!(true); }
+        else { args["timeout_seconds"] = json!(10); }
+        let (sent, _) = tokio::join!(crate::mcp::call_as(hub, 1, tool, args), async {
+            replay.submitted_turn(&beta).await;
+            assert_eq!(hub.agents.prov(2).unwrap().hop, 8);
+            let denied = crate::mcp::call_as(hub, 2, "tell_agent",
+                json!({"agent":"alpha","text":"Done","wake":true})).await.unwrap_err();
+            assert_eq!(denied, "agent message chain too deep: this would be hop 9 and the maximum is 8. Put your answer in this turn's final message for alpha: a waiting ask_agent gets it, and a Claude sender can get it as a quiet note after tell_agent(wake=true). For others, use note_append on a shared note or ask the human with post_to_channel (the human's next message starts at hop 0).");
+            replay.hook("beta", "Stop", json!({"last_assistant_message":"Complete"})).await;
+        });
+        let sent: serde_json::Value = serde_json::from_str(&sent.unwrap()).unwrap();
+        let id = sent["msg_id"].as_i64().unwrap();
+        if tool == "ask_agent" {
+            assert_eq!(sent["reply"], "Complete");
+            assert_eq!(replay.final_delivery(id).await, FinalDelivery::Returned);
+        } else {
+            let FinalDelivery::Agent { msg } = replay.final_delivery(id).await else { panic!("expected a quiet note") };
+            let row = hub.store.agent_message(msg).unwrap().unwrap();
+            assert_eq!((row.quiet, row.hop, row.reply_to), (true, 9, Some(id)));
+            let received = crate::quiet::take(hub, 1, None).await.unwrap();
+            assert!(received["context"].as_str().unwrap().contains("Complete"));
+            let human = crate::rpc::dispatch(hub, &crate::devices::Principal::Local, "session.send",
+                json!({"id": 2, "text":"Please continue"}));
+            let (sent, _) = tokio::join!(human, replay.submitted_turn(&beta));
+            assert_eq!(sent.map_err(|e| e.0).unwrap()["delivered"], true);
+            let gamma = hub.agents.get("gamma").unwrap();
+            let (next, _) = tokio::join!(replay.send(&beta, &gamma), replay.submitted_turn(&gamma));
+            assert_eq!(next.unwrap().1, Route { origin: Origin::Human, hop: 0, reply_to: None });
+        }
+    }
+}
+
+async fn working_at_hop_eight() -> Replay {
+    let replay = Replay::new().await;
+    let [alpha, beta] = ["alpha", "beta"].map(|name| replay.hub.agents.get(name).unwrap());
+    replay.hub.agents.set_prov(1, Some(agents::Prov { origin: Origin::Human, hop: 7, msg_id: None })).unwrap();
+    let (sent, _) = tokio::join!(replay.send(&alpha, &beta), replay.submitted_turn(&beta));
+    assert_eq!(sent.unwrap().1.hop, 8);
+    assert_eq!(replay.hub.agents.prov(2).unwrap().hop, 8);
+    replay
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hop_eight_turn_can_write_and_append_a_note_another_agent_reads() {
+    let replay = working_at_hop_eight().await;
+    let call = |sid, name, args| crate::mcp::call_as(&replay.hub, sid, name, args);
+    let created = call(2, "note_write", json!({"title":"Results","text":"Build passed"})).await.unwrap();
+    let note: serde_json::Value = serde_json::from_str(&created).unwrap();
+    let id = &note["note_id"];
+    call(2, "note_append", json!({"note_id":id,"text":"Ready for review"})).await.unwrap();
+    let read = call(3, "note_read", json!({"note_id":id})).await.unwrap();
+    let read: serde_json::Value = serde_json::from_str(&read).unwrap();
+    assert_eq!(read["text"], "Build passed\nReady for review");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hop_eight_turn_can_post_a_question_to_the_humans_timeline() {
+    let replay = working_at_hop_eight().await;
+    let hub = &replay.hub;
+    crate::mcp::call_as(hub, 2, "post_to_channel", json!({"text":"Please review"})).await.unwrap();
+    assert!(hub.timeline(hub.session(2).unwrap().channel_id, None, 10).iter()
+        .any(|e| e.kind == EventKind::AgentPost && e.data["text"] == "Please review"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_busy_agent_can_reply_when_its_queued_prompt_starts_a_turn() {
+    let replay = Replay::new().await;
+    let hub = &replay.hub;
+    let [alpha, beta] = ["alpha", "beta"].map(|name| hub.agents.get(name).unwrap());
+    crate::inject::spawn_tasks(hub.clone());
+    hub.set_state_for_test(2, AgentState::Working);
+    let (delivery, _) = replay.send(&alpha, &beta).await.unwrap();
+    let id = delivery.msg_id;
+    assert!(!delivery.delivered && delivery.queued == 1);
+    let answer = || agent_reply::reply(hub, 2, id, "Complete".into(), false);
+    assert_eq!(answer().await.unwrap_err().to_string(), format!("message {id} hasn't reached you yet (it is still waiting in your input queue). Watch for [muster msg {id} …] when Muster starts its turn from the queue, then call reply with msg_id {id}."));
+    replay.hook("beta", "Stop", json!({})).await;
+    replay.submitted_turn(&beta).await;
+    assert_eq!(hub.agents.prov(2).unwrap().msg_id, Some(id));
+    assert_eq!(answer().await.unwrap()["status"], "delivered");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn final_messages_check_the_live_kind_and_antigravity_switch() {
     for (saved, kind, on) in [
         (SessionKind::Codex, SessionKind::Codex, false),

@@ -223,7 +223,8 @@ async function exerciseCards() {
     await b.wait(`!${q(dialog)}`);
     console.log(`✓ ${size} PR picture area, Before/After and fitted clicks match the untouched build`);
   }
-  await checkPrCrops(seeded.prs[0].id);
+  // The saved pre-viewer build never opens a focused PR crop.
+  if (!before) await checkPrCrops(seeded.prs[0].id);
   if (!before) {
     const pending = await checkQuestionUpdates(seeded.questions[0].id, seeded.questions[1].id);
     await checkPaneSwitch(pending);

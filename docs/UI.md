@@ -523,7 +523,8 @@ merges, never a model.
 - **Matrix PR cards** put Before and After the merge side by side, including in a phone-sized
   window. Below the summary, the table shows changes, a worked example, picture pairs and
   the four costs of merging. Missing facts show as amber dashed “not on the card” cells.
-  **Enlarge** grows each picture in the pair in place with linked scrolling. Who notices,
+  **Enlarge** grows each picture in the pair in place with linked scrolling; a click on a picture
+  opens it over the window, as on question cards. Who notices,
   tests, undo and after-merge steps follow. Technical notes are folded in **Details**.
   The GitHub checks and merge controls use the same dock on both layouts.
 - **Layout**: a bar with **Waiting N**, **Merged N** and **All N with titles ▾** (a list grouped

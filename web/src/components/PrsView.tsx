@@ -499,7 +499,7 @@ function PrMatrix({ p, narrow, onZoom }: { p: Pr; narrow: boolean; onZoom: (i: n
     {ex && <><MatrixBand count={2} label={`Example · ${ex.case}`} />
       <MatrixRow columns={columns} label="In that case" values={[ex.before, ex.after]} />
     </>}
-    {pairs(p).map((pair, i) => <MatrixPictures columns={columns} key={i} pair={[picture(pair.before), picture(pair.after)]} />)}
+    {pairs(p).map((pair, i) => <MatrixPictures columns={columns} key={i} pair={[picture(pair.before), picture(pair.after)]} openAllCrops />)}
     <MatrixBand count={2} label="What merging costs" />
     {costSlots.map((slot) => <MatrixRow key={slot} columns={columns} label={slot[0].toUpperCase() + slot.slice(1)}
       values={["—", p.costs?.[slot]]} />)}

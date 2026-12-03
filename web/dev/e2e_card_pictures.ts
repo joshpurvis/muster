@@ -223,7 +223,8 @@ async function exerciseCards() {
     await b.wait(`!${q(dialog)}`);
     console.log(`✓ ${size} PR picture area, Before/After and fitted clicks match the untouched build`);
   }
-  await checkPrCrops(seeded.prs[0].id);
+  // The saved pre-viewer build never opens a focused PR crop.
+  if (!before) await checkPrCrops(seeded.prs[0].id);
   if (!before) {
     const pending = await checkQuestionUpdates(seeded.questions[0].id, seeded.questions[1].id);
     await checkPaneSwitch(pending);
@@ -243,11 +244,22 @@ async function checkPrCrops(id: number) {
     }
     for (const crop of [".mx-crop", ".mx-table td:last-child .mx-crop"]) {
       await scrollTo(crop);
+      assert(await b.rect(crop + " button"), `A focused PR crop has no viewer button (Enlarge ${large ? "on" : "off"})`);
       await b.click(crop);
-      assert(!await b.rect(dialog) && !await b.rect(crop + " button"), "A focused PR crop has no viewer click or button");
+      // The PR viewer labels the dialog "Before: <caption>"; the question viewer's fitted() check doesn't apply.
+      await b.wait(`(() => {
+        const d = ${q(dialog)}, a = ${q(area)}, img = ${q(image)}, alt = ${q(crop + " img")}.alt;
+        if (!d || !img?.complete || !img.naturalWidth) return false;
+        const r = d.getBoundingClientRect();
+        return r.x === 0 && r.y === 0 && r.width === innerWidth && r.height === innerHeight &&
+          a.scrollHeight === a.clientHeight && a.scrollWidth === a.clientWidth &&
+          img.alt === alt && d.getAttribute("aria-label").endsWith(alt);
+      })()`);
+      await b.key("Escape");
+      await b.wait(`!${q(dialog)}`);
     }
   }
-  console.log("✓ focused PR crops stay display-only before and after Enlarge");
+  console.log("✓ focused PR crops open the fitted viewer before and after Enlarge");
 }
 
 async function checkPaneSwitch(number: string) {

@@ -1386,10 +1386,11 @@ added directory holds the file.
 Set `MUSTER_ANTIGRAVITY_RULES` on the daemon to select another UTF-8 file, or set it
 to `off` to omit the copy. Muster reads it once per launch. A missing file is optional.
 A symlink, special file, text that isn't UTF-8, or a file too large for agy's 24,000-byte
-limit including the tools note refuses the launch: the session doesn't start, and its error
-(in the tab, the spawn answer or the schedule run; an autostart at daemon start logs it) names
-the file, its size, the limit and the fix: trim the file, or point `MUSTER_ANTIGRAVITY_RULES`
-at another file or `off`. Muster never starts an agent on a cut or missing copy. Muster copies the Markdown literally, without expanding Claude Code
+limit including the tools note refuses the launch: the session doesn't start, so it never runs
+on a cut copy. The error shows in the tab ("restart failed"), the spawn answer, the schedule
+run, or for an autostart in a warning notice and the daemon log. It names the file and the way
+out, pointing `MUSTER_ANTIGRAVITY_RULES` at another file or `off`; for a too-large file also its
+size, the limit and "trim the file". Muster copies the Markdown literally, without expanding Claude Code
 `@path` imports.
 
 agy loads MCP servers only when a turn starts or `/mcp` opens, and a conversation opened

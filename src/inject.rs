@@ -877,6 +877,12 @@ fn clearing_keys(hub: &Hub, id: SessionId, adapter: &dyn Adapter, current: &str,
         .and_then(|last| adapter.take_back_bytes(&last))
 }
 
+/// The box shows exactly what Muster last typed into it (`last_sent`), with no key of the human's since.
+fn box_is_ours(hub: &Hub, id: SessionId, current: &str) -> bool {
+    let last = hub.injection.inner.lock().get(&id).and_then(|q| q.last_sent.clone());
+    last.is_some_and(|last| same_text(current, &last)) && untouched_since_typed(hub, id)
+}
+
 /// The input box shows `typed` and nothing else. Whitespace is ignored: agy wraps a long line
 /// and indents every line after the first, at any point, even inside a word.
 fn same_text(composer: &str, typed: &str) -> bool {
@@ -1983,7 +1989,10 @@ fn write_antigravity_input(hub: &Hub, id: SessionId, adapter: &dyn Adapter, key:
     let ready = match key {
         PromptKey::Interrupt => matches!(info.state, AgentState::Working | AgentState::Stuck),
         PromptKey::Paste => at_rest && adapter.composer_text(&screen).is_some_and(|s| s.trim().is_empty()),
-        PromptKey::Submit(_) => at_rest && adapter.composer_text(&screen).is_some(),
+        // Enter on agy's command menu runs the command it shows: only Muster's own, exactly as typed
+        // and with no key of the human's since (a `/clear` typed over a queued `/exit`: #95 review).
+        PromptKey::Submit(_) => at_rest && adapter.composer_text(&screen)
+            .is_some_and(|c| !c.trim_start().starts_with('/') || box_is_ours(hub, id, &c)),
     };
     if !ready { return Ok(false); }
     write()
@@ -2628,7 +2637,7 @@ mod tests {
     /// #95: a queued slash command opens agy's command menu, whose own footer line starts with
     /// `esc to cancel`. That is the menu's hint, not a running turn: Enter must go, not a take-back.
     #[test]
-    fn a_queued_slash_command_is_submitted_through_agys_command_menu() {
+    fn antigravity_queued_slash_command_is_submitted_through_its_command_menu() {
         use crate::adapters::tui::testutil::snap;
         let agy = adapter_for(SessionKind::Antigravity);
         let hub = hub_fixture();
@@ -2641,13 +2650,28 @@ mod tests {
         let clear = include_str!("adapters/fixtures/antigravity_slash_menu.txt");
         let exit = clear.replace("> /clear  Clear conversation and start a new one", "> /exit  Exit the CLI")
             .replace("> /clear", "> /exit");
+        // What Muster typed, as `send_inner` records it: the text, and the human's key count then.
+        let typed = |text: &str| {
+            hub.injection.edit(1, |q| q.last_sent = Some(text.into())).unwrap();
+            hub.injection.typed.lock().insert(1, hub.human_input_of(1).map(|(seq, _)| seq));
+        };
         for (text, screen) in [("/clear", snap(clear)), ("/exit", snap(&exit))] {
             assert_eq!(agy.composer_text(&screen).as_deref(), Some(text));
             assert_ne!(agy.detect_from_screen(&screen, AgentState::Idle).map(|u| u.state), Some(AgentState::Working), "{text}");
             assert_eq!(screen_unsafe(agy, &screen, AgentState::Idle), None, "{text}");
             assert_eq!(after_typing(screen_unsafe(agy, &screen, AgentState::Idle), 1), AfterTyping::Submit, "{text}");
+            typed(text);
             assert!(key(PromptKey::Submit(None), &screen), "Enter refused on the menu for {text}");
         }
+        // Muster typed `/exit` and the human replaced it with `/clear` before Enter: Enter would run
+        // the human's command, so it isn't pressed. The same once any key of theirs arrived since.
+        typed("/exit");
+        assert!(!key(PromptKey::Submit(None), &snap(clear)), "Enter ran a slash command Muster didn't type");
+        hub.note_human_keys(1, b"x");
+        assert!(!key(PromptKey::Submit(None), &snap(&exit)), "Enter after a key of the human's");
+        // An ordinary message keeps today's check: a readable box is enough.
+        let message = include_str!("adapters/fixtures/antigravity_typed_34_cols.txt");
+        assert!(key(PromptKey::Submit(None), &snap(message)));
         // A turn that really runs still reads as working, menu or not: agy's own footer, with no
         // menu hint above it, and the callback's state.
         let running = snap(&clear.replace("  ↑/↓ Navigate · enter Select · tab Complete", ""));

@@ -1400,7 +1400,9 @@ box; once a turn shows (the human typed first), the step is dropped. The input b
 "? for shortcuts" under it, with only the status line under it (agy hides the hint while the box
 holds text), or with agy's command menu under it (a typed `/command`). The menu's own last line
 starts `esc to cancel`, as agy's footer does while a turn runs; right under the menu's
-`Navigate · enter Select` hint it is not read as working, so a queued slash command is sent; the accept-edits
+`Navigate · enter Select` hint it is not read as working, so a queued slash command is sent.
+Enter on that menu runs the command it shows, so Muster presses it only while the box holds
+exactly the command it typed and no key of the human's reached the tab since; the accept-edits
 placeholder counts as empty, like the auto and plan ones. Between the box and its footer agy can draw ruled blocks of status rows (`● [00:52:20] 25m
 timer running` while a timer runs): the box is the nearest ruled block above them with a `>`
 prompt line; at most four such blocks are passed, each one to three indented rows that start with

@@ -341,9 +341,15 @@ fn composer_rules(lines: &[String], mut bottom: usize) -> Option<(usize, usize, 
 /// below the last solid rule (under the input box and any status rows), within the last 15 lines.
 /// Only there: a prompt in the box that mentions it ("The UI says esc to cancel") is indented
 /// under its `> ` and above that rule, and read as working it took itself back out forever.
+/// agy's command menu (a typed slash command) ends with its own `esc to cancel` line, right under
+/// `↑/↓ Navigate · enter Select · tab Complete`: that one closes the menu and says nothing about a
+/// turn (#95: read as working, a queued `/exit` was taken back until the queue stopped).
 fn working_footer(lines: &[String]) -> bool {
     let below = tui::rfind(lines, tui::is_solid_rule).map_or(0, |i| i + 1);
-    lines[below..].iter().rev().take(15).any(|l| WORKING.iter().any(|hint| l.starts_with(hint)))
+    let tail = &lines[below..];
+    let menu_hint = |i: usize| i > 0 && tail[i - 1].contains("Navigate") && tail[i - 1].contains("enter Select");
+    tail.iter().enumerate().rev().take(15)
+        .any(|(i, l)| WORKING.iter().any(|hint| l.starts_with(hint)) && !menu_hint(i))
 }
 
 // The composer and modal content are separated from past turns by a solid rule.

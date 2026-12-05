@@ -1378,16 +1378,19 @@ server `muster`, called with `call_mcp_tool`, and a muster message is answered w
 (agy's callbacks carry no final message). An Antigravity agent's generated persona says the
 same; one written before this is updated once at its next start.
 
-For a session launched with a `claude-*` model, Muster also appends the owner's
-`~/.claude/CLAUDE.md` after the tools note in `.agents/AGENTS.md`. Both named agents and
-individual sessions supply their model through the launch arguments. The last explicit
-`--model NAME` or `--model=NAME` selects it. With MCP disabled, a separate rules-only
-added directory holds the file. Gemini and unspecified models use their usual rules.
+Muster also appends the owner's `~/.claude/CLAUDE.md` after the tools note in
+`.agents/AGENTS.md`, for every model: a Gemini agent gets the same rules as a Claude one
+(before 5 Dec 2026, only `claude-*` models did). With MCP disabled, a separate rules-only
+added directory holds the file.
 
 Set `MUSTER_ANTIGRAVITY_RULES` on the daemon to select another UTF-8 file, or set it
 to `off` to omit the copy. Muster reads it once per launch. A missing file is optional.
-A symlink, special file or file too large for agy's 24,000-byte limit including the tools
-note is refused. Muster copies the Markdown literally, without expanding Claude Code
+A symlink, special file, text that isn't UTF-8, or a file too large for agy's 24,000-byte
+limit including the tools note refuses the launch: the session doesn't start, so it never runs
+on a cut copy. The error shows in the tab ("restart failed"), the spawn answer, the schedule
+run, or for an autostart in a warning notice and the daemon log. It names the file and the way
+out, pointing `MUSTER_ANTIGRAVITY_RULES` at another file or `off`; for a too-large file also its
+size, the limit and "trim the file". Muster copies the Markdown literally, without expanding Claude Code
 `@path` imports.
 
 agy loads MCP servers only when a turn starts or `/mcp` opens, and a conversation opened

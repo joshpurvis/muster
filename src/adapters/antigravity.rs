@@ -164,25 +164,34 @@ fn rules_file(setting: Option<std::ffi::OsString>) -> Option<std::path::PathBuf>
 // agy 1.5.13 truncates a rules file at 24,000 bytes. Reserve room for the tools note.
 const MAX_RULES: u64 = 24_000 - TOOLS_INSTRUCTION.len() as u64 - 1;
 
-fn claude_rules(args: &[String], source: Option<&Path>) -> anyhow::Result<Option<String>> {
+/// The owner's rules for every Antigravity launch, whatever its model: a Gemini agent follows
+/// them as a Claude one does. A file too big for agy refuses the launch with its size and the
+/// fix, so an agent never runs on a silently cut or missing copy.
+fn claude_rules(source: Option<&Path>) -> anyhow::Result<Option<String>> {
+    use anyhow::Context;
     use std::io::Read;
     use std::os::unix::fs::OpenOptionsExt;
     let Some(path) = source else { return Ok(None) };
-    let flags = super::parse_extra_args(SessionKind::Antigravity, args)?;
-    let model = flags.iter().rev().find(|(name, _)| *name == "--model");
-    if !model.is_some_and(|(_, values)| values[0].starts_with("claude-")) {
-        return Ok(None);
-    }
+    let fix = "set MUSTER_ANTIGRAVITY_RULES on the daemon to another file, or to off for none";
     let file = match std::fs::OpenOptions::new().read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path)
     {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        other => other?,
+        other => other.with_context(|| format!(
+            "Antigravity rules {} can't be opened (a symbolic link is refused): {fix}", path.display()))?,
     };
-    anyhow::ensure!(file.metadata()?.is_file(), "Antigravity rules must be a regular file");
-    let mut text = String::new();
-    file.take(MAX_RULES + 1).read_to_string(&mut text)?;
-    anyhow::ensure!(text.len() as u64 <= MAX_RULES, "Antigravity rules exceed the workspace rules budget");
+    let meta = file.metadata()?;
+    anyhow::ensure!(meta.is_file(), "Antigravity rules {} must be a regular file: {fix}", path.display());
+    let mut bytes = Vec::new();
+    file.take(MAX_RULES + 1).read_to_end(&mut bytes)?;
+    anyhow::ensure!(
+        bytes.len() as u64 <= MAX_RULES,
+        "Antigravity rules {} are {} bytes, over the {MAX_RULES} agy has room for, so this agent was not \
+         started (it would run without them): trim the file under {MAX_RULES} bytes, or {fix}",
+        path.display(), meta.len().max(bytes.len() as u64),
+    );
+    let text = String::from_utf8(bytes)
+        .map_err(|_| anyhow::anyhow!("Antigravity rules {} must be UTF-8 text: {fix}", path.display()))?;
     Ok(Some(text))
 }
 
@@ -278,7 +287,7 @@ fn launch(ctx: &SpawnCtx, settings: bool, mcp: bool, user_settings: &Path, other
             _ => {}
         }
     }
-    let rules = claude_rules(&ctx.extra_args, rules_source)?;
+    let rules = claude_rules(rules_source)?;
     if mcp || rules.is_some() {
         let workspace = prepare_workspace(ctx, mcp, guards, rules.as_deref())?;
         args.push(format!("--add-dir={}", workspace.display()));
@@ -1085,7 +1094,7 @@ mod tests {
     }
 
     #[test]
-    fn claude_model_sessions_snapshot_rules_at_launch() {
+    fn every_model_snapshots_the_owners_rules_at_launch() {
         let root = tempfile::tempdir().unwrap();
         let dir = root.path();
         let source = dir.join("alpha.md");
@@ -1115,15 +1124,28 @@ mod tests {
         assert!(!dir.join("antigravity-rules/.agents/mcp_config.json").exists());
         launch_with(&ctx, true, off.as_deref()).unwrap();
         assert_eq!(std::fs::read_to_string(&rules).unwrap(), TOOLS_INSTRUCTION);
-        ctx.extra_args.extend(["--model".into(), "gemini-beta".into()]);
-        launch_with(&ctx, true, selected.as_deref()).unwrap();
-        assert_eq!(std::fs::read_to_string(&rules).unwrap(), TOOLS_INSTRUCTION);
-        ctx.extra_args = vec!["--model".into(), "claude-beta".into()];
+        // A Gemini model, or none named, gets the same rules as a Claude one.
+        for args in [vec!["--model".into(), "gemini-beta".into()], vec![]] {
+            ctx.extra_args = args;
+            launch_with(&ctx, true, selected.as_deref()).unwrap();
+            assert_eq!(std::fs::read_to_string(&rules).unwrap(), format!("{TOOLS_INSTRUCTION}\nBeta rule."));
+        }
+        ctx.extra_args = vec!["--model".into(), "gemini-beta".into()];
         let link = dir.join("link");
         std::os::unix::fs::symlink(&source, &link).unwrap();
         assert!(launch_with(&ctx, true, Some(&link)).is_err());
-        std::fs::write(&source, vec![b'x'; MAX_RULES as usize + 1]).unwrap();
-        assert!(launch_with(&ctx, true, Some(&source)).is_err());
+        let err = format!("{:#}", launch_with(&ctx, true, Some(&link)).unwrap_err());
+        assert!(err.contains("link") && err.contains("MUSTER_ANTIGRAVITY_RULES"), "{err}");
+        // Too big for agy: the launch is refused with the size, the limit and the fix, never cut short.
+        // Ending mid-character at the limit must still read as too big, not as bad text.
+        let mut big = vec![b'x'; MAX_RULES as usize - 1];
+        big.extend("é and more".as_bytes());
+        std::fs::write(&source, &big).unwrap();
+        let err = format!("{:#}", launch_with(&ctx, true, Some(&source)).unwrap_err());
+        assert!(err.contains(&format!("are {} bytes, over the {MAX_RULES}", big.len())), "{err}");
+        assert!(err.contains("not started") && err.contains("MUSTER_ANTIGRAVITY_RULES"), "{err}");
+        std::fs::write(&source, vec![b'x'; MAX_RULES as usize]).unwrap();
+        launch_with(&ctx, true, Some(&source)).unwrap();
     }
 
     #[test]

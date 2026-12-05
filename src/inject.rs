@@ -2625,6 +2625,36 @@ mod tests {
     /// and Enter pressed; and a turn that resumes between typing and Enter is never submitted
     /// into nor paused for review: Muster takes its own text back out (Ctrl-U per line, checked)
     /// and puts the message back in the queue.
+    /// #95: a queued slash command opens agy's command menu, whose own footer line starts with
+    /// `esc to cancel`. That is the menu's hint, not a running turn: Enter must go, not a take-back.
+    #[test]
+    fn a_queued_slash_command_is_submitted_through_agys_command_menu() {
+        use crate::adapters::tui::testutil::snap;
+        let agy = adapter_for(SessionKind::Antigravity);
+        let hub = hub_fixture();
+        hub.test_unconfirmed_launch(1, true, "");
+        hub.edit_session_for_test(1, |s| { s.kind = SessionKind::Antigravity; s.state = AgentState::Idle; });
+        let key = |key: PromptKey<'_>, screen: &crate::adapters::ScreenSnapshot| {
+            write_antigravity_input(&hub, 1, agy, key, || Some(screen.clone()), || Ok(true)).unwrap()
+        };
+        // Captured (agy 1.5.13, `/clear`); 5 Dec 2026 agy 1.5.21 drew the same menu for `/exit`.
+        let clear = include_str!("adapters/fixtures/antigravity_slash_menu.txt");
+        let exit = clear.replace("> /clear  Clear conversation and start a new one", "> /exit  Exit the CLI")
+            .replace("> /clear", "> /exit");
+        for (text, screen) in [("/clear", snap(clear)), ("/exit", snap(&exit))] {
+            assert_eq!(agy.composer_text(&screen).as_deref(), Some(text));
+            assert_ne!(agy.detect_from_screen(&screen, AgentState::Idle).map(|u| u.state), Some(AgentState::Working), "{text}");
+            assert_eq!(screen_unsafe(agy, &screen, AgentState::Idle), None, "{text}");
+            assert_eq!(after_typing(screen_unsafe(agy, &screen, AgentState::Idle), 1), AfterTyping::Submit, "{text}");
+            assert!(key(PromptKey::Submit(None), &screen), "Enter refused on the menu for {text}");
+        }
+        // A turn that really runs still reads as working, menu or not: agy's own footer, with no
+        // menu hint above it, and the callback's state.
+        let running = snap(&clear.replace("  ↑/↓ Navigate · enter Select · tab Complete", ""));
+        assert_eq!(screen_unsafe(agy, &running, AgentState::Idle), Some(Unsafe::Working));
+        assert_eq!(screen_unsafe(agy, &snap(clear), AgentState::Working), Some(Unsafe::Working));
+    }
+
     #[test]
     fn a_turn_that_resumes_between_typing_and_enter_takes_the_text_back() {
         use crate::adapters::tui::testutil::snap;

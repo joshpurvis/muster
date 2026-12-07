@@ -1,0 +1,8 @@
+# Parked findings: fix/dismiss-undelivered-questions (one Sol high review, 6 Dec 2026)
+
+- 2026-12-06 | P2: Bulk dismiss fails with 201 or more warnings | web/src/components/QuestionsView.tsx:161, src/questions.rs:1031 | Rare setup: only happens if more than 200 undelivered warnings accumulate at once before dismissing; single-card dismiss still works and normal counts are single/low double digits.
+- 2026-12-06 | P2: Undo can erase an answer after Dismiss succeeds | src/questions.rs:1006 | Rare race: requires two open windows clicking Undo and Dismiss on the exact same failed card within the same millisecond.
+- 2026-12-06 | P2: A stale click can dismiss a newer delivery failure | web/src/questions.ts:123, src/questions.rs:1050 | Rare race: requires a disconnected window queuing Dismiss while another window undoes, re-answers, and hits a second permanent failure on the same card before reconnect.
+- 2026-12-06 | P2: Agent removal can leave orphaned open questions (crash window, post race, or Undo after removal) | src/agents.rs:2890, src/store.rs:1313, src/questions.rs:2730 | Rare crash/race setup between agent delete and withdrawal sweep; Undo reopening an expired card after agent removal is existing master behavior covered by tests.
+- 2026-12-06 | P3: A withdrawn card's queued rewrite can survive removal across a crash | src/questions.rs:1100, src/store.rs:2031 | Rare crash window between committing Withdrawn and taking back the card-writer prompt.
+- 2026-12-06 | P3: Keyboard focus drops when Dismiss disappears | web/src/components/QuestionsView.tsx:159, web/src/components/QuestionsView.tsx:758 | Polish only: keyboard users activating Dismiss lose focus to the document body after the button unmounts; pointer clicks unaffected.

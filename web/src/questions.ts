@@ -1,8 +1,9 @@
 // Questions agents posted for the human (docs/UI.md "Questions", docs/PROTOCOL.md "Questions").
 // The Questions tab lists the open ones and the recently answered ones; the human answers
 // with a click on an option or in their own words. `question.list {full}` after each hello, then
-// `question_upserted` events. Answering and taking an answer back go through `question.answer` and
-// `question.undo`, which the daemon accepts only from a click in this window.
+// `question_upserted` events. Answering, taking an answer back and dismissing failed delivery
+// warnings go through `question.answer`, `question.undo` and `question.dismiss`, which the daemon
+// accepts only from a click in this window.
 //
 // The pure part (ordering, drafts, the words on the page) is questions_model.ts, re-exported here;
 // nothing here touches the DOM or the layout.
@@ -116,6 +117,16 @@ export async function undoAnswer(q: Question): Promise<Question> {
   applyQuestion(back);
   if (was) setDraft(q.id, { pick: [...was.picked], words: was.words });
   return back;
+}
+
+/** Clear one or more permanently failed delivery warnings from the tab badge and list. */
+export async function dismissQuestions(ids: number[], single = false): Promise<{ dismissed: Question[]; skipped: number }> {
+  const res = await rpc.call<{ dismissed: Question[]; skipped: number }>(
+    "question.dismiss",
+    single && ids.length === 1 ? { id: ids[0] } : { ids },
+  );
+  for (const q of res.dismissed) applyQuestion(q);
+  return res;
 }
 
 // ---------- pictures ----------

@@ -86,6 +86,9 @@ pub struct Delivery {
     /// Next retry (Unix ms). Kept on the claim until the outcome is durable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry_at: Option<i64>,
+    /// The human dismissed this failed delivery from the Questions tab badge (Unix ms).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dismissed_at: Option<i64>,
     /// The new conversation Muster started the recipient in for it (`FreshRule`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fresh: Option<Fresh>,
@@ -194,13 +197,13 @@ impl Retry {
 impl Delivery {
     /// Not sent yet, with why it waits.
     pub fn pending(note: Option<String>) -> Delivery {
-        Delivery { status: DeliveryStatus::Pending, note, to: None, msg_id: None, session_id: None, at: None, fresh: None, retry_at: None }
+        Delivery { status: DeliveryStatus::Pending, note, to: None, msg_id: None, session_id: None, at: None, fresh: None, retry_at: None, dismissed_at: None }
     }
 
     /// Set the next attempt from the last refusal, capped by the original answer/note's age.
     /// Also recovers recent refusals written by a version without retry timestamps.
     pub fn plan_retry(&mut self, created: i64, now: i64) {
-        if self.retry_at.is_some() || !matches!(self.status, DeliveryStatus::Refused | DeliveryStatus::Undelivered) {
+        if self.retry_at.is_some() || self.dismissed_at.is_some() || !matches!(self.status, DeliveryStatus::Refused | DeliveryStatus::Undelivered) {
             return;
         }
         let Some(note) = self.note.as_deref() else { return };
@@ -386,7 +389,7 @@ pub fn check_reach(hub: &Hub, recorder: SessionId, t: &Target) -> Result<(), Str
 }
 
 pub fn outcome(status: DeliveryStatus, note: String) -> Delivery {
-    Delivery { status, note: Some(note), to: None, msg_id: None, session_id: None, at: Some(now_ms()), fresh: None, retry_at: None }
+    Delivery { status, note: Some(note), to: None, msg_id: None, session_id: None, at: Some(now_ms()), fresh: None, retry_at: None, dismissed_at: None }
 }
 
 /// A delivery the backend's shutdown cut off before it reached a queue: pending again, so the

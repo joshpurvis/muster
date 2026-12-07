@@ -1379,7 +1379,8 @@ impl Store {
         let mut st = conn.prepare("SELECT id, record FROM questions WHERE status = 'answered'
             AND (id IN (SELECT id FROM questions WHERE status = 'answered'
                 ORDER BY json_extract(record, '$.answer.at') DESC, id DESC LIMIT ?1)
-                OR json_extract(record, '$.answer.delivery.status') IN ('refused', 'undelivered'))
+                OR (json_extract(record, '$.answer.delivery.status') IN ('refused', 'undelivered')
+                    AND json_extract(record, '$.answer.delivery.dismissed_at') IS NULL))
             ORDER BY json_extract(record, '$.answer.at') DESC, id DESC")?;
         let rows = st.query_map([limit as i64], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
         let mut out = Vec::new();
@@ -1427,7 +1428,9 @@ impl Store {
         let mut st = conn.prepare("SELECT id FROM questions WHERE status = 'answered'
             AND (json_extract(record, '$.answer.delivery.status') IN ('pending', 'delivering')
               OR json_extract(record, '$.answer.delivery.retry_at') IS NOT NULL
-              OR (json_extract(record, '$.answer.at') > ?1 AND json_extract(record, '$.answer.delivery.status') IN ('refused','undelivered')))
+              OR (json_extract(record, '$.answer.at') > ?1
+                  AND json_extract(record, '$.answer.delivery.status') IN ('refused','undelivered')
+                  AND json_extract(record, '$.answer.delivery.dismissed_at') IS NULL))
             ORDER BY id")?;
         let rows = st.query_map([now_ms() - crate::relay::RETRY_WINDOW], |r| r.get(0))?;
         Ok(rows.collect::<Result<_, _>>()?)

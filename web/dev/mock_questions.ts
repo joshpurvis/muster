@@ -160,6 +160,37 @@ export function questionMock(d: QuestionDeps) {
           publish(q);
           return view(q);
         }
+        case "question.dismiss": {
+          const strict = p.id != null && p.ids == null;
+          const rawIds: number[] = strict ? [Number(p.id)] : p.id == null && Array.isArray(p.ids) ? p.ids.map(Number) : [];
+          if (!rawIds.length) throw new Error("question.dismiss takes either id or ids");
+          const unique = [...new Set(rawIds)];
+          const dismissed: Question[] = [];
+          let skipped = 0;
+          for (const id of unique) {
+            const q = all.get(id);
+            if (!q) {
+              if (strict) throw new Error(`no question Q${id}`);
+              skipped++;
+              continue;
+            }
+            const del = q.answer?.delivery;
+            const eligible = q.status === "answered" && !!del &&
+              (del.status === "refused" || del.status === "undelivered") &&
+              del.retry_at == null && del.dismissed_at == null;
+            if (!eligible) {
+              if (strict) throw new Error(`Q${id} has no failed delivery waiting to be dismissed`);
+              skipped++;
+              continue;
+            }
+            del.dismissed_at = d.now();
+            q.can_undo = false;
+            q.updated_at = Math.max(q.updated_at + 1, d.now());
+            publish(q);
+            dismissed.push(view(q));
+          }
+          return { dismissed, skipped };
+        }
         case "mock.question_post":
           return post(p);
         case "mock.question_hold":

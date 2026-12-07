@@ -850,7 +850,9 @@ pub async fn record(hub: &Arc<Hub>, caller: SessionId, args: Record) -> anyhow::
             Status::Answered => {
                 let Some(a) = q.answer.as_mut() else { anyhow::bail!("Q{} was answered already", q.id) };
                 let by = a.recorded_by.as_ref().map(|w| format!(", recorded by {}", w.label)).unwrap_or_default();
-                let failed = a.delivery.retry_at.is_none() && matches!(a.delivery.status, DeliveryStatus::Refused | DeliveryStatus::Undelivered);
+                let failed = a.delivery.retry_at.is_none()
+                    && a.delivery.dismissed_at.is_none()
+                    && matches!(a.delivery.status, DeliveryStatus::Refused | DeliveryStatus::Undelivered);
                 let mine = a.recorded_by.as_ref().is_some_and(|w| same(w, &me));
                 // The same answer again, by the one who recorded it, after its delivery failed:
                 // send it again (with the recorder's chain now).
@@ -955,7 +957,8 @@ pub(crate) fn session_prefix(number: i64) -> String {
 pub fn can_undo(hub: &Hub, q: &Question) -> bool {
     let Some(a) = q.answer.as_ref().filter(|a| q.status == Status::Answered && a.how == How::Tab) else { return false };
     match a.delivery.status {
-        DeliveryStatus::Pending | DeliveryStatus::Refused | DeliveryStatus::Undelivered => true,
+        DeliveryStatus::Pending => true,
+        DeliveryStatus::Refused | DeliveryStatus::Undelivered => a.delivery.dismissed_at.is_none(),
         DeliveryStatus::Delivered => match (a.delivery.msg_id, a.delivery.session_id) {
             (Some(m), _) => crate::inject::waits_message(hub, m),
             (None, Some(s)) => crate::inject::waits_prompt(hub, s, &session_prefix(q.id)),
@@ -979,6 +982,7 @@ pub fn undo(hub: &Arc<Hub>, number: i64, answered_at: Option<i64>) -> anyhow::Re
         "Q{number} was answered again since: open it to take back the newer answer");
     anyhow::ensure!(a.how == How::Tab, "Q{number} was answered{}, not in the Questions tab: only an answer given there is taken back here",
         answered_by(Some(a)));
+    anyhow::ensure!(a.delivery.dismissed_at.is_none(), "Q{number}'s failed delivery was dismissed already");
     let to = a.delivery.to.clone().unwrap_or_else(|| current.asker.label.clone());
     let read = || format!("{to} has read your answer to Q{number} already, so it can't be taken back; send it a message instead");
     let (status, at) = (a.delivery.status, a.at);
@@ -1018,6 +1022,94 @@ pub fn undo(hub: &Arc<Hub>, number: i64, answered_at: Option<i64>) -> anyhow::Re
     }
     publish(hub, &q);
     Ok(view(hub, &q, true))
+}
+
+/// `question.dismiss`: the human clears one or more permanently failed delivery warnings
+/// (`refused` or `undelivered`, no retry scheduled) from the Questions tab badge.
+pub fn dismiss(hub: &Hub, ids: &[i64], strict: bool) -> anyhow::Result<Value> {
+    anyhow::ensure!(!ids.is_empty(), "give at least one question id to dismiss");
+    anyhow::ensure!(ids.len() <= 200, "at most 200 questions may be dismissed at once");
+    let mut unique = Vec::with_capacity(ids.len());
+    let mut seen = HashSet::with_capacity(ids.len());
+    for &id in ids {
+        if seen.insert(id) {
+            unique.push(id);
+        }
+    }
+    let now = now_ms();
+    let mut dismissed = Vec::new();
+    let mut skipped = 0usize;
+    for id in unique {
+        if hub.store().question(id)?.is_none() {
+            if strict {
+                anyhow::bail!("no question Q{id}");
+            }
+            skipped += 1;
+            continue;
+        }
+        let (q, changed) = hub.store().update_question(id, |q| {
+            if q.status != Status::Answered {
+                if strict {
+                    anyhow::bail!("Q{id} is {}, not an answered question with a failed delivery", q.status.as_str());
+                }
+                return Ok(false);
+            }
+            let eligible = q.answer.as_ref().is_some_and(|a| {
+                matches!(a.delivery.status, DeliveryStatus::Refused | DeliveryStatus::Undelivered)
+                    && a.delivery.retry_at.is_none()
+                    && a.delivery.dismissed_at.is_none()
+            });
+            if !eligible {
+                if strict {
+                    anyhow::bail!("Q{id} has no failed delivery waiting to be dismissed");
+                }
+                return Ok(false);
+            }
+            if let Some(a) = q.answer.as_mut() {
+                a.delivery.dismissed_at = Some(now);
+            }
+            Ok(true)
+        })?;
+        if changed {
+            publish(hub, &q);
+            dismissed.push(view(hub, &q, true));
+        } else {
+            skipped += 1;
+        }
+    }
+    Ok(json!({ "dismissed": dismissed, "skipped": skipped }))
+}
+
+/// Withdraw every open or still-rewriting question asked by an agent that was just removed so
+/// orphaned cards don't linger in the Questions tab.
+pub fn withdraw_for_removed_agent(hub: &Hub, agent_id: i64, agent_name: &str) {
+    let rows = match hub.store().questions(Some(Status::Open), Some((Some(agent_id), 0)), 200) {
+        Ok((qs, _)) => qs,
+        Err(e) => {
+            tracing::warn!(agent = agent_name, "listing open questions for removed agent: {e:#}");
+            return;
+        }
+    };
+    let now = now_ms();
+    let reason = format!("agent {agent_name} was removed");
+    for q in rows {
+        let res = hub.store().update_question(q.id, |cur| {
+            if !matches!(cur.status, Status::Open | Status::Writing) {
+                return Ok(false);
+            }
+            cur.status = Status::Withdrawn;
+            cur.withdrawn = Some(Withdrawn { at: now, reason: reason.clone() });
+            Ok(true)
+        });
+        match res {
+            Ok((updated, true)) => {
+                let _ = crate::card_writer::take_back(hub, false, updated.id, 1, &updated.rewrite);
+                publish(hub, &updated);
+            }
+            Ok((_, false)) => {}
+            Err(e) => tracing::warn!(question = q.id, agent = agent_name, "withdrawing orphaned question: {e:#}"),
+        }
+    }
 }
 
 pub(crate) fn picture_file(i: usize, pic: &Picture) -> String {
@@ -2627,8 +2719,10 @@ mod tests {
         assert!(expired_delivery.retry_at.is_none() && expired_delivery.note.as_deref().unwrap().contains("24 hours"));
         assert!(can_undo(&hub, &expired));
         assert!(hub.store().agent_messages(Some(asker.id), None, 10).unwrap().is_empty());
+        // Answer during the hold, then remove the asking agent before delivery runs.
+        answer_in_tab(&hub, recent, vec!["a".into()], "", std::time::Duration::from_secs(60)).await.unwrap();
         agents::remove(&hub, &asker.name).unwrap();
-        let permanent = answered(&hub, recent).await;
+        let permanent = finish(&hub, recent).await.unwrap().answer.unwrap().delivery;
         assert_eq!(permanent.status, DeliveryStatus::Undelivered);
         assert!(permanent.retry_at.is_none() && unfinished(&hub).is_empty());
         let history = list(&hub, Filter::Answered, None, Some(1), None, true).unwrap();
@@ -2843,5 +2937,91 @@ mod tests {
         let v = record(&hub, 2, rec(2)).await.unwrap();
         assert!(!v["delivery"]["note"].as_str().unwrap_or("").contains(REFUSAL), "{v}");
         assert_ne!(v["delivery"]["status"], "refused", "{v}");
+    }
+
+    #[tokio::test]
+    async fn dismiss_clears_failed_delivery_and_stops_undo_and_retry() {
+        let hub = fixture();
+        agent(&hub, "alpha", SessionKind::Claude, 2);
+        let q1 = ask_n(&hub, 2, 1);
+        let q2 = ask_n(&hub, 2, 2);
+        let q3 = ask_n(&hub, 2, 3);
+        let q4 = ask_n(&hub, 2, 4);
+        let now = now_ms();
+        let make_answered = |id: i64, status: DeliveryStatus, retry_at: Option<i64>, at: i64| {
+            hub.store().update_question(id, |q| {
+                q.status = Status::Answered;
+                let mut d = crate::relay::outcome(status, "not delivered: agent was removed".into());
+                d.retry_at = retry_at;
+                q.answer = Some(Answer {
+                    picked: vec!["a".into()], words: String::new(), how: How::Tab, recorded_by: None, at,
+                    prov: None, from_label: Some(HUMAN.into()), into: Conversation::Current, delivery: d,
+                });
+                Ok(())
+            }).unwrap();
+        };
+        make_answered(q1, DeliveryStatus::Undelivered, None, now - 30_000);
+        make_answered(q2, DeliveryStatus::Refused, None, now - 20_000);
+        make_answered(q3, DeliveryStatus::Refused, Some(now + 60_000), now - 10_000);
+
+        // Single-id calls refuse open questions and deliveries with a retry scheduled.
+        assert!(dismiss(&hub, &[q4], true).is_err());
+        assert!(dismiss(&hub, &[q3], true).is_err());
+
+        // Single-id dismiss succeeds for a permanently failed delivery.
+        let r1 = dismiss(&hub, &[q1], true).unwrap();
+        assert_eq!(r1["dismissed"].as_array().unwrap().len(), 1);
+        assert_eq!(r1["skipped"], 0);
+        assert_eq!(r1["dismissed"][0]["can_undo"], false);
+        assert!(r1["dismissed"][0]["answer"]["delivery"]["dismissed_at"].as_i64().is_some());
+
+        // Undo and retry refuse/skip a dismissed delivery, and repeating single dismiss fails.
+        assert!(undo(&hub, q1, None).is_err());
+        assert!(dismiss(&hub, &[q1], true).is_err());
+        // Batch dismiss with a single already-dismissed id skips idempotently.
+        let r_idem = dismiss(&hub, &[q1], false).unwrap();
+        assert_eq!(r_idem["dismissed"].as_array().unwrap().len(), 0);
+        assert_eq!(r_idem["skipped"], 1);
+        let mut d1 = hub.store().question(q1).unwrap().unwrap().answer.unwrap().delivery;
+        d1.plan_retry(now - 30_000, now);
+        assert!(d1.retry_at.is_none());
+        assert!(!hub.store().unfinished_question_deliveries().unwrap().contains(&q1));
+
+        // Batch dismiss is idempotent and skips already-dismissed, retrying, open, and missing ids.
+        let r2 = dismiss(&hub, &[q1, q2, q3, q4, 999], false).unwrap();
+        assert_eq!(r2["dismissed"].as_array().unwrap().len(), 1);
+        assert_eq!(r2["dismissed"][0]["id"], q2);
+        assert_eq!(r2["skipped"], 4);
+
+        // Dismissed failures no longer force inclusion in recently_answered beyond the limit.
+        let (recent, _) = hub.store().recently_answered(1).unwrap();
+        let ids: Vec<i64> = recent.iter().map(|q| q.id).collect();
+        assert_eq!(ids, vec![q3]);
+    }
+
+    #[tokio::test]
+    async fn removing_agent_withdraws_its_open_and_writing_questions() {
+        let hub = fixture();
+        let alpha = agent(&hub, "alpha", SessionKind::Claude, 2);
+        let _beta = agent(&hub, "beta", SessionKind::Claude, 3);
+        let q_open = ask_n(&hub, 2, 1);
+        let q_writing = ask_n(&hub, 2, 2);
+        let q_other = ask_n(&hub, 3, 3);
+        hub.store().update_question(q_writing, |q| {
+            q.status = Status::Writing;
+            Ok(())
+        }).unwrap();
+        assert_eq!(hub.store().question(q_open).unwrap().unwrap().asker.agent_id, Some(alpha.id));
+
+        agents::remove(&hub, "alpha").unwrap();
+
+        let after_open = hub.store().question(q_open).unwrap().unwrap();
+        assert_eq!(after_open.status, Status::Withdrawn);
+        assert_eq!(after_open.withdrawn.as_ref().map(|w| w.reason.as_str()), Some("agent alpha was removed"));
+        let after_writing = hub.store().question(q_writing).unwrap().unwrap();
+        assert_eq!(after_writing.status, Status::Withdrawn);
+        assert_eq!(after_writing.withdrawn.as_ref().map(|w| w.reason.as_str()), Some("agent alpha was removed"));
+        // Another agent's open question stays untouched.
+        assert_eq!(hub.store().question(q_other).unwrap().unwrap().status, Status::Open);
     }
 }

@@ -121,7 +121,14 @@ Deno.test("an answer's how and what happened, in plain words", () => {
   equal(whatHappened(retry, now), { warn: true, text: "It didn't reach writer: daily cap. Muster tries again at 14:30." });
   equal(notDelivered(failed.answer?.delivery), true);
   equal(notDelivered(retry.answer?.delivery), false);
-  equal(questionBadgeCount([q(7), failed, retry, read]), 2);
+  const dismissed = q(8, {
+    status: "answered", can_undo: false,
+    answer: { ...base, how: "tab", delivery: { status: "undelivered", to: "writer", note: "not delivered: the agent writer that asked no longer exists", dismissed_at: now } },
+  });
+  equal(notDelivered(dismissed.answer?.delivery), false);
+  equal(whatHappened(dismissed, now), { text: "It didn't reach writer: the agent writer that asked no longer exists. Dismissed 14:30." });
+  equal(questionBadgeCount([q(7), failed, retry, dismissed, read]), 2);
+  equal(questionBadgeCount([q(7), dismissed, read]), 1);
   equal(questionBadgeCount([q(7), { ...failed, status: "open", answer: undefined }, read]), 2);
   // Started in a new conversation for it: said first, read or not.
   const fresh = { why: "the old one was cold and large, about 216k tokens and idle 3 h", replaces: "c-1" };

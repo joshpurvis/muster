@@ -2890,6 +2890,7 @@ pub fn remove(hub: &Hub, name: &str) -> anyhow::Result<Agent> {
     hub.agents().remove(hub.store(), agent.id)?;
     hub.agents().sleep.set_asleep(agent.session_id, agent.id, false);
     crate::schedules::remove_for_agent(hub, agent.id);
+    crate::questions::withdraw_for_removed_agent(hub, agent.id, &agent.name);
     hub.emit(ServerEvent::AgentRemoved { id: agent.id, name: agent.name.clone() });
     Ok(agent)
 }

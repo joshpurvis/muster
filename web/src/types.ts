@@ -931,6 +931,8 @@ export interface QuestionAnswer {
     msg_id?: number;
     session_id?: SessionId;
     at?: number;
+    /** When the human dismissed a permanently failed delivery warning in the Questions tab. */
+    dismissed_at?: number;
     /** Muster started the asker in a new conversation for it: its old one was cold and large
      * (`why`, a few words), or the human asked for one. `replaces`: the old conversation's id. */
     fresh?: { why: string; replaces?: string };

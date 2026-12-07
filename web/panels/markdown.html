@@ -118,13 +118,13 @@
 }
 
 /* ---------- page and header: the finding first ---------- */
-.mk-page { padding: 22px 26px 28px; max-width: 1180px; margin: 0 auto; container-type: inline-size; }
+.mk-page { width: 100%; padding: clamp(16px, 2vw, 26px) clamp(16px, 2.5vw, 32px) 28px; margin: 0 auto; container-type: inline-size; }
 .mk-head { display: flex; gap: 16px; align-items: flex-start; justify-content: space-between; flex-wrap: wrap; margin-bottom: 20px; }
 .mk-head > div:first-child { min-width: 0; flex: 1 1 300px; }
 .mk-title { margin: 0; font-size: 20px; line-height: 1.25; font-weight: 640; letter-spacing: -0.018em; color: var(--mk-text); text-wrap: pretty; }
 /* What the panel is about (repo, period). Trails the title; never sits above it. */
 .mk-scope { display: inline-block; font-size: 14px; font-weight: 450; letter-spacing: -0.005em; color: var(--mk-text-3); margin-left: 4px; }
-.mk-takeaway { margin: 6px 0 0; font-size: 15px; line-height: 1.5; color: var(--mk-text-2); max-width: 68ch; text-wrap: pretty; }
+.mk-takeaway { margin: 6px 0 0; font-size: 15px; line-height: 1.5; color: var(--mk-text-2); max-width: 96ch; text-wrap: pretty; }
 .mk-takeaway b, .mk-takeaway strong { color: var(--mk-text); font-weight: 600; }
 .mk-section { margin-top: 24px; }
 .mk-section > h2, .mk-h2 {
@@ -440,6 +440,7 @@ mk-icon { display: inline-flex; vertical-align: -2px; }
 mk-icon svg { width: 15px; height: 15px; }
 mk-chart, mk-stat, mk-meter { display: block; }
 mk-spark, mk-ring { display: inline-block; line-height: 0; }
+.mk-board .mk-board-rows { display: grid; gap: 12px; }
 .mk-board .mk-cell > .mk-card, .mk-board .mk-cell > .mk-stats { height: 100%; }
 
 /* Shared base of Muster's built-in panel apps, drawn on the kit's tokens (kit/kit.css comes first
@@ -472,12 +473,12 @@ mk-spark, mk-ring { display: inline-block; line-height: 0; }
   --font-mono: var(--mk-mono);
   --border-radius-sm: var(--mk-r-sm);
   --border-radius-md: 8px;
+  --app-pad-x: clamp(16px, 2.5vw, 32px);
 }
 * { box-sizing: border-box; }
 html { background: var(--mk-canvas); color: var(--mk-text); }
 body { margin: 0; font: 14px/1.55 var(--mk-font); overflow-wrap: anywhere; }
-main { padding: 22px 26px 24px; max-width: 1180px; margin: 0 auto; }
-@media (max-width: 520px) { main { padding: 16px 16px 18px; } }
+main { width: 100%; padding: clamp(16px, 2vw, 24px) var(--app-pad-x) clamp(18px, 2.5vw, 24px); margin: 0 auto; }
 h1, h2, h3 { line-height: 1.25; margin: 0; }
 h1 { font-size: 20px; font-weight: 640; letter-spacing: -0.018em; }
 h2 { font-size: 14px; font-weight: 620; color: var(--mk-text); margin: 0 0 10px; letter-spacing: -0.003em; }
@@ -531,9 +532,9 @@ textarea { display: block; width: 100%; resize: vertical; line-height: 1.5; }
 .app-foot .keys { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-left: auto; }
 @media (max-width: 520px) { .app-head .mk-title { font-size: 17px; } .app-head .mk-takeaway { font-size: 13px; } }
 
-/* Set for reading: a 70-character measure, 15 px text, headings with tight tracking. */
-main { padding: 30px 32px 40px; }
-.md { max-width: 70ch; margin: 0 auto; font-size: 15px; line-height: 1.68; color: var(--mk-text-2); }
+/* Fluid panel width for reading, tables and code: fills the panel with responsive padding. */
+main { padding: clamp(18px, 2.5vw, 30px) var(--app-pad-x) 40px; }
+.md { width: 100%; font-size: 15px; line-height: 1.68; color: var(--mk-text-2); }
 .md h1 { font-size: 26px; line-height: 1.2; letter-spacing: -0.028em; color: var(--mk-text); margin: 0 0 6px; font-weight: 660; }
 .md h2 { font-size: 17px; letter-spacing: -0.015em; color: var(--mk-text); margin: 28px 0 8px; font-weight: 640; }
 .md h3, .md h4, .md h5, .md h6 { font-size: 15px; color: var(--mk-text); margin: 22px 0 6px; font-weight: 620; }
@@ -561,18 +562,21 @@ main { padding: 30px 32px 40px; }
 .md pre .c { color: var(--mk-text-3); }
 /* A quote is a soft callout, never a coloured stripe down its side. */
 .md blockquote { margin: 0 0 20px; padding: 12px 16px; border-radius: 10px; background: var(--mk-accent-soft); border: 1px solid color-mix(in srgb, var(--mk-accent) 22%, transparent); color: var(--mk-text); font-size: 15px; white-space: pre-line; }
-.md .table-wrap { overflow-x: auto; margin: 0 0 18px; }
-.md table { width: 100%; border-collapse: collapse; font-size: 14px; }
-.md th { text-align: left; font-size: 12px; color: var(--mk-text-3); font-weight: 600; padding: 6px 10px; border-bottom: 1px solid var(--mk-line-2); white-space: nowrap; }
-.md td { padding: 8px 10px; border-bottom: 1px solid var(--mk-line); color: var(--mk-text); vertical-align: top; }
+.md .table-wrap { width: 100%; overflow-x: auto; margin: 0 0 18px; }
+.md table { width: 100%; border-collapse: collapse; font-size: 14px; line-height: 1.5; }
+/* Keep normal words intact during table auto-sizing (body sets overflow-wrap: anywhere); only
+   long inline code/links break arbitrarily so they cannot blow out a narrow column. */
+.md th { text-align: left; font-size: 12px; color: var(--mk-text-3); font-weight: 600; padding: 6px 12px; border-bottom: 1px solid var(--mk-line-2); white-space: nowrap; overflow-wrap: break-word; }
+.md td { padding: 8px 12px; border-bottom: 1px solid var(--mk-line); color: var(--mk-text); vertical-align: top; overflow-wrap: break-word; }
+.md td code, .md td a { overflow-wrap: anywhere; }
 .md td.n { text-align: right; font-family: var(--mk-mono); font-size: 13px; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .md hr { border: 0; height: 1px; background: var(--mk-line-2); margin: 26px 0; }
-.comment { max-width: 70ch; font-size: 15px; margin: 30px auto 0; padding-top: 18px; border-top: 1px solid var(--mk-line); }
+.comment { width: 100%; font-size: 15px; margin: 30px 0 0; padding-top: 18px; border-top: 1px solid var(--mk-line); }
 .comment label { display: block; font-size: 13px; font-weight: 600; color: var(--mk-text); margin-bottom: 8px; }
 .comment textarea { min-height: 60px; }
 .comment .row { display: flex; align-items: center; gap: 12px; margin-top: 10px; flex-wrap: wrap; }
 .comment output { font-size: 13px; color: var(--mk-text-3); }
-@media (max-width: 520px) { main { padding: 18px 16px 24px; } .md h1 { font-size: 22px; } }
+@media (max-width: 520px) { main { padding-bottom: 24px; } .md h1 { font-size: 22px; } }
 </style></head><body><main id="app"></main>
 <script>
 "use strict";

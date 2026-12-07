@@ -118,13 +118,13 @@
 }
 
 /* ---------- page and header: the finding first ---------- */
-.mk-page { padding: 22px 26px 28px; max-width: 1180px; margin: 0 auto; container-type: inline-size; }
+.mk-page { width: 100%; padding: clamp(16px, 2vw, 26px) clamp(16px, 2.5vw, 32px) 28px; margin: 0 auto; container-type: inline-size; }
 .mk-head { display: flex; gap: 16px; align-items: flex-start; justify-content: space-between; flex-wrap: wrap; margin-bottom: 20px; }
 .mk-head > div:first-child { min-width: 0; flex: 1 1 300px; }
 .mk-title { margin: 0; font-size: 20px; line-height: 1.25; font-weight: 640; letter-spacing: -0.018em; color: var(--mk-text); text-wrap: pretty; }
 /* What the panel is about (repo, period). Trails the title; never sits above it. */
 .mk-scope { display: inline-block; font-size: 14px; font-weight: 450; letter-spacing: -0.005em; color: var(--mk-text-3); margin-left: 4px; }
-.mk-takeaway { margin: 6px 0 0; font-size: 15px; line-height: 1.5; color: var(--mk-text-2); max-width: 68ch; text-wrap: pretty; }
+.mk-takeaway { margin: 6px 0 0; font-size: 15px; line-height: 1.5; color: var(--mk-text-2); max-width: 96ch; text-wrap: pretty; }
 .mk-takeaway b, .mk-takeaway strong { color: var(--mk-text); font-weight: 600; }
 .mk-section { margin-top: 24px; }
 .mk-section > h2, .mk-h2 {
@@ -440,6 +440,7 @@ mk-icon { display: inline-flex; vertical-align: -2px; }
 mk-icon svg { width: 15px; height: 15px; }
 mk-chart, mk-stat, mk-meter { display: block; }
 mk-spark, mk-ring { display: inline-block; line-height: 0; }
+.mk-board .mk-board-rows { display: grid; gap: 12px; }
 .mk-board .mk-cell > .mk-card, .mk-board .mk-cell > .mk-stats { height: 100%; }
 
 /* Shared base of Muster's built-in panel apps, drawn on the kit's tokens (kit/kit.css comes first
@@ -472,12 +473,12 @@ mk-spark, mk-ring { display: inline-block; line-height: 0; }
   --font-mono: var(--mk-mono);
   --border-radius-sm: var(--mk-r-sm);
   --border-radius-md: 8px;
+  --app-pad-x: clamp(16px, 2.5vw, 32px);
 }
 * { box-sizing: border-box; }
 html { background: var(--mk-canvas); color: var(--mk-text); }
 body { margin: 0; font: 14px/1.55 var(--mk-font); overflow-wrap: anywhere; }
-main { padding: 22px 26px 24px; max-width: 1180px; margin: 0 auto; }
-@media (max-width: 520px) { main { padding: 16px 16px 18px; } }
+main { width: 100%; padding: clamp(16px, 2vw, 24px) var(--app-pad-x) clamp(18px, 2.5vw, 24px); margin: 0 auto; }
 h1, h2, h3 { line-height: 1.25; margin: 0; }
 h1 { font-size: 20px; font-weight: 640; letter-spacing: -0.018em; }
 h2 { font-size: 14px; font-weight: 620; color: var(--mk-text); margin: 0 0 10px; letter-spacing: -0.003em; }
@@ -2518,7 +2519,23 @@ main > .error { margin: 16px; }
     }
   }
   function board(el, d, warnings = []) {
-    el.innerHTML = `<div class="mk-page mk-board"><header class="mk-head"><div><h1 class="mk-title">${esc(d.title)}${d.scope ? ` <span class="mk-scope">${esc(d.scope)}</span>` : ""}</h1>${d.takeaway ? `<p class="mk-takeaway">${rich(d.takeaway)}</p>` : ""}</div></header>` + (warnings.length ? `<p class="mk-warnings">${esc(warnings.join("; "))}</p>` : "") + `<div class="mk-grid" style="--min:${clamp(d.min || 300, 160, 1200)}px">${d.blocks.map((b, i) => `<div class="mk-cell${b.span === "full" ? " mk-wide" : ""}${b.kind === "actions" ? " mk-actions" : ""}">${blockHtml(b, i)}</div>`).join("")}</div>` + (d.source ? `<footer class="mk-foot"><span class="mk-source">Source: ${esc(d.source)}</span></footer>` : "") + `</div>`;
+    const min = clamp(d.min || 300, 160, 1200);
+    const cell = (b, i) => `<div class="mk-cell${b.span === "full" ? " mk-wide" : ""}${b.kind === "actions" ? " mk-actions" : ""}">${blockHtml(b, i)}</div>`;
+    const sections = [];
+    let row = [];
+    const flush = () => {
+      if (!row.length) return;
+      sections.push(`<div class="mk-grid" style="--min:${min}px">${row.join("")}</div>`);
+      row = [];
+    };
+    d.blocks.forEach((b, i) => {
+      if (b.span === "full") {
+        flush();
+        sections.push(cell(b, i));
+      } else row.push(cell(b, i));
+    });
+    flush();
+    el.innerHTML = `<div class="mk-page mk-board"><header class="mk-head"><div><h1 class="mk-title">${esc(d.title)}${d.scope ? ` <span class="mk-scope">${esc(d.scope)}</span>` : ""}</h1>${d.takeaway ? `<p class="mk-takeaway">${rich(d.takeaway)}</p>` : ""}</div></header>` + (warnings.length ? `<p class="mk-warnings">${esc(warnings.join("; "))}</p>` : "") + `<div class="mk-board-rows">${sections.join("")}</div>` + (d.source ? `<footer class="mk-foot"><span class="mk-source">Source: ${esc(d.source)}</span></footer>` : "") + `</div>`;
     el.querySelectorAll(".mk-actions [data-send]").forEach((btn) => {
       const a = d.blocks.flatMap((b) => b.kind === "actions" ? b.items : []).find((x) => x.id === btn.dataset.send);
       btn._mkData = {

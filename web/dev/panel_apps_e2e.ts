@@ -439,6 +439,7 @@ export async function panelApps({ a, repo, shots, ok, check }: PanelAppsContext)
     check(await p.inApp(`document.querySelector('#q-limit-o0').getAttribute('aria-checked') === 'true' && /Recommended/.test(document.querySelector('#q-limit-o0').textContent)`),
       "the recommended answer is picked and marked");
     check((await p.inApp(`document.querySelector('#draft-row').textContent`)).includes("2 of 3 answered"), "two recommendations count as answers");
+    await p.click("h1");
     await p.inApp(`document.querySelector('#q-limit-o0').focus()`);
     await a.key("2");
     await p.waitIn(`document.querySelector('#q-limit-o1').getAttribute('aria-checked') === 'true' && document.activeElement?.id === 'q-limit-o1'`);
@@ -654,6 +655,19 @@ export async function panelApps({ a, repo, shots, ok, check }: PanelAppsContext)
       await p.waitIn(`document.querySelector(${JSON.stringify(ready)})`);
       check(String(await fonts(p)).includes("MK Inter"), `${name}: the bundled Inter font loaded (no network)`);
       await p.shots2(name);
+      if (app === "markdown") {
+        await p.zoom("fullscreen");
+        await a.sleep(250);
+        const m: { vw: number; tw: number; wrap: string } = await p.inApp(`(() => {
+          const tbl = document.querySelector('.md table');
+          const td = document.querySelector('.md td');
+          return { vw: innerWidth, tw: tbl ? tbl.getBoundingClientRect().width : 0, wrap: td ? getComputedStyle(td).overflowWrap : '' };
+        })()`);
+        check(m.tw > m.vw * 0.85, `markdown table uses responsive panel width (${Math.round(m.tw)} of ${m.vw} px)`);
+        check(m.wrap === "break-word", `markdown table cells keep words whole (overflow-wrap=${m.wrap})`);
+        await p.zoom("inline");
+        await a.sleep(200);
+      }
       await narrowShots(p, name);
       await close(p.pid);
     }
@@ -670,6 +684,19 @@ export async function panelApps({ a, repo, shots, ok, check }: PanelAppsContext)
     check((await b.inApp(`document.querySelectorAll('.mk-meter .mark').length`)) === 3, "meters with their pace ticks");
     check((await b.inApp(`document.querySelector('.mk-takeaway b')?.textContent`)) === "under", "the takeaway's **bold** renders");
     await b.shots2("board");
+    await b.zoom("fullscreen");
+    await a.sleep(250);
+    const bw: { vw: number; pw: number; rowFill: number } = await b.inApp(`(() => {
+      const page = document.querySelector('.mk-page');
+      const grid = document.querySelector('.mk-board-rows > .mk-grid');
+      const cells = grid ? [...grid.children] : [];
+      const sum = cells.reduce((n, c) => n + c.getBoundingClientRect().width, 0);
+      return { vw: innerWidth, pw: page?.getBoundingClientRect().width ?? 0, rowFill: grid ? sum / grid.getBoundingClientRect().width : 0 };
+    })()`);
+    check(bw.pw > bw.vw * 0.95, `board fills wide panel width (${Math.round(bw.pw)} of ${bw.vw} px)`);
+    check(bw.rowFill > 0.9, `board card row fills full grid width without empty tracks (${(bw.rowFill * 100).toFixed(0)}%)`);
+    await b.zoom("inline");
+    await a.sleep(200);
     // A plain action sends at once; the button says so and stays off until the agent updates.
     await b.click(`[data-send="export_csv"]`);
     await b.waitIn(`document.querySelector('[data-send="export_csv"]').dataset.state === 'sent'`);

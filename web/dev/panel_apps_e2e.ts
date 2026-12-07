@@ -658,13 +658,15 @@ export async function panelApps({ a, repo, shots, ok, check }: PanelAppsContext)
       if (app === "markdown") {
         await p.zoom("fullscreen");
         await a.sleep(250);
-        const m: { vw: number; tw: number; wrap: string } = await p.inApp(`(() => {
+        const m: { vw: number; tw: number; wrap: string; tabIndex: number } = await p.inApp(`(() => {
           const tbl = document.querySelector('.md table');
           const td = document.querySelector('.md td');
-          return { vw: innerWidth, tw: tbl ? tbl.getBoundingClientRect().width : 0, wrap: td ? getComputedStyle(td).overflowWrap : '' };
+          const box = document.querySelector('.md .table-wrap');
+          return { vw: innerWidth, tw: tbl ? tbl.getBoundingClientRect().width : 0, wrap: td ? getComputedStyle(td).overflowWrap : '', tabIndex: box ? box.tabIndex : -1 };
         })()`);
         check(m.tw > m.vw * 0.85, `markdown table uses responsive panel width (${Math.round(m.tw)} of ${m.vw} px)`);
         check(m.wrap === "break-word", `markdown table cells keep words whole (overflow-wrap=${m.wrap})`);
+        check(m.tabIndex === 0, `markdown table wrapper is keyboard-scrollable (tabIndex=${m.tabIndex})`);
         await p.zoom("inline");
         await a.sleep(200);
       }

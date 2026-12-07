@@ -847,6 +847,9 @@ main { padding: clamp(18px, 2.5vw, 30px) var(--app-pad-x) 40px; }
         }
         table.append(thead, tbody);
         const wrap = el("div", void 0, "table-wrap");
+        wrap.tabIndex = 0;
+        wrap.setAttribute("role", "region");
+        wrap.setAttribute("aria-label", "Table");
         wrap.appendChild(table);
         root.appendChild(wrap);
         continue;

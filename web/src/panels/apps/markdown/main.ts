@@ -99,6 +99,9 @@ export function render(root: HTMLElement, text: string) {
       }
       table.append(thead, tbody);
       const wrap = el("div", undefined, "table-wrap");
+      wrap.tabIndex = 0;
+      wrap.setAttribute("role", "region");
+      wrap.setAttribute("aria-label", "Table");
       wrap.appendChild(table);
       root.appendChild(wrap);
       continue;

@@ -1,0 +1,4 @@
+# Parked findings: fix/agy-human-origin-reset (one Sol high review, 7 Dec 2026)
+
+- 2026-12-07 | P2: Paste+Enter racing ahead of human-input commit keeps old chain for that turn | src/hub.rs:4992 | Rare race and intentional security boundary: if a human pastes and submits faster than the in-process attribution worker commits the keystroke marker (before spawning the hook subprocess), that single turn stays on the prior chain until the next prompt; this is the pre-existing `input_boundary` invariant shared with Claude and Codex (`src/hub.rs:6636`).
+- 2026-12-07 | P3: `MUSTER_ANTIGRAVITY_MCP=0` skips installing `muster-prompt` | src/adapters/antigravity.rs:246 | Rare non-default setup: only affects a daemon started with `MUSTER_ANTIGRAVITY_MCP=0` where an owner types directly into an Antigravity tab and still invokes `muster ask` via CLI; default live setup has MCP enabled.

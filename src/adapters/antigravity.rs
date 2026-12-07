@@ -195,11 +195,24 @@ fn claude_rules(source: Option<&Path>) -> anyhow::Result<Option<String>> {
     Ok(Some(text))
 }
 
+/// The agy `PreInvocation` hook that reports explicit user turns to Muster as
+/// `UserPromptSubmit`, so direct human typing resets the session's origin and hop count.
+fn prompt_hook(bin: &Path) -> Value {
+    json!({
+        "PreInvocation": [{
+            "type": "command",
+            "command": format!("{} hook antigravity UserPromptSubmit", claude::sh_quote(&bin.to_string_lossy())),
+            "timeout": 10,
+        }]
+    })
+}
+
 /// Build the credential file outside the previously shared tree. Only publish the
 /// completed directory once the old run's entries have been checked and removed.
-/// With `guards`, also the owner's guards (src/agy_guard.rs): their list in the session dir, out
-/// of the agent's workspace, and an agy hook file that runs them through `muster hook antigravity
-/// guard` (agy 1.5.13 loads `.agents/hooks.json` from an `--add-dir` folder too).
+/// With `mcp`, also installs `.agents/hooks.json` with `muster-prompt` (PreInvocation ->
+/// `muster hook antigravity UserPromptSubmit`, so direct human typing resets attribution) and,
+/// when `guards` is non-empty, `muster-guards` (src/agy_guard.rs) backed by the guard list in
+/// the session dir (agy 1.5.13 loads `.agents/hooks.json` from an `--add-dir` folder too).
 fn prepare_workspace(ctx: &SpawnCtx, mcp: bool, guards: &GuardConfig, rules: Option<&str>) -> anyhow::Result<std::path::PathBuf> {
     use std::os::unix::fs::DirBuilderExt;
     let workspace = ctx.session_dir.join(if mcp { "antigravity-workspace" } else { "antigravity-rules" });
@@ -230,9 +243,14 @@ fn prepare_workspace(ctx: &SpawnCtx, mcp: bool, guards: &GuardConfig, rules: Opt
         }
         if let Some(text) = rules { instructions.push_str(text); }
         crate::paths::write_private(&stage.join(".agents/AGENTS.md"), instructions.as_bytes())?;
-        if mcp && !(guards.guards.is_empty() && guards.stop.is_empty()) {
-            crate::paths::write_private(&guard_file, &serde_json::to_vec_pretty(guards)?)?;
-            let hooks = crate::agy_guard::hooks_json(&ctx.muster_bin, &guard_file, guards);
+        if mcp {
+            let mut hooks = if !(guards.guards.is_empty() && guards.stop.is_empty()) {
+                crate::paths::write_private(&guard_file, &serde_json::to_vec_pretty(guards)?)?;
+                crate::agy_guard::hooks_json(&ctx.muster_bin, &guard_file, guards)
+            } else {
+                json!({})
+            };
+            hooks["muster-prompt"] = prompt_hook(&ctx.muster_bin);
             crate::paths::write_private(&stage.join(".agents/hooks.json"), &serde_json::to_vec_pretty(&hooks)?)?;
         }
         match std::fs::remove_dir_all(&workspace) {
@@ -1059,23 +1077,32 @@ mod tests {
                 0
             );
         }
-        // No guards: no hook file and no guard list.
+        // No guards: no guard list and no muster-guards entry, but muster-prompt is installed.
         let hooks = workspace.join(".agents/hooks.json");
         let guard_list = dir.join(crate::agy_guard::CONFIG);
-        assert!(!hooks.exists() && !guard_list.exists());
+        let expected_prompt = json!({"PreInvocation": [{
+            "type": "command",
+            "command": "'/tmp/demo app/muster' hook antigravity UserPromptSubmit",
+            "timeout": 10
+        }]});
+        assert!(hooks.exists() && !guard_list.exists());
+        assert_eq!(read(&hooks), json!({"muster-prompt": expected_prompt}));
+        assert_eq!(std::fs::metadata(&hooks).unwrap().permissions().mode() & 0o077, 0);
         // The owner's guards: their list in the session dir (out of the agent's workspace), and a
-        // hook file in the workspace that runs them through Muster.
+        // hook file in the workspace that runs them alongside muster-prompt.
         let guards = GuardConfig { cwd: dir.to_string_lossy().into(), stop: vec![], guards: vec![crate::agy_guard::Guard { matcher: "Bash".into(), command: "demo-guard".into(), timeout_s: 10 }] };
         launch(&ctx, true, true, &user, &[], &guards, None).unwrap();
         assert_eq!(read(&guard_list), json!({"cwd": dir.to_string_lossy(), "guards": [{"matcher": "Bash", "command": "demo-guard", "timeout_s": 10}]}));
         let hook = &read(&hooks)["muster-guards"]["PreToolUse"][0]["hooks"][0];
         assert_eq!(hook["command"], format!("'/tmp/demo app/muster' hook antigravity guard {}", guard_list.display()));
+        assert_eq!(read(&hooks)["muster-prompt"], expected_prompt);
         for p in [&hooks, &guard_list] {
             assert_eq!(std::fs::metadata(p).unwrap().permissions().mode() & 0o077, 0);
         }
-        // The next run without guards drops both.
+        // The next run without guards drops the guard list and muster-guards, keeping muster-prompt.
         launch(&ctx, true, true, &user, &[], &empty, None).unwrap();
-        assert!(!hooks.exists() && !guard_list.exists());
+        assert!(hooks.exists() && !guard_list.exists());
+        assert_eq!(read(&hooks), json!({"muster-prompt": expected_prompt}));
         std::fs::remove_dir_all(workspace.join(".agents")).unwrap();
         let other = dir.join("fixture");
         std::fs::create_dir(&other).unwrap();

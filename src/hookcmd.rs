@@ -11,11 +11,13 @@
 //! - Body: the hook's JSON payload: the argv payload if given (Codex `notify` appends it as the
 //!   last argument), else stdin (Claude and Codex hooks). Oversized strings are truncated so a
 //!   huge tool result doesn't bloat the event log.
-//! - Antigravity's title callback accepts only `state`. Its stdin includes account data.
-//!   Only validated state, approval status and conversation id may reach either transport.
-//!   Beside it, only the quota buckets (used percentage and reset time), current context tokens
-//!   and window capacity go to `POST /usage/antigravity` (src/antigravity_usage.rs). The title command has no
-//!   stdout.
+//! - Antigravity's title callback accepts `state`, and its `PreInvocation` hook sends
+//!   `UserPromptSubmit`. Both strip account and workspace data to an allowlist: `state` keeps only
+//!   validated state, approval status and conversation id (and sends quota/context numbers beside
+//!   it to `POST /usage/antigravity`, src/antigravity_usage.rs) with no stdout; `UserPromptSubmit`
+//!   forwards only new explicit user turns (`invocationNum == 0` and newest transcript step
+//!   `USER_INPUT` / `USER_EXPLICIT`), keeps only `prompt` and `session_id`, and always prints `{}`
+//!   on stdout as agy's hook contract requires.
 //! - Also sends `X-Muster-Agent: <agent>` (informational only).
 //!
 //! Host-managed runs use `$MUSTER_HOOK_DB`: append to the application-owned durable inbox
@@ -68,6 +70,20 @@ fn session_token_from(var: impl Fn(&str) -> Option<String>) -> Option<String> {
 
 /// Returns the process exit code (always 0 unless the adapter wants to block the hook).
 pub fn run(agent: &str, event: &str, payload_arg: Option<String>) -> i32 {
+    run_to(agent, event, payload_arg, &mut std::io::stdout())
+}
+
+fn run_to(agent: &str, event: &str, payload_arg: Option<String>, out: &mut impl Write) -> i32 {
+    let agy_prompt = agent == "antigravity" && event == "UserPromptSubmit";
+    let code = run_inner(agent, event, payload_arg, out);
+    if agy_prompt {
+        let _ = writeln!(out, "{{}}");
+        let _ = out.flush();
+    }
+    code
+}
+
+fn run_inner(agent: &str, event: &str, payload_arg: Option<String>, out: &mut impl Write) -> i32 {
     let (Ok(url), Some(token)) = (std::env::var("MUSTER_URL"), session_token()) else {
         return 0;
     };
@@ -86,7 +102,7 @@ pub fn run(agent: &str, event: &str, payload_arg: Option<String>) -> i32 {
             antigravity_usage(&url, &token, &raw, last)
         })
         .flatten();
-    let code = forward(agent, event, url, token, &raw, &mut std::io::stdout());
+    let code = forward(agent, event, url, token, &raw, out);
     if let Some(usage) = usage {
         let _ = usage.recv_timeout(USAGE_WAIT);
     }
@@ -123,7 +139,7 @@ fn antigravity_usage(url: &str, token: &str, raw: &[u8], last: std::path::PathBu
 /// Forward one callback's payload to the daemon (its durable inbox, or HTTP).
 pub(crate) fn forward(agent: &str, event: &str, url: String, token: String, raw: &[u8], out: &mut impl Write) -> i32 {
     let Some(mut body) = callback_body(agent, event, raw) else { return 0 };
-    let last = (agent == "antigravity").then(|| {
+    let last = (agent == "antigravity" && event == "state").then(|| {
         let id = std::env::var("MUSTER_SESSION_ID").ok()?.parse().ok()?;
         Some(crate::paths::session_dir(id).join(crate::adapters::antigravity::LAST_STATE))
     }).flatten();
@@ -302,10 +318,12 @@ pub(crate) fn read_stdin() -> Vec<u8> {
 
 fn callback_body(agent: &str, event: &str, raw: &[u8]) -> Option<Vec<u8>> {
     if agent == "antigravity" {
-        return if event == "state" {
-            let value = serde_json::from_slice(raw).ok()?;
-            serde_json::to_vec(&antigravity_state(&value)?).ok()
-        } else { None };
+        let value = serde_json::from_slice(raw).ok()?;
+        return match event {
+            "state" => serde_json::to_vec(&antigravity_state(&value)?).ok(),
+            "UserPromptSubmit" => serde_json::to_vec(&antigravity_prompt(&value)?).ok(),
+            _ => None,
+        };
     }
     Some(shrink_payload(raw, agent == "claude" && event == "UserPromptSubmit"))
 }
@@ -330,6 +348,120 @@ pub(crate) fn antigravity_state(value: &serde_json::Value) -> Option<serde_json:
         state.insert("session_id".into(), id.into());
     }
     Some(Value::Object(state))
+}
+
+/// Antigravity's `PreInvocation` payload as a sanitized `UserPromptSubmit` body. Only the
+/// first invocation of a new explicit user turn passes (`invocationNum == 0` and the newest
+/// transcript step is `USER_INPUT` / `USER_EXPLICIT`), filtering out mid-turn tool steps,
+/// `Stop` continuations and background-task system wakeups.
+fn antigravity_prompt(value: &serde_json::Value) -> Option<serde_json::Value> {
+    use serde_json::{Map, Value};
+    let input = value.as_object()?;
+    if input.get("invocationNum").and_then(Value::as_u64).unwrap_or(0) != 0 {
+        return None;
+    }
+    let transcript = input.get("transcriptPath").and_then(Value::as_str)?;
+    if !last_transcript_step_is_user_explicit(std::path::Path::new(transcript)) {
+        return None;
+    }
+    let prompt = input.get("lastUserInput").and_then(Value::as_str)?;
+    let mut out = Map::new();
+    out.insert("prompt".into(), Value::String(shrink_prompt(prompt)));
+    if let Some(id) = input.get("conversationId").or_else(|| input.get("session_id")).and_then(Value::as_str)
+        && crate::agents::valid_resume_id(id)
+    {
+        out.insert("session_id".into(), id.into());
+    }
+    Some(Value::Object(out))
+}
+
+/// Daemon-side allowlist for an Antigravity `UserPromptSubmit` callback: only `prompt`
+/// and a valid `session_id` reach attribution or logging.
+pub(crate) fn antigravity_prompt_wire(value: &serde_json::Value) -> Option<serde_json::Value> {
+    use serde_json::{Map, Value};
+    let input = value.as_object()?;
+    let mut out = Map::new();
+    if let Some(prompt) = input.get("prompt").and_then(Value::as_str) {
+        out.insert("prompt".into(), Value::String(shrink_prompt(prompt)));
+    }
+    if let Some(id) = input.get("session_id").or_else(|| input.get("conversation_id")).and_then(Value::as_str)
+        && crate::agents::valid_resume_id(id)
+    {
+        out.insert("session_id".into(), id.into());
+    }
+    Some(Value::Object(out))
+}
+
+/// Whether the newest step recorded in agy's JSONL transcript is an explicit user prompt
+/// (`type: "USER_INPUT"`, `source: "USER_EXPLICIT"`). Reads from the tail so large
+/// conversations stay fast, and refuses symlinks/non-regular files.
+fn last_transcript_step_is_user_explicit(path: &std::path::Path) -> bool {
+    use std::io::{Seek, SeekFrom};
+    use std::os::unix::fs::OpenOptionsExt;
+    let Ok(mut file) = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+    else {
+        return false;
+    };
+    let Ok(meta) = file.metadata() else { return false };
+    if !meta.is_file() {
+        return false;
+    }
+    let len = meta.len();
+    if len == 0 {
+        return false;
+    }
+    for window in [64 * 1024u64, (MAX_STDIN as u64) * 2] {
+        let start = len.saturating_sub(window);
+        if file.seek(SeekFrom::Start(start)).is_err() {
+            return false;
+        }
+        let mut tail = Vec::new();
+        if (&file).take(len - start).read_to_end(&mut tail).is_err() {
+            return false;
+        }
+        while tail.last().is_some_and(|&b| b == b'\n' || b == b'\r') {
+            tail.pop();
+        }
+        if tail.is_empty() {
+            if start == 0 {
+                return false;
+            }
+            continue;
+        }
+        let line = match tail.iter().rposition(|&b| b == b'\n') {
+            Some(pos) => &tail[pos + 1..],
+            None if start == 0 => &tail[..],
+            None => continue,
+        };
+        let Ok(v) = serde_json::from_slice::<serde_json::Value>(line) else { return false };
+        return v.get("type").and_then(|t| t.as_str()) == Some("USER_INPUT")
+            && v.get("source").and_then(|s| s.as_str()) == Some("USER_EXPLICIT");
+    }
+    false
+}
+
+/// Preserve a complete `<pasted_content>` message envelope before truncating a long prompt.
+fn shrink_prompt(prompt: &str) -> String {
+    let mut s = if prompt.len() > MAX_STRING
+        && let Some((_, body)) = crate::agents::message_prompt(prompt)
+        && body.len() < prompt.len()
+    {
+        body.to_owned()
+    } else {
+        prompt.to_owned()
+    };
+    if s.len() > MAX_STRING {
+        let mut v = serde_json::Value::String(s);
+        truncate_strings_max(&mut v, MAX_STRING);
+        s = match v {
+            serde_json::Value::String(t) => t,
+            _ => String::new(),
+        };
+    }
+    s
 }
 
 /// Parse as JSON and truncate long strings; non-JSON input is sent as a JSON string.
@@ -520,6 +652,108 @@ mod tests {
         assert_eq!(callback_body("antigravity", "other", b"{}"), None);
         assert_eq!(callback_body("antigravity", "state", br#"{"session_id":"conv-demo-2"}"#).unwrap(),
                    br#"{"session_id":"conv-demo-2"}"#);
+    }
+
+    #[test]
+    fn antigravity_prompt_forwards_only_explicit_user_turns() {
+        use serde_json::{Value, json};
+        let dir = tempfile::tempdir().unwrap();
+        let transcript = dir.path().join("transcript_full.jsonl");
+        let user_step = json!({
+            "step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE",
+            "content": "<USER_REQUEST>\nask writer\n</USER_REQUEST>"
+        });
+        std::fs::write(&transcript, format!("{user_step}\n")).unwrap();
+        let base = |inv: u64, prompt: &str| {
+            serde_json::to_vec(&json!({
+                "artifactDirectoryPath": "/tmp/a",
+                "conversationId": "conv-demo-1",
+                "cwd": "/demo-app",
+                "email": "someone@example.invalid",
+                "hookEventName": "PreInvocation",
+                "initialNumSteps": 1,
+                "invocationNum": inv,
+                "lastUserInput": prompt,
+                "modelName": "gemini-4-neon-high",
+                "transcriptPath": transcript,
+                "workspacePaths": ["/demo-app"]
+            })).unwrap()
+        };
+        let bytes = callback_body("antigravity", "UserPromptSubmit", &base(0, "ask writer")).unwrap();
+        let wire = std::str::from_utf8(&bytes).unwrap();
+        assert!(!wire.contains("email") && !wire.contains("example.invalid") && !wire.contains("transcriptPath"));
+        assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), json!({
+            "prompt": "ask writer",
+            "session_id": "conv-demo-1"
+        }));
+        // Mid-turn model step after tool calls: not a new prompt.
+        assert_eq!(callback_body("antigravity", "UserPromptSubmit", &base(1, "ask writer")), None);
+        // Stop-hook continuation: invocationNum is 0 again, but latest step is SYSTEM_MESSAGE.
+        let cont_step = json!({
+            "step_index": 1, "source": "SYSTEM", "type": "SYSTEM_MESSAGE", "status": "DONE",
+            "content": "<SYSTEM_MESSAGE>\nStop hook blocked termination: keep going\n</SYSTEM_MESSAGE>"
+        });
+        std::fs::write(&transcript, format!("{user_step}\n{cont_step}\n")).unwrap();
+        assert_eq!(callback_body("antigravity", "UserPromptSubmit", &base(0, "ask writer")), None);
+        // Long pasted envelope unwraps before truncation so parse_envelope still reads its id.
+        std::fs::write(&transcript, format!("{user_step}\n")).unwrap();
+        let long_body = format!("[muster msg 42 from writer origin=lead hop=8]\n{}", "a".repeat(MAX_STRING));
+        let wrapped = format!("<pasted_content id=\"076a\">\n{long_body}\n</pasted_content id=\"076a\">");
+        let saved: Value = serde_json::from_slice(&callback_body("antigravity", "UserPromptSubmit", &base(0, &wrapped)).unwrap()).unwrap();
+        assert_eq!(crate::agents::parse_envelope(saved["prompt"].as_str().unwrap()), Some(42));
+        // Large transcript line (> 64 KiB) falls back to the wider tail window; symlinks are refused.
+        let huge_step = json!({
+            "step_index": 2, "source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE",
+            "content": "x".repeat(80 * 1024)
+        });
+        std::fs::write(&transcript, format!("{cont_step}\n{huge_step}\n")).unwrap();
+        assert!(callback_body("antigravity", "UserPromptSubmit", &base(0, "big prompt")).is_some());
+        let link = dir.path().join("link.jsonl");
+        std::os::unix::fs::symlink(&transcript, &link).unwrap();
+        assert!(!last_transcript_step_is_user_explicit(&link));
+        assert!(!last_transcript_step_is_user_explicit(&dir.path().join("missing.jsonl")));
+        // run_to always writes `{}\n` on stdout even when env is unset or payload is skipped.
+        let mut out = Vec::new();
+        assert_eq!(run_to("antigravity", "UserPromptSubmit", Some("not json".into()), &mut out), 0);
+        assert_eq!(out, b"{}\n");
+        // Identical prompts both forward over loopback HTTP (never deduplicated against LAST_STATE).
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let mut got = Vec::new();
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                let mut req = Vec::new();
+                let mut buf = [0u8; 4096];
+                loop {
+                    let n = stream.read(&mut buf).unwrap();
+                    if n == 0 { break }
+                    req.extend_from_slice(&buf[..n]);
+                    let s = String::from_utf8_lossy(&req);
+                    if let Some(i) = s.find("\r\n\r\n") {
+                        let len: usize = s.lines().find_map(|l| l.strip_prefix("Content-Length: "))
+                            .and_then(|v| v.trim().parse().ok()).unwrap_or(0);
+                        if req.len() >= i + 4 + len { break }
+                    }
+                }
+                got.push(String::from_utf8_lossy(&req).to_string());
+                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            }
+            got
+        });
+        let raw = base(0, "same prompt");
+        for _ in 0..2 {
+            let mut buf = Vec::new();
+            assert_eq!(forward("antigravity", "UserPromptSubmit", url.clone(), "tok".into(), &raw, &mut buf), 0);
+            assert!(buf.is_empty());
+        }
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 2);
+        for req in &requests {
+            assert!(req.starts_with("POST /hook/UserPromptSubmit HTTP/1.1\r\n"), "{req}");
+            assert!(req.contains(r#""prompt":"same prompt""#), "{req}");
+        }
     }
 
     #[test]

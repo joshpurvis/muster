@@ -326,7 +326,7 @@ async fn dispatch_inner(hub: &Arc<Hub>, who: &Principal, method: &str, params: V
         }
         // The human's own answer: only a click in Muster's window (`question_from_window`), never
         // the CLI, `/api/rpc` or a script, so no agent can answer as the human through them.
-        "question.answer" | "question.undo" => Err(RpcError(ANSWER_BY_CLICK.into())),
+        "question.answer" | "question.undo" | "question.dismiss" => Err(RpcError(ANSWER_BY_CLICK.into())),
         "question.start_at" => {
             // The human's: never from a session (the CLI sends `$MUSTER_SESSION_ID`).
             human_only(who, method, &params)?;
@@ -1896,13 +1896,14 @@ async fn addon_window_call(hub: &Arc<Hub>, method: &str, params: Value) -> RpcRe
     Ok(json!({}))
 }
 
-/// Refusal for `question.answer` and `question.undo` from anywhere but a click in the window.
+/// Refusal for `question.answer`, `question.undo` and `question.dismiss` from anywhere but a click in the window.
 pub const ANSWER_BY_CLICK: &str = "only a click in Muster's window answers a question as you (or takes an answer back): \
     open the Questions tab there. An agent records an answer you gave it in chat with record_answer";
 
-/// `question.answer` (`{id, pick?: [letters], words?}`) and `question.undo` (`{id}`): the human
-/// answers a question in the Questions tab, or takes that answer back, only with a click in their
-/// own window (`from_window`): an answer from there goes to the asker as the human's own words.
+/// `question.answer` (`{id, pick?: [letters], words?}`), `question.undo` (`{id}`) and
+/// `question.dismiss` (`{id}` or `{ids}`): the human answers a question in the Questions tab,
+/// takes that answer back, or dismisses failed delivery warnings, only with a click in their
+/// own window (`from_window`).
 pub async fn question_from_window(hub: &Arc<Hub>, who: &Principal, conn: u64, link: &WsLink, method: &str, params: Value)
     -> RpcResult {
     require_local(who, method)?;
@@ -1925,10 +1926,27 @@ pub async fn question_from_window(hub: &Arc<Hub>, who: &Principal, conn: u64, li
         #[serde(default)]
         at: Option<i64>,
     }
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct D {
+        #[serde(default)]
+        id: Option<i64>,
+        #[serde(default)]
+        ids: Option<Vec<i64>>,
+    }
     Ok(match method {
         "question.answer" => {
             let p: P = parse(params)?;
             crate::questions::answer_in_tab(hub, p.id, p.pick, &p.words, crate::questions::TAB_HOLD).await?
+        }
+        "question.dismiss" => {
+            let d: D = parse(params)?;
+            let (ids, strict) = match (d.id, d.ids) {
+                (Some(id), None) => (vec![id], true),
+                (None, Some(ids)) => (ids, false),
+                _ => return Err(RpcError("question.dismiss takes either id or ids".into())),
+            };
+            crate::questions::dismiss(hub, &ids, strict)?
         }
         _ => {
             let u: U = parse(params)?;
@@ -2820,7 +2838,7 @@ async fn handle_request(
             });
         }
         // Answering a question as the human: only a click in a UI window (see `question_from_window`).
-        "question.answer" | "question.undo" => {
+        "question.answer" | "question.undo" | "question.dismiss" => {
             let (hub, who, resp, link) = (hub.clone(), who.clone(), resp.clone(), link.clone());
             tokio::spawn(async move {
                 let r = question_from_window(&hub, &who, conn, &link, &req.method, req.params).await;
@@ -4629,5 +4647,14 @@ mod tests {
             assert!(!refused(&r), "{method} while on: {r}");
         }
         hub.set_pid_for_test(2, None);
+    }
+
+    #[tokio::test]
+    async fn question_dismiss_requires_window_click() {
+        let (hub, _st, peer, _cli) = hub_with_cli_connection();
+        let r = http(&hub, peer, "question.dismiss", json!({"id": 1})).await;
+        assert!(error_text(&r).contains("only a click in Muster's window"), "{r}");
+        let err = call(&hub, "question.dismiss", json!({"ids": [1, 2]})).await.unwrap_err();
+        assert!(err.contains("only a click in Muster's window"), "{err}");
     }
 }

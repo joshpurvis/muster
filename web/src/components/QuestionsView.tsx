@@ -12,7 +12,7 @@ import { RewriteLine, RewriteDetails } from "./CardRewrite.tsx";
 import { createContext, type ComponentChildren } from "preact";
 import { useContext, useId, useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import {
-  afterAnswer, ageText, answeredQuestions, choose, clockText, type Draft, draftFor, drafts, HOLD_SECONDS, howText,
+  afterAnswer, ageText, answeredQuestions, choose, clockText, dismissQuestions, type Draft, draftFor, drafts, HOLD_SECONDS, howText,
   loadPicture, matrixLetters, notDelivered, openQuestions, pickedText, pictures, questions, questionsFilter, readyToSend, refreshQuestion, selectedQuestion,
   sendAnswer, sendsText, setDraft, typeWords, undoAnswer, whatHappened, whoText,
 } from "../questions.ts";
@@ -71,6 +71,7 @@ export function QuestionsView() {
   const [narrow, setNarrow] = useState(false);
   /** Narrow: the question is shown instead of the list. */
   const [paging, setPaging] = useState(false);
+  const [dismissingAll, setDismissingAll] = useState(false);
   const [zoom, setZoom] = useState<{
     questionId: number; answeredAt?: number; index: number; opener: HTMLButtonElement;
   } | null>(null);
@@ -88,6 +89,7 @@ export function QuestionsView() {
   const filter = questionsFilter.value;
   const open = openQuestions.value;
   const answered = answeredQuestions.value;
+  const failedIds = answered.filter((q) => notDelivered(q.answer?.delivery)).map((q) => q.id);
   const list = filter === "open" ? open : answered;
   // An automatically displayed card can move down the list while its picture is open.
   const chosenId = zoom?.questionId ?? selectedQuestion.value;
@@ -154,6 +156,12 @@ export function QuestionsView() {
           onClick={() => showFilter("answered")}>
           Answered <span class="qv-n">{answered.length}</span>
         </button>
+        {failedIds.length > 0 && (
+          <button type="button" class="qv-chip qv-bar-dismiss" disabled={dismissingAll}
+            onClick={async () => { setDismissingAll(true); await dismissAll(failedIds); setDismissingAll(false); }}>
+            Dismiss {failedIds.length} not delivered
+          </button>
+        )}
       </div>
       <div class="qv-body" inert={!!viewing}>
         <QuestionList list={list} filter={filter} current={current} now={now} onPick={pick} />
@@ -209,11 +217,15 @@ function QuestionList({ list, filter, current, now, onPick }: {
                 {q.product && <><span>{q.product}</span><span aria-hidden="true">·</span></>}
                 <span>{q.asker.label}</span>
                 {q.status === "open" && <><span aria-hidden="true">·</span><span>{ageText(now - q.created_at)}</span></>}
-                {notDelivered(q.answer?.delivery) ? <span class="qv-tag delivery-failed">Not delivered</span> : q.answer && (
-                  <span class="qv-tag ans">
-                    {q.answer.picked.length ? `${q.answer.picked.join(", ")} ✓` : "answered ✓"}
-                  </span>
-                )}
+                {notDelivered(q.answer?.delivery)
+                  ? <span class="qv-tag delivery-failed">Not delivered</span>
+                  : q.answer?.delivery.dismissed_at != null
+                  ? <span class="qv-tag dismissed">Dismissed</span>
+                  : q.answer && (
+                    <span class="qv-tag ans">
+                      {q.answer.picked.length ? `${q.answer.picked.join(", ")} ✓` : "answered ✓"}
+                    </span>
+                  )}
               </span>
             </button>
             </div>
@@ -681,6 +693,25 @@ function Answering({ q, now }: { q: Question; now: number }) {
   </>;
 }
 
+async function dismissOne(q: Question) {
+  try {
+    await dismissQuestions([q.id], true);
+    toast("info", `Dismissed ${q.number}’s delivery warning`, 4000);
+  } catch (e) {
+    toast("error", `Couldn't dismiss ${q.number}: ${errText(e)}`);
+  }
+}
+
+async function dismissAll(ids: number[]) {
+  try {
+    const res = await dismissQuestions(ids);
+    const n = res.dismissed.length;
+    toast("info", n === 0 ? "Delivery warnings already dismissed" : n === 1 ? "Dismissed 1 delivery warning" : `Dismissed ${n} delivery warnings`, 4000);
+  } catch (e) {
+    toast("error", `Couldn't dismiss delivery warnings: ${errText(e)}`);
+  }
+}
+
 async function undo(q: Question) {
   try {
     await undoAnswer(q);
@@ -724,6 +755,12 @@ function Answered({ q, now }: { q: Question; now: number }) {
         <div><span>What happened</span><span class={cx(happened.warn && "qv-warn")} aria-live="polite">{happened.text}</span></div>
       </div>
       <div class="qv-acts">
+        {notDelivered(a.delivery) && (
+          <button type="button" class="qv-btn" disabled={busy}
+            onClick={async () => { setBusy(true); await dismissOne(q); setBusy(false); }}>
+            Dismiss
+          </button>
+        )}
         {q.can_undo && (
           <button type="button" class="qv-btn" disabled={busy}
             onClick={async () => { setBusy(true); await undo(q); setBusy(false); }}>

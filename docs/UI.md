@@ -464,11 +464,13 @@ human"); the **Questions** tab is where the human sees and answers them (`web/sr
   answer kept to change. Each answer's toast takes back that answer only, never one given after it.
   Once the asker has it, or it was typed into the asker's box (a dialog then put it back in the
   queue), Undo is refused.
-- **Answered** includes the 50 most recent answers and all outstanding delivery failures. A temporary
+- **Answered** includes the 50 most recent answers and all undismissed delivery failures. A temporary
   refusal leaves an amber line on the card, for example “Muster tries again at 05:40.” Muster
   retries every ten minutes for up to 24 hours, including after a backend restart. A permanent
   failure or an expired retry shows a red **Not delivered** mark on the row and counts in the
-  Questions tab badge. Delivery clears the mark. Undo returns a tab answer to Open.
+  Questions tab badge. Delivery clears the mark; **Dismiss** on the card (or **Dismiss N not delivered**
+  in the toolbar) clears the warning from the badge and marks the row **Dismissed**. Undo returns a
+  tab answer to Open. Removing a named agent withdraws its open questions so orphaned cards don't pile up.
   Each page shows **Your answer** (or "The answer" when a lead
   recorded it from chat), what was not chosen, **How** (here, or told to a lead in chat) and
   **What happened** (on its way, waiting for the asker's current step, read at a time, or why it

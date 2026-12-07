@@ -151,9 +151,9 @@ export function howText(q: Question, now: number = Date.now()): string {
   return `You told ${by} in chat ("${a.words}"); ${by} recorded it here, ${when}.`;
 }
 
-/** A refusal stays amber while a retry is scheduled. Old failed deliveries have no timer. */
-export function notDelivered(d?: Pick<QuestionAnswer["delivery"], "status" | "retry_at">): boolean {
-  return (d?.status === "refused" || d?.status === "undelivered") && d.retry_at == null;
+/** A refusal stays amber while a retry is scheduled. Dismissed failures no longer warn. */
+export function notDelivered(d?: Pick<QuestionAnswer["delivery"], "status" | "retry_at" | "dismissed_at">): boolean {
+  return (d?.status === "refused" || d?.status === "undelivered") && d.retry_at == null && d.dismissed_at == null;
 }
 
 export function questionBadgeCount(qs: Iterable<Question>): number {
@@ -190,12 +190,19 @@ export function whatHappened(q: Question, now: number = Date.now()): { text: str
     case "not_needed":
       return { text: a.delivery.note ?? "Nothing to send: the one who recorded it is the asker." };
     case "refused":
-    case "undelivered":
+    case "undelivered": {
+      const reason = (a.delivery.note ?? "no reason given").replace(/^not delivered( to [^:]+)?: /, "");
+      if (a.delivery.dismissed_at != null) {
+        return {
+          text: `${fresh}It didn't reach ${to}: ${reason}. Dismissed ${clockText(a.delivery.dismissed_at, now)}.`,
+        };
+      }
       return {
         warn: true,
-        text: `${fresh}It didn't reach ${to}: ${(a.delivery.note ?? "no reason given").replace(/^not delivered( to [^:]+)?: /, "")}.` +
+        text: `${fresh}It didn't reach ${to}: ${reason}.` +
           (a.delivery.retry_at != null ? ` ${retryText(a.delivery.retry_at, a.at, now)}` : q.can_undo ? " Undo it to answer again." : ""),
       };
+    }
   }
 }
 

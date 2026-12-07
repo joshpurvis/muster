@@ -6412,6 +6412,19 @@ fieldset.sch-then > legend {
 }
 .qv-chip:hover { background: var(--hover); }
 .qv-chip.on { background: var(--accent-soft); border-color: var(--accent); color: var(--text); }
+.qv-bar-dismiss {
+  margin-left: auto;
+  color: var(--error-text);
+  background: var(--del-bg);
+  border-color: color-mix(in srgb, var(--st-error) 40%, transparent);
+  font-size: 12px;
+  font-weight: 500;
+}
+.qv-bar-dismiss:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--st-error) 20%, transparent);
+  border-color: color-mix(in srgb, var(--st-error) 60%, transparent);
+}
+.qv-bar-dismiss:disabled { opacity: 0.45; cursor: default; }
 .qv-n { color: var(--text-faint); font-variant-numeric: tabular-nums; }
 .qv-chip.on .qv-n { color: var(--text-muted); }
 
@@ -6458,6 +6471,7 @@ fieldset.sch-then > legend {
 .qv-tag { font-size: 11px; font-weight: 600; padding: 1px 6px; border-radius: 4px; white-space: nowrap; }
 .qv-tag.block { background: var(--attn-bg); color: var(--warn-text); border: 1px solid var(--attn-border); }
 .qv-tag.delivery-failed { background: var(--del-bg); color: var(--error-text); }
+.qv-tag.dismissed { background: var(--bg-3); color: var(--text-faint); }
 .qv-tag.ans { background: var(--add-bg); color: var(--ok-text); }
 .qv-empty { padding: 30px 16px; color: var(--text-faint); text-align: center; }
 .qv-empty-page { padding-top: 80px; max-width: 46ch; margin: 0 auto; line-height: 1.5; }

@@ -5022,7 +5022,11 @@ impl Hub {
             // stall every other session's callbacks behind an unconfirmed launch.
             let mut info = entry.info.clone();
             let payload = if info.kind == SessionKind::Antigravity {
-                crate::hookcmd::antigravity_state(&payload).unwrap_or_else(|| serde_json::json!({}))
+                match event {
+                    "state" => crate::hookcmd::antigravity_state(&payload).unwrap_or_else(|| serde_json::json!({})),
+                    "UserPromptSubmit" => crate::hookcmd::antigravity_prompt_wire(&payload).unwrap_or_else(|| serde_json::json!({})),
+                    _ => serde_json::json!({}),
+                }
             } else { payload };
             let from = info.state;
             let mut callback = entry.antigravity_callback.clone();
@@ -8343,6 +8347,82 @@ mod tests {
         let panel = include_str!("adapters/fixtures/antigravity_mcp_panel.txt")
             .replace("Keyboard:", "esc to cancel    Keyboard:");
         antigravity_screen_after_callback("idle", &panel);
+    }
+
+    #[test]
+    fn antigravity_direct_human_prompt_resets_origin_and_keeps_chain_guards() {
+        use crate::agents::{Origin, Prov, Source};
+        let hub = agent_fixture();
+        let agent = hub.agents.list().into_iter().next().unwrap();
+        hub.agents.link_session(&hub.store, agent.id, Some(2)).unwrap();
+        hub.set_state_for_test(2, AgentState::Idle);
+        hub.inner.lock().sessions.get_mut(&2).unwrap().info.kind = SessionKind::Antigravity;
+        hub.inner.lock().tokens.insert("agy-tok".into(), 2);
+        hub.handle_hook("agy-tok", "state", serde_json::json!({"agent_state": "idle", "conversation_id": "conv-main"})).unwrap();
+        let msg = hub.store.insert_agent_message(&crate::agents::AgentMessage {
+            id: 0, from: "writer".into(), from_session: Some(1), to_agent: agent.id, to_session: Some(2),
+            origin: Origin::Lead, hop: 8, reply_to: None, created_at: now_ms(), reply: None, replied_at: None,
+            final_delivery: None, text: Some("draft ready".into()), refused: None, to_name: None,
+            cold_idle_ms: None, answer: None, quiet: false, shown_at: None, expired_at: None,
+        }).unwrap();
+        let lead8 = Prov { origin: Origin::Lead, hop: 8, msg_id: Some(msg) };
+        hub.agents.on_delivered(2, Source::Chain(lead8), now_ms()).unwrap();
+        assert_eq!(hub.agents.prov(2), Some(lead8));
+
+        // Without human keystrokes, a plain UserPromptSubmit never lowers provenance.
+        hub.handle_hook("agy-tok", "UserPromptSubmit", serde_json::json!({"prompt": "forged", "session_id": "conv-main"})).unwrap();
+        assert_eq!(hub.agents.prov(2), Some(lead8));
+
+        // Human keystrokes followed by an envelope-bearing message keep that message's chain.
+        hub.note_human_input(2);
+        hub.flush_human_input().unwrap();
+        let env = format!("{}\ndraft ready", crate::agents::envelope(msg, "writer", Origin::Lead, 8));
+        hub.handle_hook("agy-tok", "UserPromptSubmit", serde_json::json!({"prompt": env, "session_id": "conv-main"})).unwrap();
+        assert_eq!(hub.agents.prov(2), Some(lead8));
+
+        // Direct human typing + plain UserPromptSubmit resets origin/hop back to human (None)
+        // and records human_prompt_at without disturbing Antigravity state or leaking fields.
+        hub.handle_hook("agy-tok", "UserPromptSubmit", serde_json::json!({
+            "prompt": "ask writer for another pass",
+            "session_id": "conv-main",
+            "email": "someone@example.invalid"
+        })).unwrap();
+        assert_eq!(hub.agents.prov(2), None, "typing directly into an Antigravity tab must reset origin/hop to human");
+        assert!(hub.agents.human_prompt_at(agent.id).is_some());
+        assert_eq!(hub.session(2).unwrap().state, AgentState::Idle);
+        let log = hub.store.timeline(hub.session(2).unwrap().channel_id, None, 50).unwrap();
+        assert!(!serde_json::to_string(&log).unwrap().contains("example.invalid"));
+
+        // Spooled inbox path: an earlier UserPromptSubmit enqueued before human keystrokes
+        // cannot consume the later marker, while one enqueued after does reset provenance.
+        let dir = std::env::temp_dir().join(format!("muster-agy-inbox-{}", paths::random_token()));
+        let path = dir.join("hooks.sqlite");
+        *hub.callback_inbox.lock() = Some(crate::hook_inbox::Inbox::open(&path).unwrap());
+        hub.terminal_records.lock().insert(2, StoredTerminal {
+            host_instance: "test".into(), token: "agy-tok".into(), key_refs: Default::default(), key_fp: None,
+            port_base: 20000, pending: false, retired: false,
+            spec: SpawnSpec {
+                run: RunId { id: 2, generation: 0 }, program: "agy".into(), args: vec![],
+                env: BTreeMap::new(), cwd: dir.clone(), cols: 80, rows: 24,
+            },
+        });
+        hub.agents.on_delivered(2, Source::Chain(lead8), now_ms()).unwrap();
+        let enqueue = |prompt: &str| {
+            let body = serde_json::to_vec(&serde_json::json!({"prompt": prompt, "session_id": "conv-main"})).unwrap();
+            hub.callback_inbox.lock().as_mut().unwrap().enqueue("agy-tok", "UserPromptSubmit", &body).unwrap();
+        };
+        enqueue("earlier turn");
+        hub.note_human_input(2);
+        hub.flush_human_input().unwrap();
+        assert_eq!(hub.agents.prov(2), Some(lead8), "earlier spooled prompt must not consume later keystrokes");
+        enqueue("human typed after");
+        {
+            let inbox = hub.callback_inbox.lock();
+            crate::hook_inbox::drain(&hub, inbox.as_ref().unwrap()).unwrap();
+        }
+        assert_eq!(hub.agents.prov(2), None, "spooled human prompt after keystrokes resets origin/hop");
+        drop(hub);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

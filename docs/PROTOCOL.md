@@ -1430,7 +1430,18 @@ agent "tool call denied by pre-tool hook: <reason>"), `"ask"` asks the human eve
 agy with JSON within the slowest guard's timeout (agy 1.5.13 blocks a call whose hook fails);
 when it can't read agy's input or the guard list it asks, and when a guard's answer on stdout is
 past 1 MiB, or rewrites the call (`updatedInput`, which agy can't take). No guards configured: no
-hook file.
+guard list and no `muster-guards` entry; the hook file is still written for `muster-prompt`.
+
+**Prompt attribution** (`muster-prompt` in `antigravity-workspace/.agents/hooks.json`). At every
+launch with the private workspace, Muster registers a `PreInvocation` hook running
+`muster hook antigravity UserPromptSubmit`. It always answers agy with `{}` on stdout and exits 0.
+Only the first invocation of an explicit user turn (`invocationNum == 0` and the newest step in
+`transcriptPath` is `USER_INPUT` / `USER_EXPLICIT`) is forwarded, stripped to `prompt` and
+`session_id` (excluding mid-turn tool steps, `Stop` continuations and system wakeups). On the
+daemon, it feeds the same `UserPromptSubmit` attribution path as Claude and Codex: direct human
+typing into an Antigravity tab resets origin/hop back to `human` / `0` and updates
+`human_prompt_at`, while an envelope-bearing agent message keeps its chain and an unconfirmed hook
+never lowers provenance on its own.
 
 For Stop hooks, the same hook file registers one `muster hook antigravity stop <list>`
 handler. It gives each command Claude Code's Stop input, including the conversation ID,

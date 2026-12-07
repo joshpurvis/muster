@@ -369,7 +369,8 @@ numbers, the evidence, and a source line. They share the kit's colour tokens (te
 more on every surface in both themes, series colours at 3:1) and its two bundled fonts, which
 Muster inlines when it serves the panel, so nothing loads from the network.
 
-**`markdown`**: `{markdown}`. Set for reading (a 70-character measure): headings, paragraphs,
+**`markdown`**: `{markdown}`. Laid out responsively across the panel width (fluid tables, code
+blocks and prose): headings, paragraphs,
 lists, `- [ ]`/`- [x]` checklists, `>` quotes (a soft callout), fenced code with its language
 shown, tables (columns of numbers right-aligned), `---` rules, inline code, bold, italic and
 http(s) links (opened in the system browser). The paragraph right under the `#` title reads

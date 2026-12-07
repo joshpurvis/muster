@@ -42,11 +42,27 @@ function blockHtml(b: Block, i: number): string {
 
 /** Draw a validated Board into `el` (its charts are live kit charts). */
 export function board(el: HTMLElement, d: Board, warnings: string[] = []) {
+  const min = clamp(d.min || 300, 160, 1200);
+  const cell = (b: Block, i: number) =>
+    `<div class="mk-cell${b.span === "full" ? " mk-wide" : ""}${b.kind === "actions" ? " mk-actions" : ""}">${blockHtml(b, i)}</div>`;
+  // Group contiguous non-full blocks into their own auto-fit grid so a full-width block above or
+  // below never leaves empty grid tracks beside a two-card row on wide panels.
+  const sections: string[] = [];
+  let row: string[] = [];
+  const flush = () => {
+    if (!row.length) return;
+    sections.push(`<div class="mk-grid" style="--min:${min}px">${row.join("")}</div>`);
+    row = [];
+  };
+  d.blocks.forEach((b, i) => {
+    if (b.span === "full") { flush(); sections.push(cell(b, i)); }
+    else row.push(cell(b, i));
+  });
+  flush();
   el.innerHTML = `<div class="mk-page mk-board"><header class="mk-head"><div><h1 class="mk-title">${esc(d.title)}${d.scope ? ` <span class="mk-scope">${esc(d.scope)}</span>` : ""}</h1>` +
     `${d.takeaway ? `<p class="mk-takeaway">${rich(d.takeaway)}</p>` : ""}</div></header>` +
     (warnings.length ? `<p class="mk-warnings">${esc(warnings.join("; "))}</p>` : "") +
-    `<div class="mk-grid" style="--min:${clamp(d.min || 300, 160, 1200)}px">${d.blocks.map((b, i) =>
-      `<div class="mk-cell${b.span === "full" ? " mk-wide" : ""}${b.kind === "actions" ? " mk-actions" : ""}">${blockHtml(b, i)}</div>`).join("")}</div>` +
+    `<div class="mk-board-rows">${sections.join("")}</div>` +
     (d.source ? `<footer class="mk-foot"><span class="mk-source">Source: ${esc(d.source)}</span></footer>` : "") + `</div>`;
   el.querySelectorAll<Btn>(".mk-actions [data-send]").forEach((btn) => {
     const a = d.blocks.flatMap((b) => b.kind === "actions" ? b.items : []).find((x) => x.id === btn.dataset.send);

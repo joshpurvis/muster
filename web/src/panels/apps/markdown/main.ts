@@ -1,7 +1,7 @@
-// The markdown app: the agent's Markdown set for reading (a 70-character measure, 15 px text),
-// and a box to send the agent a comment. A small, safe subset of Markdown, built as DOM nodes
-// (never as HTML): headings, paragraphs, lists and checklists, quotes, code blocks with their
-// language, tables, rules, and inline code, bold, italic and http(s) links.
+// The markdown app: the agent's Markdown laid out responsively across the panel width (15 px text,
+// fluid tables and code blocks), and a box to send the agent a comment. A small, safe subset of
+// Markdown, built as DOM nodes (never as HTML): headings, paragraphs, lists and checklists, quotes,
+// code blocks with their language, tables, rules, and inline code, bold, italic and http(s) links.
 import { openLink, sendText, startApp } from "../shared/client.ts";
 import { iconEl } from "../../kit/icons.ts";
 
@@ -99,6 +99,9 @@ export function render(root: HTMLElement, text: string) {
       }
       table.append(thead, tbody);
       const wrap = el("div", undefined, "table-wrap");
+      wrap.tabIndex = 0;
+      wrap.setAttribute("role", "region");
+      wrap.setAttribute("aria-label", "Table");
       wrap.appendChild(table);
       root.appendChild(wrap);
       continue;

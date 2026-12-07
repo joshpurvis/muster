@@ -2063,7 +2063,23 @@
     }
   }
   function board(el, d, warnings = []) {
-    el.innerHTML = `<div class="mk-page mk-board"><header class="mk-head"><div><h1 class="mk-title">${esc(d.title)}${d.scope ? ` <span class="mk-scope">${esc(d.scope)}</span>` : ""}</h1>${d.takeaway ? `<p class="mk-takeaway">${rich(d.takeaway)}</p>` : ""}</div></header>` + (warnings.length ? `<p class="mk-warnings">${esc(warnings.join("; "))}</p>` : "") + `<div class="mk-grid" style="--min:${clamp(d.min || 300, 160, 1200)}px">${d.blocks.map((b, i) => `<div class="mk-cell${b.span === "full" ? " mk-wide" : ""}${b.kind === "actions" ? " mk-actions" : ""}">${blockHtml(b, i)}</div>`).join("")}</div>` + (d.source ? `<footer class="mk-foot"><span class="mk-source">Source: ${esc(d.source)}</span></footer>` : "") + `</div>`;
+    const min = clamp(d.min || 300, 160, 1200);
+    const cell = (b, i) => `<div class="mk-cell${b.span === "full" ? " mk-wide" : ""}${b.kind === "actions" ? " mk-actions" : ""}">${blockHtml(b, i)}</div>`;
+    const sections = [];
+    let row = [];
+    const flush = () => {
+      if (!row.length) return;
+      sections.push(`<div class="mk-grid" style="--min:${min}px">${row.join("")}</div>`);
+      row = [];
+    };
+    d.blocks.forEach((b, i) => {
+      if (b.span === "full") {
+        flush();
+        sections.push(cell(b, i));
+      } else row.push(cell(b, i));
+    });
+    flush();
+    el.innerHTML = `<div class="mk-page mk-board"><header class="mk-head"><div><h1 class="mk-title">${esc(d.title)}${d.scope ? ` <span class="mk-scope">${esc(d.scope)}</span>` : ""}</h1>${d.takeaway ? `<p class="mk-takeaway">${rich(d.takeaway)}</p>` : ""}</div></header>` + (warnings.length ? `<p class="mk-warnings">${esc(warnings.join("; "))}</p>` : "") + `<div class="mk-board-rows">${sections.join("")}</div>` + (d.source ? `<footer class="mk-foot"><span class="mk-source">Source: ${esc(d.source)}</span></footer>` : "") + `</div>`;
     el.querySelectorAll(".mk-actions [data-send]").forEach((btn) => {
       const a = d.blocks.flatMap((b) => b.kind === "actions" ? b.items : []).find((x) => x.id === btn.dataset.send);
       btn._mkData = {

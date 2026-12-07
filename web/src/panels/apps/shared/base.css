@@ -28,12 +28,12 @@
   --font-mono: var(--mk-mono);
   --border-radius-sm: var(--mk-r-sm);
   --border-radius-md: 8px;
+  --app-pad-x: clamp(16px, 2.5vw, 32px);
 }
 * { box-sizing: border-box; }
 html { background: var(--mk-canvas); color: var(--mk-text); }
 body { margin: 0; font: 14px/1.55 var(--mk-font); overflow-wrap: anywhere; }
-main { padding: 22px 26px 24px; max-width: 1180px; margin: 0 auto; }
-@media (max-width: 520px) { main { padding: 16px 16px 18px; } }
+main { width: 100%; padding: clamp(16px, 2vw, 24px) var(--app-pad-x) clamp(18px, 2.5vw, 24px); margin: 0 auto; }
 h1, h2, h3 { line-height: 1.25; margin: 0; }
 h1 { font-size: 20px; font-weight: 640; letter-spacing: -0.018em; }
 h2 { font-size: 14px; font-weight: 620; color: var(--mk-text); margin: 0 0 10px; letter-spacing: -0.003em; }

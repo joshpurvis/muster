@@ -118,13 +118,13 @@
 }
 
 /* ---------- page and header: the finding first ---------- */
-.mk-page { padding: 22px 26px 28px; max-width: 1180px; margin: 0 auto; container-type: inline-size; }
+.mk-page { width: 100%; padding: clamp(16px, 2vw, 26px) clamp(16px, 2.5vw, 32px) 28px; margin: 0 auto; container-type: inline-size; }
 .mk-head { display: flex; gap: 16px; align-items: flex-start; justify-content: space-between; flex-wrap: wrap; margin-bottom: 20px; }
 .mk-head > div:first-child { min-width: 0; flex: 1 1 300px; }
 .mk-title { margin: 0; font-size: 20px; line-height: 1.25; font-weight: 640; letter-spacing: -0.018em; color: var(--mk-text); text-wrap: pretty; }
 /* What the panel is about (repo, period). Trails the title; never sits above it. */
 .mk-scope { display: inline-block; font-size: 14px; font-weight: 450; letter-spacing: -0.005em; color: var(--mk-text-3); margin-left: 4px; }
-.mk-takeaway { margin: 6px 0 0; font-size: 15px; line-height: 1.5; color: var(--mk-text-2); max-width: 68ch; text-wrap: pretty; }
+.mk-takeaway { margin: 6px 0 0; font-size: 15px; line-height: 1.5; color: var(--mk-text-2); max-width: 96ch; text-wrap: pretty; }
 .mk-takeaway b, .mk-takeaway strong { color: var(--mk-text); font-weight: 600; }
 .mk-section { margin-top: 24px; }
 .mk-section > h2, .mk-h2 {
@@ -440,6 +440,7 @@ mk-icon { display: inline-flex; vertical-align: -2px; }
 mk-icon svg { width: 15px; height: 15px; }
 mk-chart, mk-stat, mk-meter { display: block; }
 mk-spark, mk-ring { display: inline-block; line-height: 0; }
+.mk-board .mk-board-rows { display: grid; gap: 12px; }
 .mk-board .mk-cell > .mk-card, .mk-board .mk-cell > .mk-stats { height: 100%; }
 
 /* Shared base of Muster's built-in panel apps, drawn on the kit's tokens (kit/kit.css comes first
@@ -472,12 +473,12 @@ mk-spark, mk-ring { display: inline-block; line-height: 0; }
   --font-mono: var(--mk-mono);
   --border-radius-sm: var(--mk-r-sm);
   --border-radius-md: 8px;
+  --app-pad-x: clamp(16px, 2.5vw, 32px);
 }
 * { box-sizing: border-box; }
 html { background: var(--mk-canvas); color: var(--mk-text); }
 body { margin: 0; font: 14px/1.55 var(--mk-font); overflow-wrap: anywhere; }
-main { padding: 22px 26px 24px; max-width: 1180px; margin: 0 auto; }
-@media (max-width: 520px) { main { padding: 16px 16px 18px; } }
+main { width: 100%; padding: clamp(16px, 2vw, 24px) var(--app-pad-x) clamp(18px, 2.5vw, 24px); margin: 0 auto; }
 h1, h2, h3 { line-height: 1.25; margin: 0; }
 h1 { font-size: 20px; font-weight: 640; letter-spacing: -0.018em; }
 h2 { font-size: 14px; font-weight: 620; color: var(--mk-text); margin: 0 0 10px; letter-spacing: -0.003em; }
@@ -549,7 +550,7 @@ main { max-width: none; display: flex; flex-direction: column; height: 100vh; }
 .mk-table th.center .sort { justify-content: center; }
 .mk-table th .sort:hover { background: var(--mk-sunken); }
 .mk-table th .arr { color: var(--mk-accent); min-width: 8px; }
-.mk-table td { max-width: 40ch; overflow: hidden; text-overflow: ellipsis; }
+.mk-table td { max-width: clamp(40ch, 45vw, 80ch); overflow: hidden; text-overflow: ellipsis; }
 .mk-table td.t1 { font-weight: 550; }
 .mk-table td.num { font-family: var(--mk-mono); font-size: 13px; font-variant-numeric: tabular-nums; }
 .mk-table td.left { text-align: left; }

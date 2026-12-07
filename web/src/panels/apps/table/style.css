@@ -16,7 +16,7 @@ main { max-width: none; display: flex; flex-direction: column; height: 100vh; }
 .mk-table th.center .sort { justify-content: center; }
 .mk-table th .sort:hover { background: var(--mk-sunken); }
 .mk-table th .arr { color: var(--mk-accent); min-width: 8px; }
-.mk-table td { max-width: 40ch; overflow: hidden; text-overflow: ellipsis; }
+.mk-table td { max-width: clamp(40ch, 45vw, 80ch); overflow: hidden; text-overflow: ellipsis; }
 .mk-table td.t1 { font-weight: 550; }
 .mk-table td.num { font-family: var(--mk-mono); font-size: 13px; font-variant-numeric: tabular-nums; }
 .mk-table td.left { text-align: left; }

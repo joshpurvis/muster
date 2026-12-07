@@ -1,0 +1,4 @@
+# Parked findings for fix/responsive-panel-widths (2026-12-07)
+
+- 2026-12-07 | Custom kit panels mixing `.mk-wide` inside the same `.mk-grid` as a two-card row leave empty grid tracks on wide windows | `web/src/panels/kit/kit.css:138`, `web/dev/panel_examples/test-run.html:43` | Low priority: only hits rare custom HTML panels that combine `mk-wide` with fewer cards than fit in a row on very wide screens (the built-in `board` panel already splits contiguous non-full blocks into separate `.mk-grid` rows).
+- 2026-12-07 | Fullscreen Markdown paragraphs on ultrawide (~2400 px) monitors can exceed comfortable prose line length | `web/src/panels/apps/markdown/style.css:3` | Low priority: only affects prose-heavy Markdown panels viewed fullscreen on ultrawide monitors; panels are sized to follow the user's window/split width as requested.

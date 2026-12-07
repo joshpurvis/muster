@@ -113,13 +113,13 @@
 }
 
 /* ---------- page and header: the finding first ---------- */
-.mk-page { padding: 22px 26px 28px; max-width: 1180px; margin: 0 auto; container-type: inline-size; }
+.mk-page { width: 100%; padding: clamp(16px, 2vw, 26px) clamp(16px, 2.5vw, 32px) 28px; margin: 0 auto; container-type: inline-size; }
 .mk-head { display: flex; gap: 16px; align-items: flex-start; justify-content: space-between; flex-wrap: wrap; margin-bottom: 20px; }
 .mk-head > div:first-child { min-width: 0; flex: 1 1 300px; }
 .mk-title { margin: 0; font-size: 20px; line-height: 1.25; font-weight: 640; letter-spacing: -0.018em; color: var(--mk-text); text-wrap: pretty; }
 /* What the panel is about (repo, period). Trails the title; never sits above it. */
 .mk-scope { display: inline-block; font-size: 14px; font-weight: 450; letter-spacing: -0.005em; color: var(--mk-text-3); margin-left: 4px; }
-.mk-takeaway { margin: 6px 0 0; font-size: 15px; line-height: 1.5; color: var(--mk-text-2); max-width: 68ch; text-wrap: pretty; }
+.mk-takeaway { margin: 6px 0 0; font-size: 15px; line-height: 1.5; color: var(--mk-text-2); max-width: 96ch; text-wrap: pretty; }
 .mk-takeaway b, .mk-takeaway strong { color: var(--mk-text); font-weight: 600; }
 .mk-section { margin-top: 24px; }
 .mk-section > h2, .mk-h2 {
@@ -435,4 +435,5 @@ mk-icon { display: inline-flex; vertical-align: -2px; }
 mk-icon svg { width: 15px; height: 15px; }
 mk-chart, mk-stat, mk-meter { display: block; }
 mk-spark, mk-ring { display: inline-block; line-height: 0; }
+.mk-board .mk-board-rows { display: grid; gap: 12px; }
 .mk-board .mk-cell > .mk-card, .mk-board .mk-cell > .mk-stats { height: 100%; }

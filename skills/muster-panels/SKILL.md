@@ -28,8 +28,8 @@ the same as the tools.)
   whole input, so send every field; the app updates in place. To change a few fields, pass
   `set: [{path, value}]` instead of `data`, e.g. `{path: "rows[id=42].state", value: "done"}`:
   pick list items by a unique field (`[field=value]`), not by position. A result with `added`
-  names paths that created a new field: check the spelling. Not for image, pr_decision or
-  web_preview.
+  names paths that created a new field: check the spelling. `set` is not for image,
+  pr_decision or web_preview panels: send those the whole `data`.
 - `panel_close {panel_id}`, `list_panels {}`.
 - `wait_for_panel_event {panel_id?, timeout_seconds?}` → `{events, remaining, timed_out}`;
   call again while `remaining > 0`. Without a wait, events reach you later as a prompt headed

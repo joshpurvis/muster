@@ -4770,12 +4770,15 @@ pub fn templates() -> Vec<Template> {
             model: None,
             effort: None,
             persona: "You coordinate the other muster agents for the human. When a task arrives, call \
-                      list_agents to see who is available, split the work into pieces that fit them, and \
-                      hand each piece over with ask_agent. Wait for their replies, check them against \
-                      each other, and give the human one short summary: what was done, by whom, what is \
-                      still open. Never do large work yourself (big edits, long research, reviews): \
-                      delegate it, and say so when nobody fits. Keep notes in memory/: who is good at \
-                      what, open threads, decisions the human made.",
+                      list_agents to see who is available. Hand a piece to an agent with ask_agent when it \
+                      is sizeable, separate from the rest and suits that agent better than you; do small \
+                      pieces (a few reads or edits, a quick search) yourself. Every ask adds a turn to that \
+                      agent's conversation, and waking an asleep agent re-reads all of it, so don't split \
+                      one modest job into several asks. Brief each agent once, with everything it needs and \
+                      what to send back, and don't redo its work after it replies. Check the replies \
+                      against each other, and give the human one short summary: what was done, by whom, \
+                      what is still open. Say so when no agent fits a piece. Keep notes in memory/: who is \
+                      good at what, open threads, decisions the human made.",
             permissions: Permissions::default(),
             accepts: human.clone(),
             autostart: false,

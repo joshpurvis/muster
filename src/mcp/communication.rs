@@ -132,7 +132,9 @@ pub fn definitions() -> Vec<Value> {
             "Request a session reply",
             "Send a correlated request to an ordinary session. The recipient explicitly calls reply_session; no terminal scraping. Returns a durable message with progress. A timeout stops waiting, not delivery; use session_messages to retrieve late replies. Use ask_agent for named agents.",
             schema(
-                json!({"session_id":{"type":"integer"},"text":{"type":"string"},"timeout_seconds":{"type":"integer","minimum":0,"maximum":1800,"default":0}}),
+                json!({"session_id":{"type":"integer","description":"Target session id (see list_sessions)."},
+                    "text":{"type":"string","description":"The request, 1 to 20,000 characters. Muster puts a [muster request <id> from session:<n>] line in front of it."},
+                    "timeout_seconds":{"type":"integer","minimum":0,"maximum":1800,"default":0,"description":"How long to wait for the reply. 0 (the default) returns as soon as the request is queued or delivered; read the reply later with session_messages."}}),
                 &["session_id", "text"],
             ),
             false,
@@ -142,7 +144,8 @@ pub fn definitions() -> Vec<Value> {
             "Reply to session request",
             "Answer a request delivered to you, once, using the request_id in its envelope. The answer is stored in both participants' conversation history; it does not inject another turn. Only the recipient can answer.",
             schema(
-                json!({"request_id":{"type":"integer"},"text":{"type":"string"}}),
+                json!({"request_id":{"type":"integer","description":"The id from the request's [muster request <id> ...] line."},
+                    "text":{"type":"string","description":"Your answer, 1 to 20,000 characters."}}),
                 &["request_id", "text"],
             ),
             false,
@@ -152,7 +155,8 @@ pub fn definitions() -> Vec<Value> {
             "Session conversations",
             "Read your requests and replies with queued, delivered, answered, failed or timed_out progress. Optional request_id selects one conversation; after_id pages forward. Replies remain retrievable after waiting times out. Retains up to 1000 requests; unresolved requests are never evicted.",
             schema(
-                json!({"request_id":{"type":"integer"},"after_id":{"type":"integer"}}),
+                json!({"request_id":{"type":"integer","description":"Only this request. Omit for all your requests and replies."},
+                    "after_id":{"type":"integer","description":"Only requests with a higher id, to page forward from the last one you read."}}),
                 &[],
             ),
             true,
@@ -162,7 +166,8 @@ pub fn definitions() -> Vec<Value> {
             "Subscribe to channel updates",
             "Opt in or out of a channel's future posted updates. Updates are pulled with channel_updates and never automatically start agent turns. At most 32 subscriptions per session; access is checked again on reading.",
             schema(
-                json!({"channel_id":{"type":"integer"},"enabled":{"type":"boolean"}}),
+                json!({"channel_id":{"type":"integer","description":"The channel (see list_channels)."},
+                    "enabled":{"type":"boolean","description":"true to subscribe, false to stop."}}),
                 &["channel_id", "enabled"],
             ),
             false,
@@ -171,7 +176,7 @@ pub fn definitions() -> Vec<Value> {
             "channel_updates",
             "Read subscribed updates",
             "Read retained updates from subscribed channels after after_id. Keep next_cursor for the next poll. At most 1000 updates are retained globally; oldest_available_id exposes retention gaps. Your own posts are excluded. Reading does not consume another reader's updates.",
-            schema(json!({"after_id":{"type":"integer"}}), &[]),
+            schema(json!({"after_id":{"type":"integer","description":"Only updates with a higher id: pass next_cursor from your last read. Omit on the first read."}}), &[]),
             true,
         ),
     ]

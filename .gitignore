@@ -2,5 +2,7 @@
 /web/dist
 /web/node_modules
 /OWNER.md
+/TODO.md
+/LATER.md
 /.claude/
 /.muster-shots/

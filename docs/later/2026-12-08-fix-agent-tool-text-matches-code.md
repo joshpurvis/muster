@@ -1,0 +1,4 @@
+# Parked findings for fix/agent-tool-text-matches-code (2026-12-08)
+
+- 2026-12-08 | request_session's `timeout_seconds` help says 0 "returns as soon as the request is queued or delivered", but a refused send (rate limit, permissions) also returns at once, with status `failed` | `src/mcp/communication.rs:137` | Low priority: an agent only misreads it when its send is refused, and the returned JSON already says `"status":"failed"`. Fix when touched: "0 (the default) returns right after sending, with status queued, delivered or failed; read the reply later with session_messages."
+- 2026-12-08 | request_session's `text` help names only the `[muster request <id> from session:<n>]` line Muster puts in front, not the second line telling the recipient how to reply | `src/mcp/communication.rs:136` | Low priority: nothing goes wrong for an agent; the tool description already explains how replies work.

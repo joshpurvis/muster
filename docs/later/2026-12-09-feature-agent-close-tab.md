@@ -1,0 +1,9 @@
+# Deferred findings for feature/agent-close-tab (2026-12-09)
+
+From the one Opus (high) review of the change that lets agents close tabs they started. It stood in for the usual
+Sol review, which Codex's usage limit blocked. None meets the fix rule: none is live breakage, money, security or
+privacy.
+
+- 2026-12-09 | Closing a helper first strands the helpers it started: A starts B, B starts C; once A closes B, `close_session(C)` from A is refused ("wasn't started by you"), because `started_by` walks only sessions that still exist | `src/mcp/guard.rs` `started_by`, `src/mcp/tools.rs` `close_session` | Low priority: only nested helpers closed top-down leave tabs for the owner to close; rare today. Fix when touched: refuse to close a session that still has live children and name them, or close descendants deepest-first in the same call and list them.
+- 2026-12-09 | An agent can't close a tab it opened with `muster new` from its own shell: CLI spawns (`session.spawn`, `channel.create`) never record `parent_id`, so `muster close` refuses it although docs/CLI.md says agents close "sessions they started" | `src/cli.rs` `new`, `src/rpc.rs` `session.spawn` | Low priority: agents mostly start helpers with `spawn_session`. Fix when touched: word the refusal and CLI.md as "started with spawn_session"; recording the parent for agent CLI spawns changes spawn budgets and depth, so it belongs in its own change.
+- 2026-12-09 | No test for `muster close` from the human's shell tab on a named agent's tab (it should hide, not stop): `session.close` copies `session.remove`'s hide branch | `src/rpc.rs` `session.close` | Low priority: nothing breaks today; it matters only if the two copies drift. Fix when touched: one shared helper for both handlers, or one assertion in `session_close_lets_an_agent_close_only_what_it_started`.

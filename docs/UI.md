@@ -368,7 +368,7 @@ closed (Today, Yesterday, weekday, then the date).
   while the list is open adds its row on top without moving them. The list reloads when a tab
   closes, a channel is renamed or archived, and after a reconnect.
 - What is kept: one short record per closed tab, written in the same step that removes it
-  (`session.remove`, an archived channel's tabs); never its output. Names, titles and channel
+  (`session.remove`, an archived channel's tabs, an agent's `close_session` of a tab it started); never its output. Names, titles and channel
   names keep at most 300 characters. The newest 1000 are kept. **Remove agent** forgets the
   agent's closed tabs too. On a narrow window the rows drop the last title or folder and keep the
   account. Hiding a named agent's tab keeps the session running, so it isn't listed.

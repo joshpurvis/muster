@@ -822,6 +822,24 @@ async fn dispatch_inner(hub: &Arc<Hub>, who: &Principal, method: &str, params: V
             hub.remove_session(p.id)?;
             Ok(json!({}))
         }
+        "session.close" => {
+            // `muster close` inside a session. A shell tab the human opened (no parent) is the
+            // human typing: the tab's own close, as `session.remove`. Any other session closes
+            // only what it started, through `close_session` with its guards.
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct P { id: SessionId, from_session: SessionId }
+            let p: P = parse(params)?;
+            let human_shell = hub.session(p.from_session).is_some_and(|s| s.kind == SessionKind::Shell && s.parent_id.is_none());
+            if !human_shell {
+                return mcp_json(crate::mcp::call_as(hub, p.from_session, "close_session", json!({"session_id": p.id})).await);
+            }
+            if hub.agents().by_session(p.id).is_some() {
+                return Ok(json!({ "hidden": true, "session": hub.hide_session(p.id)? }));
+            }
+            hub.remove_session(p.id)?;
+            Ok(json!({ "closed": p.id }))
+        }
         "session.hide" => {
             let p: IdParam<SessionId> = parse(params)?;
             to_value(hub.hide_session(p.id)?)

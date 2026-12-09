@@ -21,12 +21,13 @@ pub struct ToolOutput {
 
 /// Tool names in the order `tools/list` returns them (deterministic, per spec guidance).
 #[cfg(test)]
-pub const TOOL_NAMES: [&str; 42] = [
+pub const TOOL_NAMES: [&str; 43] = [
     "request_session", "reply_session", "session_messages", "subscribe_channel", "channel_updates",
     "whoami",
     "list_channels",
     "list_sessions",
     "spawn_session",
+    "close_session",
     "send_message",
     "read_screen",
     "get_recent_output",
@@ -133,7 +134,7 @@ pub fn tool_definitions() -> Vec<Value> {
         tool(
             "spawn_session",
             "Spawn session",
-            "Start a new agent (claude, codex or antigravity) or shell session, recorded as your child. By default it starts in YOUR channel (same working directory). Pass channel_id to use another existing channel of your workspace (or, in a workspace you may start sessions in, one holding a session you started there), or new_channel to create a fresh channel (a new tab in your channel's window; by default with its own git worktree + branch, so parallel work doesn't collide; without a name it is named after the agent's task). A new_channel is in your workspace unless you name another with new_channel.workspace: only a named agent the human allowed to start sessions there may (whoami shows them as may_start_sessions_in); the child then starts in that repository, so its CLAUDE.md, AGENTS.md and hooks load; you can wait for it, read it and message it as one of your own workspace, and it reaches what your other children reach, not the human's sessions there. A sharing rule doesn't let you start sessions in another workspace. A Claude child inherits the calling Claude session's account profile, including Default; otherwise the workspace default applies. The agent runs with the target channel's permission profile (Codex sandbox, Claude permission mode, Antigravity mode; see whoami/list_channels), which only the human can change; a new_channel gets your channel's profile. There is no way to request more: a channel_id whose profile would give this kind of agent more than your channel has is refused. The prompt, if given, is delivered once the agent is ready (an antigravity session can't be started at all while the human has automated messages to Antigravity turned off, the default). A shell can't be given a prompt unless the human allowed it. A Claude session can't be started while you handle scheduled or triggered work (origin schedule or webhook), unless you are a lead agent handling scheduled work (not a trigger's). Returns immediately; use wait_for_state to wait for it. Limits: spawn depth 3, 32 live children per caller, 32 agent-spawned sessions in total, 10 spawns per 10 minutes per caller, 10 open agent-created channels.",
+            "Start a new agent (claude, codex or antigravity) or shell session, recorded as your child. By default it starts in YOUR channel (same working directory). Pass channel_id to use another existing channel of your workspace (or, in a workspace you may start sessions in, one holding a session you started there), or new_channel to create a fresh channel (a new tab in your channel's window; by default with its own git worktree + branch, so parallel work doesn't collide; without a name it is named after the agent's task). A new_channel is in your workspace unless you name another with new_channel.workspace: only a named agent the human allowed to start sessions there may (whoami shows them as may_start_sessions_in); the child then starts in that repository, so its CLAUDE.md, AGENTS.md and hooks load; you can wait for it, read it and message it as one of your own workspace, and it reaches what your other children reach, not the human's sessions there. A sharing rule doesn't let you start sessions in another workspace. A Claude child inherits the calling Claude session's account profile, including Default; otherwise the workspace default applies. The agent runs with the target channel's permission profile (Codex sandbox, Claude permission mode, Antigravity mode; see whoami/list_channels), which only the human can change; a new_channel gets your channel's profile. There is no way to request more: a channel_id whose profile would give this kind of agent more than your channel has is refused. The prompt, if given, is delivered once the agent is ready (an antigravity session can't be started at all while the human has automated messages to Antigravity turned off, the default). A shell can't be given a prompt unless the human allowed it. A Claude session can't be started while you handle scheduled or triggered work (origin schedule or webhook), unless you are a lead agent handling scheduled work (not a trigger's). Returns immediately; use wait_for_state to wait for it. When you no longer need it, close its tab with close_session. Limits: spawn depth 3, 32 live children per caller, 32 agent-spawned sessions in total, 10 spawns per 10 minutes per caller, 10 open agent-created channels.",
             json!({
                 "type": "object",
                 "properties": {
@@ -157,6 +158,18 @@ pub fn tool_definitions() -> Vec<Value> {
                     }
                 },
                 "required": ["kind"],
+                "additionalProperties": false
+            }),
+            false,
+        ),
+        tool(
+            "close_session",
+            "Close session",
+            "Close the tab of a session you started (with spawn_session), or one a session you started started, once neither you nor the human needs to see it again. It stops the session if it is still running and removes its tab; Muster files it under Archived sessions in the sidebar, which keeps its name, channel, folder, how it ended and its Claude or Codex conversation id (its transcript stays in that CLI's own history), never its screen or output. Read anything you still need from it first (get_recent_output). Refused for your own session, a named agent's session, and any session you didn't start: only the human closes those. Its channel stays open.",
+            json!({
+                "type": "object",
+                "properties": {"session_id": session_id},
+                "required": ["session_id"],
                 "additionalProperties": false
             }),
             false,
@@ -690,6 +703,7 @@ pub async fn call_tool<B: Backend>(
         "list_sessions" => list_sessions(st, caller, &a),
         // `spawn_agent`: the tool's name before named agents existed; still accepted, not listed.
         "spawn_session" | "spawn_agent" => spawn_session(st, caller, &a).await,
+        "close_session" => close_session(st, caller, &a),
         "send_message" => send_message(st, caller, &a).await,
         "read_screen" => read_screen(st, caller, &a),
         "get_recent_output" => get_recent_output(st, caller, &a),
@@ -1993,6 +2007,34 @@ fn start_fresh<B: Backend>(st: &McpState<B>, caller: SessionId, a: &Args<'_>) ->
         return Err(format!("rate limit: too many calls this minute; try again in {wait_s}s"));
     }
     st.backend.agent_start_fresh(caller, file).map(|v| pretty(&v)).map_err(|e| format!("{e:#}"))
+}
+
+/// `close_session`: the caller closes the tab of a session it started, directly or through
+/// sessions it started (`guard::started_by`), filing it under Archived sessions
+/// (`Hub::remove_session`). Never the caller itself or a named agent's session.
+fn close_session<B: Backend>(st: &McpState<B>, caller: SessionId, a: &Args<'_>) -> TResult {
+    let id = a.session_id("session_id")?;
+    caller_session(st, caller)?;
+    if id == caller {
+        return Err("you can't close your own session; the human closes its tab".into());
+    }
+    let target = target_session(st, id)?;
+    if st.backend.agents().iter().any(|ag| ag.session_id == Some(id)) {
+        return Err(format!("session {id} is a named agent's; only the human closes or stops it"));
+    }
+    if !guard::started_by(&st.backend.sessions(), caller, id) {
+        return Err(format!("session {id} wasn't started by you or a session you started; only the human closes its tab"));
+    }
+    let was_running = st.backend.session_is_live(id);
+    // The guard forgets it on `session_removed` (`spawn_tracker`), as for a tab the human closes.
+    st.backend.close_session(id).map_err(|e| format!("{e:#}"))?;
+    Ok(pretty(&json!({
+        "closed": id,
+        "name": target.name,
+        "was_running": was_running,
+        "exit_code": target.exit_code,
+        "archived": "listed under Archived sessions in Muster's sidebar",
+    })))
 }
 
 /// ask_agent's default wait, and how much terminal output stands in for a reply no hook

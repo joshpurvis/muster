@@ -2269,6 +2269,22 @@ async function schedules(c: Client, d: Daemon): Promise<{ c: Client; d: Daemon }
   ok((await sch("ls")).ok, "reading schedules is still fine");
   await c.call("session.kill", { id: sh.id });
 
+  // `muster close` from the agent's session (`session.close` -> MCP `close_session`): it closes a
+  // tab it started and files it under Archived sessions; a tab it didn't start, or its own, stays.
+  const shChannel = (await c.call("hello")).sessions.find((s: Json) => s.id === sh.id).channel_id;
+  const human = await c.call("session.spawn", { channel_id: shChannel, kind: "shell" });
+  const asAgent = { ...env, MUSTER_SESSION_ID: String(agentSession) };
+  for (const [target, refusal] of [[human.id, "wasn't started by you"], [agentSession, "your own session"]] as const) {
+    const r = await cli(["close", String(target)], asAgent);
+    ok(!r.success && dec.decode(r.stderr).includes(refusal), `muster close from an agent refuses session ${target} (${dec.decode(r.stderr).trim()})`);
+  }
+  const closed = await cli(["close", String(sh.id)], asAgent);
+  ok(closed.success && dec.decode(closed.stdout).includes(": closed"), `muster close from an agent closes the shell it started (${dec.decode(closed.stderr).trim()})`);
+  const hello = await c.call("hello");
+  ok(!hello.sessions.some((s: Json) => s.id === sh.id) && hello.sessions.some((s: Json) => s.id === human.id), "its tab is gone; the human's stays");
+  ok((await c.call("session.ended_list")).some((e: Json) => e.id === sh.id), "and it is listed under Archived sessions");
+  await c.call("session.remove", { id: human.id });
+
   // Pause, resume, skip next.
   ok((await sch("pause", String(id))).out.includes("paused"), "muster schedule pause");
   ok((await c.call("schedule.list")).schedules.find((s: Json) => s.id === id).paused, "paused shows in schedule.list");

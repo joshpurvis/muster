@@ -391,6 +391,12 @@ muster new --kind antigravity -- --model claude-opus-5-5 --effort high")]
         #[arg(help = TARGET_HELP)]
         target: String,
     },
+    /// Close a session's tab: stop it if it runs and file it under Archived sessions. Inside an
+    /// agent's session, only sessions that agent started (or their children).
+    Close {
+        #[arg(help = TARGET_HELP)]
+        target: String,
+    },
     /// Restart a session (same id, new process).
     Restart {
         #[arg(help = TARGET_HELP)]
@@ -873,6 +879,7 @@ fn agent_cmd(d: &Discovery, cmd: Cmd) -> anyhow::Result<()> {
         Cmd::Interrupt { target } => cli::by_id(d, &target, "session.interrupt"),
         Cmd::Kill { target } => cli::by_id(d, &target, "session.kill"),
         Cmd::Restart { target } => cli::by_id(d, &target, "session.restart"),
+        Cmd::Close { target } => cli::close(d, &target),
         Cmd::Rename { target, name, tab } => cli::rename(d, &target, &name, tab),
         Cmd::Move { target, window } => cli::move_to_window(d, &target, window),
         Cmd::New {

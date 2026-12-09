@@ -223,6 +223,28 @@ pub fn spawn_depth(
     best.max(steps)
 }
 
+/// Did `ancestor` start `id`, directly or through sessions it started (`parent_id` chain)?
+/// Never true for `id` itself. Cycle-safe; a removed session in the chain ends it.
+pub fn started_by(sessions: &[SessionInfo], ancestor: SessionId, id: SessionId) -> bool {
+    if ancestor == id {
+        return false;
+    }
+    let parents: HashMap<SessionId, Option<SessionId>> =
+        sessions.iter().map(|s| (s.id, s.parent_id)).collect();
+    let mut seen = HashSet::from([id]);
+    let mut cur = parents.get(&id).copied().flatten();
+    while let Some(p) = cur {
+        if p == ancestor {
+            return true;
+        }
+        if !seen.insert(p) {
+            return false;
+        }
+        cur = parents.get(&p).copied().flatten();
+    }
+    false
+}
+
 #[derive(Debug, Clone, serde::Serialize, PartialEq, Eq)]
 pub struct SpawnBudget {
     pub caller_depth: u32,
@@ -476,6 +498,28 @@ mod tests {
         assert_eq!(spawn_depth(&[test_session(9, None)], &rec, 9), 3);
         let cyc = vec![test_session(1, Some(2)), test_session(2, Some(1))];
         assert_eq!(spawn_depth(&cyc, &none, 1), 1);
+    }
+
+    #[test]
+    fn started_by_walks_parents() {
+        let s = vec![
+            test_session(1, None),
+            test_session(2, Some(1)),
+            test_session(3, Some(2)),
+            test_session(4, None),
+            test_session(5, Some(99)),
+        ];
+        assert!(started_by(&s, 1, 2));
+        assert!(started_by(&s, 1, 3), "a child's child counts");
+        assert!(started_by(&s, 2, 3));
+        assert!(!started_by(&s, 3, 2), "never upwards");
+        assert!(!started_by(&s, 1, 1), "never itself");
+        assert!(!started_by(&s, 1, 4));
+        assert!(!started_by(&s, 1, 5), "a removed parent ends the chain");
+        let cyc = vec![test_session(1, Some(2)), test_session(2, Some(1)), test_session(3, None)];
+        assert!(started_by(&cyc, 2, 1));
+        assert!(!started_by(&cyc, 3, 1));
+        assert!(!started_by(&cyc, 1, 1), "never itself, even in a cycle");
     }
 
     #[test]

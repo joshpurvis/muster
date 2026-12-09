@@ -7262,6 +7262,34 @@ mod tests {
         assert_eq!(hub.ended_session_count().unwrap(), 2);
     }
 
+    /// `muster close` inside a session (`session.close`), through the real MCP guards and store:
+    /// an agent closes what it started, and the tab is filed under Archived sessions; the
+    /// human's own shell tab closes any tab.
+    #[tokio::test]
+    async fn session_close_lets_an_agent_close_only_what_it_started() {
+        // 1: the human's shell, 2: a Claude tab (fixture); 3: an agent, 4: its child, 5: the human's.
+        let hub = fixture_with(None, |store| {
+            for (kind, parent) in [(SessionKind::Claude, None), (SessionKind::Shell, Some(3)), (SessionKind::Shell, None)] {
+                let mut info = crate::mcp::guard::test_session(0, parent);
+                info.kind = kind;
+                store.insert_session(&StoredSession { info, extra_args: vec![] }).unwrap();
+            }
+        });
+        let _mcp = crate::server::router(hub.clone()).unwrap();
+        let close = |id: SessionId, from: SessionId| crate::rpc::dispatch(&hub, &crate::devices::Principal::Local,
+            "session.close", serde_json::json!({"id": id, "from_session": from}));
+
+        let r = close(4, 3).await.map_err(|e| e.0).unwrap();
+        assert_eq!(r["closed"], 4);
+        let err = close(5, 3).await.unwrap_err().0;
+        assert!(err.contains("wasn't started by you"), "{err}");
+        assert!(hub.session(5).is_some());
+        assert_eq!(close(5, 1).await.map_err(|e| e.0).unwrap()["closed"], 5, "the human's shell closes any tab");
+        let list = hub.ended_sessions(10).unwrap();
+        assert_eq!(list.iter().map(|e| e.id).collect::<Vec<_>>(), [5, 4]);
+        assert!(hub.session(4).is_none() && hub.session(3).is_some());
+    }
+
     #[test]
     fn removing_an_agent_forgets_its_closed_tabs() {
         let hub = agent_fixture();

@@ -50,6 +50,16 @@ async function git(cwd: string, ...args: string[]): Promise<string> {
   return dec.decode(out.stdout);
 }
 
+/** An MCP POST's JSON-RPC reply. A session's first tools/call (or the first after Muster's tools
+ * change) comes as an event stream that also carries `notifications/tools/list_changed`
+ * (src/mcp/mod.rs `handle_post`); the reply is its message with a result or an error. */
+async function mcpReply(r: Response): Promise<any> {
+  const text = await r.text();
+  if (!(r.headers.get("content-type") ?? "").includes("text/event-stream")) return JSON.parse(text);
+  const messages = text.split("\n").filter((l) => l.startsWith("data:")).map((l) => JSON.parse(l.slice(5)));
+  return messages.find((m) => "result" in m || "error" in m) ?? {};
+}
+
 async function exists(p: string): Promise<boolean> {
   try {
     await Deno.stat(p);
@@ -450,7 +460,7 @@ done
       method: "POST", headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json", Accept: "application/json, text/event-stream" },
       body: JSON.stringify({ jsonrpc: "2.0", id: ++mcpId, method: "tools/call", params: { name, arguments: args } }),
     });
-    const result = await response.json();
+    const result = await mcpReply(response);
     if (!response.ok || result.error || result.result?.isError) throw new Error(`MCP ${name}: ${JSON.stringify(result)}`);
     return JSON.parse(result.result.content[0].text);
   };
@@ -1258,9 +1268,14 @@ done
   }
   const demo = await c.call("agent.create", { name: "demo-gemini", kind: "antigravity" });
   ok(demo.accepts_origins.join() === "human", "Antigravity defaults to human work");
+  // Starting it is automated work for Antigravity: refused while the owner's switch is off (the
+  // default); the switch turns on from a terminal outside Muster, as this script is.
+  const agySwitch = (v: string) => cli(["config", "antigravity-messaging", v], { ...ENV, MUSTER_SESSION_ID: "", MUSTER_CHANNEL_ID: "" });
+  ok((await agySwitch("on")).success, "antigravity-messaging turns on from outside Muster");
   const demoRun = await c.call("agent.start", { name: demo.name });
   ok((await launchOf("agy", demoRun.session.id)).args.includes("--mode=auto"), "named Antigravity agent starts");
   await c.call("agent.remove", { name: demo.name });
+  await agySwitch("off");
 
   // A named agent's closed tab is hidden, not stopped (the fake Codex stands in for the agent).
   await c.call("agent.create", { name: "bg", kind: "codex" });
@@ -2257,7 +2272,7 @@ async function schedules(c: Client, d: Daemon): Promise<{ c: Client; d: Daemon }
     method: "POST", headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json", Accept: "application/json, text/event-stream" },
     body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "spawn_session", arguments: { kind: "shell" } } }),
   });
-  const spawned = await spawnRes.json();
+  const spawned = await mcpReply(spawnRes);
   ok(spawnRes.ok && !spawned.result?.isError, `the agent spawns a shell (${JSON.stringify(spawned).slice(0, 200)})`);
   const spawnOut = JSON.parse(spawned.result.content[0].text);
   const sh = { id: Number(spawnOut.session_id ?? spawnOut.session?.id ?? spawnOut.id) };
@@ -2639,7 +2654,7 @@ async function agentSchedules(c: Client, d: Daemon): Promise<{ c: Client; d: Dae
       method: "POST", headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json", Accept: "application/json, text/event-stream" },
       body: JSON.stringify({ jsonrpc: "2.0", id: ++mcpId, method: "tools/call", params: { name, arguments: args } }),
     });
-    const j = await r.json();
+    const j = await mcpReply(r);
     return { ok: r.ok && !j.error && !j.result?.isError, text: j.result?.content?.[0]?.text ?? JSON.stringify(j) };
   };
 

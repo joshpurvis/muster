@@ -2005,6 +2005,21 @@ pub fn by_id(d: &Discovery, t: &str, method: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// `muster close <target>`: close a session's tab (docs/CLI.md). Inside a Muster session it goes
+/// as that session (`session.close`: an agent closes only what it started); outside, it is the
+/// human's own close (`session.remove`). Prints `id  tab/name: closed`, or `hidden` for a named
+/// agent's tab, which keeps running.
+pub fn close(d: &Discovery, t: &str) -> anyhow::Result<()> {
+    let (snap, s) = target(d, t)?;
+    let r = match env_session() {
+        Some(from) => client::rpc(d, "session.close", json!({ "id": s.id, "from_session": from }))?,
+        None => client::rpc(d, "session.remove", json!({ "id": s.id }))?,
+    };
+    let what = if r["hidden"].as_bool() == Some(true) { "hidden (a named agent's tab keeps running)" } else { "closed" };
+    println!("{}  {}: {what}", s.id, snap.label(&s));
+    Ok(())
+}
+
 /// `muster move <target> --window N`: show the session (tab) in window N (`session.set_window`,
 /// guarded against a concurrent move). Prints `id  tab/name: window A -> N`.
 pub fn move_to_window(d: &Discovery, t: &str, window: i64) -> anyhow::Result<()> {

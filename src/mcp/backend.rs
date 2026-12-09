@@ -80,6 +80,9 @@ pub trait Backend: Send + Sync + 'static {
         cwd: String,
         base: Option<String>,
     ) -> impl Future<Output = anyhow::Result<String>> + Send;
+    /// `close_session`: stop (if alive) and remove a session, keeping its "Archived sessions"
+    /// record (`Hub::remove_session`). Callers have already checked who may close it.
+    fn close_session(&self, id: SessionId) -> anyhow::Result<()>;
     /// Used to roll back a channel spawn_session created when the spawn itself fails.
     fn archive_channel(
         &self,
@@ -229,6 +232,9 @@ impl Backend for HubBackend {
     }
     async fn diff(&self, cwd: String, base: Option<String>) -> anyhow::Result<String> {
         crate::worktree::diff(Path::new(&cwd), base.as_deref()).await
+    }
+    fn close_session(&self, id: SessionId) -> anyhow::Result<()> {
+        self.0.remove_session(id)
     }
     async fn archive_channel(&self, id: ChannelId, remove_worktree: bool) -> anyhow::Result<()> {
         self.0.archive_channel(id, remove_worktree).await

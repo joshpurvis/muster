@@ -53,6 +53,8 @@ struct Data {
     refused: Vec<(i64, String)>,
     /// `antigravity-messaging` is off (on in the mock unless a test turns it off).
     agy_off: bool,
+    /// Sessions `close_session` removed, in order.
+    closed: Vec<SessionId>,
 }
 
 struct Mock {
@@ -265,6 +267,13 @@ impl Backend for Arc<Mock> {
     }
     async fn diff(&self, _cwd: String, _base: Option<String>) -> anyhow::Result<String> {
         Ok(self.d.lock().diff.clone())
+    }
+    fn close_session(&self, id: SessionId) -> anyhow::Result<()> {
+        let mut d = self.d.lock();
+        anyhow::ensure!(d.sessions.remove(&id).is_some(), "no such session: {id}");
+        d.live.remove(&id);
+        d.closed.push(id);
+        Ok(())
     }
     async fn archive_channel(&self, id: ChannelId, _remove_worktree: bool) -> anyhow::Result<()> {
         self.d.lock().channels.get_mut(&id).unwrap().archived = true;
@@ -3066,4 +3075,51 @@ async fn antigravity_messaging_off_refuses_every_tool_that_types_into_antigravit
     let d = m.d.lock();
     assert_eq!(d.deliveries.iter().filter(|o| o.agent == "agy").count(), 2);
     assert_eq!(d.sends.iter().filter(|s| s.0 == 6).count(), 2, "send_message and request_session");
+}
+
+// ----- close_session -----
+
+#[tokio::test]
+async fn close_session_closes_only_what_the_caller_started() {
+    let (m, st) = state();
+    with_agents(&m);
+    {
+        let mut d = m.d.lock();
+        // 20: session 1's child (exited); 21: its child (running); 22: session 2's child;
+        // 23: the named agent ada's child. Cody (4) is made to look like 1's child: still refused.
+        for (id, kind, parent, live) in [
+            (20, SessionKind::Shell, 1, false),
+            (21, SessionKind::Claude, 20, true),
+            (22, SessionKind::Shell, 2, true),
+            (23, SessionKind::Claude, 3, true),
+        ] {
+            d.sessions.insert(id, session(id, 10, kind, Some(parent)));
+            if live { d.live.insert(id); }
+        }
+        d.sessions.get_mut(&4).unwrap().parent_id = Some(1);
+    }
+
+    let (t, err) = call(&st, "close_session", json!({"session_id": 21})).await;
+    assert!(!err, "{t}");
+    let v = parse(&t);
+    assert_eq!((v["closed"].as_i64(), v["was_running"].as_bool()), (Some(21), Some(true)), "a child's child counts");
+    let (t, err) = call(&st, "close_session", json!({"session_id": 20})).await;
+    assert!(!err, "{t}");
+    assert_eq!(parse(&t)["was_running"], false);
+
+    for (id, refusal) in [
+        (22, "wasn't started by you"),
+        (1, "your own session"),
+        (4, "named agent's"),
+        (999, "no session with id 999"),
+    ] {
+        let (t, err) = call(&st, "close_session", json!({"session_id": id})).await;
+        assert!(err && t.contains(refusal), "session {id}: {t}");
+    }
+    // A named agent closes the sessions it started.
+    let (t, err) = call_as(&st, "tok3", "close_session", json!({"session_id": 23})).await;
+    assert!(!err, "{t}");
+    let d = m.d.lock();
+    assert_eq!(d.closed, [21, 20, 23]);
+    assert!(d.sessions.contains_key(&22) && d.sessions.contains_key(&4));
 }

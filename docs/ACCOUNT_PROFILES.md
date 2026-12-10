@@ -212,11 +212,12 @@ its status-line command like Claude Code does.
 ### Usage history
 
 `src/usage_history.rs`, store migration v37 (`usage_history`): every reading of every window,
-for the sidebar Usage card's History window (docs/UI.md, "Channels sidebar"). Claude readings are
+for the sidebar Usage card's Details window (docs/UI.md, "Channels sidebar"). Claude readings are
 taken only once confirmed fresh (`observed_at` set; an unconfirmed figure has no time it was true),
 filed per configuration folder in the same transaction as the observation, and grouped into the
 snapshot's accounts when read. Codex's come from every `token_count` event in the tails of its six
-newest session logs, read every 5 minutes and on each `usage_history.get`, each dated by its event.
+newest session logs that hold plan limits (logs of runs Codex refused hold none; a refusal at
+the usage limit is stored as a 100% reading of the window that ran out, docs/PROTOCOL.md `CodexUsage`), read every 5 minutes and on each `usage_history.get`, each dated by its event.
 Antigravity's are each tab report, dated on arrival. A reading is stored when it differs from its
 series' newest or that is 10 minutes old, never when older than the newest. Readings older than 35
 days go with the hourly retention. **Login changed** forgets that folder's history with its

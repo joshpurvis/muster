@@ -441,6 +441,9 @@ export interface Prefs {
   hiddenRuns: Record<string, number>;
   /** The sidebar's Usage card shows each account's bars. */
   usageCard: boolean;
+  /** Accounts left out of the sidebar's Usage card (`AccountBars.hide` keys, ticked off in Usage
+   * details). An account is left out while every one of its keys is here. */
+  usageHidden: string[];
 }
 
 const defaultPrefs: Prefs = {
@@ -455,6 +458,7 @@ const defaultPrefs: Prefs = {
   agentFeed: true,
   hiddenRuns: {},
   usageCard: true,
+  usageHidden: [],
 };
 
 function loadPrefs(): Prefs {

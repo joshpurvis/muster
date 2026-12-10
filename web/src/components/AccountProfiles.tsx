@@ -15,6 +15,7 @@ import {
   sameChoice,
   shownChoice,
   defaultProfile,
+  isHidden,
   suggestionView,
   type UsageBar,
   type WindowCell,
@@ -115,17 +116,23 @@ export function UsageTable({ usage, now, selected, account }: {
   );
 }
 
-/** The sidebar's bottom-left Usage section: a small table, one line per account (every Claude
- * login, then Codex, then Antigravity's two quota pools), its windows as columns named once in
- * the heading. */
-export function UsageCard() {
-  const now = useUsageClock();
-  const open = prefs.value.usageCard;
+/** Every account the sidebar can show, in its order: every Claude login, then Codex, then
+ * Antigravity's two quota pools. Hidden ones included. */
+export function usageAccounts(now: number): AccountBars[] {
   const claude = accountUsage.value?.rows.length ? accountBars(asOf(accountUsage.value, now), now) : [];
   const staleAfter = accountUsage.value?.stale_after_ms ?? 30 * 60_000;
   const codex = codexBars(codexUsage.value, now, staleAfter);
-  const accounts = [...claude, ...(codex ? [codex] : []), ...antigravityBars(antigravityUsage.value, now, staleAfter)];
-  if (!accounts.length) return null;
+  return [...claude, ...(codex ? [codex] : []), ...antigravityBars(antigravityUsage.value, now, staleAfter)];
+}
+
+/** The sidebar's bottom-left Usage section: a small table, one line per account not left out in
+ * Usage details, its windows as columns named once in the heading. */
+export function UsageCard() {
+  const now = useUsageClock();
+  const open = prefs.value.usageCard;
+  const all = usageAccounts(now);
+  if (!all.length) return null;
+  const accounts = all.filter((a) => !isHidden(a, prefs.value.usageHidden));
   const cols = [...new Set(accounts.flatMap((a) => a.bars.map((b) => b.label)))];
   return (
     <section class={cx("us", open && "open")} aria-label="Usage">
@@ -139,16 +146,21 @@ export function UsageCard() {
           type="button"
           class="us-history"
           aria-haspopup="dialog"
-          data-tip="Usage over time, every account"
+          data-tip="Usage over time, and which accounts show here"
           onClick={openHistory}
         >
-          History
+          Details
         </button>
         <Peak accounts={accounts} />
         {open && <span class="us-cols" aria-hidden="true">{cols.map((c) => <span key={c}>{c}</span>)}</span>}
       </div>
       {open && (
         <div class="us-list" role="list">
+          {!accounts.length && (
+            <p class="us-none">
+              Every account is hidden. <button type="button" class="link-btn" onClick={openHistory}>Details</button>
+            </p>
+          )}
           {accounts.map((a) => (
             <UsageRow key={a.key} a={a}>
               <span class="us-name">{a.name}</span>
@@ -166,7 +178,7 @@ export function UsageCard() {
 
 const usageMenu = (open: boolean) => () => [
   { label: open ? "Hide usage" : "Show usage", run: () => setPref("usageCard", !open) },
-  { label: "Usage history…", run: openHistory },
+  { label: "Usage details…", run: openHistory },
   ...(accountProfilesSupported.value ? [{ label: "Claude profiles…", run: () => openProfiles() }] : []),
   "sep" as const,
   { label: "Hide sidebar", keys: "Alt+G", run: A.toggleSidebar },

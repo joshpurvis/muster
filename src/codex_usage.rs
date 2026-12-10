@@ -2,6 +2,10 @@
 //! carries `rate_limits` (a `primary` and `secondary` window, each with `used_percent`,
 //! `window_minutes` and `resets_at`). Muster sends no request for it: the figure is whatever the
 //! newest Codex session last saw, with the time it saw it (`codex_usage.get`).
+//!
+//! A run Codex refuses at its usage limit writes a short log with no plan figures, only the
+//! refusal. Those logs are skipped when looking for figures (so a run of refusals never hides the
+//! last ones) and the newest refusal after the figures is reported as `limit`.
 
 use serde::Serialize;
 use serde_json::Value;
@@ -22,13 +26,29 @@ pub struct CodexUsage {
     pub observed_at: i64,
     pub windows: Vec<CodexWindow>,
     pub plan: Option<String>,
+    /// Codex refused a run at its usage limit after these figures were seen.
+    pub limit: Option<CodexLimit>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct CodexLimit {
+    /// Unix ms of the refusal.
+    pub at: i64,
+    /// Unix seconds Codex said to try again at, when its message gave one.
+    pub until: Option<i64>,
+    /// The window that ran out: the one that resets when Codex said to try again (the two
+    /// times agree to the minute), if any.
+    pub window_minutes: Option<i64>,
 }
 
 /// Only the tail of a log is read: the newest event is near its end.
 const TAIL_BYTES: u64 = 512 * 1024;
-/// Logs read, newest first by modification time. Every log is ranked, not only recent day
-/// folders: a resumed session keeps writing to the log in the folder of the day it started.
+/// Logs with figures read, newest first by modification time. Every log is ranked, not only
+/// recent day folders: a resumed session keeps writing to the log in the folder of the day it
+/// started.
 const FILES: usize = 6;
+/// Logs looked at in all, for [`FILES`] with figures: refused runs' logs have none.
+const SCAN: usize = 60;
 
 /// `$CODEX_HOME`, else `~/.codex` (as the Codex CLI resolves it).
 pub fn codex_home() -> PathBuf {
@@ -38,25 +58,34 @@ pub fn codex_home() -> PathBuf {
         .unwrap_or_else(|| crate::paths::home_dir().join(".codex"))
 }
 
-/// The newest figures any recent session log holds, or None when there are none.
+/// The newest figures any recent session log holds, and a refusal at the usage limit after
+/// them, or None when there are no figures.
 pub fn read(home: &Path) -> Option<CodexUsage> {
-    newest_logs(home).iter().filter_map(|p| last_in(p)).max_by_key(|u| u.observed_at)
+    let logs = recent_logs(home);
+    let mut u = logs.iter().filter_map(|t| last_in(t)).max_by_key(|u| u.observed_at)?;
+    u.limit = logs.iter().flat_map(|t| t.lines().filter_map(parse_limit)).filter(|l| l.at > u.observed_at)
+        .max_by_key(|l| l.at)
+        .map(|l| CodexLimit {
+            window_minutes: u.windows.iter()
+                .find(|w| matches!((w.resets_at, l.until), (Some(r), Some(t)) if (r - t).abs() <= 120))
+                .map(|w| w.window_minutes),
+            ..l
+        });
+    Some(u)
 }
 
 /// Every reading in the tails of the same logs, oldest first (the usage history,
 /// src/usage_history.rs).
 pub fn read_all(home: &Path) -> Vec<CodexUsage> {
-    let mut all: Vec<CodexUsage> = newest_logs(home)
-        .iter()
-        .flat_map(|p| tail(p).map(|t| t.lines().filter(|l| l.contains("\"rate_limits\"")).filter_map(parse_line).collect::<Vec<_>>()))
-        .flatten()
-        .collect();
+    let mut all: Vec<CodexUsage> =
+        recent_logs(home).iter().flat_map(|t| t.lines().filter(|l| l.contains("\"rate_limits\"")).filter_map(parse_line)).collect();
     all.sort_by_key(|u| u.observed_at);
     all
 }
 
-/// The [`FILES`] most recently modified session logs.
-fn newest_logs(home: &Path) -> Vec<PathBuf> {
+/// The tails of the newest session logs, by modification time, up to the [`FILES`]th that has
+/// figures: the logs of refused runs in between come along (they carry the refusals).
+fn recent_logs(home: &Path) -> Vec<String> {
     let mut files: Vec<(std::time::SystemTime, PathBuf)> = day_dirs(&home.join("sessions"))
         .into_iter()
         .flat_map(|d| std::fs::read_dir(d).into_iter().flatten().flatten())
@@ -65,7 +94,19 @@ fn newest_logs(home: &Path) -> Vec<PathBuf> {
         .filter_map(|p| Some((std::fs::metadata(&p).ok()?.modified().ok()?, p)))
         .collect();
     files.sort_by(|a, b| b.0.cmp(&a.0));
-    files.into_iter().take(FILES).map(|(_, p)| p).collect()
+    let mut out = Vec::new();
+    let mut with_figures = 0;
+    for (_, p) in files.into_iter().take(SCAN) {
+        let Some(t) = tail(&p) else { continue };
+        if last_in(&t).is_some() {
+            with_figures += 1;
+        }
+        out.push(t);
+        if with_figures == FILES {
+            break;
+        }
+    }
+    out
 }
 
 /// Every sessions/YYYY/MM/DD folder (only their files' metadata is read).
@@ -86,8 +127,35 @@ fn tail(path: &Path) -> Option<String> {
     Some(String::from_utf8_lossy(&buf).into_owned())
 }
 
-fn last_in(path: &Path) -> Option<CodexUsage> {
-    tail(path)?.lines().rev().filter(|l| l.contains("\"rate_limits\"")).find_map(parse_line)
+fn last_in(tail: &str) -> Option<CodexUsage> {
+    tail.lines().rev().filter(|l| l.contains("\"rate_limits\"")).find_map(parse_line)
+}
+
+/// One log line, if it ends a run Codex refused at its usage limit.
+fn parse_limit(line: &str) -> Option<CodexLimit> {
+    if !line.contains("usage_limit_exceeded") {
+        return None;
+    }
+    let v: Value = serde_json::from_str(line).ok()?;
+    let error = v.get("payload")?.get("error")?;
+    if error.get("codex_error_info").and_then(Value::as_str) != Some("usage_limit_exceeded") {
+        return None;
+    }
+    let at = parse_ts(v.get("timestamp")?.as_str()?)?;
+    let until = error.get("message").and_then(Value::as_str).and_then(retry_at);
+    Some(CodexLimit { at, until, window_minutes: None })
+}
+
+/// "… or try again at Dec 13th, 2026 4:06 AM." as Unix seconds, in this machine's time zone
+/// (Codex writes it in local time).
+fn retry_at(message: &str) -> Option<i64> {
+    let s = message.rsplit_once("try again at ")?.1.trim_end().trim_end_matches('.');
+    // "13th" -> "13": strtime has no ordinal suffixes.
+    let (month, rest) = s.split_once(' ')?;
+    let digits = rest.find(|c: char| !c.is_ascii_digit())?;
+    let rest = format!("{}{}", &rest[..digits], rest[digits..].trim_start_matches(|c: char| c.is_ascii_alphabetic()));
+    let dt = jiff::fmt::strtime::parse("%b %d, %Y %I:%M %p", format!("{month} {rest}")).ok()?.to_datetime().ok()?;
+    Some(dt.to_zoned(jiff::tz::TimeZone::system()).ok()?.timestamp().as_second())
 }
 
 /// One log line, if it is an event with Codex's own plan limits.
@@ -114,7 +182,7 @@ fn parse_line(line: &str) -> Option<CodexUsage> {
         return None;
     }
     let plan = limits.get("plan_type").and_then(Value::as_str).map(str::to_string);
-    Some(CodexUsage { observed_at, windows, plan })
+    Some(CodexUsage { observed_at, windows, plan, limit: None })
 }
 
 /// "2026-11-11T07:48:58.963Z" as Unix ms (UTC only, as Codex writes it).
@@ -199,5 +267,53 @@ mod tests {
         assert_eq!(read(&home.join("missing")), None);
         assert!(read_all(&home.join("missing")).is_empty());
         std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    /// The end of a run Codex refused at its usage limit, as Codex 0.9x writes it.
+    const REFUSED: &str = r#"{"timestamp":"2026-11-11T09:30:00.000Z","type":"event_msg","payload":{"type":"task_complete","error":{"message":"You\u2019ve hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro), visit https://chatgpt.com/settings/usage to purchase more credits or try again at Dec 13th, 2026 4:06 AM.","codex_error_info":"usage_limit_exceeded"}}}"#;
+    const PREMIUM: &str = r#"{"timestamp":"2026-11-11T09:30:00.000Z","type":"event_msg","payload":{"type":"token_count","info":null,"rate_limits":{"limit_id":"premium","primary":null,"secondary":null}}}"#;
+
+    #[test]
+    fn refused_runs_never_hide_the_last_figures_and_report_the_limit() {
+        let home = std::env::temp_dir().join(format!("muster-codex-refused-{}", std::process::id()));
+        let day = home.join("sessions/2026/11/11");
+        std::fs::create_dir_all(&day).unwrap();
+        std::fs::write(day.join("real.jsonl"), format!("{LINE}\n")).unwrap();
+        // More refused runs than FILES, each newer than the figures.
+        for i in 0..FILES + 4 {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            std::fs::write(day.join(format!("refused-{i}.jsonl")), format!("{PREMIUM}\n{REFUSED}\n")).unwrap();
+        }
+        let u = read(&home).expect("the figures before the refusals");
+        assert_eq!(u.windows[0].used_percentage, 12.5);
+        let limit = u.limit.expect("the refusal after them");
+        assert_eq!(limit.at, parse_ts("2026-11-11T09:30:00.000Z").unwrap());
+        let want = jiff::civil::date(2026, 12, 13).at(4, 6, 0, 0).to_zoned(jiff::tz::TimeZone::system()).unwrap();
+        assert_eq!(limit.until, Some(want.timestamp().as_second()));
+        // LINE's weekly window resets at 1794984412 (18 Nov), not then: no window ran out.
+        assert_eq!(limit.window_minutes, None);
+        assert_eq!(read_all(&home).len(), 1);
+        // A window that resets when Codex said to try again is the one that ran out.
+        let until = want.timestamp().as_second();
+        std::fs::write(day.join("real.jsonl"), format!("{}\n", LINE.replace("1794984412", &(until + 33).to_string()))).unwrap();
+        let u = read(&home).unwrap();
+        assert_eq!(u.limit.as_ref().unwrap().window_minutes, Some(10080));
+        assert_eq!(crate::usage_history::codex_limit_sample(&u).map(|s| (s.used, s.at, s.window_minutes)),
+            Some((100.0, limit.at, 10080)));
+        // A refusal older than the figures is not reported.
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        std::fs::write(day.join("later.jsonl"), format!("{}\n", LINE.replace("07:48:58", "10:00:00"))).unwrap();
+        assert_eq!(read(&home).unwrap().limit, None);
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn retry_times_parse_and_odd_ones_give_none() {
+        let want = jiff::civil::date(2026, 12, 1).at(13, 5, 0, 0).to_zoned(jiff::tz::TimeZone::system()).unwrap();
+        assert_eq!(retry_at("… or try again at Dec 1st, 2026 1:05 PM."), Some(want.timestamp().as_second()));
+        assert_eq!(retry_at("You've hit your usage limit."), None);
+        assert_eq!(retry_at("try again at sometime later."), None);
+        assert_eq!(parse_limit(PREMIUM), None);
+        assert_eq!(parse_limit(&REFUSED.replace("\"codex_error_info\":\"usage_limit_exceeded\"", "\"codex_error_info\":\"other\"")), None);
     }
 }

@@ -203,6 +203,19 @@ export interface AccountBars {
   full?: string;
   /** Shortest window first: "5h", "Wk". */
   bars: { label: string; bar: UsageBar }[];
+  /** What hiding it from the sidebar remembers, stable across renames and reorders (`key` is not):
+   * "claude:<profile choice>" for each profile on the account, "codex", "antigravity:<pool>". */
+  hide: string[];
+}
+
+/** Is `a` left out of the sidebar: every one of its hide keys in the `usageHidden` pref? A
+ * profile added to a hidden account shows it again. */
+export const isHidden = (a: AccountBars, hidden: string[]) => a.hide.every((k) => hidden.includes(k));
+
+/** The `usageHidden` pref with `a` shown or left out. */
+export function setHidden(a: AccountBars, hidden: string[], hide: boolean): string[] {
+  const rest = hidden.filter((k) => !a.hide.includes(k));
+  return hide ? [...rest, ...a.hide] : rest;
 }
 
 function bar(title: string, w: UsageWindow, now: number): UsageBar {
@@ -237,6 +250,7 @@ export function accountBars(usage: AccountUsage, now: number): AccountBars[] {
         { label: "5h", bar: bar("5-hour", r.five_hour, now) },
         { label: "Wk", bar: bar("Weekly", r.seven_day, now) },
       ],
+      hide: rows.map((x) => `claude:${x.choice}`),
     };
   });
 }
@@ -249,22 +263,42 @@ export function windowName(minutes: number): { label: string; title: string } {
   return { label: `${h}h`, title: `${h}-hour` };
 }
 
-/** Codex's single account, aged like Claude's figures. Null when nothing is known. */
+/** Codex's single account, aged like Claude's figures. Null when nothing is known.
+ *
+ * A refusal at the usage limit after the figures (`limit`) outranks them until the time Codex
+ * gave: the window that ran out reads 100%, current. Without one, the figures stay as they are
+ * and each tip says Codex refused a run. */
 export function codexBars(u: CodexUsage | null, now: number, staleAfterMs: number): AccountBars | null {
   if (!u?.windows.length) return null;
+  const l = u.limit && u.limit.at > u.observed_at && (u.limit.until == null || u.limit.until * 1000 > now)
+    ? u.limit
+    : null;
+  const hit = l?.until != null && l.window_minutes != null
+    ? u.windows.find((w) => w.window_minutes === l.window_minutes)
+    : undefined;
+  const refused = l && `Codex refused a run ${formatAge(l.at, now)}: usage limit`;
+  // The window that ran out already says when it resets.
+  const retry = l?.until != null && !hit ? `, try again ${formatReset(l.until, now)}` : "";
   const bars = [...u.windows].sort((a, b) => a.window_minutes - b.window_minutes).map((w) => {
     const n = windowName(w.window_minutes);
-    const win = ageWindow({
-      status: "current",
-      used_percentage: w.used_percentage,
-      resets_at: w.resets_at,
-      observed_at: u.observed_at,
-      reported_at: u.observed_at,
-      reported_by: null,
-    }, now, staleAfterMs);
-    return { label: n.label, bar: bar(n.title, win, now) };
+    const win = ageWindow(
+      w === hit
+        ? { status: "current", used_percentage: 100, resets_at: l!.until, observed_at: now, reported_at: l!.at, reported_by: null }
+        : {
+          status: "current",
+          used_percentage: w.used_percentage,
+          resets_at: w.resets_at,
+          observed_at: u.observed_at,
+          reported_at: u.observed_at,
+          reported_by: null,
+        },
+      now,
+      staleAfterMs,
+    );
+    const b = bar(n.title, win, now);
+    return { label: n.label, bar: refused ? { ...b, tip: `${b.tip} · ${refused}${retry}` } : b };
   });
-  return { key: "codex", tool: "codex", name: "Codex", bars };
+  return { key: "codex", tool: "codex", name: "Codex", bars, hide: ["codex"] };
 }
 
 /** An Antigravity pool's short row name: the sidebar's name column fits about ten characters. */
@@ -289,7 +323,8 @@ export function antigravityBars(u: AntigravityUsage | null, now: number, staleAf
       const idle = w.resets_at == null && w.used_percentage === 0 && win.status === "current";
       return { label: n.label, bar: idle ? { ...b, tip: `${n.title}: ${b.label} · no window running` } : b };
     });
-    return { key: `antigravity:${p.id}`, tool: "antigravity" as const, name: POOL_SHORT[p.id] ?? p.name, full: `Antigravity ${p.name}`, bars };
+    const key = `antigravity:${p.id}`;
+    return { key, tool: "antigravity" as const, name: POOL_SHORT[p.id] ?? p.name, full: `Antigravity ${p.name}`, bars, hide: [key] };
   });
 }
 

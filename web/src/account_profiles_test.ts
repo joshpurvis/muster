@@ -5,11 +5,14 @@ import {
   atLimit,
   codexBars,
   formatAge,
+  formatReset,
   inheritedProfile,
+  isHidden,
   lastObserved,
   parseProfileChoice,
   peakUsage,
   profileName,
+  setHidden,
   shownChoice,
   suggestionView,
   windowCell,
@@ -237,6 +240,54 @@ Deno.test("Codex shows its own windows, labelled by length, and ages like Claude
   equal(c.bars.map((b) => [b.label, b.bar.label, b.bar.level]), [["5h", "–", "ok"], ["Wk", "76%", "warn"]]);
   equal(codexBars(u, NOW + 700_000, 600_000)!.bars[1].bar.current, false);
   equal(codexBars(null, NOW, 600_000), null);
+});
+
+Deno.test("A Codex refusal at its usage limit reads 100% on the window that ran out, until its retry time", () => {
+  const until = NOW / 1000 + 3 * 86_400;
+  const u = {
+    observed_at: NOW - 2 * 86_400_000,
+    plan: "prolite",
+    windows: [{ window_minutes: 10080, used_percentage: 39, resets_at: until + 30 }],
+    limit: { at: NOW - 86_400_000, until, window_minutes: 10080 },
+  };
+  const wk = codexBars(u, NOW, 600_000)!.bars[0].bar;
+  equal([wk.label, wk.level, wk.current], ["100%", "high", true]);
+  equal(wk.tip, `Weekly: 100% · resets ${formatReset(until, NOW)} · Codex refused a run 24 h ago: usage limit`);
+  // Past its retry time the refusal no longer counts: the old figure shows again, not current.
+  const after = codexBars(u, until * 1000 + 1, 600_000)!.bars[0].bar;
+  equal([after.label, after.current], ["39%", false]);
+  // A refusal older than the figures doesn't count.
+  equal(codexBars({ ...u, limit: { ...u.limit, at: u.observed_at - 1 } }, NOW, 600_000)!.bars[0].bar.current, false);
+  // No window resets at the retry time: the figure stays, the tip says why it may be wrong.
+  const other = codexBars({ ...u, limit: { at: NOW - 60_000, until: until - 86_400, window_minutes: null } }, NOW, 600_000)!
+    .bars[0].bar;
+  equal([other.label, other.current], ["39%", false]);
+  const again = formatReset(until - 86_400, NOW);
+  if (!other.tip.endsWith(`Codex refused a run 1 min ago: usage limit, try again ${again}`)) throw new Error(other.tip);
+});
+
+Deno.test("Hiding an account from the sidebar keys on its profiles, so renames and reorders keep it hidden", () => {
+  const usage: AccountUsage = {
+    evaluated_at: NOW,
+    stale_after_ms: 600_000,
+    suggestion: null,
+    no_suggestion: null,
+    rows: [row({}), row({ choice: 1, name: "Main", account: "account-0" }), row({ choice: 2, name: "Personal", account: "account-2" })],
+  };
+  const [work, personal] = accountBars(usage, NOW);
+  equal(work.hide, ["claude:default", "claude:1"]);
+  equal(personal.hide, ["claude:2"]);
+  const hidden = setHidden(personal, ["codex"], true);
+  equal(hidden, ["codex", "claude:2"]);
+  equal([isHidden(work, hidden), isHidden(personal, hidden)], [false, true]);
+  // Renamed and moved to another account key: still hidden.
+  const moved = accountBars({ ...usage, rows: [row({ choice: 2, name: "Home", account: "account-0" })] }, NOW)[0];
+  equal(isHidden(moved, hidden), true);
+  // A profile that joins its account shows it again.
+  const joined = accountBars({ ...usage, rows: [row({ choice: 2, account: "account-0" }), row({ choice: 3, account: "account-0" })] }, NOW)[0];
+  equal(isHidden(joined, hidden), false);
+  equal(setHidden(personal, hidden, false), ["codex"]);
+  equal(codexBars({ observed_at: NOW, plan: null, windows: [{ window_minutes: 300, used_percentage: 1, resets_at: null }] }, NOW, 1)!.hide, ["codex"]);
 });
 
 Deno.test("Antigravity shows one row per quota pool, aged like Codex's", () => {

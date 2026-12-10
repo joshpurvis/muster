@@ -72,6 +72,15 @@ pub fn codex_samples(u: &crate::codex_usage::CodexUsage) -> Vec<Sample> {
         .collect()
 }
 
+/// A refusal at Codex's usage limit as a reading: the window that ran out at 100% when Codex
+/// refused (`CodexLimit::window_minutes`), so the history agrees with the sidebar.
+pub fn codex_limit_sample(u: &crate::codex_usage::CodexUsage) -> Option<Sample> {
+    let l = u.limit.as_ref()?;
+    let w = u.windows.iter().find(|w| Some(w.window_minutes) == l.window_minutes)?;
+    Some(Sample { tool: "codex", account: "codex".into(), window_minutes: w.window_minutes, at: l.at, used: 100.0,
+        resets_at: w.resets_at })
+}
+
 pub fn antigravity_samples(report: &[crate::antigravity_usage::Reported], now: i64) -> Vec<Sample> {
     report.iter().filter_map(|r| {
         let (_, pool, minutes) = crate::antigravity_usage::BUCKETS.iter().find(|(id, _, _)| *id == r.bucket)?;

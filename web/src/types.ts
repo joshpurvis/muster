@@ -68,6 +68,10 @@ export interface CodexUsage {
   observed_at: number;
   windows: { window_minutes: number; used_percentage: number; resets_at: number | null }[];
   plan: string | null;
+  /** Codex refused a run at its usage limit after these figures: when (Unix ms), the time it
+   * said to try again (Unix seconds) when it gave one, and the window that ran out (the one that
+   * resets then), if any. Missing from older backends. */
+  limit?: { at: number; until: number | null; window_minutes: number | null } | null;
 }
 
 /** `antigravity_usage.get`: Antigravity's plan quota as its tabs in Muster last reported it

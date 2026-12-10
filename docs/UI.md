@@ -30,15 +30,20 @@ kills it, and reopening restores the window's channel selection, layouts and sid
 The sidebar is one list of channels in a 240px dock, with Messages and Usage under it. Usage has
 one row per Claude account, then Codex, then Antigravity's two quota pools, **Gemini** and
 **Gemini Opus** (the Claude and GPT models agy runs), each with its 5-hour and weekly bars; a row's
-tip names it in full, and a pool nobody has used yet reads 0% with no window running. **History**
-in its heading (or Usage history… in its right-click menu) opens the Usage history window: every
+tip names it in full, and a pool nobody has used yet reads 0% with no window running. Codex's
+row reads 100% on the window that ran out once Codex refuses a run at its usage limit, until the
+time it gave (docs/PROTOCOL.md, `CodexUsage`). **Details** in its heading (or Usage details… in
+its right-click menu) opens the Usage details window: every
 account's usage over the last 1, 7 or 30 days as one chart for the 5-hour or weekly window (a step
 line per account that drops to 0 at each reset, dashed where no reading came for over an hour, a
 "now" line with each figure beside it, and a thin dashed line after now carrying each window's pace
 so far to its reset; hover for the figures at that time), then a table with each account's 5-hour
 and weekly figures and reset times, the chosen window's pace ("65% at reset", or "100% by Thu
 05:16" in warning colour) and how old its newest reading is. A row's colour button hides or shows
-its line. Every account the sidebar shows has a row, with "none yet" until it has a reading.
+its line. Every account the sidebar can show has a row, with "none yet" until it has a reading,
+and a **Sidebar** box: untick it to leave that account out of the sidebar's Usage list (saved per
+window, like the card's open state; a profile later added to that account shows it again). With
+every account left out, the list reads "Every account is hidden." with a Details link.
 Readings are recorded from the update that added it, plus the Claude figures Muster already held
 and any earlier readings a status-line log on this machine holds, and kept 35 days
 (docs/ACCOUNT_PROFILES.md, "Usage history"). A named

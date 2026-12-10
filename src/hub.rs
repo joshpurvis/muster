@@ -1420,8 +1420,12 @@ impl Hub {
     pub fn sample_codex_history(&self) {
         // Readings past retention stay deleted, though the logs still hold them.
         let kept_from = now_ms() - crate::usage_history::KEEP_MS;
-        let samples: Vec<_> = crate::codex_usage::read_all(&crate::codex_usage::codex_home())
+        let home = crate::codex_usage::codex_home();
+        let mut samples: Vec<_> = crate::codex_usage::read_all(&home)
             .iter().filter(|u| u.observed_at >= kept_from).flat_map(crate::usage_history::codex_samples).collect();
+        // Newer than every reading above: a refusal at the limit (src/codex_usage.rs).
+        samples.extend(crate::codex_usage::read(&home).as_ref().and_then(crate::usage_history::codex_limit_sample)
+            .filter(|s| s.at >= kept_from));
         if let Err(e) = self.store.record_usage_history(&samples) {
             tracing::warn!("recording Codex usage history: {e:#}");
         }

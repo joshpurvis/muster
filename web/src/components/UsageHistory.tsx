@@ -2,8 +2,9 @@ import type { ComponentChildren } from "preact";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "preact/hooks";
 import { rpc } from "../rpc.ts";
 import type { UsageHistory, UsageSeries } from "../types.ts";
-import { accountBars, antigravityBars, asOf, codexBars, formatAge, formatReset, windowName } from "../account_profiles.ts";
-import { accountUsage, antigravityUsage, codexUsage } from "../state.ts";
+import { type AccountBars, formatAge, formatReset, isHidden, setHidden, windowName } from "../account_profiles.ts";
+import { prefs, setPref } from "../state.ts";
+import { usageAccounts } from "./AccountProfiles.tsx";
 import {
   type HistoryAccount,
   historyAccounts,
@@ -37,8 +38,8 @@ const pct = (v: number) => `${Math.round(v)}%`;
 const when = (ms: number) =>
   new Date(ms).toLocaleString([], { weekday: "short", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: false });
 
-/** The sidebar Usage card's History window: every account's usage over time as a chart, and a
- * compact table of where each stands now. */
+/** The sidebar Usage card's Details window: every account's usage over time as a chart, and a
+ * compact table of where each stands now, with which accounts the sidebar shows. */
 export function UsageHistoryDialog({ Modal, close }: { Modal: ModalT; close: () => void }) {
   const [range, setRange] = useState(7 * DAY);
   const [win, setWin] = useState(10080);
@@ -64,19 +65,10 @@ export function UsageHistoryDialog({ Modal, close }: { Modal: ModalT; close: () 
     };
   }, [range]);
 
-  // The sidebar's accounts (kept current by its Usage card), so one without readings yet still
-  // shows; then any that only have history.
-  const live = (() => {
-    const t = Date.now();
-    const u = accountUsage.value;
-    const staleAfter = u?.stale_after_ms ?? STALE_MS;
-    const codex = codexBars(codexUsage.value, t, staleAfter);
-    return [
-      ...(u?.rows.length ? accountBars(asOf(u, t), t) : []),
-      ...(codex ? [codex] : []),
-      ...antigravityBars(antigravityUsage.value, t, staleAfter),
-    ].map((a) => ({ key: a.key, tool: a.tool, name: a.full ?? a.name }));
-  })();
+  // The sidebar's accounts (kept current by its Usage card), hidden ones too, so one without
+  // readings yet still shows; then any that only have history.
+  const sidebar = usageAccounts(Date.now());
+  const live = sidebar.map((a) => ({ key: a.key, tool: a.tool, name: a.full ?? a.name }));
   const liveKeys = live.map((a) => `${a.key}\u0000${a.name}`).join("\u0001");
   const accounts = useMemo(() => withLiveAccounts(historyAccounts(data?.series ?? []), live), [data, liveKeys]);
   const windows = [...new Set((data?.series ?? []).map((s) => s.window_minutes))].sort((a, b) => a - b);
@@ -85,9 +77,9 @@ export function UsageHistoryDialog({ Modal, close }: { Modal: ModalT; close: () 
   const now = data?.now ?? Date.now();
 
   return (
-    <Modal class="dialog dialog-scroll dlg-calm uh-dialog" label="Usage history">
+    <Modal class="dialog dialog-scroll dlg-calm uh-dialog" label="Usage details">
       <div class="dlg-head">
-        <h2>Usage history</h2>
+        <h2>Usage details</h2>
       </div>
       <div class="dlg-body">
         <div class="uh-controls">
@@ -148,6 +140,7 @@ export function UsageHistoryDialog({ Modal, close }: { Modal: ModalT; close: () 
                 now={now}
                 slot={slot}
                 hidden={hidden}
+                sidebar={sidebar}
                 onToggle={(key) =>
                   setHidden((h) => {
                     const next = new Set(h);
@@ -159,7 +152,8 @@ export function UsageHistoryDialog({ Modal, close }: { Modal: ModalT; close: () 
           )}
         <p class="field-hint">
           Each line holds a reading until the next one. Dashed: no reading for over an hour. The thin dashed line
-          after now is the pace so far in that window, carried to its reset. Readings are kept 35 days.
+          after now is the pace so far in that window, carried to its reset. Readings are kept 35 days. Untick
+          Sidebar to keep an account out of the sidebar's Usage list.
         </p>
       </div>
       <div class="dlg-foot">
@@ -286,16 +280,19 @@ function Chart({ series, slot, since, now, range }: {
 }
 
 /** Where each account stands now: both windows, the chosen window's pace to its reset, and
- * how old the newest reading is. A row's colour button hides or shows its line. */
-function HistoryTable({ accounts, win, now, slot, hidden, onToggle }: {
+ * how old the newest reading is. A row's colour button hides or shows its line; its Sidebar
+ * box, whether the sidebar's Usage list shows it (accounts the sidebar has, only). */
+function HistoryTable({ accounts, win, now, slot, hidden, sidebar, onToggle }: {
   accounts: HistoryAccount[];
   win: number;
   now: number;
   slot: (key: string) => number;
   hidden: Set<string>;
+  sidebar: AccountBars[];
   onToggle: (key: string) => void;
 }) {
   const title = windowName(win).title;
+  const left = prefs.value.usageHidden;
   return (
     <div class="usage-table-wrap">
       <table class="usage-table uh-table">
@@ -306,6 +303,7 @@ function HistoryTable({ accounts, win, now, slot, hidden, onToggle }: {
             <th scope="col">Weekly</th>
             <th scope="col">{title} pace</th>
             <th scope="col">Last reading</th>
+            <th scope="col" class="uh-side">Sidebar</th>
           </tr>
         </thead>
         <tbody>
@@ -314,6 +312,7 @@ function HistoryTable({ accounts, win, now, slot, hidden, onToggle }: {
             const chosen = a.windows.get(win);
             const p = chosen ? projection(chosen, now) : null;
             const off = hidden.has(a.key);
+            const side = sidebar.find((s) => s.key === a.key);
             return (
               <tr key={a.key} class={cx(off && "usage-off")}>
                 <th scope="row">
@@ -348,6 +347,19 @@ function HistoryTable({ accounts, win, now, slot, hidden, onToggle }: {
                     : <span class="usage-detail">–</span>}
                 </td>
                 <td class="usage-seen">{latest ? formatAge(latest, now) : "none yet"}</td>
+                <td class="uh-side">
+                  {side && (
+                    <input
+                      type="checkbox"
+                      checked={!isHidden(side, left)}
+                      aria-label={`Show ${a.name} in the sidebar`}
+                      title={isHidden(side, left) ? "Hidden from the sidebar" : "Shown in the sidebar"}
+                      // The pref as it is now: another box may have changed it since this render.
+                      onChange={(e) =>
+                        setPref("usageHidden", setHidden(side, prefs.value.usageHidden, !e.currentTarget.checked))}
+                    />
+                  )}
+                </td>
               </tr>
             );
           })}

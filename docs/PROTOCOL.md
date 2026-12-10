@@ -1654,11 +1654,18 @@ and `account_usage_changed` sends a new one when an observation, a profile or a 
 changes. Statuses age with time, so a client showing them re-reads `account_usage.get`
 periodically.
 
-`CodexUsage` is `{observed_at (Unix ms), windows[], plan}`, each window `{window_minutes,
+`CodexUsage` is `{observed_at (Unix ms), windows[], plan, limit}`, each window `{window_minutes,
 used_percentage, resets_at (Unix s or null)}`. Muster reads it from the newest `token_count`
 event in Codex's own session logs (`$CODEX_HOME/sessions`, else `~/.codex/sessions`; the six most recently
-modified logs), so it is only as fresh as the last Codex turn on this machine; clients age it
-with the same `stale_after_ms` as Claude's figures. It sends no request to OpenAI.
+modified logs that hold plan limits, looking at no more than the 60 newest), so it is only as fresh as the last Codex turn on this machine; clients age it
+with the same `stale_after_ms` as Claude's figures. It sends no request to OpenAI. A run Codex
+refuses at its usage limit writes a log with no plan limits, only the refusal
+(`codex_error_info: "usage_limit_exceeded"`): `limit` is the newest such refusal after the figures,
+`{at (Unix ms), until (Unix s Codex said to try again at, read from its message in local time, or
+null), window_minutes (the window whose `resets_at` is within two minutes of `until`: the one that
+ran out, or null)}`, else null. Clients show that window at 100% until `until` (with no such
+window the figures stay and their tips name the refusal), and the usage history records it as a
+100% reading at `at`.
 
 `AntigravityUsage` is `{pools[]}`, one per quota pool with any known window, Gemini first:
 `{id: "gemini" | "3p", name: "Gemini models" | "Gemini Opus", windows[]}` ("Gemini Opus" is the Claude and GPT models' pool), each

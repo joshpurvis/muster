@@ -3322,7 +3322,9 @@ legend {
 @media (max-width: 760px) { .us { --us-col: 50px; } }
 
 .us.open .us-peak { display: none; }
-/* The heading's link to the Usage history window. */
+/* Every account ticked off in Usage details. */
+.us-none { margin: 0; padding: 2px 8px; font-size: 11.5px; color: var(--text-faint); }
+/* The heading's link to the Usage details window. */
 .us-history {
   flex: none; height: 20px; padding: 0 6px; border-radius: var(--r);
   font-size: 11px; color: var(--accent-strong);
@@ -3378,6 +3380,8 @@ legend {
 .uh-toggle { display: inline-flex; align-items: center; gap: 8px; text-align: left; font: inherit; color: inherit; }
 .uh-toggle:focus-visible { outline: none; box-shadow: 0 0 0 1.5px var(--pane-focus-ring); border-radius: 3px; }
 .uh-table .uh-full { color: var(--warn-text); }
+.uh-table .uh-side { width: 1%; text-align: center; }
+.uh-table .uh-side input { margin: 0; accent-color: var(--accent); cursor: pointer; }
 
 @keyframes ap-in {
   from {

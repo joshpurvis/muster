@@ -44,6 +44,11 @@ function moreMenu(): MenuItem[] {
     { label: sidebarHidden.value ? "Show sidebar" : "Hide sidebar", keys: "Alt+G", run: () => A.toggleSidebar() },
     { label: "Add-on tabs…", run: () => (overlay.value = { kind: "addons" }) },
     { label: "Status line", checked: p.statusLine, run: () => A.toggleStatusLine() },
+    {
+      label: "Codex model…",
+      hint: p.codexModel.trim() || "default",
+      run: () => (overlay.value = { kind: "codex_model" }),
+    },
     ...(accountProfilesSupported.value
       ? [{ label: "Claude profiles…", run: () => (overlay.value = { kind: "account_profiles" }) }]
       : []),

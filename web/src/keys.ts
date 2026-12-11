@@ -445,6 +445,14 @@ export const commands: Command[] = [
     run: () => (overlay.value = { kind: "shell" }),
   },
   {
+    id: "codex-model",
+    get title() {
+      return `Codex model for new tabs… (${prefs.value.codexModel.trim() || "Codex default"})`;
+    },
+    group: "Window",
+    run: () => (overlay.value = { kind: "codex_model" }),
+  },
+  {
     id: "restart-muster",
     title: "Restart Muster…",
     group: "Window",

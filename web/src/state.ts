@@ -444,6 +444,9 @@ export interface Prefs {
   /** Accounts left out of the sidebar's Usage card (`AccountBars.hide` keys, ticked off in Usage
    * details). An account is left out while every one of its keys is here. */
   usageHidden: string[];
+  /** The Codex model new Codex tabs start with (`--model <slug>`), e.g. `gpt-6.3-astra`; empty:
+   * Codex's own default. Named agents keep their own model. */
+  codexModel: string;
 }
 
 const defaultPrefs: Prefs = {
@@ -459,6 +462,7 @@ const defaultPrefs: Prefs = {
   hiddenRuns: {},
   usageCard: true,
   usageHidden: [],
+  codexModel: "",
 };
 
 function loadPrefs(): Prefs {
@@ -515,6 +519,8 @@ export type Overlay =
   | { kind: "ended_sessions" }
   /** "Shell for new terminals…": the shell new shell tabs run. */
   | { kind: "shell" }
+  /** "Codex model for new tabs…": the `--model` new Codex tabs start with. */
+  | { kind: "codex_model" }
   /** "Cache warning…": the cold prompt cache bar and each provider's cache lifetime. */
   | { kind: "cache_settings" }
   /** "Idle agent resets…": Muster starting large idle agents in a new conversation. */

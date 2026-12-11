@@ -21,6 +21,7 @@ import {
   overlay,
   panels,
   prefs,
+  setPref,
   sessions,
   sessionsByChannel,
   toasts,
@@ -39,7 +40,7 @@ import { IconAntigravity, IconBranch, IconCheck, IconCodex, IconFolder, IconNote
 import { noteTab, panelTab } from "../layout/tree.ts";
 import { authorName, notes, searchNotes } from "../notes.ts";
 import { ago } from "../agents.ts";
-import type { CacheTtl, NoteInfo } from "../types.ts";
+import type { CacheTtl, ModelCatalog, NoteInfo } from "../types.ts";
 import { CACHE_TTL_MAX, CACHE_TTL_ROWS, DEFAULT_CACHE_TTL, parseTtl, ttlText } from "../cache.ts";
 import type { Permissions, ProfileChoice, SessionKind } from "../types.ts";
 import { DEFAULT_PERMISSIONS, KIND_LABEL, needsHuman, STATE_LABEL, STATE_PRIORITY } from "../types.ts";
@@ -194,6 +195,8 @@ export function Overlays() {
       return <EndedSessionsDialog Modal={Modal} />;
     case "shell":
       return <ShellDialog />;
+    case "codex_model":
+      return <CodexModelDialog />;
     case "addons":
       return <AddonSettingsDialog />;
     case "cache_settings":
@@ -1044,6 +1047,64 @@ function ShellDialog() {
           <button type="button" class="btn" onClick={close}>Cancel</button>
           <button type="submit" class="btn btn-primary" disabled={busy || shell.trim() === configured}>
             {shell.trim() ? "Use this shell" : "Use login shell"}
+          </button>
+        </div>
+      </form>
+    </Modal>
+  );
+}
+
+/** "Codex model for new tabs…": a model slug typed or picked from the agent dialog's list. */
+function CodexModelDialog() {
+  const configured = prefs.value.codexModel.trim();
+  const [model, setModel] = useState(configured);
+  const [listed, setListed] = useState<string[]>([]);
+  const ref = useRef<HTMLInputElement>(null);
+  useLayoutEffect(() => {
+    ref.current?.focus();
+    ref.current?.select();
+  }, []);
+  useEffect(() => {
+    // Suggestions only: daemons without `agent.models` leave the field free text.
+    rpc.call<ModelCatalog>("agent.models").then((c) => setListed(c.codex.models.map((m) => m.id)), () => {});
+  }, []);
+  return (
+    <Modal class="dialog dlg-calm confirm-dlg" label="Codex model for new tabs">
+      <form
+        onSubmit={(e) => {
+          e.preventDefault();
+          setPref("codexModel", model.trim());
+          close();
+        }}
+      >
+        <div class="dlg-head">
+          <h2>Codex model for new tabs</h2>
+          <span class="muted">
+            New Codex tabs start with <code>--model {model.trim() || "…"}</code> and keep it when restarted. Named
+            agents use the model set on the agent. Leave it empty for Codex's own default.
+          </span>
+        </div>
+        <div class="dlg-body">
+          <label class="field">
+            <span class="field-label">Model</span>
+            <input
+              ref={ref}
+              value={model}
+              list="codex-model-list"
+              placeholder="gpt-6.3-astra"
+              spellcheck={false}
+              autocomplete="off"
+              onInput={(e) => setModel((e.target as HTMLInputElement).value)}
+            />
+            <datalist id="codex-model-list">
+              {listed.map((id) => <option key={id} value={id} />)}
+            </datalist>
+          </label>
+        </div>
+        <div class="dlg-foot">
+          <button type="button" class="btn" onClick={close}>Cancel</button>
+          <button type="submit" class="btn btn-primary" disabled={model.trim() === configured || /\s/.test(model.trim())}>
+            {model.trim() ? "Use this model" : "Use Codex default"}
           </button>
         </div>
       </form>

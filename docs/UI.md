@@ -163,8 +163,9 @@ launch offers Try again. Archiving the channel stops its drawer shell along with
   New channel…, New worktree channel, New terminal in this channel, and Claude / Codex / Shell / Antigravity.
 - The **top-right group's** strip ends with the window controls: Split right `◫`, Split down
   `⊟` (acting on the focused group), a chip naming the window (only with 2+ windows; click
-  renames), Jump `🔍 Ctrl Space`, and `⋯` (Rename window…, Theme ▸, Status line, Terminal gets
-  Alt keys, Jump focuses the other window, System title bar (native window only), Command
+  renames), Jump `🔍 Ctrl Space`, and `⋯` (Rename window…, Theme ▸, Status line, Codex model…
+  (a model slug such as `gpt-6.3-astra` that new Codex tabs start with as `--model`, kept on their
+  restarts; named agents keep their own model; also in the palette), Terminal gets Alt keys, Jump focuses the other window, System title bar (native window only), Command
   palette, Keyboard shortcuts, then Reload window, Close window, Restart Muster…, Shut down Muster…), plus a
   "Reconnecting…" pill when disconnected. The top-right group is the one touching the window's
   right edge highest up; a zoomed group carries the controls; narrow strips keep only Jump and
@@ -1342,7 +1343,7 @@ Enable **Terminal gets Alt keys** to use Antigravity’s Alt+J shortcut in its f
   one group per channel). Durable empty channels require the matching protocol 2 backend.
 - Desktop notifications (daemon, `notify.rs`) are unchanged.
 - Per-viewer prefs in `localStorage` (try/catch): font size, theme, last agent kind, recent
-  folders, Jump recency, status line on/off, "Terminal gets Alt keys", "Jump focuses the other
+  folders, Jump recency, status line on/off, the Codex model for new tabs, "Terminal gets Alt keys", "Jump focuses the other
   window", the sidebar's message log expanded or not, the failed runs hidden from Needs you, the active tab per window, and the
   dismissed updates. The system title bar is shared by every window and kept by the backend.
 - `window.focused` is called on window focus and right after a claim when the page has focus.

@@ -836,6 +836,13 @@ export async function spawn(
   }
 }
 
+/** Extra args a new tab of `kind` starts with: the "Codex model for new tabs" setting. Kept
+ * for that tab's restarts (the backend stores them). */
+export function startArgs(kind: SessionKind | "none"): string[] | undefined {
+  const model = prefs.value.codexModel.trim();
+  return kind === "codex" && model ? ["--model", model] : undefined;
+}
+
 /**
  * `spawn` without the toast. A tab follows the focused tab's folder and Claude profile, unless
  * it is a New channel request joining an existing channel (`join`): then it starts in the
@@ -860,6 +867,7 @@ async function spawnIn(
       kind,
       cwd,
       account_profile: join ? join.profile : inheritedProfile(kind, opener),
+      extra_args: startArgs(kind),
       prompt: prompt || undefined,
       window_id: windowId.value ?? undefined,
       ...grid,
@@ -1318,6 +1326,7 @@ export async function createTab(req: NewTabReq): Promise<Channel> {
       worktree: req.worktree,
       base: req.base?.trim() || undefined,
       agent: req.agent === "none" ? undefined : req.agent,
+      extra_args: req.agent === "none" ? undefined : startArgs(req.agent),
       account_profile: req.account_profile,
       prompt: req.prompt?.trim() || undefined,
       permissions: req.permissions,

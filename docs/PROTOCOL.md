@@ -1130,38 +1130,44 @@ callback recovered after a lost acknowledgement cannot increment the count twice
 
 ## Cold prompt cache
 
-Claude and Codex cache the conversation they send their model; a request after the cache has
-expired re-reads the whole conversation at full cost. Code: `src/cache.rs`.
+Muster estimates when Claude, Codex and Antigravity will need to read the conversation again at
+full cost (`src/cache.rs`). It counts from `SessionInfo.last_turn_at` (Unix ms or null), the latest
+model activity the daemon observed in this conversation. An older callback cannot move the clock
+backwards. After an outage, the daemon uses the time the helper captured the callback
+(`captured_at` in the hook inbox), or the time it reads a row from an older helper.
 
-`SessionInfo.last_turn_at` (unix ms or null) is the last model request the daemon saw succeed
-for a Claude or Codex session. Only real model activity moves it, and never backwards:
-
-- Hooks, when the CLI sends them: the model answering (`PreToolUse`, `PermissionRequest`), a
+- Claude and Codex hooks count the model answering (`PreToolUse`, `PermissionRequest`), a
   turn's `Stop`, Codex's `notify` `agent-turn-complete` (not its title-generation turns). A
   subagent's hooks (`agent_id`) don't count (its own cache), nor does `StopFailure` (a rate limit
-  or auth error may never have reached the model), `UserPromptSubmit` or `PostToolUse`. A callback
-  replayed from the hook inbox after an outage counts from when the helper captured it (the inbox's
-  `captured_at`; older helpers' rows count from when they are read).
-- The screen, only for a session that has sent no hook this run: entering or leaving `working`.
-  Never a timer's `stuck` (or its way out), a process exit, or leaving the `working` that backend
-  recovery sets to re-read a saved dialog.
+  or auth error may never have reached the model), `UserPromptSubmit` or `PostToolUse`.
+- Antigravity's `state` callback counts when work starts (`working`, `thinking` or `tool_use`)
+  and when work gives way to idle or a tool approval. Muster follows the callback even while a
+  dialog covers the terminal. Startup, sign-in, errors, repeated idle reports and
+  `UserPromptSubmit` leave the clock alone. A change of conversation ID clears the old clock.
+- Until the CLI reports state through hooks, Muster uses screen transitions into or out of
+  `working`. Timers, process exits and the temporary `working` state used to check a saved
+  dialog during recovery do not count.
 
-It is null before the conversation's first turn and for shells. Claude's `SessionStart` with
-`source: "clear"` (`/clear`) clears it, and so does any new run that doesn't continue its
-conversation: only Claude's `--resume`/`--continue`, in any spelling the argument check accepts
-(`-r<id>`, `-r <id>`, `--resume=<id>`, `-c`), and a Codex run that reopens its saved thread
-(`codex resume … -- <id>`), keep it. Stored with the session (migration v20),
-so it survives a backend reload and restart. A session saved before v20 has none; at the next
-backend start, one that is resting (not `working`, `starting` or `exited`) and has had a turn (its
-CLI has set a task title, which Claude Code and Codex do after the first prompt) gets its
-`state_since` as an estimate. When a named agent's session is removed (its task
-closed), its conversation's clock is kept with the agent (`runtime_state` `agent-turn:<agent>`,
-with its resume id) and given back to the session that resumes that same conversation.
+The clock is null for shells and before the first turn. A fresh run or Claude's `SessionStart`
+with `source: "clear"` (`/clear`) clears it. Resuming keeps it across runs, including Claude's
+`--resume` or `--continue` (`-r<id>`, `-r <id>`, `--resume=<id>`, `-c`), Antigravity's
+`--conversation <id>`, `--conversation=<id>`, `--continue` or `-c`, and Codex's saved thread
+(`codex resume … -- <id>`).
+
+Muster stores the clock with the session (migration v20). On recovery, a resting Claude or
+Codex session with a task title and a missing clock gets its saved `state_since` as an estimate.
+Antigravity titles can appear before the first turn, so Muster waits for activity instead.
+Migration v39 clears older Antigravity clocks once, including those saved for closed tabs.
+Earlier versions could record an initial timestamp but missed later turns reported by callbacks.
+The next observed turn starts the clock for the existing conversation.
+When a task closes, Muster saves each named agent's clock and resume ID together
+(`runtime_state` `agent-turn:<agent>`) and restores the clock on resuming the same conversation.
 
 `SessionInfo.cache_ttl_min` is the lifetime that applies to the run, and
-`SessionInfo.cache_cold_at` = `last_turn_at` + it; both null for shells, before the first turn
-(`cache_cold_at` only), with `cache_warn` off, or for a lifetime of 0 (never cold: Codex logged
-in with ChatGPT, by default). Claude's lifetime also follows its launch
+`SessionInfo.cache_cold_at` = `last_turn_at` + that lifetime. Both are null for shells,
+when `cache_warn` is off or when Claude disables caching. Before the first turn, the lifetime
+still applies and `cache_cold_at` is null. A lifetime of 0 means the session stays warm and
+`cache_cold_at` stays null. Claude's lifetime also follows its launch
 environment (read at each start, and from the saved launch after a backend restart; credentials
 are only tested for being set, never read or stored):
 
@@ -1177,7 +1183,7 @@ Derived, not stored: every session follows a `prefs.set` at once (`session_upser
 that changed). A session is **cold** while it waits (any state but `working`, `starting` and
 `exited`) and now >= `cache_cold_at`.
 
-Why this clock: both providers refresh the cache on each request that reads it, and Claude Code
+Anthropic and OpenAI refresh the cache on each request that reads it, and Claude Code
 itself treats the cache as warm "for one cache TTL after Claude Code last sent a request in this
 conversation or Claude last responded" (https://code.claude.com/docs/en/prompt-caching). The
 end of the last turn is the newest request the daemon can observe.
@@ -1190,11 +1196,15 @@ Default lifetimes (`prefs.cache_ttl`, minutes, 0 = never cold; researched 2026-1
 | `claude_openrouter` (OpenRouter, or an API key) | 5 | Anthropic's API default is 5 min; 1 h only when Claude Code is set to ask for it (`ENABLE_PROMPT_CACHING_1H`, `promptCacheTtl: "1h"`). platform.claude.com/docs/en/build-with-claude/prompt-caching, openrouter.ai/docs/features/prompt-caching |
 | `codex_chatgpt` (Codex logged in with ChatGPT) | 0 (never) | OpenAI's Codex lead, 8 Nov 2026: "for logged in users across Codex & Work we keep cache forever and you don't have any penalty for coming back to an old conversation or resuming after a few hours" (x.com/thsottiaux). The CLI requests no lifetime (openai/codex `prompt_cache_ttl: None`). Codex on an API key can't be told apart without reading its credentials; it would get the API default of 30 min (a 12 h option exists; Codex doesn't ask for it). developers.openai.com/api/docs/guides/prompt-caching. Replaced `codex` (30, a guess) on 8 Nov 2026: a saved `codex` is ignored. |
 | `codex_openrouter` | 30 | OpenAI's minimum cache lifetime for GPT-5.6 and later ("a minimum 30-minute TTL by default"); OpenRouter keeps routing a conversation to the same endpoint for 60 idle minutes ("Sticky sessions expire after 60 minutes of inactivity"; read 2026-11-08, it said 10 before). A saved 10 stays until changed in Cache warning settings. openrouter.ai/docs/guides/best-practices/prompt-caching |
+| `antigravity` | 60 | Muster assumes one hour for all Antigravity models. The CLI does not report cache expiry. |
 
-Settings: `prefs.get`/`prefs.set` (see "Updates and window preferences") carry `cache_warn`
-(bool, default true) and `cache_ttl` (`{claude, claude_openrouter, codex_chatgpt, codex_openrouter}`,
-each 0 (never cold) to 1440 minutes). `prefs.set {cache_ttl: {codex_chatgpt: 720}}` changes only the fields given;
-an out-of-range value or unknown key refuses the whole call.
+`prefs.get` and `prefs.set` carry `cache_warn` (bool, default true) and `cache_ttl` with the keys
+above. Each value is a whole number from 0 (never cold) to 1440 minutes. Older saved preferences
+get 60 for `antigravity`. A call such as `prefs.set {cache_ttl: {antigravity: 90}}` changes only
+the fields given. An out-of-range value or unknown key rejects the whole call.
+
+Antigravity uses the same cold send and wake warnings as other agents. Its cache estimate does
+not enable automated messages or trigger automatic resets or fresh conversations for answers.
 
 **Cold sends.** When the injector submits a prompt Muster delivers (an agent message, a
 schedule run's message, panel events; not the human's own `session.send`) to a cold session, it

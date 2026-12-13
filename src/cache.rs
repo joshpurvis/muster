@@ -52,6 +52,8 @@ pub const FRESH_WARM_AFTER_MS: i64 = 15 * 60_000;
 ///   by default"); OpenRouter keeps routing a conversation to the same endpoint for 60 idle
 ///   minutes (OpenRouter prompt caching docs, read 8 Nov 2026; it said 10 earlier).
 ///
+/// Antigravity uses an estimated 60 minutes for all models.
+///
 /// The ChatGPT field replaced `codex` (30 min, a guess) on 8 Nov 2026; a saved `codex` is ignored
 /// so stored preferences pick up the new default.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -61,11 +63,12 @@ pub struct CacheTtl {
     pub claude_openrouter: u32,
     pub codex_chatgpt: u32,
     pub codex_openrouter: u32,
+    pub antigravity: u32,
 }
 
 impl Default for CacheTtl {
     fn default() -> Self {
-        Self { claude: 60, claude_openrouter: 5, codex_chatgpt: 0, codex_openrouter: 30 }
+        Self { claude: 60, claude_openrouter: 5, codex_chatgpt: 0, codex_openrouter: 30, antigravity: 60 }
     }
 }
 
@@ -79,6 +82,7 @@ pub struct CacheTtlChange {
     #[serde(alias = "codex")]
     pub codex_chatgpt: Option<u32>,
     pub codex_openrouter: Option<u32>,
+    pub antigravity: Option<u32>,
 }
 
 impl CacheTtl {
@@ -90,6 +94,7 @@ impl CacheTtl {
             ("claude_openrouter", change.claude_openrouter, &mut next.claude_openrouter),
             ("codex_chatgpt", change.codex_chatgpt, &mut next.codex_chatgpt),
             ("codex_openrouter", change.codex_openrouter, &mut next.codex_openrouter),
+            ("antigravity", change.antigravity, &mut next.antigravity),
         ] {
             if let Some(v) = v {
                 anyhow::ensure!(v <= TTL_MAX_MIN, "cache_ttl.{name}: 0 (never) to {TTL_MAX_MIN} minutes");
@@ -111,7 +116,8 @@ impl CacheTtl {
             (SessionKind::Claude, Provider::Subscription) => Some(self.claude),
             (SessionKind::Codex, Provider::Subscription) => Some(self.codex_chatgpt),
             (SessionKind::Codex, Provider::OpenRouter) => Some(self.codex_openrouter),
-            (SessionKind::Antigravity | SessionKind::Shell, _) => None,
+            (SessionKind::Antigravity, _) => Some(self.antigravity),
+            (SessionKind::Shell, _) => None,
         }
     }
 }
@@ -223,6 +229,20 @@ pub fn note_screen(info: &mut SessionInfo, from: AgentState, to: AgentState, now
     advance(info, now)
 }
 
+/// Antigravity reports states instead of turn-end hooks. Use the adapter's states before
+/// a screen dialog masks them. A new conversation can't inherit the previous turn's end.
+pub fn note_antigravity(info: &mut SessionInfo, from: AgentState, to: Option<AgentState>, switched: bool, at: i64) {
+    use AgentState::{Idle, NeedsApproval, Working};
+    if switched {
+        info.last_turn_at = None;
+    }
+    let started = to == Some(Working) && (switched || from != Working);
+    let rested = !switched && from == Working && matches!(to, Some(Idle | NeedsApproval));
+    if started || rested {
+        advance(info, at);
+    }
+}
+
 /// A hook captured at `at`: the model just answered (Claude or Codex `PreToolUse` or
 /// `PermissionRequest`, a turn's `Stop`, Codex's turn-complete `notify`), which refreshed the
 /// cache. A failed turn (`StopFailure`: a rate limit, an auth error) may never have reached it,
@@ -230,7 +250,7 @@ pub fn note_screen(info: &mut SessionInfo, from: AgentState, to: AgentState, now
 /// title-generation turns. Claude's `SessionStart` from `/clear` starts an empty conversation,
 /// with nothing cached to lose. True when it changed.
 pub fn note_hook(info: &mut SessionInfo, event: &str, payload: &serde_json::Value, at: i64) -> bool {
-    if info.kind == SessionKind::Shell {
+    if !matches!(info.kind, SessionKind::Claude | SessionKind::Codex) {
         return false;
     }
     let subagent = payload.get("agent_id").and_then(|v| v.as_str()).is_some_and(|a| !a.is_empty());
@@ -266,6 +286,10 @@ fn advance(info: &mut SessionInfo, at: i64) -> bool {
 /// that only names the session's folder doesn't count.
 /// Read from the saved row at startup, before recovery rewrites a dialog's `state_since`.
 pub fn estimated_turn(info: &SessionInfo) -> Option<i64> {
+    // Antigravity's title callback can run before the first prompt, including after /clear.
+    if !matches!(info.kind, SessionKind::Claude | SessionKind::Codex) {
+        return None;
+    }
     let folder = |dir: &str| std::path::Path::new(dir).file_name().map(|n| n.to_string_lossy().to_lowercase());
     let names_folder = |t: &str| {
         let t = t.trim().to_lowercase();
@@ -273,14 +297,14 @@ pub fn estimated_turn(info: &SessionInfo) -> Option<i64> {
     };
     let had_turn = info.title.as_deref().and_then(|t| crate::hub::clean_title(t, info.kind))
         .is_some_and(|t| !names_folder(&t));
-    (info.last_turn_at.is_none() && info.kind != SessionKind::Shell && waiting(info.state) && had_turn
+    (info.last_turn_at.is_none() && waiting(info.state) && had_turn
         && info.state_since > 0)
         .then_some(info.state_since)
 }
 
 /// A new run of a `kind` session started with `args` carries its conversation on (Claude's
-/// `--resume`/`--continue`, in every spelling the argument check accepts), so the cache clock
-/// carries on too. Any other start is a new, empty conversation.
+/// `--resume`/`--continue`, Antigravity's `--conversation`/`--continue`, in every spelling
+/// the argument check accepts), so the cache clock carries on too.
 pub fn continues_conversation(kind: SessionKind, args: &[String]) -> bool {
     matches!(kind, SessionKind::Claude | SessionKind::Antigravity)
         && crate::adapters::parse_extra_args(kind, args)
@@ -321,7 +345,7 @@ mod tests {
         for (kind, provider, minutes) in [
             (SessionKind::Claude, Provider::Subscription, 60),
             (SessionKind::Claude, Provider::OpenRouter, 5),
-
+            (SessionKind::Antigravity, Provider::Subscription, 60),
             (SessionKind::Codex, Provider::OpenRouter, 30),
         ] {
             let mut s = sess(kind, provider);
@@ -351,7 +375,7 @@ mod tests {
         assert_eq!(change.codex_chatgpt, Some(15));
         // A saved `codex` from before the ChatGPT field is ignored, so the new default applies.
         let old: CacheTtl = serde_json::from_value(json!({"claude": 45, "codex": 30})).unwrap();
-        assert_eq!((old.claude, old.codex_chatgpt), (45, 0));
+        assert_eq!((old.claude, old.codex_chatgpt, old.antigravity), (45, 0, 60));
     }
 
     #[test]
@@ -486,7 +510,11 @@ mod tests {
         assert!(continues_conversation(SessionKind::Claude, &a(&["--continue"])));
         assert!(continues_conversation(SessionKind::Claude, &a(&["--model", "opus", "-r"])));
         assert!(!continues_conversation(SessionKind::Claude, &a(&["--model", "opus"])));
-        // Codex's -c is a config override, and Codex runs never resume in Muster.
+        for flags in [&["--conversation", "demo"][..], &["--conversation=demo"], &["-c"], &["--continue"]] {
+            assert!(continues_conversation(SessionKind::Antigravity, &a(flags)));
+        }
+        assert!(!continues_conversation(SessionKind::Antigravity, &a(&["--model", "demo"])));
+        // Codex's -c is a config override.
         assert!(!continues_conversation(SessionKind::Codex, &a(&["-c", "model=x"])));
     }
 
@@ -528,6 +556,10 @@ mod tests {
         assert_eq!(estimated_turn(&codex), None, "folder-name title");
         codex.title = Some("Fix the login bug".into());
         assert_eq!(estimated_turn(&codex), Some(10 * MIN));
+        let mut agy = sess(SessionKind::Antigravity, Provider::Subscription);
+        agy.title = Some("Demo project".into());
+        agy.state_since = 10 * MIN;
+        assert_eq!(estimated_turn(&agy), None);
         // Shells never.
         let mut shell = sess(SessionKind::Shell, Provider::Subscription);
         shell.title = Some("make test".into());

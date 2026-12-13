@@ -19,6 +19,18 @@ function sess(over: Partial<SessionInfo> = {}): SessionInfo {
   };
 }
 
+Deno.test("Antigravity uses its own estimate, including with preferences from an older daemon", () => {
+  const s = sess({ kind: "antigravity", cache_ttl_min: 60 });
+  assertEquals(ttlFor(s, { claude: 10, codex_chatgpt: 0 }), 60);
+  assertEquals(ttlFor(s, { antigravity: 0 }), 0);
+  assertEquals(ttlFor(s, { antigravity: 90 }), 90);
+  assertEquals(cacheDot(s, 54 * MIN), "warm");
+  assertEquals(cacheDot(s, 55 * MIN), "cooling");
+  assertEquals(channelCacheDot([s], 60 * MIN), "cold");
+  assertEquals(isCold(s, 60 * MIN), true);
+  assertEquals(wakeCold({ ...s, state: "exited" }, 60 * MIN), true);
+});
+
 Deno.test("waking an asleep (exited) agent is cold past cache_cold_at too", () => {
   assertEquals(wakeCold(sess({ state: "exited" }), 60 * MIN), true);
   assertEquals(wakeCold(sess({ state: "exited" }), 60 * MIN - 1), false);

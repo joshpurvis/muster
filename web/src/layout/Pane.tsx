@@ -1020,7 +1020,7 @@ function CacheBar({ s }: { s: SessionInfo }) {
       <span
         class="cache-text"
         data-tip={ttl !== null
-          ? `Its provider keeps the cache about ${ttlText(ttl)} after the last turn. Change it in Cache warning settings.`
+          ? `Muster estimates that the cache lasts ${ttlText(ttl)} after the last turn. Change it in Cache warning settings.`
           : undefined}
       >
         {coldText(s, cacheNow())}

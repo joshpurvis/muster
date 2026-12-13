@@ -12,6 +12,7 @@ import { iconNames } from "../src/panels/kit/icons.ts";
 // worked_example, costs, pictures, ...}]}. PR pictures may carry an embedded data URI in src.
 // Not part of the production bundle.
 
+import { DEFAULT_CACHE_TTL, ttlFor } from "../src/cache.ts";
 import type { Note, NoteAuthor, NoteSummary, Pr, Panel, PanelResource } from "../src/types.ts";
 import { isPreviewUrl } from "../src/panels/preview.ts";
 import { hiddenCharsOrSpaces, memoryFileNameError } from "../src/agents.ts";
@@ -196,7 +197,7 @@ let restartDelay = 0;
 const windowPrefs = {
   decorations: true,
   cache_warn: true,
-  cache_ttl: { claude: 60, claude_openrouter: 5, codex_chatgpt: 0, codex_openrouter: 30 } as Record<string, number>,
+  cache_ttl: { ...DEFAULT_CACHE_TTL },
   auto_reset: false,
   antigravity_messaging: false,
   revision: 0,
@@ -204,9 +205,7 @@ const windowPrefs = {
 
 /** src/cache.rs `CacheRules::cold_at` (and `refresh`'s `cache_ttl_min`). */
 function coldAt(s: Session): number | null {
-  const key = s.kind + (s.provider === "openrouter" ? "_openrouter" : s.kind === "codex" ? "_chatgpt" : "");
-  // 0 never goes cold (Codex logged in with ChatGPT, by default).
-  s.cache_ttl_min = windowPrefs.cache_warn && s.kind !== "shell" ? windowPrefs.cache_ttl[key] ?? null : null;
+  s.cache_ttl_min = windowPrefs.cache_warn ? ttlFor(s, windowPrefs.cache_ttl) : null;
   if (!s.cache_ttl_min || s.last_turn_at == null) return null;
   return s.last_turn_at + s.cache_ttl_min * 60_000;
 }
@@ -553,6 +552,7 @@ function spawn(req: any): Session {
     created_at: now(),
     window_id: win.id,
   };
+  s.cache_cold_at = coldAt(s);
   sessions.set(s.id, s);
   upsert(s);
   logEvent(ch.id, s.id, "session_started", { session_id: s.id, kind, name: s.name });

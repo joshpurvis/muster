@@ -286,7 +286,7 @@ export interface SessionInfo {
    * null for shells, before the first turn, or with the warning off. */
   cache_cold_at?: number | null;
   /** The cache lifetime that applies to this run, in minutes (its kind, provider, launch
-   * environment and the prefs); null like `cache_cold_at`. */
+   * environment and the prefs). Zero means never cold. Null when warnings or caching are off, or for shells. */
   cache_ttl_min?: number | null;
 }
 
@@ -1047,6 +1047,7 @@ export interface CacheTtl {
   /** Codex logged in with ChatGPT; 0 (the default) means it never goes cold. */
   codex_chatgpt: number;
   codex_openrouter: number;
+  antigravity: number;
 }
 
 export interface WindowPrefs {
@@ -1057,7 +1058,7 @@ export interface WindowPrefs {
   /** Warn when an agent's prompt cache has likely expired. Missing from older backends. */
   cache_warn?: boolean;
   /** Each CLI/provider pair's prompt-cache lifetime, in minutes. */
-  cache_ttl?: CacheTtl;
+  cache_ttl?: Partial<CacheTtl>;
   /** Muster starts resting agents with very large conversations in new ones (src/auto_reset.rs).
    * Changed only from the window. Missing from older backends. */
   auto_reset?: boolean;

@@ -728,18 +728,18 @@ Pointer-based (not HTML5 DnD), with the v1 drop-zone overlay:
   an older client from overwriting this layout format.
 
 ### Cold cache bar
-An agent that has sat idle longer than its provider keeps the conversation cached re-reads the
-whole conversation at full cost with its next message. When the active tab is such an agent
-(Claude or Codex, never a shell; idle, waiting for approval or an answer, or in error; past its
-`SessionInfo.cache_cold_at`, see docs/PROTOCOL.md "Cold prompt cache"), a thin, calm bar sits
-right under its terminal, by the CLI's input box, in the exited bar's family (a hollow blue dot,
-a light blue tint):
+After the prompt cache expires, the next message can cost as much as reading the whole
+conversation again. Muster warns when the active Claude, Codex or Antigravity tab is idle,
+waiting for input, stuck or in error past `SessionInfo.cache_cold_at` (see docs/PROTOCOL.md
+"Cold prompt cache"). A thin blue bar appears under the terminal beside the CLI's input box.
 
 > Idle 1 h 20 m. The prompt cache has likely expired, so the next turn re-reads the whole
 > conversation at full cost. · **Start fresh** · ×
 
 - The idle time is since the agent's last turn (its start or end), counted by this page's clock
-  every 20 s. Hover the sentence for the lifetime that applies ("about 1 h after the last turn").
+  every 20 s. Hover the sentence to see how long Muster expects the cache to last.
+  Antigravity uses a one-hour estimate for all models. Its idle dot fades after 55 minutes
+  and turns grey at 60 minutes. Resuming keeps the clock. Starting a new conversation clears it.
 - **Start fresh** (named agents only): the agent's Start fresh, a new conversation, for when the
   old context isn't needed.
 - **×** dismisses the bar for this idle period only (per viewer, kept in localStorage across
@@ -757,7 +757,8 @@ a light blue tint):
 settings…"; backends with `prefs.cache_warn` only): a switch "Warn when an agent's cache has likely
 expired" and the lifetime in minutes (0 for never, up to 1440) for Claude on a subscription
 (default 1 h), Claude on OpenRouter or an API key (5 min), Codex logged in with ChatGPT (0: OpenAI
-keeps these cached) and Codex on OpenRouter (30 min), each with its default and why under it. A Claude whose launch sets its own
+keeps these cached), Codex on OpenRouter (30 min) and Antigravity (estimated 60 min).
+Each row explains its default. A Claude whose launch sets its own
 cache switch follows that instead (docs/PROTOCOL.md "Cold prompt cache"); the bar's tooltip names
 the lifetime that applies. Save sends only the fields edited in this dialog (compared with what
 it opened with, so another window's change to a field left alone stays); every window follows at

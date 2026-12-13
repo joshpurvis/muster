@@ -3562,6 +3562,20 @@ impl Store {
         u32::try_from(id).map_err(|_| anyhow::anyhow!("session id space exhausted"))
     }
 
+    /// Other session writes (including exit) may already have saved the title.
+    pub fn save_titles<'a>(&self, titles: impl Iterator<Item = &'a SessionInfo>) -> anyhow::Result<()> {
+        let mut titles = titles.peekable();
+        if titles.peek().is_none() { return Ok(()); }
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        for info in titles {
+            tx.execute("UPDATE sessions SET title=?2 WHERE id=?1 AND title IS NOT ?2",
+                params![info.id, info.title])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn update_session(&self, i: &SessionInfo) -> anyhow::Result<()> {
         self.conn.lock().execute(
             "UPDATE sessions SET name=?2, cwd=?3, state=?4, state_detail=?5, state_since=?6, title=?7, pid=?8,

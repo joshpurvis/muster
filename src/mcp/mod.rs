@@ -52,6 +52,30 @@ struct SeenCatalogue {
 
 const HEARTBEAT: Duration = Duration::from_secs(30);
 
+const GUARDS: &str = "mcp-guards";
+const COMMUNICATION: &str = "mcp-communication";
+
+/// Older backends embedded the entire conversation history in the guard row.
+/// Copy it first, before rewriting the guards. A crash between writes leaves
+/// both copies and the separate row always wins on the next start.
+fn restore_mcp(store: &crate::store::Store) -> anyhow::Result<(guard::GuardState, communication::State)> {
+    let guards = store.load_runtime(GUARDS)?.unwrap_or_default();
+    let communication = match store.load_runtime(COMMUNICATION)? {
+        Some(saved) => saved,
+        None => {
+            #[derive(Default, Deserialize)]
+            struct Legacy {
+                #[serde(default)]
+                communication: communication::State,
+            }
+            let saved = store.load_runtime::<Legacy>(GUARDS)?.unwrap_or_default().communication;
+            store.save_runtime(COMMUNICATION, &saved)?;
+            saved
+        }
+    };
+    Ok((guards, communication))
+}
+
 /// Shared state for all MCP requests.
 pub struct McpState<B> {
     /// Fingerprint of the shared tool definitions, before any caller-specific load hints.
@@ -62,6 +86,7 @@ pub struct McpState<B> {
     pub backend: B,
     pub limits: guard::Limits,
     pub guard: parking_lot::Mutex<guard::GuardState>,
+    pub communication: parking_lot::Mutex<communication::State>,
     guard_store: Option<crate::store::Store>,
     /// Serializes spawn_session so concurrent calls can't overshoot the spawn limits.
     pub spawn_lock: tokio::sync::Mutex<()>,
@@ -75,8 +100,8 @@ impl<B: Backend> McpState<B> {
 
     pub fn try_with_limits(backend: B, limits: guard::Limits) -> anyhow::Result<Self> {
         let guard_store = backend.guard_store();
-        let mut restored: guard::GuardState = match &guard_store {
-            Some(store) => store.load_runtime("mcp-guards")?.unwrap_or_default(),
+        let (mut restored, communication) = match &guard_store {
+            Some(store) => restore_mcp(store)?,
             None => Default::default(),
         };
         if let Some(store) = &guard_store { restored.mcp_channels.extend(store.mcp_channels()?); }
@@ -87,11 +112,12 @@ impl<B: Backend> McpState<B> {
             let depth = guard::spawn_depth(&sessions, &restored.spawned_depth, session.id);
             restored.spawned_depth.insert(session.id, depth);
         }
-        if let Some(store) = &guard_store { store.save_runtime("mcp-guards", &restored)?; }
+        if let Some(store) = &guard_store { store.save_runtime(GUARDS, &restored)?; }
         let definitions = serde_json::to_vec(&tools::tool_definitions())?;
         Ok(Self {
             backend, limits, guard_store,
             guard: parking_lot::Mutex::new(restored),
+            communication: parking_lot::Mutex::new(communication),
             spawn_lock: Default::default(),
             tool_list_hash: Sha256::digest(definitions).into(),
             session_tool_lists: Default::default(),
@@ -132,12 +158,22 @@ impl<B: Backend> McpState<B> {
     /// Publish guard mutations only after they are durable. A failed write refuses
     /// new agent work instead of silently restoring an exhausted allowance.
     pub fn edit_guard<T>(&self, edit: impl FnOnce(&mut guard::GuardState) -> T) -> Result<T, String> {
-        let mut current = self.guard.lock();
+        self.edit(&self.guard, GUARDS, "limits", edit)
+    }
+
+    pub fn edit_communication<T>(&self, edit: impl FnOnce(&mut communication::State) -> T) -> Result<T, String> {
+        self.edit(&self.communication, COMMUNICATION, "communication", edit)
+    }
+
+    fn edit<S: Clone + PartialEq + serde::Serialize, T>(
+        &self, state: &parking_lot::Mutex<S>, key: &str, label: &str, edit: impl FnOnce(&mut S) -> T,
+    ) -> Result<T, String> {
+        let mut current = state.lock();
         let mut next = current.clone();
         let result = edit(&mut next);
         if next != *current {
             if let Some(store) = &self.guard_store {
-                store.save_runtime("mcp-guards", &next).map_err(|error| format!("could not persist MCP limits: {error:#}"))?;
+                store.save_runtime(key, &next).map_err(|error| format!("could not persist MCP {label}: {error:#}"))?;
             }
             *current = next;
         }
@@ -169,14 +205,19 @@ pub fn spawn_tracker<B: Backend>(st: &Arc<McpState<B>>) {
                 }
                 Err(RecvError::Closed) => return,
             };
-            if let ServerEvent::SessionRemoved { id } = &ev {
-                st.session_tool_lists.lock().remove(id);
-            }
-            let result = st.edit_guard(|guard| match ev {
-                ServerEvent::SessionUpserted(info) => guard.observe_session(&info, crate::model::now_ms()),
-                ServerEvent::SessionRemoved { id } => guard.forget(id),
-                _ => {},
-            });
+            let result = match ev {
+                ServerEvent::SessionUpserted(info) => {
+                    // Most updates only change metadata. Avoid cloning the guard
+                    // maps unless the queue actually moved.
+                    if st.guard.lock().previous_queue_len(info.id) == info.queued { continue; }
+                    st.edit_guard(|guard| guard.observe_session(&info, crate::model::now_ms()))
+                }
+                ServerEvent::SessionRemoved { id } => {
+                    st.session_tool_lists.lock().remove(&id);
+                    st.edit_guard(|guard| guard.forget(id))
+                }
+                _ => continue,
+            };
             if let Err(error) = result { tracing::warn!("{error}"); }
         }
     });

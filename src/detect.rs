@@ -14,12 +14,13 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::adapters::{ScreenSnapshot, adapter_for, tui};
 use crate::hub::Hub;
+use crate::store::Store;
 use crate::model::{
     AgentState, SessionId, SessionInfo, SessionKind, StateSource, StateUpdate, now_ms,
 };
@@ -32,6 +33,7 @@ const IDLE_SETTLE_MS: i64 = 1200;
 pub const STUCK_AFTER_MS: i64 = 10 * 60 * 1000;
 
 const CHECKPOINT: &str = "detector-progress-v1";
+const CHECKPOINT_EVERY: Duration = Duration::from_secs(30);
 /// How often each session's process folder (`/proc/<pid>/cwd`) is read.
 const CWD_EVERY_MS: i64 = 1000;
 
@@ -62,34 +64,77 @@ impl Track {
     }
 }
 
-/// Called once at daemon start.
-pub fn spawn(hub: Arc<Hub>) {
-    tokio::spawn(async move {
-        let mut tracks: HashMap<SessionId, Track> = match hub.store().load_runtime(CHECKPOINT) {
+/// The hub can flush completed observations at shutdown even if a screen
+/// request is blocked. Never hold this lock across a call to the host.
+pub(crate) struct Progress {
+    tracks: HashMap<SessionId, Track>,
+    dirty: bool,
+    next_save: Instant,
+}
+
+impl Progress {
+    pub(crate) fn load(store: &Store) -> Self {
+        let tracks = match store.load_runtime(CHECKPOINT) {
             Ok(saved) => saved.unwrap_or_default(),
             Err(error) => {
                 tracing::warn!("restoring detector progress: {error:#}");
                 HashMap::new()
             }
         };
-        let mut dirty = false;
+        Self { tracks, dirty: false, next_save: Instant::now() + CHECKPOINT_EVERY }
+    }
+
+    fn retain(&mut self, ids: &[SessionId]) {
+        let previous_len = self.tracks.len();
+        self.tracks.retain(|id, _| ids.contains(id));
+        self.dirty |= previous_len != self.tracks.len();
+    }
+
+    fn record(&mut self, id: SessionId, track: Track) {
+        // Poll counters alone never make the checkpoint dirty.
+        self.dirty |= self.tracks.get(&id).is_none_or(|old| old.progress() != track.progress());
+        self.tracks.insert(id, track);
+    }
+
+    pub(crate) fn flush(&mut self, store: &Store) {
+        if self.dirty {
+            match store.save_runtime(CHECKPOINT, &self.tracks) {
+                Ok(()) => self.dirty = false,
+                Err(error) => tracing::warn!("saving detector progress: {error:#}"),
+            }
+        }
+    }
+
+    /// A fixed cadence bounds crash exposure even under uninterrupted output.
+    /// Returns true when the shared checkpoint interval for titles also elapsed.
+    fn checkpoint(&mut self, store: &Store, now: Instant) -> bool {
+        if now < self.next_save { return false; }
+        self.next_save = now + CHECKPOINT_EVERY;
+        self.flush(store);
+        true
+    }
+}
+
+/// Called once at daemon start.
+pub fn spawn(hub: Arc<Hub>) {
+    tokio::spawn(async move {
         let mut iv = tokio::time::interval(TICK);
         iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             iv.tick().await;
-            let cycle_started = std::time::Instant::now();
+            let cycle_started = Instant::now();
             let ids = hub.live_session_ids();
-            let previous_len = tracks.len();
-            tracks.retain(|id, _| ids.contains(id));
-            dirty |= previous_len != tracks.len();
+            {
+                let mut progress = hub.detector.lock();
+                if hub.is_shutting_down() { return; }
+                progress.retain(&ids);
+            }
             for id in ids {
                 let now = now_ms();
                 let Some((info, terminal, callback)) = hub.detection_terminal(id) else { continue };
                 let seq = terminal.seq();
-                let t = tracks.entry(id).or_default();
-                let before = t.progress();
+                let mut t = hub.detector.lock().tracks.get(&id).cloned().unwrap_or_default();
                 t.for_generation(terminal.generation, now);
-                dirty |= t.progress() != before;
                 if now - t.cwd_checked >= CWD_EVERY_MS {
                     t.cwd_checked = now;
                     let marker = hub.run_marker(id, terminal.generation);
@@ -99,30 +144,27 @@ pub fn spawn(hub: Arc<Hub>) {
                         hub.note_live_cwd(id, terminal.generation, cwd);
                     }
                 }
-                if seq == t.seq && now - t.last_eval < FORCE_EVERY_MS {
-                    continue;
-                }
-                t.seq = seq;
-                t.last_eval = now;
-                let Some(screen) = terminal.screen() else { continue };
-                let before = t.progress();
-                match evaluate(&info, &screen, callback.as_ref(), t, now) {
-                    Verdict::Set(update, source) => {
-                        hub.set_state_checked(id, update, source, Some(terminal.generation));
+                let mut verdict = Verdict::Keep;
+                if seq != t.seq || now - t.last_eval >= FORCE_EVERY_MS {
+                    t.seq = seq;
+                    t.last_eval = now;
+                    if let Some(screen) = terminal.screen() {
+                        verdict = evaluate(&info, &screen, callback.as_ref(), &mut t, now);
+                        // Re-check on the next tick instead of waiting for the forced interval.
+                        if matches!(verdict, Verdict::Recheck) { t.last_eval = 0; }
                     }
-                    // Re-check on the next tick instead of waiting for the forced interval.
-                    Verdict::Recheck => t.last_eval = 0,
-                    Verdict::Keep => {}
                 }
-                dirty |= t.progress() != before;
+                {
+                    let mut progress = hub.detector.lock();
+                    if hub.is_shutting_down() { return; }
+                    progress.record(id, t);
+                }
+                if let Verdict::Set(update, source) = verdict {
+                    hub.set_state_checked(id, update, source, Some(terminal.generation));
+                }
             }
-            // Poll counters are deliberately excluded. Persist only meaningful
-            // progress so animation and unchanged screens do not cause disk writes.
-            if dirty {
-                match hub.store().save_runtime(CHECKPOINT, &tracks) {
-                    Ok(()) => dirty = false,
-                    Err(error) => tracing::warn!("saving detector progress: {error:#}"),
-                }
+            if hub.detector.lock().checkpoint(hub.store(), Instant::now()) {
+                hub.flush_titles();
             }
             hub.metrics.record("detector.cycle_ms", "", cycle_started.elapsed().as_secs_f64()*1000.0);
         }
@@ -493,6 +535,57 @@ mod tests {
             ),
             "{r:?}"
         );
+    }
+
+    #[test]
+    fn streaming_checkpoints_are_bounded_and_keep_the_latest_stuck_clock() {
+        let store = crate::store::Store::open_memory().unwrap();
+        let changes = || store.hold_connection_for_test().total_changes();
+        let before = changes();
+        let mut progress = Progress::load(&store);
+        let start = progress.next_save - CHECKPOINT_EVERY;
+        let mut working = snap(include_str!("adapters/fixtures/claude_running_tool.txt"));
+        let info = info(SessionKind::Claude, AgentState::Working, 0);
+        let mut track = Track::default();
+        track.for_generation(7, 0);
+        // Two minutes of meaningful output, not just a spinner.
+        for tick in 1..=480 {
+            let elapsed = TICK * tick;
+            working.lines[3] = if tick % 2 == 0 { "● alpha" } else { "● beta" }.into();
+            let now = elapsed.as_millis() as i64;
+            assert!(evaluate_inner(&info, &working, None, &mut track, now).is_none());
+            assert_eq!(track.changed_at, now);
+            progress.record(info.id, track.clone());
+            progress.checkpoint(&store, start + elapsed);
+        }
+        assert_eq!(changes() - before, 4);
+        track.seq += 1;
+        progress.record(info.id, track);
+        progress.checkpoint(&store, start + Duration::from_secs(150));
+        assert_eq!(changes() - before, 4, "poll counters alone do not write");
+        let mut saved = Progress::load(&store);
+        let track = saved.tracks.get_mut(&info.id).unwrap();
+        let at = 120_000 + STUCK_AFTER_MS;
+        assert!(evaluate_inner(&info, &working, None, track, at - 1).is_none());
+        assert_eq!(evaluate_inner(&info, &working, None, track, at).unwrap().0.state, AgentState::Stuck);
+        saved.retain(&[]);
+        saved.flush(&store);
+        assert!(Progress::load(&store).tracks.is_empty());
+    }
+
+    #[test]
+    fn failed_checkpoint_stays_dirty_for_shutdown() {
+        let store = Store::open_memory().unwrap();
+        let mut progress = Progress::load(&store);
+        progress.record(1, Track { generation: 7, ..Default::default() });
+        store.hold_connection_for_test().execute_batch("
+            CREATE TEMP TRIGGER refuse_checkpoint BEFORE INSERT ON runtime_state
+            BEGIN SELECT RAISE(ABORT, 'checkpoint failed'); END;").unwrap();
+        progress.checkpoint(&store, progress.next_save);
+        assert!(Progress::load(&store).tracks.is_empty());
+        store.hold_connection_for_test().execute_batch("DROP TRIGGER refuse_checkpoint").unwrap();
+        progress.flush(&store);
+        assert_eq!(Progress::load(&store).tracks[&1].generation, 7);
     }
 
     #[test]

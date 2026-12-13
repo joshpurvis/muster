@@ -349,8 +349,6 @@ impl RateLimiter {
 /// Mutable guard state shared by all MCP requests.
 #[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct GuardState {
-    #[serde(default)]
-    pub communication: super::communication::State,
     pub sends: RateLimiter,
     pub posts: RateLimiter,
     pub spawns: RateLimiter,
@@ -367,9 +365,16 @@ pub struct GuardState {
 }
 
 impl GuardState {
+    /// An unobserved queue is already empty.
+    pub fn previous_queue_len(&self, id: SessionId) -> u32 {
+        self.prev_queued.get(&id).copied().unwrap_or(0)
+    }
+
     /// Feed every session update through here; records deliveries out of the queue.
     pub fn observe_session(&mut self, info: &SessionInfo, now: i64) {
-        let prev = self.prev_queued.insert(info.id, info.queued).unwrap_or(0);
+        let prev = self.previous_queue_len(info.id);
+        if info.queued == prev { return; }
+        self.prev_queued.insert(info.id, info.queued);
         if info.queued < prev {
             self.last_delivery.insert(info.id, now);
         }

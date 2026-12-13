@@ -52,7 +52,7 @@ impl State {
 pub fn allowed<B: Backend>(st: &McpState<B>, caller: SessionId, ch: &Channel, read: bool) -> bool {
     let ws = caller_workspace(st, caller);
     ws == Some(ch.workspace_id)
-        || st.guard.lock().communication.grants.iter().any(|g| {
+        || st.communication.lock().grants.iter().any(|g| {
             Some(g.from_workspace) == ws
                 && g.to_workspace == ch.workspace_id
                 && g.from_session.is_none_or(|s| s == caller)
@@ -233,8 +233,7 @@ pub async fn call<B: Backend>(
             if timeout > 1800 {
                 return Err("timeout_seconds exceeds 1800".into());
             }
-            let id = st.edit_guard(|g| -> Result<u64, String> {
-                let c = &mut g.communication;
+            let id = st.edit_communication(|c| -> Result<u64, String> {
                 if c.messages.len() >= 1000 {
                     if let Some(i) = c
                         .messages
@@ -268,8 +267,8 @@ pub async fn call<B: Backend>(
             // Reuse the complete send policy, injection queue, provenance and rate limiter.
             let outcome = super::tools::call_tool(st, caller, "send_message", &args);
             let outcome = Box::pin(outcome).await.map_err(|_| "send unavailable")?;
-            st.edit_guard(|g| {
-                let Some(m) = g.communication.messages.iter_mut().find(|m| m.id == id) else {
+            st.edit_communication(|c| {
+                let Some(m) = c.messages.iter_mut().find(|m| m.id == id) else {
                     return;
                 };
                 if outcome.is_error {
@@ -284,9 +283,8 @@ pub async fn call<B: Backend>(
             let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(timeout);
             loop {
                 let m = st
-                    .guard
-                    .lock()
                     .communication
+                    .lock()
                     .messages
                     .iter()
                     .find(|m| m.id == id)
@@ -303,8 +301,8 @@ pub async fn call<B: Backend>(
                     return Ok(pretty(&message_json(st, &m)));
                 }
                 if tokio::time::Instant::now() >= deadline {
-                    st.edit_guard(|g| {
-                        if let Some(m) = g.communication.messages.iter_mut().find(|m| m.id == id) {
+                    st.edit_communication(|c| {
+                        if let Some(m) = c.messages.iter_mut().find(|m| m.id == id) {
                             m.timed_out = true;
                         }
                     })?;
@@ -322,9 +320,8 @@ pub async fn call<B: Backend>(
         "reply_session" => {
             let id = unsigned(a, "request_id")?;
             let text = text_arg(a)?;
-            let m = st.edit_guard(|g| -> Result<Message, String> {
-                let m = g
-                    .communication
+            let m = st.edit_communication(|c| -> Result<Message, String> {
+                let m = c
                     .messages
                     .iter_mut()
                     .find(|m| m.id == id)
@@ -343,7 +340,7 @@ pub async fn call<B: Backend>(
             Ok(pretty(&message_json(st, &m)))
         }
         "session_messages" => {
-            let messages = st.guard.lock().communication.messages.clone();
+            let messages = st.communication.lock().messages.clone();
             Ok(pretty(&json!(
                 messages
                     .iter()
@@ -364,9 +361,9 @@ pub async fn call<B: Backend>(
                     return Err("channel updates are not shared".into());
                 }
             }
-            st.edit_guard(|g| -> Result<(), String> {
-                let cursor = g.communication.next_id;
-                let subs = &mut g.communication.subscriptions;
+            st.edit_communication(|c| -> Result<(), String> {
+                let cursor = c.next_id;
+                let subs = &mut c.subscriptions;
                 if !enabled {
                     subs.retain(|v| v.0 != caller || v.1 != ch);
                 } else if !subs.iter().any(|v| v.0 == caller && v.1 == ch) {
@@ -380,7 +377,7 @@ pub async fn call<B: Backend>(
             Ok(pretty(&json!({"channel_id":ch,"enabled":enabled})))
         }
         "channel_updates" => {
-            let c = st.guard.lock().communication.clone();
+            let c = st.communication.lock().clone();
             let updates: Vec<_> = c
                 .updates
                 .iter()
@@ -409,8 +406,7 @@ pub fn publish<B: Backend>(
     channel_id: ChannelId,
     text: &str,
 ) -> Result<(), String> {
-    st.edit_guard(|g| {
-        let c = &mut g.communication;
+    st.edit_communication(|c| {
         let id = c.id();
         c.updates.push(Update {
             id,
@@ -435,8 +431,8 @@ pub fn accepted(hub: &crate::hub::Hub, session: SessionId, text: &str) {
     else {
         return;
     };
-    if let Err(error) = st.edit_guard(|g| {
-        if let Some(m) = g.communication.messages.iter_mut().find(|m| m.id == id && m.to == session) {
+    if let Err(error) = st.edit_communication(|c| {
+        if let Some(m) = c.messages.iter_mut().find(|m| m.id == id && m.to == session) {
             let expected = format!("[muster request {} from session:{}]\nReply explicitly with reply_session(request_id={}, text=your answer).\n{}", m.id, m.from, m.id, m.text);
             if text == expected { m.delivered_at.get_or_insert(now_ms()); }
         }

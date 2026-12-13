@@ -328,6 +328,7 @@ struct SessEntry {
     /// The last title this session set that was usable as a channel name (`clean_title`).
     /// Later unusable titles (a shell prompt, the program name) don't clear it.
     usable_title: Option<String>,
+    title_dirty: bool,
     /// Port block (`PORT`) the current process was started with; it stays reserved while that
     /// process runs, also after the session moved to another channel. 0: none yet.
     port_base: u16,
@@ -519,6 +520,7 @@ pub struct Hub {
     store: Store,
     tx: broadcast::Sender<ServerEvent>,
     inner: Mutex<Inner>,
+    pub(crate) detector: Mutex<crate::detect::Progress>,
     generation_floor: u64,
     terminal_records: Mutex<BTreeMap<SessionId, StoredTerminal>>,
     retire_signalled: Mutex<BTreeSet<RunId>>,
@@ -968,6 +970,7 @@ impl Hub {
                     kill_requested: false,
                     killed_generation: None,
                     usable_title,
+                    title_dirty: false,
                     port_base,
                     unverified_working,
                     conversation,
@@ -1041,6 +1044,7 @@ impl Hub {
             injection,
             mcp: Mutex::new(None),
             state_seq,
+            detector: Mutex::new(crate::detect::Progress::load(&store)),
             store,
             tx,
             inner: Mutex::new(inner),
@@ -2336,22 +2340,24 @@ impl Hub {
     // ----- PTY callbacks -----
 
     pub(crate) fn pty_title_changed(&self, id: SessionId, generation: u64, title: Option<String>) {
-        let Ok(info) = self.update_session_info_checked(id, Some(generation), |i| i.title = title) else {
-            return;
-        };
-        let Some(clean) = info.title.as_deref().and_then(|t| clean_title(t, info.kind)) else {
-            return;
-        };
-        // The channel as of this lock: the session may have moved since `info` was read.
         let cid = {
             let mut g = self.inner.lock();
-            let Some(e) = g.sessions.get_mut(&id) else {
-                return;
-            };
+            let Some(e) = g.sessions.get_mut(&id).filter(|e| e.generation == generation) else { return };
+            if e.info.title != title {
+                // The event stream and inventory can both announce the same title.
+                // Clients see each change now. The host also supplies it on recovery.
+                e.info.title = title;
+                e.title_dirty = true;
+                self.publish_session(&e.info);
+            }
+            // A launch or adoption may already have set the raw title without
+            // feeding it to auto-naming. Keep transient usable names across prompts.
+            let kind = e.info.kind;
+            let Some(clean) = e.info.title.as_deref().and_then(|t| clean_title(t, kind)) else { return };
             e.usable_title = Some(clean.clone());
             let cid = e.info.channel_id;
             let t = g.titles.entry(cid).or_default();
-            let slot = match info.kind {
+            let slot = match kind {
                 SessionKind::Shell => &mut t.shell,
                 SessionKind::Claude | SessionKind::Codex | SessionKind::Antigravity => &mut t.agent,
             };
@@ -2362,6 +2368,18 @@ impl Hub {
             cid
         };
         self.rederive_name(cid);
+    }
+
+    /// Coalesce animated titles under the session lock so a pending save
+    /// cannot overwrite a restart.
+    pub(crate) fn flush_titles(&self) {
+        let mut g = self.inner.lock();
+        let dirty = g.sessions.values().filter(|e| e.title_dirty).map(|e| &e.info);
+        if let Err(error) = self.store.save_titles(dirty) {
+            tracing::warn!("saving terminal titles: {error:#}");
+            return;
+        }
+        for e in g.sessions.values_mut() { e.title_dirty = false; }
     }
 
     pub(crate) fn pty_exited(&self, id: SessionId, generation: u64, code: i32) {
@@ -3586,6 +3604,7 @@ impl Hub {
                     kill_requested: false,
                     killed_generation: None,
                     usable_title: None,
+                    title_dirty: false,
                     port_base: 0,
                     conversation: None,
                     conversation_sure: false,
@@ -5349,6 +5368,8 @@ impl Hub {
         self.save_input_interrupted();
         // Typing held for agents still waking is lost: the next backend says so (src/sleep.rs).
         crate::sleep::save_held(self);
+        self.detector.lock().flush(&self.store);
+        self.flush_titles();
     }
 
 }
@@ -5877,6 +5898,64 @@ mod tests {
             ("TERM", "xterm-256color"), ("COLORTERM", "truecolor"),
             ("PATH", "/usr/bin"), ("CLAUDE_CONFIG_DIR", "/tmp/profile"),
         ].into_iter().map(|(k, v)| (k.into(), v.into())).collect());
+    }
+
+    #[tokio::test]
+    async fn title_events_publish_immediately_and_coalesce_session_writes() {
+        let hub = move_fixture();
+        hub.set_generation_for_test(2, 7);
+        let changes = || hub.store.hold_connection_for_test().total_changes();
+        let persisted = || hub.store.load_sessions().unwrap()[1].info.title.clone();
+        hub.pty_title_changed(2, 7, Some("✳ Fix parser".into()));
+        assert_eq!(hub.channel(1).unwrap().name, "Fix parser");
+        let mut rx = hub.subscribe();
+        let before = changes();
+        hub.pty_title_changed(2, 6, Some("stale".into()));
+        hub.pty_title_changed(2, 7, Some("✳ Fix parser".into()));
+        assert!(rx.try_recv().is_err());
+        for frame in ["⠂ Fix parser", "⠐ Fix parser"].into_iter().cycle().take(100) {
+            hub.pty_title_changed(2, 7, Some(frame.into()));
+            assert!(matches!(rx.try_recv(), Ok(ServerEvent::SessionUpserted(s)) if s.title.as_deref() == Some(frame)));
+        }
+        assert_eq!(changes(), before);
+        hub.flush_titles();
+        assert_eq!(changes() - before, 1);
+        assert_eq!(persisted().as_deref(), Some("⠐ Fix parser"));
+        // A failed periodic write must remain pending through shutdown.
+        hub.pty_title_changed(2, 7, None);
+        hub.store.hold_connection_for_test().execute_batch("
+            CREATE TEMP TRIGGER refuse_title BEFORE UPDATE OF title ON sessions
+            BEGIN SELECT RAISE(ABORT, 'title write failed'); END;").unwrap();
+        hub.flush_titles();
+        assert_eq!(persisted().as_deref(), Some("⠐ Fix parser"));
+        hub.store.hold_connection_for_test().execute_batch("DROP TRIGGER refuse_title").unwrap();
+        assert_eq!(hub.session(2).unwrap().title, None);
+        assert_eq!(hub.channel(1).unwrap().name, "Fix parser");
+        hub.shutdown().await;
+        assert_eq!(persisted(), None);
+    }
+
+    #[tokio::test]
+    async fn shutdown_flushes_pending_detector_progress_before_reload() {
+        let (service, dir, received) = crate::terminal::testing::serving_host("progress-flush");
+        let hub = fixture(None);
+        let _terminal = install_terminal(&hub, &service, 2, 7, &dir);
+        hub.set_state_for_test(2, AgentState::Starting);
+        *received.screen.lock() = crate::adapters::tui::testutil::snap(
+            include_str!("adapters/fixtures/claude_running_tool.txt"));
+        let checkpoint = || hub.store.load_runtime::<serde_json::Value>("detector-progress-v1").unwrap();
+        let mut rx = hub.subscribe();
+        crate::detect::spawn(hub.clone());
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !matches!(rx.recv().await.unwrap(), ServerEvent::SessionUpserted(s)
+                if s.id == 2 && s.state == AgentState::Working) {}
+        }).await.unwrap();
+        assert!(checkpoint().is_none(), "no per-tick checkpoint");
+        hub.shutdown().await;
+        let saved = checkpoint().unwrap();
+        assert_eq!(saved["2"]["generation"], 7);
+        assert!(saved["2"]["changed_at"].as_i64().unwrap() > 0);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

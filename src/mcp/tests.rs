@@ -1954,7 +1954,7 @@ async fn other_workspaces_out_of_reach_by_default() {
 #[tokio::test]
 async fn other_workspaces_reachable_when_enabled() {
     let (m, st) = state();
-    st.edit_guard(|g| g.communication.grants.push(super::communication::Grant { from_workspace:1, to_workspace:2, from_session:None, message:true, read_output:true })).unwrap();
+    st.edit_communication(|c| c.grants.push(super::communication::Grant { from_workspace:1, to_workspace:2, from_session:None, message:true, read_output:true })).unwrap();
     add_shell_and_other_workspace(&m);
     let (t, err) = call(&st, "send_message", json!({"session_id": 5, "text": "hi"})).await;
     assert!(!err, "{t}");
@@ -1984,8 +1984,8 @@ async fn wait_for_state_stops_streaming_when_access_is_revoked() {
     // A non-matching state would produce progress, and a matching state would end the wait.
     for next in [AgentState::NeedsApproval, AgentState::Idle] {
         m.update(5, |s| s.state = AgentState::Working);
-        st.edit_guard(|g| {
-            g.communication.grants.push(super::communication::Grant {
+        st.edit_communication(|c| {
+            c.grants.push(super::communication::Grant {
                 from_workspace: 1,
                 to_workspace: 2,
                 from_session: Some(1),
@@ -2013,7 +2013,7 @@ async fn wait_for_state_stops_streaming_when_access_is_revoked() {
             assert_eq!(first["params"]["progressToken"], "alpha");
             assert_eq!(first["params"]["message"], "Waiting for session 5: working");
 
-            st.edit_guard(|g| g.communication.grants.clear()).unwrap();
+            st.edit_communication(|c| c.grants.clear()).unwrap();
             m.update(5, |s| s.state = next);
 
             let last = event(stream.next().await.unwrap().unwrap());
@@ -2558,6 +2558,90 @@ async fn provenance_survives_plain_sends() {
 }
 
 #[tokio::test]
+async fn legacy_history_survives_reload_without_being_written_by_the_tracker_or_limits() {
+    let m = Mock::new();
+    let mut guards = super::guard::GuardState::default();
+    for limiter in [&mut guards.sends, &mut guards.posts, &mut guards.spawns] {
+        limiter.check_and_record(1, now_ms(), 1, 60_000).unwrap();
+    }
+    guards.mcp_channels.insert(10);
+    guards.spawned_depth.insert(99, 4);
+    guards.last_send.insert(2, 123);
+    guards.last_delivery.insert(1, 456);
+    guards.prev_queued.insert(2, 1);
+    let history = json!({
+        "grants": [{"from_workspace":1,"to_workspace":2,"from_session":1,"message":true,"read_output":false}],
+        "next_id": 18,
+        "messages": [{"id":17,"from":1,"to":2,"text":"question","created_at":10,"delivered_at":12,
+                      "reply":null,"replied_at":null,"error":null,"timed_out":false}],
+        "subscriptions": [[1,10,16]],
+        "updates": [{"id":18,"channel_id":10,"from":2,"text":"a".repeat(240_000),"created_at":15}]
+    });
+    let mut legacy = json!(guards);
+    legacy["communication"] = history.clone();
+    m.store.save_runtime(super::GUARDS, &legacy).unwrap();
+    let st = Arc::new(McpState::new(m.clone()));
+    assert_eq!(json!(*st.communication.lock()), history);
+    guards.spawned_depth.extend([(1, 0), (2, 0)]);
+    assert_eq!(*st.guard.lock(), guards);
+
+    // Observe actual SQLite writes, including attempts to write unchanged history.
+    m.store.hold_connection_for_test().execute_batch("
+        CREATE TEMP TABLE writes(key TEXT, bytes INTEGER);
+        CREATE TEMP TRIGGER count_runtime AFTER UPDATE ON runtime_state BEGIN
+            INSERT INTO writes VALUES (new.key, length(new.record));
+        END;").unwrap();
+    super::spawn_tracker(&st);
+    for i in 0..20 {
+        m.update(1, |s| s.title = Some(format!("title {i}")));
+    }
+    m.update(2, |s| s.queued = 0);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !st.guard.lock().last_delivery.contains_key(&2) {
+            tokio::task::yield_now().await;
+        }
+    }).await.unwrap();
+    st.edit_guard(|g| g.sends.refund(1)).unwrap();
+    let (count, small): (usize, usize) = m.store.hold_connection_for_test().query_row(
+        "SELECT count(*), sum(key='mcp-guards' AND bytes < 4096) FROM writes", [],
+        |row| Ok((row.get(0)?, row.get(1)?))).unwrap();
+    assert_eq!((count, small), (2, 2), "one queue drain and one refund");
+    assert!(m.store.load_runtime::<Value>(super::GUARDS).unwrap().unwrap().get("communication").is_none());
+
+    super::communication::publish(&st, 2, 10, "new update").unwrap();
+    assert!(!call_as(&st, "tok2", "reply_session", json!({"request_id":17,"text":"answer"})).await.1);
+    let expected = st.communication.lock().clone();
+    assert_eq!(expected.updates.last().unwrap().id, 19);
+    assert_eq!(expected.messages[0].reply.as_deref(), Some("answer"));
+    let limits = st.guard.lock().clone();
+    drop(st);
+    let replacement = McpState::new(m.clone());
+    assert_eq!(*replacement.communication.lock(), expected);
+    assert_eq!(*replacement.guard.lock(), limits);
+    m.store.fail_runtime_writes_for_test();
+    assert!(super::communication::publish(&replacement, 2, 10, "unsaved").is_err());
+    assert_eq!(*replacement.communication.lock(), expected);
+}
+
+#[test]
+fn interrupted_history_split_is_retryable() {
+    let m = Mock::new();
+    let mut legacy = json!(super::guard::GuardState::default());
+    legacy["communication"] = json!(super::communication::State { next_id: 42, ..Default::default() });
+    m.store.save_runtime(super::GUARDS, &legacy).unwrap();
+    m.store.hold_connection_for_test().execute_batch("
+        CREATE TEMP TRIGGER refuse_guard BEFORE UPDATE ON runtime_state WHEN new.key='mcp-guards'
+        BEGIN SELECT RAISE(ABORT, 'guard write failed'); END;").unwrap();
+    assert!(McpState::try_with_limits(m.clone(), Default::default()).is_err());
+    assert_eq!(m.store.load_runtime::<Value>(super::GUARDS).unwrap().unwrap(), legacy);
+    assert_eq!(m.store.load_runtime::<Value>(super::COMMUNICATION).unwrap().unwrap(), legacy["communication"]);
+    m.store.hold_connection_for_test().execute_batch("DROP TRIGGER refuse_guard").unwrap();
+    let st = McpState::new(m.clone());
+    assert_eq!(st.communication.lock().next_id, 42);
+    assert!(m.store.load_runtime::<Value>(super::GUARDS).unwrap().unwrap().get("communication").is_none());
+}
+
+#[tokio::test]
 async fn backend_replacement_preserves_rate_limits_and_refuses_unsaved_actions() {
     let (m, mut original) = state();
     original.limits.send_per_window = 1;
@@ -2659,14 +2743,14 @@ async fn sharing_separates_messages_from_output_and_can_be_revoked() {
     m.d.lock().channels.insert(20,foreign);
     m.d.lock().sessions.get_mut(&2).unwrap().channel_id = 20;
     assert!(call(&st,"send_message",json!({"session_id":2,"text":"hello"})).await.1);
-    st.edit_guard(|g| g.communication.grants.push(super::communication::Grant { from_workspace:1,to_workspace:2,from_session:Some(1),message:true,read_output:false })).unwrap();
+    st.edit_communication(|c| c.grants.push(super::communication::Grant { from_workspace:1,to_workspace:2,from_session:Some(1),message:true,read_output:false })).unwrap();
     let (sent,err) = call(&st,"send_message",json!({"session_id":2,"text":"hello"})).await; assert!(!err,"{sent}");
     assert!(call(&st,"read_screen",json!({"session_id":2})).await.1);
     let (sessions,_) = call(&st,"list_sessions",json!({})).await;
     let sessions = parse(&sessions); let target = sessions.as_array().unwrap().iter().find(|v| v["id"] == 2).unwrap();
     assert_eq!(target["reachability"]["can_message"],true);
     assert_eq!(target["reachability"]["can_read_output"],false);
-    st.edit_guard(|g| g.communication.grants.clear()).unwrap();
+    st.edit_communication(|c| c.grants.clear()).unwrap();
     assert!(call(&st,"send_message",json!({"session_id":2,"text":"hello"})).await.1);
 }
 

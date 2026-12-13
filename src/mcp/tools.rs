@@ -1109,7 +1109,7 @@ fn whoami<B: Backend>(st: &McpState<B>, caller: SessionId) -> TResult {
         "origin": origin_json,
         "policy": {
             "shell_commands": st.limits.allow_shell,
-            "sharing_rules": st.guard.lock().communication.grants.iter().filter(|g| Some(g.from_workspace) == caller_workspace(st, caller) && g.from_session.is_none_or(|s| s == caller)).collect::<Vec<_>>(),
+            "sharing_rules": st.communication.lock().grants.iter().filter(|g| Some(g.from_workspace) == caller_workspace(st, caller) && g.from_session.is_none_or(|s| s == caller)).collect::<Vec<_>>(),
             // Workspaces besides its own this agent may start sessions in (`new_channel.workspace`).
             "may_start_sessions_in": caller_agent(st, caller).map(|a| a.spawn_workspaces).unwrap_or_default().into_iter()
                 .filter_map(|w| st.backend.workspace(w).map(|w| w.name)).collect::<Vec<_>>(),

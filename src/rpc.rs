@@ -230,13 +230,13 @@ async fn dispatch_inner(hub: &Arc<Hub>, who: &Principal, method: &str, params: V
                     }
                 }
                 let expected: Vec<crate::mcp::communication::Grant> = serde_json::from_value(params["expected_grants"].clone())?;
-                st.edit_guard(|g| -> Result<(), String> {
-                    if g.communication.grants != expected { return Err("sharing rules changed; refresh and try again".into()); }
-                    g.communication.grants = grants;
+                st.edit_communication(|c| -> Result<(), String> {
+                    if c.grants != expected { return Err("sharing rules changed; refresh and try again".into()); }
+                    c.grants = grants;
                     Ok(())
                 })??;
             }
-            let c = st.guard.lock().communication.clone();
+            let c = st.communication.lock().clone();
             Ok(json!({"grants":c.grants,"messages":c.messages.iter().map(|m| crate::mcp::communication::message_json(&st, m)).collect::<Vec<_>>(),"subscriptions":c.subscriptions}))
         }
         "metrics.report" => {

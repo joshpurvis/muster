@@ -3730,7 +3730,7 @@ mod tests {
     async fn window_prefs_persist_and_broadcast() {
         let (hub, _st) = fixture();
         let mut rx = hub.subscribe();
-        let ttl = json!({"claude": 60, "claude_openrouter": 5, "codex_chatgpt": 0, "codex_openrouter": 30});
+        let ttl = json!({"claude": 60, "claude_openrouter": 5, "codex_chatgpt": 0, "codex_openrouter": 30, "antigravity": 60});
         let prefs = |d: bool, r: u64| json!({"decorations": d, "cache_warn": true, "cache_ttl": ttl, "auto_reset": false,
             "antigravity_messaging": false, "revision": r});
         assert_eq!(call(&hub, "prefs.get", json!({})).await.unwrap(), prefs(true, 0));
@@ -3746,7 +3746,10 @@ mod tests {
         let p = call(&hub, "prefs.set", json!({"cache_warn": false, "cache_ttl": {"codex_chatgpt": 720}})).await.unwrap();
         assert_eq!((p["cache_warn"].clone(), p["cache_ttl"]["codex_chatgpt"].clone(), p["cache_ttl"]["claude"].clone()),
             (json!(false), json!(720), json!(60)));
-        for bad in [json!({"claude": 1441}), json!({"gemini": 5}), json!({"claude": -1})] {
+        let p = call(&hub, "prefs.set", json!({"cache_ttl": {"antigravity": 0}})).await.unwrap();
+        assert_eq!(p["cache_ttl"]["antigravity"], 0);
+        assert_eq!(p["cache_ttl"]["codex_chatgpt"], 720);
+        for bad in [json!({"claude": 1441}), json!({"gemini": 5}), json!({"claude": -1}), json!({"antigravity": 1441})] {
             assert!(call(&hub, "prefs.set", json!({"cache_ttl": bad})).await.is_err(), "{bad}");
         }
     }

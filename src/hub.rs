@@ -331,10 +331,11 @@ struct SessEntry {
     /// Port block (`PORT`) the current process was started with; it stays reserved while that
     /// process runs, also after the session moved to another channel. 0: none yet.
     port_base: u16,
-    /// Its `Working` was put there by backend recovery, not seen: leaving it is no sign of a
-    /// model request (src/cache.rs). Cleared by the next state change.
+    /// Recovery or a conversation switch left `Working` without evidence of work in this
+    /// conversation. Leaving it does not count as a model request (src/cache.rs).
     unverified_working: bool,
-    /// The run's conversation (`conversation_after_hook`): Claude's latest reported id; Codex's
+    /// The run's conversation (`conversation_after_hook`): Claude's latest reported id,
+    /// Antigravity's resumed or latest reported id, or Codex's
     /// top-level thread (the one it resumed, its SessionStart's, else the first to finish a
     /// turn). None until the run reports one.
     conversation: Option<String>,
@@ -935,11 +936,11 @@ impl Hub {
             info.background = background.running();
             let last_hook_at = hook.as_ref().map_or(0, |saved| saved.last_hook_at);
             let antigravity_callback = recover_antigravity_callback(&mut info, previous_state, &agents, generation, last_hook_at != 0);
+            // A recovered callback replaces the temporary Working used to recheck a dialog.
+            let unverified_working = unverified_working && antigravity_callback.is_none();
             let (conversation, conversation_sure) = match hook {
                 Some(saved) => (saved.conversation, saved.conversation_sure),
-                // No hook from this run yet: a Codex run that resumed a thread has that one as
-                // its top-level conversation from the start (as `start_process` set it), read
-                // from its launch, so a sub-agent's first turn can't replace it.
+                // Before the first hook, recover the conversation the run launched with.
                 None => recovered_conversation(info.kind, record.map(|r| r.spec.args.as_slice())),
             };
             let codex_thread = if info.kind == SessionKind::Codex {
@@ -3940,6 +3941,10 @@ impl Hub {
                 return Err(error);
             }
             records.insert(id, record.clone());
+            if info.kind == SessionKind::Antigravity {
+                // The first callback can already be for a different conversation.
+                (e.conversation, e.conversation_sure) = recovered_conversation(info.kind, Some(&spec.args));
+            }
             e.info = info;
             e.last_hook_at = 0;
             e.antigravity_callback = None;
@@ -5034,6 +5039,7 @@ impl Hub {
             } else { payload };
             let from = info.state;
             let mut callback = entry.antigravity_callback.clone();
+            let mut unverified_working = entry.unverified_working;
             let mut last_hook_at = entry.last_hook_at;
             let mut background = entry.background.clone();
             let now = now_ms();
@@ -5044,11 +5050,24 @@ impl Hub {
             if info.state != AgentState::Exited && !change.child {
                 let mut update = adapter_for(info.kind).on_hook(event, &payload);
                 let antigravity_status = info.kind == SessionKind::Antigravity && event == "state";
+                // Replayed callbacks count from when the helper captured them.
+                let at = captured_at.map_or(now, |t| t.min(now));
                 if antigravity_status {
+                    let previous = if unverified_working { AgentState::Starting }
+                        else { callback.as_ref().map_or(from, |base| base.state) };
+                    let switched = entry.conversation.is_some() && change.conversation != entry.conversation;
+                    crate::cache::note_antigravity(&mut info, previous, update.as_ref().map(|u| u.state), switched, at);
+                    // A real Working callback verifies even a state that looks unchanged.
+                    // An ID alone can't carry the previous conversation's Working into this one.
+                    if update.is_some() {
+                        unverified_working = false;
+                    } else if switched && previous == AgentState::Working {
+                        unverified_working = true;
+                    }
                     let authenticating = Some(crate::adapters::antigravity::AUTHENTICATING);
                     let same_auth = callback.as_ref().and_then(|u| u.detail.as_deref()) == authenticating
                         && update.as_ref().and_then(|u| u.detail.as_deref()) == authenticating;
-                    if !same_auth { last_hook_at = captured_at.unwrap_or(now).min(now); }
+                    if !same_auth { last_hook_at = at; }
                     let visible = crate::adapters::antigravity::is_screen_dialog(info.state, info.state_detail.as_deref());
                     if update.is_none() && callback.as_ref().and_then(|u| u.detail.as_deref()) == Some(crate::adapters::antigravity::AUTHENTICATING) {
                         update = Some(StateUpdate::new(AgentState::Starting));
@@ -5061,6 +5080,8 @@ impl Hub {
                     }
                     // Keep the visible request's identity until the screen actually changes.
                     update = if visible { None } else { update.map(|base| antigravity_timed_callback(&base, now - last_hook_at)) };
+                } else {
+                    crate::cache::note_hook(&mut info, event, &payload, at);
                 }
                 if let Some(update) = update {
                     if !antigravity_status { last_hook_at = now; }
@@ -5080,13 +5101,11 @@ impl Hub {
                 if background.after_hook(captured_at, event, &payload) {
                     info.background = background.running();
                 }
-                // When the callback was captured: one replayed after an outage happened then.
-                let at = captured_at.map_or(now, |t| t.min(now));
-                if crate::cache::note_hook(&mut info, event, &payload, at) {
+                if info.last_turn_at != entry.info.last_turn_at {
                     self.cache_rules.lock().refresh(&mut info);
                 }
                 if from != info.state {
-                    entry.unverified_working = false;
+                    unverified_working = false;
                 }
             } else if info.state == AgentState::Exited {
                 info.subagents = 0;
@@ -5123,7 +5142,8 @@ impl Hub {
             if fx.duplicate { return Ok(()) }
             let changed = info.state_seq != entry.info.state_seq || info.subagents != entry.info.subagents
                 || info.background != entry.info.background
-                || info.cache_cold_at != entry.info.cache_cold_at;
+                || info.last_turn_at != entry.info.last_turn_at;
+            entry.unverified_working = unverified_working;
             entry.info = info.clone();
             entry.last_hook_at = last_hook_at;
             entry.antigravity_callback = callback;
@@ -5447,11 +5467,10 @@ fn conversation_missing(kind: SessionKind, code: i32, opened: bool, resumed: Opt
 }
 
 /// The conversation of a run recovered without any hook state (no hook from it yet), and
-/// whether it is known to be the top-level one: a Codex run launched to resume a thread
-/// (`codex resume … -- <id>`, `adapters::resumed_in_launch`) has that thread, as
-/// `Hub::start_process` set it. Claude's hooks all name theirs; nothing before them.
+/// whether it is known to be the top-level one. Codex and Antigravity can name it in
+/// the launch arguments. Claude's hooks all name theirs.
 fn recovered_conversation(kind: SessionKind, launched: Option<&[String]>) -> (Option<String>, bool) {
-    let resumed = launched.filter(|_| kind == SessionKind::Codex)
+    let resumed = launched.filter(|_| matches!(kind, SessionKind::Codex | SessionKind::Antigravity))
         .and_then(|args| crate::adapters::resumed_in_launch(kind, args)).flatten()
         .filter(|thread| crate::agents::valid_resume_id(thread));
     let sure = resumed.is_some();
@@ -8179,6 +8198,94 @@ mod tests {
         hub.set_state_for_test(2, AgentState::Working);
         assert_eq!(hub.cache_cold(2, now), None);
         assert_eq!(hub.cache_cold(1, i64::MAX), None);
+    }
+
+    #[test]
+    fn antigravity_cache_follows_the_conversation_and_captured_turns() {
+        let hub = move_fixture();
+        let kind = SessionKind::Antigravity;
+        hub.edit_session_for_test(2, |s| { s.kind = kind; s.state = AgentState::Starting; });
+        hub.inner.lock().tokens.insert("fixture".into(), 2);
+        let status = |state, conversation, at| hub.handle_hook_checkpoint("fixture", "state",
+            serde_json::json!({"agent_state":state, "conversation_id":conversation}),
+            None, u64::MAX, Some(at), None).unwrap();
+        let session = || hub.session(2).unwrap();
+        status("authenticating", "demo", 1);
+        status("idle", "demo", 2);
+        hub.handle_hook("fixture", "UserPromptSubmit", serde_json::json!({"prompt":"hello"})).unwrap();
+        hub.handle_hook("fixture", "Stop", serde_json::json!({})).unwrap();
+        assert_eq!(session().last_turn_at, None);
+        status("thinking", "demo", 3);
+        assert_eq!(session().last_turn_at, Some(3));
+        assert_eq!(hub.cache_cold(2, i64::MAX), None);
+        status("tool_use", "demo", 4);
+        status("idle", "demo", 5);
+        status("idle", "demo", 6);
+        let hour = 60 * 60_000;
+        assert_eq!((session().last_turn_at, session().cache_ttl_min, session().cache_cold_at),
+            (Some(5), Some(60), Some(5 + hour)));
+        assert_eq!(hub.cache_cold(2, 5 + hour), Some(hour));
+        let stored = hub.store.load_sessions().unwrap().into_iter().find(|x| x.info.id == 2).unwrap();
+        assert_eq!(stored.info.last_turn_at, Some(5));
+        let (resumed, _) = recovered_conversation(kind, Some(&stored.extra_args));
+        assert_eq!(resumed.as_deref(), Some("demo"));
+        let mut asleep = session();
+        asleep.state = AgentState::Exited;
+        assert_eq!(crate::sleep::wake_cost(&asleep, 5 + hour), Some(hour));
+        // A resumed run's first idle report must keep the saved clock.
+        {
+            let mut g = hub.inner.lock();
+            let entry = g.sessions.get_mut(&2).unwrap();
+            entry.info.state = AgentState::Starting;
+            entry.conversation = resumed;
+            entry.antigravity_callback = None;
+        }
+        status("idle", "demo", 7);
+        assert_eq!(session().last_turn_at, Some(5));
+        status("error", "demo", 8);
+        assert_eq!(session().last_turn_at, Some(5));
+        status("working", "demo", 9);
+        status("idle", "next", 10);
+        assert_eq!((session().last_turn_at, session().cache_cold_at), (None, None));
+        status("working", "next", 11);
+        status("idle", "next", 10);
+        assert_eq!(session().last_turn_at, Some(11), "a late callback can't move time backwards");
+        status("working", "next", 12);
+        hub.handle_hook("fixture", "state", serde_json::json!({"conversation_id":"fresh"})).unwrap();
+        status("idle", "fresh", 13);
+        assert_eq!(session().last_turn_at, None, "an ID change can precede the idle report");
+        status("tool_use", "fresh", 14);
+        hub.handle_hook_checkpoint("fixture", "state", serde_json::json!({"tool_confirmation_pending":true}),
+            None, u64::MAX, Some(15), None).unwrap();
+        assert_eq!((session().state, session().last_turn_at), (AgentState::NeedsApproval, Some(15)));
+        hub.set_ui_prefs(UiPrefsChange { cache_warn: Some(false), ..Default::default() }).unwrap();
+        assert_eq!((session().cache_ttl_min, session().cache_cold_at), (None, None));
+        status("working", "fresh", 16);
+        status("idle", "fresh", 17);
+        hub.set_ui_prefs(UiPrefsChange { cache_warn: Some(true), ..Default::default() }).unwrap();
+        assert_eq!(session().cache_cold_at, Some(17 + hour));
+        hub.set_ui_prefs(UiPrefsChange {
+            cache_ttl: Some(crate::cache::CacheTtlChange { antigravity: Some(0), ..Default::default() }),
+            ..Default::default()
+        }).unwrap();
+        assert_eq!((session().cache_ttl_min, session().cache_cold_at), (Some(0), None));
+    }
+
+    #[test]
+    fn antigravity_cache_ignores_recovery_working_and_sees_turns_behind_dialogs() {
+        let hub = move_fixture();
+        hub.edit_session_for_test(2, |s| { s.kind = SessionKind::Antigravity; s.state = AgentState::Working; });
+        hub.inner.lock().sessions.get_mut(&2).unwrap().unverified_working = true;
+        hub.inner.lock().tokens.insert("fixture".into(), 2);
+        let status = |state, at| hub.handle_hook_checkpoint("fixture", "state",
+            serde_json::json!({"agent_state":state}), None, u64::MAX, Some(at), None).unwrap();
+        status("idle", 1);
+        assert_eq!(hub.session(2).unwrap().last_turn_at, None);
+        hub.set_state_checked(2, StateUpdate::with(AgentState::NeedsApproval, "Run this command?"), StateSource::Screen, None);
+        status("working", 2);
+        status("idle", 3);
+        let s = hub.session(2).unwrap();
+        assert_eq!((s.state, s.last_turn_at), (AgentState::NeedsApproval, Some(3)));
     }
 
     #[test]

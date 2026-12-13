@@ -111,13 +111,17 @@ export async function cacheChecks(a: Browser, { shots, ok, check }: CacheCtx) {
   // ---- settings: the lifetimes and the switch
   await R("mock.cache_idle", { id: sid, idle_ms: 80 * MIN });
   await a.wait(`!!${bar}`, 3000);
-  await a.key("Ctrl+Shift+P");
-  await a.wait(`!!document.querySelector('.switcher')`);
-  await a.type("Cache warning");
-  await a.sleep(150);
-  await a.key("Enter");
-  await a.wait(`!!document.querySelector('.cache-dlg')`, 2000);
+  const openSettings = async () => {
+    await a.key("Ctrl+Shift+P");
+    await a.wait(`!!document.querySelector('.switcher')`);
+    await a.type("Cache warning");
+    await a.sleep(150);
+    await a.key("Enter");
+    await a.wait(`!!document.querySelector('.cache-dlg')`, 2000);
+  };
+  await openSettings();
   check((await a.eval(`document.querySelector('.cache-ttl-claude').value`)) === "60", "Claude: 60 minutes");
+  check(await a.eval(`document.querySelector('.cache-ttl-antigravity').value === "60"`), "Antigravity defaults to 60 minutes");
   // Another window changes a lifetime while this dialog is open: saving here keeps it.
   await R("prefs.set", { cache_ttl: { codex_chatgpt: 45 } });
   check((await a.eval(`document.querySelector('.cache-ttl-codex_openrouter').value`)) === "30", "Codex on OpenRouter: 30");
@@ -140,12 +144,7 @@ export async function cacheChecks(a: Browser, { shots, ok, check }: CacheCtx) {
 
   // A short window: the dialog's body scrolls, Save stays on screen.
   await a.size(1440, 600);
-  await a.key("Ctrl+Shift+P");
-  await a.wait(`!!document.querySelector('.switcher')`);
-  await a.type("Cache warning");
-  await a.sleep(150);
-  await a.key("Enter");
-  await a.wait(`!!document.querySelector('.cache-dlg')`, 2000);
+  await openSettings();
   const save = await a.rect(`.cache-dlg button[type=submit]`);
   check(save && save.y + save.h <= 600, `Save is on screen at 600 px (${JSON.stringify(save)})`);
   await shot("settings-600", `.cache-dlg`, 8);
@@ -161,6 +160,29 @@ export async function cacheChecks(a: Browser, { shots, ok, check }: CacheCtx) {
   await R("prefs.set", { cache_warn: true });
   await a.wait(`!!${bar}`, 3000);
   ok("switching the warning off hides the bar and the markers everywhere");
+
+  // Antigravity's own lifetime controls its warning independently of Claude and Codex.
+  await a.click('.channel-row[data-agent="demo-gemini"] .channel-select');
+  await a.wait(`${M}.focusedSession.value?.kind === "antigravity" && ${M}.focusedSession.value.state === "idle"`, 8000);
+  const agy = await a.eval(`${M}.focusedSession.value.id`);
+  const tab = `[data-tab-sid="${agy}"]`;
+  await R("mock.cache_idle", { id: agy, idle_ms: 57 * MIN });
+  await a.wait(`document.querySelector('${tab} .cache-cooling') && !${bar}`, 3000);
+  await R("mock.cache_idle", { id: agy, idle_ms: 80 * MIN });
+  await a.wait(`${bar} && document.querySelector('${tab} .tab-cold') && document.querySelector('${tab} .cache-cold')`, 3000);
+  check(await a.eval(`${bar}.querySelector('.cache-text').dataset.tip.includes("1 h")`), "Antigravity tooltip uses the 1 h estimate");
+  await openSettings();
+  await setValue(".cache-ttl-antigravity", "0");
+  await a.click(".cache-dlg button[type=submit]");
+  await a.wait(`!${bar} && document.querySelector('${tab} .cache-warm') && !document.querySelector('${tab} .tab-cold')`, 3000);
+  check((await R("prefs.get", {})).cache_ttl.antigravity === 0, "Antigravity can stay warm indefinitely");
+  check(await a.eval(`!!document.querySelector('.channel-row[data-agent="digest"] .row-cold')`), "Claude stays cold");
+  await R("prefs.set", { cache_ttl: { antigravity: 60 } });
+  await a.wait(`!!${bar}`, 3000);
+  ok("Antigravity cools and shows the warning after an hour, with its own lifetime and tooltip");
+  await R("mock.cache_idle", { id: agy, idle_ms: MIN });
+  await a.click('.channel-row[data-agent="digest"] .channel-select');
+  await a.wait(`${M}.focusedSession.value?.id === ${sid}`, 3000);
   // Leave it as the rest of the walkthrough expects: warm, defaults.
   await R("session.restart", { id: sid });
   await a.wait(`!${bar}`, 3000);

@@ -4,7 +4,7 @@
 import type { CacheTtl, SessionInfo } from "./types.ts";
 
 /** The backend's defaults (src/cache.rs `CacheTtl::default`), in minutes; 0 never goes cold. */
-export const DEFAULT_CACHE_TTL: CacheTtl = { claude: 60, claude_openrouter: 5, codex_chatgpt: 0, codex_openrouter: 30 };
+export const DEFAULT_CACHE_TTL: CacheTtl = { claude: 60, claude_openrouter: 5, codex_chatgpt: 0, codex_openrouter: 30, antigravity: 60 };
 export const CACHE_TTL_MAX = 24 * 60;
 
 /** The settings dialog's rows: which field, and what it covers. */
@@ -17,6 +17,7 @@ export const CACHE_TTL_ROWS: { key: keyof CacheTtl; label: string; hint: string 
   },
   { key: "codex_chatgpt", label: "Codex logged in with ChatGPT", hint: "OpenAI keeps these conversations cached" },
   { key: "codex_openrouter", label: "Codex on OpenRouter", hint: "OpenAI's minimum; OpenRouter keeps the same endpoint for 60 idle minutes" },
+  { key: "antigravity", label: "Antigravity", hint: "Muster uses this estimate for all Antigravity models" },
 ];
 
 /** An idle agent's dot: green while its cache is warm, dim green in its last `COOLING_MS`,
@@ -103,12 +104,13 @@ export function coldText(s: SessionInfo, now: number): string {
 }
 
 /** The lifetime that applies to `s` (minutes), for tooltips. */
-export function ttlFor(s: SessionInfo, ttl: CacheTtl): number | null {
+export function ttlFor(s: Pick<SessionInfo, "kind" | "provider">, ttl: Partial<CacheTtl>): number | null {
   if (s.kind === "shell") return null;
+  if (s.kind === "antigravity") return ttl.antigravity ?? DEFAULT_CACHE_TTL.antigravity;
   const key: keyof CacheTtl = s.kind === "claude"
     ? (s.provider === "openrouter" ? "claude_openrouter" : "claude")
     : s.provider === "openrouter" ? "codex_openrouter" : "codex_chatgpt";
-  return ttl[key];
+  return ttl[key] ?? DEFAULT_CACHE_TTL[key];
 }
 
 /** Parse a minutes field: a whole number 0 (never cold) to CACHE_TTL_MAX, else null. */

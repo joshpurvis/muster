@@ -734,6 +734,15 @@ const MIGRATIONS: &[&str] = &[
     DROP INDEX prs_open;
     CREATE UNIQUE INDEX prs_open ON prs(repo, number) WHERE status IN ('writing','waiting','merging','stale','changes_asked');
     "#,
+    // v39: Antigravity's old title estimates and screen timestamps went stale once state
+    // callbacks took over. Discard them before enabling cache warnings, including the
+    // clocks kept for named agents after their sessions closed.
+    r#"
+    UPDATE sessions SET last_turn_at = NULL WHERE kind = 'antigravity';
+    DELETE FROM runtime_state WHERE key IN (
+        SELECT 'agent-turn:' || id FROM agents WHERE kind = 'antigravity'
+    );
+    "#,
 ];
 
 /// The first non-blank line of `head`, trimmed, at most 120 characters (a note's preview).
@@ -4021,6 +4030,53 @@ mod tests {
         let profile = store.account_profiles().unwrap().into_iter().find(|p| p.id == a).unwrap();
         assert_eq!(profile.config_dir, "/fixture/personal");
         assert!(!profile.enabled);
+    }
+
+    #[test]
+    fn migration_v39_discards_only_legacy_antigravity_cache_clocks() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("muster.db");
+        let conn = Connection::open(&path).unwrap();
+        for sql in &MIGRATIONS[..38] { conn.execute_batch(sql).unwrap(); }
+        conn.pragma_update(None, "user_version", 38).unwrap();
+        conn.execute_batch(r#"
+            INSERT INTO sessions(id, channel_id, kind, name, cwd, state, state_since, cols, rows, created_at, last_turn_at)
+            VALUES (1, 1, 'antigravity', 'live', '/demo', 'idle', 50, 80, 24, 0, 10),
+                   (2, 1, 'antigravity', 'asleep', '/demo', 'exited', 60, 80, 24, 0, 20),
+                   (3, 1, 'claude', 'writer', '/demo', 'idle', 70, 80, 24, 0, 30),
+                   (4, 1, 'codex', 'reader', '/demo', 'idle', 80, 80, 24, 0, 40);
+            INSERT INTO agents(id, name, kind, home_dir, created_at, session_id, resume_id, asleep_at)
+            VALUES (7, 'asleep', 'antigravity', '/demo', 0, 2, 'sleeping', 60),
+                   (8, 'closed', 'antigravity', '/demo', 0, NULL, 'closed', NULL),
+                   (70, 'writer', 'claude', '/demo', 0, 3, 'writing', NULL);
+            INSERT INTO runtime_state(key, record) VALUES
+                ('agent-turn:7', '["sleeping",20]'), ('agent-turn:8', '["closed",15]'),
+                ('agent-turn:70', '["writing",30]'), ('other:7', '42');
+        "#).unwrap();
+        drop(conn);
+
+        let store = Store::open(&path).unwrap();
+        let sessions = store.load_sessions().unwrap();
+        let turns: Vec<_> = sessions.iter().map(|s| s.info.last_turn_at).collect();
+        assert_eq!(turns, [None, None, Some(30), Some(40)]);
+        let agents = store.load_agents().unwrap();
+        assert_eq!((agents[0].asleep_at, agents[0].resume_id.as_deref()), (Some(60), Some("sleeping")));
+        assert_eq!(agents[1].resume_id.as_deref(), Some("closed"));
+        let saved = |store: &Store, id| store.load_runtime::<(String, i64)>(&format!("agent-turn:{id}")).unwrap();
+        assert_eq!(saved(&store, 7), None);
+        assert_eq!(saved(&store, 8), None);
+        assert_eq!(saved(&store, 70), Some(("writing".into(), 30)));
+        assert_eq!(store.load_runtime::<i64>("other:7").unwrap(), Some(42));
+
+        // Later starts keep the clocks recorded by the new backend.
+        let mut live = sessions[0].info.clone();
+        live.last_turn_at = Some(90);
+        store.update_session(&live).unwrap();
+        store.save_runtime("agent-turn:8", &("closed", 95)).unwrap();
+        drop(store);
+        let store = Store::open(&path).unwrap();
+        assert_eq!(store.load_sessions().unwrap()[0].info.last_turn_at, Some(90));
+        assert_eq!(saved(&store, 8), Some(("closed".into(), 95)));
     }
 
     #[test]

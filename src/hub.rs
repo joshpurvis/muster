@@ -8272,6 +8272,76 @@ mod tests {
     }
 
     #[test]
+    fn antigravity_cache_follows_a_resumed_launch_and_a_recovered_callback() {
+        use muster_terminal_protocol::{Request, Response, TerminalStatus, wire::{self, Frame}};
+        // Exercise the real launch path with an empty home, without changing the environment
+        // of other tests or reading the owner's Antigravity settings, guards or rules.
+        if std::env::var_os("MUSTER_TEST_AGY_HOME").is_none() {
+            let home = tempfile::tempdir().unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap()])
+                .env_clear().env("HOME", home.path()).env("MUSTER_TEST_AGY_HOME", "1")
+                .env("MUSTER_RUNTIME_DIR", home.path().join("run"))
+                .env("MUSTER_DATA_DIR", home.path().join("data")).env("MUSTER_PORT", "0")
+                .env("MUSTER_ANTIGRAVITY_MCP", "0")
+                .output().unwrap();
+            assert!(output.status.success(), "{output:?}");
+            return;
+        }
+        // The mock host acknowledges the launch and reports the same live run on reload.
+        let (host, dir, _server) = crate::terminal::testing::fake_host("agy-cache", |listener| {
+            let mut runs = Vec::new();
+            let mut subscriptions = Vec::new();
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let request: Request = wire::read(&mut stream).unwrap().decode().unwrap();
+                let response = match request.command {
+                    HostCommand::Inventory => Response::Inventory(runs.clone()),
+                    HostCommand::Events | HostCommand::InputStream => {
+                        wire::write(&mut stream, &Frame::json(&Response::Attached).unwrap()).unwrap();
+                        subscriptions.push(stream);
+                        continue;
+                    }
+                    HostCommand::Spawn(spec) => {
+                        let status = TerminalStatus { run: spec.run, pid: Some(1), alive: true, drained: false,
+                            has_processes: true, exit_code: None, title: None, cols: spec.cols, rows: spec.rows,
+                            output_seq: 0, last_output_at: 0, application_cursor: false, log_persisted: true, cwd: spec.cwd };
+                        runs.push(status.clone());
+                        Response::Status(status)
+                    }
+                    _ => panic!("unexpected terminal request"),
+                };
+                wire::write(&mut stream, &Frame::json(&response).unwrap()).unwrap();
+            }
+        });
+        let hub = fixture(Some(host));
+        hub.set_session_kind(2, SessionKind::Antigravity, None).unwrap();
+        hub.set_session_extra_args(2, vec!["--conversation=demo".into()]).unwrap();
+        hub.edit_session_for_test(2, |s| { s.last_turn_at = Some(10); s.cwd = dir.to_string_lossy().into_owned(); });
+        let started = hub.start_process(2, None, None).unwrap();
+        assert_eq!(started.info.last_turn_at, Some(10));
+        let token = hub.terminal_records.lock()[&2].token.clone();
+        // The very first callback names a different conversation. Only the launch knew "demo".
+        hub.handle_hook(&token, "state", serde_json::json!({"agent_state":"idle","session_id":"next"})).unwrap();
+        assert_eq!(hub.session(2).unwrap().last_turn_at, None);
+
+        // A screen dialog masks a genuine Working callback at the time of the reload.
+        hub.handle_hook_checkpoint(&token, "state", serde_json::json!({"agent_state":"working"}),
+            None, u64::MAX, Some(20), None).unwrap();
+        assert!(hub.set_state_checked(2, StateUpdate::with(AgentState::NeedsApproval, "Run this command?"),
+            StateSource::Screen, None));
+        let (cfg, store) = (hub.cfg.clone(), hub.store.clone());
+        drop(hub);
+        let hub = Hub::new(cfg, store).unwrap();
+        assert_eq!(hub.session(2).unwrap().state, AgentState::Working);
+        assert!(!hub.inner.lock().sessions[&2].unverified_working);
+        hub.handle_hook_checkpoint(&token, "state", serde_json::json!({"agent_state":"idle"}),
+            None, u64::MAX, Some(30), None).unwrap();
+        assert_eq!(hub.session(2).unwrap().last_turn_at, Some(30));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn antigravity_cache_ignores_recovery_working_and_sees_turns_behind_dialogs() {
         let hub = move_fixture();
         hub.edit_session_for_test(2, |s| { s.kind = SessionKind::Antigravity; s.state = AgentState::Working; });

@@ -1157,6 +1157,9 @@ with `source: "clear"` (`/clear`) clears it. Resuming keeps it across runs, incl
 Muster stores the clock with the session (migration v20). On recovery, a resting Claude or
 Codex session with a task title and a missing clock gets its saved `state_since` as an estimate.
 Antigravity titles can appear before the first turn, so Muster waits for activity instead.
+Migration v39 clears older Antigravity clocks once, including those saved for closed tabs.
+Earlier versions could record an initial timestamp but missed later turns reported by callbacks.
+The next observed turn starts the clock for the existing conversation.
 When a task closes, Muster saves each named agent's clock and resume ID together
 (`runtime_state` `agent-turn:<agent>`) and restores the clock on resuming the same conversation.
 

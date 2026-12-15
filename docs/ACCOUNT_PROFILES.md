@@ -219,15 +219,20 @@ filed per configuration folder in the same transaction as the observation, and g
 snapshot's accounts when read. Codex's come from every `token_count` event in the tails of its six
 newest session logs that hold plan limits (logs of runs Codex refused hold none; a refusal at
 the usage limit is stored as a 100% reading of the window that ran out, docs/PROTOCOL.md `CodexUsage`), read every 5 minutes and on each `usage_history.get`, each dated by its event.
-Antigravity records each bucket's changes on arrival. Cached repeats leave its date unchanged.
+Antigravity records each bucket's advances on arrival. If at least one bucket advances and
+none is stale, agy has fetched fresh quota. The other reported buckets then get a new
+observation time while keeping their stored reset times. A report with any stale bucket
+or no advances leaves unchanged buckets alone.
 
 For each account and window length, reset times within ten minutes count as one window.
 Usage can rise within it or start lower in a later window. A report from an earlier window,
 one already expired when reported, or a null reset during a running window is ignored.
-A null reset after expiry can mark an unused Antigravity pool. Claude and Codex store unchanged
-figures at most every ten minutes. These checks also apply when combining Claude folders.
-Migration v40 repairs existing series in time order and reconciles Antigravity's saved quota
-with the surviving history. The hourly retention pass deletes readings older than 35 days.
+A null reset after expiry can mark an unused Antigravity pool. All three providers store
+confirmed repeats at most once per window every ten minutes. These checks also apply when
+combining Claude folders. Migration v40 discards pre-upgrade Antigravity repeats because
+idle tabs could have sent them. It repairs existing series in time order and reconciles
+Antigravity's saved quota with the surviving history. The hourly retention pass deletes
+readings older than 35 days.
 **Login changed** forgets that folder's history with its observations.
 
 **Earlier readings another tool logged.** Muster also reads status-line reading logs kept on this

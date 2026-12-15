@@ -3263,12 +3263,15 @@ impl Store {
         let mut conn = self.conn.lock();
         let tx = conn.transaction()?;
         let record: Option<String> = tx.query_row("SELECT record FROM runtime_state WHERE key=?1", [STATE_KEY], |r| r.get(0)).optional()?;
-        let mut stored: Stored = record.as_deref().map(serde_json::from_str).transpose()?.unwrap_or_default();
-        let accepted = merge(&mut stored, report, now);
-        if !accepted.is_empty() {
+        let mut stored: Stored = record.as_deref().and_then(|s| serde_json::from_str(s).ok()).unwrap_or_default();
+        let merged = merge(&mut stored, report, now);
+        if !merged.advances.is_empty() {
             tx.execute("INSERT OR REPLACE INTO runtime_state(key, record) VALUES (?1, ?2)", params![STATE_KEY, serde_json::to_string(&stored)?])?;
-            for s in crate::usage_history::antigravity_samples(&accepted, now) {
+            for s in crate::usage_history::antigravity_samples(&merged.advances, now) {
                 write_point(&tx, s.tool, &s.account, s.window_minutes, s.point())?;
+            }
+            for s in crate::usage_history::antigravity_samples(&merged.renewals, now) {
+                insert_history(&tx, &s)?;
             }
         }
         tx.commit()?;
@@ -4221,7 +4224,7 @@ mod tests {
     }
 
     #[test]
-    fn usage_mixed_callbacks_commit_only_advancing_buckets() {
+    fn usage_callbacks_coalesce_same_millisecond_advances_and_ignore_idle_repeats() {
         use crate::antigravity_usage::{Reported, STATE_KEY, Stored};
         let store = Store::open_memory().unwrap();
         let report = |short, week| [
@@ -4233,11 +4236,64 @@ mod tests {
         store.record_antigravity_usage(&report(12.0, 24.0), 20).unwrap();
         store.record_antigravity_usage(&report(12.0, 24.0), 700_000).unwrap();
         let saved: Stored = store.load_runtime(STATE_KEY).unwrap().unwrap();
-        assert_eq!(saved.buckets["gemini-weekly"].observed_at, 10);
+        assert_eq!(saved.buckets["gemini-weekly"].observed_at, 20);
         assert_eq!(saved.buckets["gemini-5h"].observed_at, 20);
         let rows = store.usage_history(0).unwrap();
         assert_eq!(rows.len(), 3);
         assert_eq!(rows[2].3, saved.buckets["gemini-5h"].point());
+    }
+
+    #[test]
+    fn usage_fresh_antigravity_reports_renew_repeats_and_space_history_heartbeats() {
+        use crate::antigravity_usage::{Reported, STATE_KEY, Stored};
+        use crate::usage_history::HEARTBEAT_MS;
+        let store = Store::open_memory().unwrap();
+        let send = |at, short, weekly_reset, opus| {
+            store.record_antigravity_usage(&[
+                Reported { bucket: "gemini-weekly", used_percentage: 24.0, resets_at: Some(weekly_reset) },
+                Reported { bucket: "3p-weekly", used_percentage: 0.0, resets_at: None },
+                Reported { bucket: "gemini-5h", used_percentage: short, resets_at: Some(5000) },
+                Reported { bucket: "3p-5h", used_percentage: opus, resets_at: Some(5000) },
+            ], at).unwrap();
+        };
+        let snapshot = || store.load_runtime::<Stored>(STATE_KEY).unwrap().unwrap();
+        let weekly = || store.usage_history(0).unwrap().into_iter().filter(|r| r.2 == 10080)
+            .map(|r| (r.3.at, r.3.resets_at)).collect::<Vec<_>>();
+        send(0, 10.0, 9000, 5.0);
+        send(HEARTBEAT_MS - 1, 11.0, 9001, 5.0);
+        assert_eq!(snapshot().buckets["gemini-weekly"].observed_at, HEARTBEAT_MS - 1);
+        assert_eq!(weekly().len(), 2);
+        send(HEARTBEAT_MS, 12.0, 8999, 5.0);
+        let saved = snapshot();
+        assert_eq!(saved.buckets["gemini-weekly"].resets_at, Some(9000));
+        assert_eq!(saved.buckets["3p-weekly"].observed_at, HEARTBEAT_MS);
+        let rows = weekly();
+        assert_eq!(rows.len(), 4);
+        assert!(rows.contains(&(HEARTBEAT_MS, Some(9000))));
+        assert!(rows.contains(&(HEARTBEAT_MS, None)));
+
+        // A stale bucket at the end vetoes renewals, even alongside an advance.
+        send(2 * HEARTBEAT_MS, 13.0, 9002, 4.0);
+        let mixed = snapshot();
+        assert_eq!(mixed.buckets["gemini-5h"].used_percentage, 13.0);
+        assert_eq!(mixed.buckets["3p-5h"], saved.buckets["3p-5h"]);
+        assert_eq!(mixed.buckets["gemini-weekly"], saved.buckets["gemini-weekly"]);
+        assert_eq!(mixed.buckets["3p-weekly"], saved.buckets["3p-weekly"]);
+        send(3 * HEARTBEAT_MS, 13.0, 9002, 5.0);
+        assert_eq!(snapshot(), mixed);
+        assert_eq!(weekly(), rows);
+    }
+
+    #[test]
+    fn usage_antigravity_recovers_from_invalid_runtime_json() {
+        use crate::antigravity_usage::{Reported, STATE_KEY, Stored};
+        let store = Store::open_memory().unwrap();
+        store.conn.lock().execute("INSERT INTO runtime_state(key, record) VALUES (?1, '{')", [STATE_KEY]).unwrap();
+        let report = [Reported { bucket: "gemini-5h", used_percentage: 10.0, resets_at: Some(5000) }];
+        store.record_antigravity_usage(&report, 10).unwrap();
+        let saved: Stored = store.load_runtime(STATE_KEY).unwrap().unwrap();
+        assert_eq!(saved.buckets["gemini-5h"].used_percentage, 10.0);
+        assert_eq!(store.usage_history(0).unwrap()[0].3, saved.buckets["gemini-5h"].point());
     }
 
     #[test]
@@ -4248,6 +4304,7 @@ mod tests {
             INSERT INTO usage_history VALUES
                 ('antigravity','gemini',10080,10,24,5000),
                 ('antigravity','gemini',10080,20,24,5001),
+                ('antigravity','gemini',10080,700000,24,5000),
                 ('antigravity','gemini',10080,30,18,5000),
                 ('antigravity','3p',300,5000000,0,NULL),
                 ('antigravity','3p',300,5100000,100,5000),

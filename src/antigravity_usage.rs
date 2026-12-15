@@ -13,8 +13,8 @@
 //!   percentage and a reset time, to `POST /usage/antigravity` with the run's session token. The
 //!   payload's email, account, plan, paths and everything else never leave the hook.
 //! - The daemon checks the shape again ([`parse_report`]). All tabs share one login, but
-//!   each redraws its own cached quota. Only progress in a bucket updates its timestamp in
-//!   `runtime_state` (so a restart keeps it).
+//!   each redraws its own cached quota. A report with progress and no stale readings
+//!   also confirms its unchanged buckets. Timestamps survive restarts in `runtime_state`.
 //! - Muster sends no request for it: a pool is known once an Antigravity tab has reported it, and
 //!   its age shows how long ago that was (`antigravity_usage.get`).
 
@@ -138,19 +138,40 @@ impl Bucket {
     }
 }
 
-/// Only changed buckets are observations. A context update or another bucket's progress
-/// can bring along cached numbers, even when the hook suppresses identical callbacks.
-pub fn merge(stored: &mut Stored, report: &[Reported], now: i64) -> Vec<Reported> {
-    let mut accepted = Vec::new();
+#[derive(Default)]
+pub struct Merged {
+    pub advances: Vec<Reported>,
+    pub renewals: Vec<Reported>,
+}
+
+/// Progress is useful even in a mixed report. Wait until every bucket has been
+/// checked before treating the report as proof that agy fetched the whole quota.
+pub fn merge(stored: &mut Stored, report: &[Reported], now: i64) -> Merged {
+    use crate::usage_history::Change;
+    let mut merged = Merged::default();
+    let mut repeats = Vec::new();
+    let mut stale = false;
     for r in report {
         let next = Bucket { used_percentage: r.used_percentage, resets_at: r.resets_at, observed_at: now };
         let old = stored.buckets.get(r.bucket).map(Bucket::point);
-        if next.point().change(old) == crate::usage_history::Change::Advance {
-            stored.buckets.insert(r.bucket.to_string(), next);
-            accepted.push(r.clone());
+        match next.point().change(old) {
+            Change::Advance => {
+                stored.buckets.insert(r.bucket.to_string(), next);
+                merged.advances.push(r.clone());
+            }
+            Change::Repeat => repeats.push(r.bucket),
+            Change::Stale => stale = true,
         }
     }
-    accepted
+    if !stale && !merged.advances.is_empty() {
+        for bucket in repeats {
+            let b = stored.buckets.get_mut(bucket).expect("a repeat has a stored bucket");
+            b.observed_at = now;
+            // Keep the stored reset in both the snapshot and any history heartbeat.
+            merged.renewals.push(Reported { bucket, used_percentage: b.used_percentage, resets_at: b.resets_at });
+        }
+    }
+    merged
 }
 
 /// One window of a pool, for `antigravity_usage.get`.
@@ -305,12 +326,12 @@ mod tests {
             "gemini-weekly": {"used_percentage": 80, "resets_at": 2000},
             "gemini-5h": {"used_percentage": 30, "resets_at": 1000},
         }}));
-        assert_eq!(merge(&mut s, &first, 10), first);
-        assert!(merge(&mut s, &first, 20).is_empty());
+        assert_eq!(merge(&mut s, &first, 10).advances, first);
+        assert!(merge(&mut s, &first, 20).advances.is_empty());
         assert_eq!(s.buckets["gemini-5h"].observed_at, 10);
         // A partial report updates its own bucket and keeps the others.
         let partial = parse_report(&json!({"quota": {"3p-5h": {"used_percentage": 4, "resets_at": 3000}}}));
-        assert_eq!(merge(&mut s, &partial, 30), partial);
+        assert_eq!(merge(&mut s, &partial, 30).advances, partial);
         let v = view(&s).unwrap();
         assert_eq!(v.pools.len(), 2);
         assert_eq!((v.pools[0].id, v.pools[0].name), ("gemini", "Gemini models"));

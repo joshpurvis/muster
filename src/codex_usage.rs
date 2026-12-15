@@ -77,9 +77,15 @@ pub fn read_logs(home: &Path) -> (Vec<CodexUsage>, Option<CodexUsage>) {
 fn combine(all: &[CodexUsage], logs: &[String]) -> Option<CodexUsage> {
     use crate::usage_history::{Change, Point};
     let mut u = CodexUsage { observed_at: 0, windows: Vec::new(), plan: None, limit: None };
+    let point = |v: &CodexWindow| Point { at: v.observed_at, used: v.used_percentage, resets_at: v.resets_at };
     for event in all {
+        // A different plan has different allowances. Only switch when both plans
+        // are known and the new event carries at least one unexpired reading.
+        if let (Some(old), Some(new)) = (&u.plan, &event.plan)
+            && old != new && event.windows.iter().any(|w| point(w).change(None) != Change::Stale) {
+            u.windows.clear();
+        }
         for w in &event.windows {
-            let point = |v: &CodexWindow| Point { at: v.observed_at, used: v.used_percentage, resets_at: v.resets_at };
             let old = u.windows.iter_mut().find(|v| v.window_minutes == w.window_minutes);
             if point(w).change(old.as_deref().map(point)) == Change::Stale {
                 continue;
@@ -89,7 +95,9 @@ fn combine(all: &[CodexUsage], logs: &[String]) -> Option<CodexUsage> {
                 None => u.windows.push(w.clone()),
             }
             u.observed_at = event.observed_at;
-            u.plan.clone_from(&event.plan);
+            if event.plan.is_some() {
+                u.plan.clone_from(&event.plan);
+            }
         }
     }
     if u.windows.is_empty() {
@@ -267,6 +275,27 @@ mod tests {
         assert_eq!(parse_line(&LINE.replace("10080", "0")), None);
         let older = LINE.replace(",\"resets_at\":1794984412", ",\"resets_in_seconds\":60");
         assert_eq!(parse_line(&older).unwrap().windows[0].resets_at, Some(1_794_383_338 + 60));
+    }
+
+    #[test]
+    fn usage_codex_only_an_explicit_plan_change_replaces_the_previous_windows() {
+        let event = |hour, plan: Option<&str>, used| {
+            let mut line: Value = serde_json::from_str(LINE).unwrap();
+            line["timestamp"] = serde_json::json!(format!("2026-11-11T{hour:02}:00:00Z"));
+            line["payload"]["rate_limits"]["plan_type"] = serde_json::json!(plan);
+            line["payload"]["rate_limits"]["primary"]["used_percent"] = serde_json::json!(used);
+            parse_line(&line.to_string()).unwrap()
+        };
+        let mut initial = event(8, Some("basic"), 75);
+        initial.windows.push(CodexWindow { window_minutes: 300, ..initial.windows[0].clone() });
+        let mut events = vec![initial, event(9, None, 77), event(10, None, 5), event(11, Some("basic"), 6)];
+        assert_eq!(combine(&events, &[]).unwrap().windows[0].used_percentage, 77.0);
+        events.push(event(12, Some("plus"), 12));
+        let upgraded = combine(&events, &[]).unwrap();
+        assert_eq!(upgraded.plan.as_deref(), Some("plus"));
+        assert_eq!(upgraded.windows, events[4].windows);
+        events.push(event(13, Some("plus"), 9));
+        assert_eq!(combine(&events, &[]).unwrap(), upgraded);
     }
 
     #[test]

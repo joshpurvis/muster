@@ -7,14 +7,14 @@
 //! - Codex: every `token_count` reading in the tails of its newest session logs
 //!   (src/codex_usage.rs), read by [`spawn`]'s sampler every [`CODEX_EVERY`] and whenever a
 //!   client reads `usage_history.get`, each dated by its own event.
-//! - Antigravity: each accepted change (src/antigravity_usage.rs), dated on arrival.
+//! - Antigravity: advances and repeats confirmed by a fresh quota report (src/antigravity_usage.rs).
 //! - Earlier readings another tool logged on this machine ([`TapLogs`]): status-line logs of
 //!   Claude's bars (which also cover sessions Muster didn't start) and a Codex readings cache,
 //!   read on the same sampler from where the last read stopped.
 //!
-//! Keep advances within a window and genuine resets. Claude and Codex also keep repeats
-//! after [`HEARTBEAT_MS`], so a flat line shows where Muster was watching. Cached
-//! Antigravity callbacks give no such evidence. Only numbers and times are recorded.
+//! Keep advances within a window and genuine resets. Keep confirmed repeats after
+//! [`HEARTBEAT_MS`] so a flat line shows where Muster was watching. Only numbers
+//! and times are recorded.
 
 use std::sync::Arc;
 use std::time::Duration;

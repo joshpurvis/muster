@@ -242,6 +242,18 @@ Deno.test("Codex shows its own windows, labelled by length, and ages like Claude
   equal(codexBars(null, NOW, 600_000), null);
 });
 
+Deno.test("A newer Codex window cannot refresh an older one", () => {
+  const u = {
+    observed_at: NOW,
+    plan: "pro",
+    windows: [
+      { window_minutes: 300, used_percentage: 10, resets_at: NOW / 1000 + 3600, observed_at: NOW },
+      { window_minutes: 10080, used_percentage: 18, resets_at: NOW / 1000 + 86_400, observed_at: NOW - 3_600_000 },
+    ],
+  };
+  equal(codexBars(u, NOW, 600_000)!.bars.map((b) => b.bar.current), [true, false]);
+});
+
 Deno.test("A Codex refusal at its usage limit reads 100% on the window that ran out, until its retry time", () => {
   const until = NOW / 1000 + 3 * 86_400;
   const u = {

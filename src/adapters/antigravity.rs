@@ -300,9 +300,11 @@ fn launch(ctx: &SpawnCtx, settings: bool, mcp: bool, user_settings: &Path, other
         )?;
         args.push(format!("--settings={}", file.display()));
         // The first callback matters even if it repeats the last state of the previous run.
-        match std::fs::remove_file(ctx.session_dir.join(LAST_STATE)) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
-            _ => {}
+        for marker in [LAST_STATE, crate::antigravity_usage::LAST_REPORT] {
+            match std::fs::remove_file(ctx.session_dir.join(marker)) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+                _ => {}
+            }
         }
     }
     let rules = claude_rules(rules_source)?;
@@ -1022,7 +1024,10 @@ mod tests {
         let mcp = workspace.join(".agents/mcp_config.json");
         let settings = format!("--settings={}", file.display());
         let add_dir = format!("--add-dir={}", workspace.display());
+        let marker = dir.join(crate::antigravity_usage::LAST_REPORT);
+        std::fs::write(&marker, b"{}").unwrap();
         assert_eq!(launch(&ctx, true, false, &user, &[], &empty, None).unwrap().args[0], settings);
+        assert!(!marker.exists(), "a new run sends its first callback");
         assert!(!workspace.exists());
         let read = |p| serde_json::from_slice::<Value>(&std::fs::read(p).unwrap()).unwrap();
         // Without Muster's MCP server there is no rule for it, and the user's list is untouched.

@@ -1383,7 +1383,7 @@ impl Hub {
     }
 
     /// An Antigravity tab's quota report (`POST /usage/antigravity`). Its token must belong to an
-    /// Antigravity session; every one shares the machine's agy login, so the newest report wins.
+    /// Antigravity session. All tabs share the machine's agy login.
     pub fn record_antigravity_usage(&self, token: &str, body: &serde_json::Value) -> anyhow::Result<()> {
         let (session, generation) = {
             let g = self.inner.lock();
@@ -1407,18 +1407,7 @@ impl Hub {
         if report.is_empty() {
             return Ok(());
         }
-        // One read-modify-write at a time: tabs report at once when they start together.
-        static WRITE: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
-        let _w = WRITE.lock();
-        let key = crate::antigravity_usage::STATE_KEY;
-        let now = now_ms();
-        let mut stored: crate::antigravity_usage::Stored = self.store.load_runtime(key).ok().flatten().unwrap_or_default();
-        crate::antigravity_usage::merge(&mut stored, &report, now);
-        self.store.save_runtime(key, &stored)?;
-        if let Err(e) = self.store.record_usage_history(&crate::usage_history::antigravity_samples(&report, now)) {
-            tracing::warn!("recording Antigravity usage history: {e:#}");
-        }
-        Ok(())
+        self.store.record_antigravity_usage(&report, now_ms())
     }
 
     /// Store the readings in Codex's newest session logs that the usage history lacks.
@@ -1426,10 +1415,11 @@ impl Hub {
         // Readings past retention stay deleted, though the logs still hold them.
         let kept_from = now_ms() - crate::usage_history::KEEP_MS;
         let home = crate::codex_usage::codex_home();
-        let mut samples: Vec<_> = crate::codex_usage::read_all(&home)
+        let (events, latest) = crate::codex_usage::read_logs(&home);
+        let mut samples: Vec<_> = events
             .iter().filter(|u| u.observed_at >= kept_from).flat_map(crate::usage_history::codex_samples).collect();
         // Newer than every reading above: a refusal at the limit (src/codex_usage.rs).
-        samples.extend(crate::codex_usage::read(&home).as_ref().and_then(crate::usage_history::codex_limit_sample)
+        samples.extend(latest.as_ref().and_then(crate::usage_history::codex_limit_sample)
             .filter(|s| s.at >= kept_from));
         if let Err(e) = self.store.record_usage_history(&samples) {
             tracing::warn!("recording Codex usage history: {e:#}");
@@ -6279,7 +6269,10 @@ mod tests {
         hub.inner.lock().tokens.insert("agy-run".into(), 2);
         hub.inner.lock().tokens.insert("shell-run".into(), 1);
         let real: serde_json::Value = serde_json::from_str(include_str!("fixtures/antigravity_title_1.5.13.json")).unwrap();
-        let body: serde_json::Value = serde_json::from_slice(&crate::antigravity_usage::hook_body(&real).unwrap()).unwrap();
+        let mut body: serde_json::Value = serde_json::from_slice(&crate::antigravity_usage::hook_body(&real).unwrap()).unwrap();
+        let reset = now_ms() / 1000 + 3600;
+        body["quota"]["gemini-5h"]["resets_at"] = serde_json::json!(reset);
+        body["quota"]["gemini-weekly"]["resets_at"] = serde_json::json!(reset + 86_400);
         // A Claude tab, a shell and an unknown token are refused; nothing is kept.
         assert!(hub.record_antigravity_usage("agy-run", &body).unwrap_err().to_string().contains("Antigravity sessions"));
         assert!(hub.record_antigravity_usage("shell-run", &body).is_err());
@@ -6291,10 +6284,10 @@ mod tests {
         assert_eq!(u.pools.iter().map(|p| p.id).collect::<Vec<_>>(), ["gemini", "3p"]);
         assert_eq!(u.pools[0].windows[0].used_percentage, 29.9);
         // A later partial report changes only its own bucket; an empty one changes nothing.
-        hub.record_antigravity_usage("agy-run", &serde_json::json!({"quota": {"3p-5h": {"used_percentage": 12.5, "resets_at": 1_783_330_000}}})).unwrap();
+        hub.record_antigravity_usage("agy-run", &serde_json::json!({"quota": {"3p-5h": {"used_percentage": 12.5, "resets_at": reset}}})).unwrap();
         hub.record_antigravity_usage("agy-run", &serde_json::json!({"email": "someone@example.invalid"})).unwrap();
         let u = hub.antigravity_usage().unwrap().unwrap();
-        assert_eq!((u.pools[1].windows[0].used_percentage, u.pools[1].windows[0].resets_at), (12.5, Some(1_783_330_000)));
+        assert_eq!((u.pools[1].windows[0].used_percentage, u.pools[1].windows[0].resets_at), (12.5, Some(reset)));
         assert_eq!(u.pools[0].windows[0].used_percentage, 29.9);
         let saved = hub.store.load_runtime::<serde_json::Value>(crate::antigravity_usage::STATE_KEY).unwrap().unwrap();
         assert!(!saved.to_string().contains("example.invalid"), "{saved}");

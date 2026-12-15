@@ -70,6 +70,12 @@ pub struct Reading {
     pub resets_at: i64,
 }
 
+impl Reading {
+    fn point(self, at: i64) -> crate::usage_history::Point {
+        crate::usage_history::Point { at, used: self.used_percentage, resets_at: Some(self.resets_at) }
+    }
+}
+
 /// What a status-line callback carried, after validation.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Report {
@@ -172,9 +178,14 @@ pub fn apply(memory: &RunMemory, stored: &BTreeMap<Window, Observation>, run: Ru
         let newer = api_grew || memory.last.get(&w) != Some(&reading);
         let mine = |o: &Observation| (o.session_id, o.generation) == run;
         let observation = |observed_at| Observation { reading, observed_at, reported_at: now, session_id: run.0, generation: run.1 };
+        // A later API response can still lag another session. Always advance the
+        // run's baseline below, even when its quota would move backwards.
+        let old = stored.get(&w).filter(|o| o.observed_at.is_some() || fetched_after.is_none());
+        let change = reading.point(now).change(old.map(|o| o.reading.point(o.observed_at.unwrap_or(o.reported_at))));
         match (stored.get(&w), fetched_after) {
+            _ if change == crate::usage_history::Change::Stale => {}
             // Coalesce: the same numbers from the same run, dated within the renew interval.
-            (Some(o), Some(at)) if mine(o) && o.reading == reading
+            (Some(o), Some(at)) if mine(o) && change == crate::usage_history::Change::Repeat
                 && o.observed_at.is_some_and(|t| (at - t).abs() < RENEW_EVERY_MS) => {}
             (Some(o), Some(at)) if o.observed_at.is_some_and(|t| t > at) => {}
             (_, Some(at)) => {
@@ -423,9 +434,21 @@ pub fn snapshot(profiles: &[AccountProfile], observations: &[(String, Window, Ob
     for i in 0..n {
         let members: Vec<usize> = (0..n).filter(|&j| roots[j] == roots[i]).collect();
         let view = |w: Window| {
-            let best = observations.iter()
+            let mut candidates: Vec<_> = observations.iter()
                 .filter(|(k, ow, _)| *ow == w && members.iter().any(|&j| key(j).as_deref() == Some(k.as_str())))
-                .max_by_key(|(_, _, o)| rank(o));
+                .collect();
+            candidates.sort_by_key(|(_, _, o)| rank(o));
+            let best = candidates.into_iter().reduce(|old, new| {
+                // A confirmed response outranks an unconfirmed one. Within each
+                // class, compare concurrent folders just like concurrent sessions.
+                let point = |o: &Observation| o.reading.point(o.observed_at.unwrap_or(o.reported_at));
+                if old.2.observed_at.is_some() == new.2.observed_at.is_some()
+                    && point(&new.2).change(Some(point(&old.2))) == crate::usage_history::Change::Stale {
+                    old
+                } else {
+                    new
+                }
+            });
             let Some((k, _, o)) = best else { return WindowView::unknown() };
             let by = (key(i).as_deref() != Some(k.as_str()))
                 .then(|| members.iter().copied().find(|&j| key(j).as_deref() == Some(k.as_str())).map(name))
@@ -904,6 +927,24 @@ mod tests {
     }
 
     #[test]
+    fn usage_concurrent_responses_advance_each_confirmed_window_independently() {
+        let mut a = Account::new();
+        a.feed((1, 1), &baseline(0.0), NOW);
+        a.feed((1, 1), &report(Some(11.0), Some(30.0), Some(10.0)), NOW + 1);
+        a.feed((2, 1), &baseline(0.0), NOW + 2);
+        let mut lag = report(Some(9.0), Some(31.0), Some(10.0));
+        lag.windows.get_mut(&Window::FiveHour).unwrap().resets_at += 1;
+        assert!(a.feed((2, 1), &lag, NOW + 3));
+        assert_eq!((a.five().reading.used_percentage, a.five().observed_at), (11.0, Some(NOW)));
+        assert_eq!(a.stored[&Window::SevenDay].reading.used_percentage, 31.0);
+        let mut reset = report(Some(1.0), None, Some(20.0));
+        reset.windows.get_mut(&Window::FiveHour).unwrap().resets_at += 18_000;
+        assert!(a.feed((2, 1), &reset, NOW + 4));
+        assert_eq!((a.five().reading.used_percentage, a.five().observed_at), (1.0, Some(NOW + 3)));
+        assert!(!a.feed((2, 1), &report(Some(99.0), None, Some(30.0)), NOW + 5));
+    }
+
+    #[test]
     fn partial_reports_keep_each_windows_own_time() {
         let mut a = Account::new();
         a.feed((1, 1), &baseline(0.0), NOW - 1000);
@@ -993,6 +1034,16 @@ mod tests {
         // Nothing known at all.
         let s = snapshot(&profiles, &[], ok, None, NOW);
         assert!(s.no_suggestion.unwrap().contains("unknown is never counted as free"));
+    }
+
+    #[test]
+    fn usage_shared_folders_agree_on_the_highest_confirmed_reading() {
+        let profiles = [profile(1, "A", "/a", Some("g")), profile(2, "B", "/b", Some("g"))];
+        let mut o = filed("/a", obs(11.0, 40.0, NOW - 1000, 1));
+        o.extend(filed("/b", obs(9.0, 41.0, NOW, 2)));
+        let s = snapshot(&profiles, &o, |_| Ok(()), None, NOW);
+        assert_eq!(s.rows[2].five_hour.used_percentage, Some(11.0));
+        assert_eq!(s.rows[1].seven_day.used_percentage, Some(41.0));
     }
 
     #[test]

@@ -113,16 +113,11 @@ fn run_inner(agent: &str, event: &str, payload_arg: Option<String>, out: &mut im
 const USAGE_WAIT: Duration = Duration::from_millis(600);
 
 /// Send the context and quota numbers of agy's callback input (`antigravity_usage::hook_body`: numbers only)
-/// to `POST /usage/antigravity` on a thread, unless this session sent the same figures within
-/// `RENEW_EVERY_MS` (recorded in `last`). The receiver hears when it is done.
+/// to `POST /usage/antigravity` on a thread unless this run already sent them successfully.
+/// The receiver hears when it is done.
 fn antigravity_usage(url: &str, token: &str, raw: &[u8], last: std::path::PathBuf) -> Option<std::sync::mpsc::Receiver<()>> {
     let body = crate::antigravity_usage::hook_body(&serde_json::from_slice(raw).ok()?)?;
-    let recent = std::fs::symlink_metadata(&last)
-        .and_then(|m| m.modified())
-        .ok()
-        .and_then(|t| t.elapsed().ok())
-        .is_some_and(|age| age.as_millis() < crate::antigravity_usage::RENEW_EVERY_MS);
-    if recent && crate::adapters::antigravity::read_last_state(&last).as_ref() == Some(&body) {
+    if crate::adapters::antigravity::read_last_state(&last).as_ref() == Some(&body) {
         return None;
     }
     let (tx, rx) = std::sync::mpsc::channel();
@@ -871,7 +866,7 @@ mod tests {
     }
 
     /// The title callback sends agy's context and quota numbers, and nothing else of its input, to
-    /// `/usage/antigravity`; the same figures again only after `RENEW_EVERY_MS`.
+    /// `/usage/antigravity` only when they change.
     #[test]
     fn antigravity_quota_goes_to_its_own_endpoint_once_per_change() {
         let dir = std::env::temp_dir().join(format!("muster-hook-agy-usage-{}", crate::paths::random_token()));
@@ -889,7 +884,9 @@ mod tests {
             assert!(!req.contains(private), "{private} sent: {req}");
         }
         assert!(req.contains(r#""gemini-5h":{"resets_at":1783324232,"used_percentage":29.9}"#), "{req}");
-        // Unchanged within a minute: nothing sent. Changed, or no quota: as it says.
+        // An unchanged title never renews cached quota, however long the tab sits idle.
+        assert!(antigravity_usage(&url, "tok", real, last.clone()).is_none());
+        std::fs::File::open(&last).unwrap().set_modified(std::time::SystemTime::UNIX_EPOCH).unwrap();
         assert!(antigravity_usage(&url, "tok", real, last.clone()).is_none());
         let changed = String::from_utf8_lossy(real).replace("0.7012", "0.5");
         let (port, h) = answer_once(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}");

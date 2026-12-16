@@ -83,6 +83,7 @@ export function questionMock(d: QuestionDeps) {
       id, number: `Q${id}`, status: "open", created_at: at, updated_at: at,
       asker: { label: p.asker ?? s?.name ?? `session ${p.asker_session}`, session_id: p.asker_session, kind: (s?.kind ?? "codex") as never,
         ...(p.named ? { agent_id: 1000 + p.asker_session } : {}) },
+      project:p.project, due_at:p.due_at, due_label:p.due_label, est_minutes:p.est_minutes, copy_blocks:p.copy_blocks, videos:p.videos, snoozed_until:p.snoozed_until,
       product: p.product, question: p.question, context: p.context, example: p.example, kind: p.kind ?? "pick_one",
       options: (p.options ?? []).map((o: any, i: number) => ({ letter: "abcdef"[i], text: o.text, costs: o.costs, needs_you: o.needs_you, ...(o.why ? { why: o.why } : {}) })),
       asked_as: p.asked_as, rewritten: p.rewritten, changes: p.changes, worked_example: p.worked_example, subject: p.subject, background: p.background, technical: p.technical,
@@ -120,6 +121,19 @@ export function questionMock(d: QuestionDeps) {
           const want = p.status ?? "open";
           const qs = [...all.values()].filter((q) => want === "all" || q.status === want).sort((a, b) => a.id - b.id);
           return { questions: qs.map(view), shown: qs.length, total: qs.length };
+        }
+        case "question.snooze":
+        case "question.unsnooze":
+        case "question.reject": {
+          const q = get(p.id);
+          q.updated_at = Math.max(q.updated_at+1,d.now());
+          q.snoozed_until = p.snoozed_until;
+          if (method==="question.reject") {
+            q.rejected={at:d.now(),reason:p.reason};
+            q.status="rejected";
+          }
+          publish(q);
+          return view(q);
         }
         case "question.get":
           return view(get(p.id));

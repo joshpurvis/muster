@@ -40,7 +40,7 @@ import { cardPeeks, closePeek } from "../card_peek.ts";
 import { CardCtx, CardPeek } from "./CardPeek.tsx";
 import { cx } from "../util.ts";
 import { costSlots, LinkedText, MatrixBand, MatrixPictures, MatrixRow, MatrixTable, peekTab } from "./QuestionsView.tsx";
-import { PRS_TAB } from "../layout/tree.ts";
+import { cardTab, PRS_TAB } from "../layout/tree.ts";
 
 const NARROW_PX = 760;
 /** Below this height the dock stops sticking to the bottom (it would leave no room for the card). */
@@ -577,7 +577,7 @@ function Ticks({ list }: { list: Rule[] }) {
 
 type Phase = { kind: "idle" } | { kind: "ask" };
 
-function Dock({ p, now, order, onPick }: { p: Pr; now: number; order: string; onPick: (p: Pr) => void }) {
+export function Dock({ p, now, order, onPick, compact }: { compact?:import('preact').ComponentChildren; p: Pr; now: number; order: string; onPick: (p: Pr) => void }) {
   const [phase, setPhase] = useState<Phase>({ kind: "idle" });
   const [busy, setBusy] = useState(false);
   const [reading, setReading] = useState(false);
@@ -618,7 +618,9 @@ function Dock({ p, now, order, onPick }: { p: Pr; now: number; order: string; on
     if (!counting) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== "Escape" || e.repeat || !(e.target as HTMLElement)?.closest?.(".prs-view")) return;
-      if (cardPeeks.peek().has(PRS_TAB) || document.querySelector(".prs-view .pm-lightbox, .prs-view .pb-menu")) return;
+      const tab = compact ? cardTab("pr", p.id) : PRS_TAB;
+      if (compact && !(e.target as HTMLElement)?.closest?.('[data-card-tab="' + tab + '"]')) return;
+      if (cardPeeks.peek().has(tab) || document.querySelector(".prs-view .pm-lightbox, .prs-view .pb-menu, .card-pop")) return;
       e.preventDefault();
       e.stopPropagation();
       cancel();
@@ -810,10 +812,10 @@ function Dock({ p, now, order, onPick }: { p: Pr; now: number; order: string; on
             }}>
             Ask for changes
           </button>
-          <button type="button" class={cx("qv-btn", going && "pm-held")} aria-disabled={busy} tabIndex={going ? -1 : 0}
+          {!compact && <button type="button" class={cx("qv-btn", going && "pm-held")} aria-disabled={busy} tabIndex={going ? -1 : 0}
             onClick={() => { if (!going) void later(); }}>
             {p.later == null ? "Not now" : "Undo Not now"}
-          </button>
+          </button>}
           {counting
             ? (
               <button type="button" class="qv-btn pm-cancel" style={mergeWidth ? { width: `${mergeWidth}px`, minWidth: 0 } : undefined}
@@ -840,9 +842,10 @@ function Dock({ p, now, order, onPick }: { p: Pr; now: number; order: string; on
                     say("Ctrl+Enter starts Merge; Enter and Space do nothing here.");
                   }
                 }}>
-                <IconMerge />Merge {target(p)}
+                <IconMerge />{compact?"Merge pull request":"Merge "+target(p)}
               </button>
             )}
+          {!going && compact}
         </div>
         <div class="pb-fine">
           {going && (
@@ -856,9 +859,9 @@ function Dock({ p, now, order, onPick }: { p: Pr; now: number; order: string; on
               : failed && can
               ? <span class="off" role="status">{failed.lost ? "Outcome unknown" : "Not merged"}: {failed.text}</span>
               : can
-              ? <span class="pm-fine-text">A merge commit into {baseName(p)}; Muster leaves the branch alone. You get {COUNTDOWN_S} seconds to cancel, and can move on meanwhile.</span>
+              ? !compact && <span class="pm-fine-text">A merge commit into {baseName(p)}; Muster leaves the branch alone. You get {COUNTDOWN_S} seconds to cancel, and can move on meanwhile.</span>
               : off && <span class="off">Merge is off: {off}.</span>}
-            {links}
+            {!compact && links}
           </span>
         </div>
       </div>

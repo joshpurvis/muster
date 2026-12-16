@@ -432,6 +432,23 @@ fn pictures_are_images_at_absolute_paths_and_at_most_six() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[tokio::test]
+async fn rail_respects_the_pull_request_revision() {
+    let hub = fixture();
+    let mut args = good();
+    args["est_minutes"] = json!(4);
+    post(&hub, 3, args).unwrap();
+    let args = json!({"id":1,"post":1,"snoozed_until":now_ms()+3600000});
+    let p = crate::cards::human(&hub,"pr.snooze",args.clone()).unwrap();
+    assert_eq!(p["est_minutes"],4);
+    assert_eq!(p["snoozed_until"],args["snoozed_until"]);
+    post(&hub, 3, good()).unwrap();
+    assert!(crate::cards::human(&hub,"pr.reject",args).is_err());
+    let p = crate::cards::human(&hub,"pr.reject",json!({"id":1,"post":2})).unwrap();
+    assert_eq!(p["status"],"rejected");
+    assert!(list(&hub).unwrap()["prs"].as_array().unwrap().is_empty());
+}
+
 #[test]
 fn posting_again_keeps_the_card_and_only_its_poster_can() {
     let hub = fixture();

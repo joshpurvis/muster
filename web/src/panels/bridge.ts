@@ -19,6 +19,7 @@ export interface Host {
    * handling the postMessage, before any await; the sandbox proxy's activation verdict is
    * passed to `receive` separately. */
   userActive: () => boolean;
+  copyText?: (text: string) => Promise<boolean>;
   openLink: (url: string) => void;
   /** Sandbox keys the host should hear (Muster's shortcuts), and one the user pressed. */
   keys: () => KeyChord[];
@@ -168,6 +169,14 @@ export class PanelBridge {
           requireParams(typeof p.width === "number" && typeof p.height === "number" && Number.isFinite(p.width) && Number.isFinite(p.height) && p.width >= 0 && p.height >= 0, "Invalid app size");
           this.host.resized({ width: Math.min(p.width, 100_000), height: Math.min(p.height, 100_000) });
           return;
+        case "muster/copy": {
+          if (!activated || !this.host.userActive()) throw new Failure(-32000, "Click Copy in the active panel first");
+          requireParams(typeof p.text === "string", "Expected plain text");
+          this.limit("copy", 30);
+          if (!await this.host.copyText?.(p.text)) throw new Failure(-32000, "Could not copy the text");
+          reply({ copied: true });
+          return;
+        }
         case "ui/open-link": {
           if (!activated || !this.host.userActive()) throw new Failure(-32000, "A user action is required to open a link");
           requireParams(typeof p.url === "string", "url must be a string");

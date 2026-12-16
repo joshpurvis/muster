@@ -165,10 +165,16 @@ export const commands: Command[] = [
   },
   {
     id: "next-needs-you",
-    title: "Next session or question that needs you",
+    title: "Next session that needs you",
     group: "Navigate",
     keys: ["Alt+J"],
     run: () => A.nextNeedsYou(),
+  },
+  {
+    id:"toggle-rail", title:"Toggle Needs you rail", group:"Navigate", keys:["Alt+I"], run:A.toggleRail,
+  },
+  {
+    id:"move-rail", title:"Move Needs you rail to left/right", group:"Navigate", run:A.moveRail,
   },
   {
     id: "questions",
@@ -719,7 +725,7 @@ function pendingHere(sid: number): boolean {
 // helper hands these to us). Navigation only: an app can fake these messages, so nothing here
 // starts, approves, interrupts or types into anything. Close closes that panel itself.
 const PANEL_COMMANDS = new Set([
-  "jump", "palette", "next-needs-you", "next-tab", "prev-tab", "move-tab-left", "move-tab-right",
+  "jump", "palette", "toggle-rail", "next-needs-you", "next-tab", "prev-tab", "move-tab-left", "move-tab-right",
   "close-tab", "sidebar", "channels-panel", "zoom", "fullscreen", "shortcuts", ...Array.from({ length: 9 }, (_, i) => `tab-${i + 1}`),
   ...["left", "right", "up", "down"].map((d) => `focus-${d}`),
 ]);

@@ -1295,12 +1295,57 @@ backend restart Muster can resend a pending job once. Answers and merge results 
 the original poster. When the writer is resting, Muster starts a fresh conversation before
 its next card after ten delivered jobs or a reported context above 60,000 tokens.
 
+### Action cards
+
+Use an action card for work the human can finish, such as sending a prepared invitation.
+Use a question for a decision and a PR card for a merge. The three appear in **Needs you**.
+
+| Tool | Arguments and behavior |
+| --- | --- |
+| `post_card` | Supply `title` (4–200 characters), `summary` (10–1200) and `project` (1–80). An optional `external_id` replaces your open card with the same key. |
+| `list_cards` | Returns `{cards}`, newest id first. Filter by `project`, `mine` and `status` (`open` by default, `done`, `rejected`, `withdrawn` or `all`). The default limit is 50, maximum 200. Unnamed sessions see their own cards. |
+| `update_card` | Supply the `id` of your open card and just the fields to change. Arrays replace the previous array. The source and external id stay fixed. |
+| `withdraw_card` | Supply `id` and a short `reason` to retire your open card. |
+
+Writes return the card. Muster derives the source from the calling agent or session.
+When the human completes or rejects the card, Muster relays the outcome, summary,
+optional reason and `note_to_self` to the poster or its lead.
+
+```json
+{
+  "project": "Beacon",
+  "external_id": "beta-invitation",
+  "kind": "outreach",
+  "title": "Send the beta invitation",
+  "summary": "The invitation is ready for the twelve people on the waiting list.",
+  "steps": [{"text": "Check the recipients"}, {"text": "Send the invitation"}],
+  "copy_blocks": [{"label": "Subject", "text": "Your Beacon invitation"}],
+  "primary_action": {"label": "Mark as sent", "url": "https://beacon.example/invites"}
+}
+```
+
+Optional `kind` is `action` by default, or `outreach`, `review` or `approval`. A step has
+`text` and optional `done`. A primary action has a `label`, optional `style` and an optional
+HTTPS or loopback HTTP URL. The link opens separately from completion. Use `changes`
+and `worked_example` as on a PR, `pictures` and `links` as on a question, and `details` for
+technical context. See [local callbacks](PROTOCOL.md#action-cards) for `callback_url`.
+
+#### Shared fields for all three card types
+
+`post_card`, `post_question` and `post_pr` accept `due_at` (Unix milliseconds), `due_label`
+(a short explanation), `est_minutes`, `copy_blocks` and `videos`. On a question or PR,
+`project` overrides the product or repository name for grouping. Each copy block has
+`label`, `text`, optional `hint` and optional `mono`. Each video has an absolute local
+`path`, `caption` and optional `duration_s`. Muster checks the extension and file signature
+and keeps a private copy. Supply up to eight regular, non-symlink MP4 or WebM files,
+at most 32 MiB each and 64 MiB combined.
+
 ### Questions for the human
 
 An agent that needs the human posts a question and carries on: nothing waits on it, its turn
 goes on and messages to it keep arriving (unlike an interview box, which holds every message to
 the agent until it is answered). Muster keeps the question; the answer reaches the agent later as
-a message. The human sees every open question in the pinned Questions tab of Muster's window
+a message. The human sees every open question in the Needs you rail
 (docs/UI.md "Questions") and answers there with a click or in their own words; questions are also
 listed with `list_questions` or `muster questions` (docs/CLI.md "Questions"), and a lead records
 an answer the human typed in chat with `record_answer`. Code: `src/questions.rs`.
@@ -1357,7 +1402,7 @@ next try in Unix milliseconds. After a final failure, the recorder can send it a
 human said it: the message says who recorded it and that Muster can't check it, and arrives as
 that recorder's message, never as the human's own input.
 
-**An answer from the Questions tab.** The human's own, given with a click in Muster's window
+**An answer from a question card.** The human's own, given with a click in Muster's window
 (docs/PROTOCOL.md "Questions", `question.answer`): it has no recorder, and goes after 8 seconds
 (the human can take it back meanwhile, and later while it still waits in the asker's input queue)
 along the same path as a recorded one, as the human's own message: `[muster msg <id> from human
@@ -1414,8 +1459,7 @@ finished first, before late replies. A fresh start that fails before a new run t
 the agent its old conversation back, and the answer goes into it, with no new-conversation line;
 an answer refused after a backend restart cut its fresh start off gives it back too. Deciding,
 restarting, giving back and queuing happen under one hold of the start lock. A second answer to the same agent waits for
-the first and goes into the new conversation. The Questions tab's "After you answer" line comes
-from the same rule (`asker_now.new_conversation`), naming the lead when the answer goes there.
+the first and goes into the new conversation. The same rule determines `asker_now.new_conversation`.
 An answer whose `into` is `fresh` (nothing sets it yet) gets a new conversation whatever the size,
 under the same resting checks. Other messages (`ask_agent`, `tell_agent`, `send_message`, late replies, quiet messages,
 schedules, reminders, pull request cards) always go into the current conversation.
@@ -1435,7 +1479,7 @@ restart came right after it was typed in, the session sees it twice rather than 
 can't be delivered (`refused`, `undelivered`) is kept with its reason, `list_questions` shows it,
 and its recorder can send it again.
 
-Not yet (later steps of the Questions tab): one-key answers, Later and Skip, a lead passing a
+Future possibilities include one-key answers, a lead passing a
 session's question on in one call (`passed_on_by` is kept for it), defaults that answer a question
 at a set time (`area` is kept: merges, money, public and customer DNS will never take one), the
 human choosing per answer whether a cold asker gets it in its current conversation or a fresh
@@ -1445,7 +1489,7 @@ together, and a one-line copy to the lead.
 ### Pull requests to merge
 
 An agent that wants a pull request merged posts a card for it and carries on. The human sees every
-waiting card in the pinned **PRs to merge** tab of Muster's window (docs/UI.md "PRs to merge") and
+waiting card in **Needs you** (docs/UI.md "PRs to merge") and
 merges with a click there; Muster's own code does the merge, never a model. Code: `src/prs.rs`.
 
 | Tool | Arguments | Result |

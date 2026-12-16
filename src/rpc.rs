@@ -116,6 +116,8 @@ pub fn hello(hub: &Hub) -> Value {
         "addons": addons.addons,
         "addon_revision": addons.revision,
         "panel_origin": format!("http://127.0.0.1:{}", hub.panels.port.load(Ordering::Relaxed)),
+        "cards": true,
+        "capabilities": {"cards": true},
         "notes": crate::notes::list(hub).unwrap_or_default(),
         // How many closed tabs "Archived sessions" lists; absent from older backends.
         "ended_sessions": hub.ended_session_count().unwrap_or(0),
@@ -268,6 +270,10 @@ async fn dispatch_inner(hub: &Arc<Hub>, who: &Principal, method: &str, params: V
         // Questions for the human (docs/PROTOCOL.md "Questions"): read-only here (the human's
         // client reads every question), plus the first number before any exists. Posting, withdrawing and recording an answer are MCP tools
         // only, so each carries its session's identity and guards.
+        "card.list" | "card.get" | "card.picture" | "card.video" => {
+            require_local(who, method)?;
+            Ok(crate::cards::read(hub, method, params)?)
+        }
         "question.list" => {
             #[derive(Deserialize)] #[serde(deny_unknown_fields)]
             struct P {
@@ -2048,7 +2054,7 @@ fn forwarded(own_device: Option<i64>, ev: &ServerEvent) -> bool {
             | ServerEvent::PanelUpserted(_) | ServerEvent::PanelRemoved { .. }
             | ServerEvent::AddonsChanged { .. }
             | ServerEvent::NoteUpserted(_) | ServerEvent::NoteRemoved { .. }
-            | ServerEvent::QuestionUpserted(_) | ServerEvent::PrUpserted(_)
+            | ServerEvent::QuestionUpserted(_) | ServerEvent::PrUpserted(_) | ServerEvent::CardUpserted(_)
         )
 }
 
@@ -2852,6 +2858,17 @@ async fn handle_request(
             let (hub, who, resp, link) = (hub.clone(), who.clone(), resp.clone(), link.clone());
             tokio::spawn(async move {
                 let r = addon_from_window(&hub, &who, conn, &link, &req.method, req.params).await;
+                let _ = resp.send(Message::Text(response(&req.id, r).to_string().into())).await;
+            });
+        }
+        "card.complete" | "card.toggle_step" | "card.reject" | "card.snooze" | "card.unsnooze"
+        | "question.reject" | "question.snooze" | "question.unsnooze"
+        | "pr.reject" | "pr.snooze" | "pr.unsnooze" => {
+            let (hub, who, resp, link) = (hub.clone(), who.clone(), resp.clone(), link.clone());
+            tokio::spawn(async move {
+                let from = req.params.get("from_session").map(|_| 0);
+                let r = from_window(&hub, &who, conn, &link, from).await.map_err(RpcError)
+                    .and_then(|_| Ok(crate::cards::human(&hub, &req.method, req.params)?));
                 let _ = resp.send(Message::Text(response(&req.id, r).to_string().into())).await;
             });
         }

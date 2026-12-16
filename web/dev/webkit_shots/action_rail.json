@@ -1,0 +1,10 @@
+[
+  {"until":"globalThis.__muster?.windowId?.value != null"},
+  {"js":"const proto=HTMLCanvasElement.prototype,get=proto.getContext;proto.getContext=function(kind,...args){return kind.startsWith('webgl')?null:get.call(this,kind,...args)}; const m=globalThis.__muster; const w=await m.rpc.call('workspace.add',{path:'/tmp',name:'Northstar'}); await m.rpc.call('channel.create',{workspace_id:w.id,window_id:m.windowId.value,name:'Checkout total',agent:'codex',prompt:'Check the order total when a discount and sales tax both apply.'}); await m.rpc.call('mock.rail_seed',{});","until":"document.querySelectorAll('.a-card').length===8 && document.querySelector('.pane .tab')","settle":1},
+  {"js":"document.querySelectorAll('.toast-x').forEach(b=>b.click());document.querySelector('[data-kind=pr] .a-start').click()","until":"document.querySelector('.card-panel-view video')","settle":1,"shot":"pr-right"},
+  {"js":"const v=document.querySelector('video');const response=await fetch(v.src,{headers:{Range:'bytes=0-3'}});if(response.status!==206)throw Error('Expected video range');return {range:response.status,webm:v.canPlayType('video/webm'),mp4:v.canPlayType('video/mp4'),ready:v.readyState}"},
+  {"js":"document.querySelector('.a-card [aria-label=Snooze]').click()","until":"document.querySelector('.card-pop')","shot":"snooze"},
+  {"js":"document.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape'}));document.querySelector('[data-kind=question] .a-start').click()","until":"document.querySelector('.answer')","shot":"question-right"},
+  {"js":"document.querySelector('.a-card [aria-label=Reject]').click()","until":"document.querySelector('.card-pop')","shot":"reject"},
+  {"js":"document.querySelector('.card-pop .row button').click();document.querySelector('.rh-btn').click();document.querySelector('[data-kind=card] .a-start').click()","until":"document.querySelector('.action-rail.left') && document.querySelector('.step')","shot":"action-left"}
+]

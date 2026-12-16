@@ -6,13 +6,12 @@ import { addonTab, isPinnedTab } from "./tree.ts";
 import { KitIcon } from "../panels/KitIcon.tsx";
 import type { ComponentChildren } from "preact";
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
-import { noteId, noteTab, panelId, panelTab, type PaneNode, PRS_TAB, QUESTIONS_TAB } from "./tree.ts";
+import { noteId, noteTab, panelId, panelTab, type PaneNode, parseCardTab } from "./tree.ts";
 import { PanelSlot, reloadPanel } from "../panels/PanelView.tsx";
 import { NoteView } from "../components/NoteView.tsx";
-import { QuestionsView } from "../components/QuestionsView.tsx";
-import { PrsView } from "../components/PrsView.tsx";
-import { prTabCount } from "../prs.ts";
-import { openQuestionCount, questionTabCount } from "../questions.ts";
+import { CardPanelView } from "../components/CardPanelView.tsx";
+import { allItems } from "../cards.ts";
+
 import { notes, notesSupported } from "../notes.ts";
 import type { NoteInfo } from "../types.ts";
 import {
@@ -36,8 +35,6 @@ import {
   workspaceById,
   windowChannels,
   tabChannel,
-  questionsShown,
-  prsShown,
 } from "../state.ts";
 import {
   addDismissal, CACHE_DOT_LABEL, cacheDot, coldKey, coldText, DEFAULT_CACHE_TTL, idleFor, idleText, isCold, ttlFor, ttlText,
@@ -277,13 +274,12 @@ export function Group(
   const all = sessions.value;
   const tabs = pane.tabs.filter((id) =>
     all.has(id) || panels.value.has(panelId(id) ?? -1) || notes.value.has(noteId(id) ?? -1) ||
-    (id === QUESTIONS_TAB && questionsShown.value) || (id === PRS_TAB && prsShown.value) ||
+    parseCardTab(id) ||
     addons.value.some((a) => addonTab(a.id) === id)
   );
   const active = pane.active !== null ? all.get(pane.active) ?? null : null;
   const activeAddon = addons.value.find((a) => addonTab(a.id) === pane.active);
-  const activeQuestions = pane.active === QUESTIONS_TAB && tabs.includes(QUESTIONS_TAB);
-  const activePrs = pane.active === PRS_TAB && tabs.includes(PRS_TAB);
+  const activeCard = pane.active !== null && parseCardTab(pane.active);
   const activePanel = pane.active !== null ? panels.value.get(panelId(pane.active) ?? -1) : undefined;
   const activeNote = pane.active !== null ? notes.value.get(noteId(pane.active) ?? -1) : undefined;
   const find = A.findOpen.value;
@@ -317,7 +313,7 @@ export function Group(
       onPointerDownCapture={() => A.focusGroup(pane.id)}
     >
       {!fullscreen && <TabStrip pane={pane} tabs={tabs} focused={focused} zoomed={zoomed} controls={controls} />}
-      {fullscreen && (active || activeNote || activeQuestions || activeAddon) && (
+      {fullscreen && (active || activeNote || activeCard || activeAddon) && (
         // Terminals keep Esc (agents and editors use it), so a terminal shown fullscreen gets
         // this way back (a note's editor keeps Esc too); a panel has the same button in its strip.
         <button
@@ -347,8 +343,7 @@ export function Group(
         {active && find?.sid === active.id && <FindBar sid={active.id} />}
         {active && <TermHost sid={active.id} />}
         {activePanel && <PanelSlot key={activePanel.id} id={activePanel.id} />}
-        {activeQuestions && <QuestionsView />}
-        {activePrs && <PrsView />}
+        {activeCard && <CardPanelView key={pane.active!} tab={pane.active!} />}
         {activeAddon && <PanelSlot key={activeAddon.id} id={addonTab(activeAddon.id)} />}
         {tabs.map((t) => noteId(t)).filter((n): n is number => n !== null).map((n) => (
           <NoteView key={n} id={n} hidden={n !== activeNote?.id} />
@@ -480,11 +475,11 @@ function TabStrip(
       [
         { header: `${tabs.length} tabs in this group` },
         ...tabs.map((id, i): MenuItem => ({
-          label: id === QUESTIONS_TAB ? "Questions" : id === PRS_TAB ? "PRs to merge" : (addons.value.find((a) => addonTab(a.id) === id) ? addonTitle(addons.value.find((a) => addonTab(a.id) === id)!) : undefined) ?? panels.value.get(panelId(id) ?? -1)?.title ??
+          label: parseCardTab(id) ? allItems.value.get(id)?.title ?? "Card" : (addons.value.find((a) => addonTab(a.id) === id) ? addonTitle(addons.value.find((a) => addonTab(a.id) === id)!) : undefined) ?? panels.value.get(panelId(id) ?? -1)?.title ??
             notes.value.get(noteId(id) ?? -1)?.title ?? tabText(labelOf(sessions.value.get(id)!)),
           icon: isPinnedTab(id)
             ? <IconPin size={13} />
-            : panelId(id) !== null
+            : panelId(id) !== null || parseCardTab(id)
             ? <IconPanel size={13} />
             : noteId(id) !== null
             ? <IconNote size={13} />
@@ -540,8 +535,15 @@ function TabStrip(
         onKeyDown={onKeyDown}
       >
         {tabs.map((id, i) => {
-          if (id === QUESTIONS_TAB || id === PRS_TAB) {
-            return <PinnedTab key={id} prs={id === PRS_TAB} index={i} paneId={pane.id} tabsInGroup={tabs.length} active={id === pane.active} focused={focused} />;
+          if(parseCardTab(id)){
+            const title=allItems.value.get(id)?.title ?? "Card";
+            return <div role="tab" key={id} class={cx("tab","panel-tab",id===pane.active&&"active",focused&&id===pane.active&&"focused")}
+              aria-selected={id===pane.active} aria-label={title} data-tab-sid={id} tabIndex={id===pane.active?0:-1}
+              onClick={()=>A.revealSession(id)} onAuxClick={e=>{if(e.button===1)A.closeTab(id)}} data-tip={title}>
+              <TabIcon index={i} focused={focused}><IconPanel size={13}/></TabIcon>
+              <span class="tab-name"><span class="tab-task">{title}</span></span>
+              <button type="button" class="tab-close" aria-label={"Close "+title} onClick={e=>{e.stopPropagation();A.closeTab(id)}}><IconX size={12}/></button>
+            </div>
           }
           const addon = addons.value.find((a) => addonTab(a.id) === id);
           if (addon) return <PinnedTab key={id} addon={addon} index={i} paneId={pane.id} tabsInGroup={tabs.length} active={id === pane.active} focused={focused} />;
@@ -664,36 +666,30 @@ function PanelTab({ panel, paneId, index, tabsInGroup, active, focused }: {
   );
 }
 
-/** The Questions tab, with the number of open questions, the PRs to merge tab (`prs`), with the
- * number waiting, or an add-on's tab. It drags among the groups like any tab (the window remembers
- * where), but doesn't rename or close: its menu hides it (the palette shows it again). */
-function PinnedTab({ addon, prs = false, paneId, index, tabsInGroup, active, focused }: {
-  addon?: Addon; prs?: boolean; paneId: string; index: number; tabsInGroup: number; active: boolean; focused: boolean;
+function PinnedTab({ addon, paneId, index, tabsInGroup, active, focused }: {
+  addon: Addon; paneId: string; index: number; tabsInGroup: number; active: boolean; focused: boolean;
 }) {
-  const id = addon ? addonTab(addon.id) : prs ? PRS_TAB : QUESTIONS_TAB;
-  const title = addon ? addonTitle(addon) : prs ? "PRs to merge" : "Questions";
-  const n = addon ? addonLabels.value[addon.id]?.count ?? 0 : prs ? prTabCount.value : questionTabCount.value;
-  const label = !addon && !prs && n > openQuestionCount.value
-    ? `Questions, ${openQuestionCount.value} open, ${n - openQuestionCount.value} not delivered`
-    : prs ? `PRs to merge, ${n} need attention` : pinnedLabel(title, n, !!addon);
+  const id = addonTab(addon.id);
+  const title = addonTitle(addon);
+  const n = addonLabels.value[addon.id]?.count ?? 0;
+  const label = pinnedLabel(title,n,true);
   const menu: MenuItem[] = [
     { label: "Split right", disabled: tabsInGroup < 2, run: () => A.splitWithTab(id, "right") },
     { label: "Split down", disabled: tabsInGroup < 2, run: () => A.splitWithTab(id, "bottom") },
     { label: "Zoom group", keys: "Alt+Z", run: () => { A.focusGroup(paneId); A.zoomToggle(); } },
     { label: "Fullscreen", icon: <IconMaximize size={14} />, keys: "Alt+Shift+Z", run: () => A.toggleFullscreen(id) },
     "sep",
-    { label: addon ? "Hide" : prs ? "Hide PRs to merge tab" : "Hide Questions tab", keys: "Alt+W",
-      run: () => addon ? A.showAddon(addon.id, false) : prs ? A.hidePrsTab() : A.hideQuestionsTab() },
+    { label: "Hide", keys: "Alt+W", run: () => A.showAddon(addon.id,false) },
   ];
   if (addon) menu.splice(4, 0, { label: "Reload", icon: <IconRestart size={14} />, run: () =>
     reloadAddonFrame(document.querySelector<HTMLIFrameElement>(`iframe[data-addon-tab="${id}"]`)) });
   return (
-    <div class={cx("tab", addon ? "addon-tab" : prs ? "prs-tab" : "questions-tab", active && "active", active && focused && "focused",
+    <div class={cx("tab", "addon-tab", active && "active", active && focused && "focused",
       drag.value?.sid === id && "dragging")}
       role="tab" aria-selected={active} aria-label={label} tabIndex={active ? 0 : -1}
       data-tab-sid={id} data-addon={addon?.id} data-tip={label}
       // A press without a drag is a click; screen readers' Activate sends only the click.
-      onPointerDown={(e) => startTabDrag(e, { id, kind: addon ? "addon" : prs ? "prs" : "questions" }, title, () => {})}
+      onPointerDown={(e) => startTabDrag(e, { id, kind: "addon" }, title, () => {})}
       onClick={() => A.revealSession(id)}
       onContextMenu={(e) => { e.preventDefault(); openMenu({ x: e.clientX, y: e.clientY, items: menu }); }}>
       <TabIcon index={index} focused={focused}>{addon ? <KitIcon name={addon.icon} /> : <IconPin size={13} />}</TabIcon>

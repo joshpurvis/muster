@@ -8,11 +8,10 @@
 export type Dir = "row" | "col";
 
 // Session ids are positive u32s. Panels use -(id + 1); -1 stays the internal empty-pane
-// sentinel. Notes use -(2^40 + id), far below any panel's. The window's one Questions tab is
-// -2^52, below every note's. Keeping numeric tabs means existing saved layouts load without
-// migration.
+// sentinel. Notes and open cards have separate ranges below panels.
+// The retired inbox ids remain reserved so old windows can drop those pins safely.
 const NOTE_BASE = 2 ** 40;
-/** The Questions tab (docs/UI.md "Questions"): one per window, in whichever channel is shown. */
+/** Legacy Questions pin. */
 export const QUESTIONS_TAB = -(2 ** 52);
 /** Stable internal numeric id; saved pinned metadata uses `addon:<slug>`. */
 export function addonTab(id: string): number {
@@ -20,8 +19,7 @@ export function addonTab(id: string): number {
   for (const c of new TextEncoder().encode(id)) hash = (Math.imul(hash, 33) ^ c) >>> 0;
   return QUESTIONS_TAB - 1 - hash;
 }
-/** The PRs to merge tab (docs/UI.md "PRs to merge"): one per window, like Questions; below every
- * add-on tab's id (those are QUESTIONS_TAB - 1 - a 32-bit hash). */
+/** Legacy PR pin, below the add-on range. */
 export const PRS_TAB = QUESTIONS_TAB - 2 ** 33;
 export const isPinnedTab = (tab: number): boolean => tab <= QUESTIONS_TAB;
 /** An add-on's tab (not Questions, not PRs to merge). */
@@ -29,9 +27,28 @@ export const isAddonTab = (tab: number): boolean => tab < QUESTIONS_TAB && tab >
 export const panelTab = (id: number): number => -id - 1;
 export const panelId = (tab: number): number | null =>
   Number.isSafeInteger(tab) && tab <= -2 && tab > -NOTE_BASE ? -tab - 1 : null;
-export const noteTab = (id: number): number => -NOTE_BASE - id;
+// Reserve identifiers above the note band and below the legacy pins in magnitude.
+const CARD_BASE = 2 ** 50;
+const CARD_KINDS = ["card", "question", "pr"] as const;
+export type CardKind = typeof CARD_KINDS[number];
+export function cardTab(kind: CardKind, id: number): number {
+  if (!Number.isSafeInteger(id) || id <= 0 || id >= CARD_BASE) throw new RangeError("Invalid card id");
+  return -((CARD_KINDS.indexOf(kind) + 1) * CARD_BASE + id);
+}
+export function parseCardTab(tab: number) {
+  const kind = CARD_KINDS[Math.floor(-tab / CARD_BASE) - 1];
+  const id = -tab % CARD_BASE;
+  return kind && id > 0 && Number.isSafeInteger(tab) ? { kind, id } : null;
+}
+export function noteTab(id: number): number {
+  if (!Number.isSafeInteger(id) || id <= 0 || id >= CARD_BASE - NOTE_BASE) {
+    throw new RangeError("Invalid note id");
+  }
+  return -NOTE_BASE - id;
+}
 export const noteId = (tab: number): number | null =>
-  Number.isSafeInteger(tab) && tab < -NOTE_BASE && tab > QUESTIONS_TAB ? -tab - NOTE_BASE : null;
+  Number.isSafeInteger(tab) && tab < -NOTE_BASE && tab > -CARD_BASE ? -tab - NOTE_BASE : null;
+
 /** A tab that is a terminal (a session), not a panel or a note. */
 export const isSessionTab = (tab: number): boolean => tab > 0;
 

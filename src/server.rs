@@ -23,6 +23,10 @@ pub fn router(hub: Arc<Hub>) -> anyhow::Result<Router> {
         .route("/api/health", get(health))
         // Room for a 1 MiB note or panel HTML even when every character arrives JSON-escaped.
         .route("/api/rpc", post(rpc_http).layer(axum::extract::DefaultBodyLimit::max(crate::mcp::BODY_MAX)))
+        .route("/api/cards", get(card_api))
+        .route("/api/cards/upsert", post(card_api))
+        .route("/api/cards/resolve", post(card_api))
+        .route("/api/cards/video/{key}", get(card_video))
         .route("/api/events", get(events_stream))
         .route("/api/launch-code", post(launch_code))
         .route("/api/exchange", post(exchange))
@@ -894,7 +898,7 @@ fn parse_proc_addr(s: &str) -> Option<SocketAddr> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -966,7 +970,7 @@ mod tests {
         (status, head.to_string(), body.to_string(), s)
     }
 
-    fn http(port: u16, method: &str, path: &str, headers: &[&str], body: &str) -> (u16, String, String) {
+    pub(crate) fn http(port: u16, method: &str, path: &str, headers: &[&str], body: &str) -> (u16, String, String) {
         let mut req = format!("{method} {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Length: {}\r\n", body.len());
         for h in headers {
             req.push_str(h);
@@ -976,6 +980,98 @@ mod tests {
         req.push_str(body);
         let (st, head, body, _) = raw(port, &req);
         (st, head, body)
+    }
+
+    pub(crate) async fn card_server() -> (Arc<Hub>, tempfile::TempDir) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let dir = tempfile::tempdir().unwrap();
+        let hub = Hub::new(crate::hub::HubConfig {
+            port, client_token: "tok".into(), muster_bin: "/bin/true".into(),
+            terminal_host: None, openrouter_key: None,
+        }, crate::store::Store::open(&dir.path().join("test.db")).unwrap()).unwrap();
+        let app = router(hub.clone()).unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).await.unwrap()
+        });
+        (hub, dir)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn local_card_feed_media_and_window_boundary() {
+        let (hub, dir) = card_server().await;
+        let port = hub.port();
+        tokio::task::spawn_blocking(move || {
+            use crate::cards;
+            let clip = dir.path().join("demo.webm");
+            let data = include_bytes!("../web/dev/checkout.webm");
+            std::fs::write(&clip, data).unwrap();
+            let mut args = json!({"source":"app:beacon","external_id":"42","project":"Beacon",
+                "title":"Review the new checkout","summary":"Check the total after a discount.",
+                "steps":[{"text":"Compare totals"}], "videos":[{"path":clip,"caption":"New checkout"}]});
+            let auth = ["Authorization: Bearer tok"];
+            let upsert = |args: &serde_json::Value| http(port,"POST","/api/cards/upsert",&auth,&args.to_string());
+            assert_eq!(http(port,"POST","/api/cards/upsert",&[],&args.to_string()).0,401);
+            args["callback_url"] = json!(format!("http://localhost:{port}/api/rpc"));
+            assert_eq!(upsert(&args).0,400);
+            let receiver = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            args["callback_url"] = json!(format!("http://127.0.0.1:{}/outcomes", receiver.local_addr().unwrap().port()));
+            let (status,_,body) = upsert(&args);
+            assert_eq!(status,200,"{body}");
+            args["title"] = json!("Review the checkout total");
+            assert_eq!(upsert(&args).0,200);
+            assert_eq!(hub.store().card(1).unwrap().fields.title,"Review the checkout total");
+            let (_,_,body) = http(port,"GET","/api/cards?source=app%3Abeacon&status=open",&auth,"");
+            assert_eq!(serde_json::from_str::<serde_json::Value>(&body).unwrap()["cards"].as_array().unwrap().len(),1);
+            let click = json!({"id":1,"method":"card.complete","params":{"id":1}});
+            let (_,_,body) = http(port,"POST","/api/rpc",&auth,&click.to_string());
+            assert!(body.contains("error"));
+            let future = crate::model::now_ms()+100000;
+            assert_eq!(cards::human(&hub,"card.snooze",json!({"id":1,"snoozed_until":future})).unwrap()["snoozed_until"],future);
+            receiver.set_nonblocking(true).unwrap();
+            let start = std::time::Instant::now();
+            let mut stream = loop {
+                if let Ok((s, _)) = receiver.accept() { break s; }
+                assert!(start.elapsed().as_secs() < 4, "callback timed out");
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            };
+            use std::io::{BufRead, BufReader, Read, Write};
+            stream.set_read_timeout(Some(std::time::Duration::from_secs(2))).unwrap();
+            let mut reader = BufReader::new(&stream);
+            let mut lines = reader.by_ref().lines().map(|line| line.unwrap());
+            assert_eq!(lines.next().unwrap(), "POST /outcomes HTTP/1.1");
+            let mut len = 0;
+            for line in lines {
+                if line.is_empty() { break; }
+                if let Some(s) = line.strip_prefix("Content-Length: ") { len = s.parse().unwrap(); }
+            }
+            let mut body = vec![0; len];
+            reader.read_exact(&mut body).unwrap();
+            let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(payload["snoozed_until"], future);
+            assert_eq!(payload["action"], "snooze");
+            stream.write_all(b"HTTP/1.1 204 No Content\r\n\r\n").unwrap();
+            assert!(cards::human(&hub,"card.unsnooze",json!({"id":1})).unwrap()["snoozed_until"].is_null());
+            assert_eq!(cards::human(&hub,"card.toggle_step",json!({"id":1,"index":0})).unwrap()["steps"][0]["done"],true);
+            let invalid = dir.path().join("invalid.webm");
+            std::fs::write(&invalid,b"wrong format").unwrap();
+            args["videos"][0]["path"] = json!(invalid);
+            assert_eq!(upsert(&args).0,400);
+            let ticket = cards::read(&hub,"card.video",json!({"kind":"card","id":1,"index":0})).unwrap();
+            let url = ticket["url"].as_str().unwrap();
+            assert_eq!(http(port,"GET","/api/cards/video/unknown",&[],"").0,401);
+            assert_eq!(http(port,"GET",url,&["Origin: https://example.org"],"").0,401);
+            let offset = data.windows(4).position(|b| b == b"webm").unwrap();
+            let (status,head,body) = http(port,"GET",url,&[&format!("Range: bytes={offset}-{}",offset+3)],"");
+            assert_eq!(status,206);
+            assert!(head.contains("video/webm") && head.contains("accept-ranges: bytes") && head.contains(&format!("content-range: bytes {offset}-{}/",offset+3)));
+            assert_eq!(body,"webm");
+            assert_eq!(http(port,"GET",url,&["Range: bytes=1000000-"],"").0,416);
+            let resolve = json!({"source":"app:beacon","external_id":"42","status":"done"});
+            assert_eq!(http(port,"POST","/api/cards/resolve",&auth,&resolve.to_string()).0,200);
+            assert_eq!(upsert(&args).0,200);
+            assert_eq!(hub.store().card(1).unwrap().status,"done");
+        }).await.unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1273,4 +1369,29 @@ mod tests {
         let _ = child.kill();
         let _ = child.wait();
     }
+}
+
+async fn card_api(State(hub): State<Arc<Hub>>, Extension(peer): Extension<Peer>,
+    headers: HeaderMap, uri: axum::http::Uri, Query(query): Query<std::collections::HashMap<String,String>>, body: Bytes) -> Response {
+    if peer.proxied || !bearer(&headers).is_some_and(|t| hub.check_client_token(t)) { return unauthorized(); }
+    if !origin_allowed(&headers, hub.port()) { return forbidden("origin not allowed"); }
+    let method = uri.path().strip_prefix("/api/cards/").unwrap_or("list").to_owned();
+    let args = if method == "list" { json!(query) } else {
+        match serde_json::from_slice(&body) {
+            Ok(v) => v, Err(_) => return (StatusCode::BAD_REQUEST, "invalid JSON").into_response(),
+        }
+    };
+    match tokio::task::spawn_blocking(move || crate::cards::app(&hub, &method, args)).await {
+        Ok(Ok(v)) => axum::Json(v).into_response(),
+        Ok(Err(e)) => (StatusCode::BAD_REQUEST, axum::Json(json!({"error":e.to_string()}))).into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+async fn card_video(State(hub): State<Arc<Hub>>, Extension(peer): Extension<Peer>,
+    headers: HeaderMap, Path(key): Path<String>) -> Response {
+    if peer.proxied || !origin_allowed(&headers, hub.port()) { return unauthorized(); }
+    tokio::task::spawn_blocking(move || crate::cards::video(&hub, &key,
+        headers.get(header::RANGE).map(|s| s.to_str().unwrap_or(""))))
+        .await.ok().and_then(Result::ok).unwrap_or_else(unauthorized)
 }

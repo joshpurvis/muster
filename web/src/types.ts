@@ -797,7 +797,7 @@ export interface SchedulePreview {
 
 // ---------------- pull requests to merge (docs/PROTOCOL.md "Pull requests to merge") ----------------
 
-export type PrStatus = "writing" | "waiting" | "merging" | "merged" | "stale" | "changes_asked" | "withdrawn" | "closed";
+export type PrStatus = "rejected" | "writing" | "waiting" | "merging" | "merged" | "stale" | "changes_asked" | "withdrawn" | "closed";
 /** One of the four rules: passed, failed, not failed but Merge is off, GitHub still working, nothing to check. */
 export type PrMark = "pass" | "fail" | "warn" | "wait" | "none";
 
@@ -854,7 +854,40 @@ export interface CardRewrite {
   rewritten?: { by: string; at: number } | { fallback: string; problems?: string[] };
 }
 
-export interface Pr extends CardRewrite {
+export interface CardExtra {
+  due_at?: number;
+  due_label?: string;
+  est_minutes?: number;
+  project?: string;
+  channel_id?: number;
+  snoozed_until?: number;
+  rejected?: { reason?: string; at: number };
+  copy_blocks?: { label: string; text: string; hint?: string; mono?: boolean }[];
+  videos?: { path: string; caption: string; duration_s?: number }[];
+}
+export interface ActionCard extends CardExtra {
+  id: number;
+  title: string;
+  summary: string;
+  project: string;
+  created_at: number;
+  updated_at: number;
+  kind: "action" | "approval" | "outreach" | "review";
+  status: "open" | "rejected" | "done" | "withdrawn";
+  poster?: QuestionWho;
+  source: string;
+  external_id?: string;
+  steps?: { text: string; done: boolean }[];
+  primary_action?: { label: string; url?: string; style?: string };
+  changes?: Pr["comparison_rows"];
+  worked_example?: Pr["worked_example"];
+  pictures?: Question["pictures"];
+  links?: Question["links"];
+  details?: string;
+  media_version?: number;
+}
+
+export interface Pr extends CardRewrite, CardExtra {
   comparison_rows?: { what: string; before: ComparisonCell; after: ComparisonCell }[];
   subject?: string;
   worked_example?: { case: string; before: string; after: string };
@@ -944,7 +977,7 @@ export interface QuestionAnswer {
 }
 
 /** A question as `question.list {full: true}`, `question.get` and `question_upserted` give it. */
-export interface Question extends CardRewrite {
+export interface Question extends CardRewrite, CardExtra {
   changes?: { what: string; today: ComparisonCell; after: Record<string, ComparisonCell> }[];
   subject?: string;
   worked_example?: { case: string; today: string; after: Record<string, string> };
@@ -953,7 +986,7 @@ export interface Question extends CardRewrite {
   id: number;
   /** "Q<id>". */
   number: string;
-  status: "open" | "answered" | "withdrawn";
+  status: "open" | "answered" | "withdrawn" | "rejected";
   created_at: number;
   updated_at: number;
   asker: QuestionWho;
@@ -1023,6 +1056,7 @@ export type ServerEvent =
   | { event: "prefs_changed"; data: WindowPrefs }
   | { event: "daemon_stopping"; data: { reason: string } }
   | { event: "question_upserted"; data: Question }
+  | { event: "card_upserted"; data: ActionCard }
   | { event: "pr_upserted"; data: Pr }
   // Connection-scoped, only to a client that asked `session.attach` for a `replay` kind.
   | {
@@ -1094,6 +1128,7 @@ export interface EndedSession {
 }
 
 export interface HelloResult {
+  cards?: boolean;
   /** How many closed tabs "Archived sessions" lists; absent from older backends. */
   ended_sessions?: number;
   addons?: import("./addons.ts").Addon[];

@@ -1,7 +1,7 @@
 // A window contains independently tiled channels. The split-tree reducers remain unchanged;
 // this envelope owns channel selection and the shared sidebar. Zero is the Notes fallback for
 // old, unassigned notes in a window with no channels (never a backend channel id).
-import { addonTab, PRS_TAB } from "./tree.ts";
+import { addonTab, parseCardTab } from "./tree.ts";
 import {
   allPanes, allSessions, emptyLayout, FIRST_PLACE, findPane, generalPlace, type LayoutState, parseLayout,
   joinGroupOf, parseTabPlace, placeBeside, placeOf, putAt, QUESTIONS_TAB, reconcile, removeSession, sameGeneralPlace,
@@ -90,7 +90,21 @@ export interface PinnedPlace {
   at?: TabPlace;
   in?: Record<string, TabPlace>;
 }
+export interface Rail {
+  side: "left" | "right";
+  width: number;
+  hidden: boolean;
+}
+export function railSettings(raw?: Partial<Rail>): Rail {
+  return {
+    side: raw?.side === "left" ? "left" : "right",
+    hidden: raw?.hidden === true,
+    width: Number.isFinite(raw?.width) ? Math.max(260, Math.min(440, Math.round(raw!.width!))) : 310,
+  };
+}
+
 export interface WindowLayoutState {
+  rail?: Rail;
   v: 2;
   active: number | null;
   layouts: Record<string, LayoutState>;
@@ -145,7 +159,8 @@ export function savedChannel(s: WindowLayoutState, tab: number): number | null {
 }
 
 function reconcileChannel(s: LayoutState, tabs: TabHome[], places: Map<number, TabPlace>): LayoutState {
-  const ids = tabs.map((t) => t.id);
+  // Card tabs are window-local. Their presence in the saved tree is their open state.
+  const ids = [...tabs.map((t) => t.id), ...allSessions(s.root).filter(parseCardTab)];
   const existing = allSessions(s.root).filter((id) => ids.includes(id));
   // Existing panels/notes keep their places; new ones go beside their opener, when present, and
   // ones a link click shows go into the clicked tab's group.
@@ -267,9 +282,9 @@ export function loadChannelLayout(raw: unknown, channels: number[], tabs: TabHom
     }
     const pinned: Record<string, PinnedPlace> = {};
     if (obj.pinned && typeof obj.pinned === "object") for (const [key, value] of Object.entries(obj.pinned)) {
-      if ((key !== "prs" && !/^addon:[a-z0-9][a-z0-9-]{0,39}$/.test(key)) || !value || typeof value !== "object") continue;
+      if (!/^addon:[a-z0-9][a-z0-9-]{0,39}$/.test(key) || !value || typeof value !== "object") continue;
       const p = value as PinnedPlace;
-      const tab = key === "prs" ? PRS_TAB : addonTab(key.slice(6));
+      const tab = addonTab(key.slice(6));
       const at = parseTabPlace(p.at);
       const within: Record<string, TabPlace> = {};
       if (p.in && typeof p.in === "object") for (const [channel, raw] of Object.entries(p.in)) {
@@ -279,8 +294,9 @@ export function loadChannelLayout(raw: unknown, channels: number[], tabs: TabHom
       pinned[key] = { tab, ...(p.hidden === true ? { hidden: true } : {}),
         ...(at ? { at: generalPlace(at) } : {}), ...(Object.keys(within).length ? { in: within } : {}) };
     }
-    return reconcileChannels({
+    const loaded = reconcileChannels({
       v: 2,
+      ...(obj.rail ? {rail:railSettings(obj.rail as Rail)} : {}),
       ...(Object.keys(pinned).length ? { pinned } : {}),
       active: typeof obj.active === "number" && Number.isSafeInteger(obj.active) ? obj.active : null,
       layouts,
@@ -296,6 +312,13 @@ export function loadChannelLayout(raw: unknown, channels: number[], tabs: TabHom
       },
       ...(obj.previous !== undefined ? { previous: obj.previous } : {}),
     }, channels, tabs);
+    // Old windows may carry placements for tabs which are no longer in the live set.
+    if (!tabs.some(t => t.questions)) {
+      delete loaded.questions;
+      delete loaded.questionsAt;
+      delete loaded.questionsIn;
+    }
+    return loaded;
   }
   const legacy = parseLayout(raw);
   const owners = new Map(tabs.filter((t) => t.channel !== null).map((t) => [t.id, t.channel!]));

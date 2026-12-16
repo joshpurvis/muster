@@ -1,0 +1,404 @@
+import { useEffect, useState } from "preact/hooks";
+import { allItems, clock, fetchItem } from "../cards.ts";
+import { deadline, type Item, projectColor, span } from "../cards_model.ts";
+import { parseCardTab } from "../layout/tree.ts";
+import { rpc } from "../rpc.ts";
+import { REFRESH_EVERY_MS, refreshPrs, resultIssues, stillWaits } from "../prs.ts";
+import { draftFor } from "../questions.ts";
+import { toast } from "../state.ts";
+import { startCard } from "../actions.ts";
+import { copyText } from "../util.ts";
+import { IconCheck, IconCopy, IconPanel } from "../icons.tsx";
+import { CardCtx, CardPeek } from "./CardPeek.tsx";
+import { closePeek } from "../card_peek.ts";
+import { QuickActions, SymbolIcon, update } from "./ActionRail.tsx";
+import {
+  Answered,
+  Answering,
+  LinkedText,
+  MatrixRow,
+  MatrixTable,
+  openLink,
+  QuestionMatrix,
+} from "./QuestionsView.tsx";
+import { RewriteDetails, RewriteLine } from "./CardRewrite.tsx";
+import { Dock } from "./PrsView.tsx";
+import { PictureViewer } from "./PictureViewer.tsx";
+import type { CardExtra } from "../types.ts";
+
+function CopyBlock({ b }: { b: NonNullable<CardExtra["copy_blocks"]>[number] }) {
+  const [copied, set] = useState(false);
+  useEffect(() => {
+    if (!copied) return;
+    const id = setTimeout(() => set(false), 1800);
+    return () => clearTimeout(id);
+  }, [copied]);
+  return (
+    <div class="copy">
+      <div class="copy-h">
+        <b>{b.label}</b>
+        {b.hint}
+        <span class="sp" />
+        <button
+          type="button"
+          class={"cbtn" + (copied ? " done" : "")}
+          onClick={async () => {
+            if (await copyText(b.text)) set(true);
+            else toast("error", "Select the text and press Ctrl+C to copy it.");
+          }}
+        >
+          {copied ? <IconCheck size={12} /> : <IconCopy size={12} />}
+          <span role="status">{copied ? "Copied" : "Copy"}</span>
+        </button>
+      </div>
+      <div class={"copy-b" + (b.mono ? " mono" : "")}>{b.text}</div>
+    </div>
+  );
+}
+
+function Comparison({ c }: { c: Item }) {
+  const q = c.question;
+  const rows = c.pr?.comparison_rows ?? c.action?.changes;
+  const example = c.pr?.worked_example ?? c.action?.worked_example;
+  const columns = [{ key: "before", title: "Before" }, { key: "after", title: "After" }];
+  const subject = q?.subject || c.pr?.subject || "What changes";
+  if (!rows?.length && !q?.changes?.length && !example && !q?.worked_example) return null;
+  return (
+    <section class="a-sect">
+      <h2 class="h2">{subject}</h2>
+      <div class="mk-card comparison">
+        {q
+          ? <QuestionMatrix q={q} narrow={false} picked={q.answer?.picked ?? draftFor(q).pick} shown="a" />
+          : (
+            <MatrixTable columns={columns} subject={subject}>
+              {rows?.map((r, i) => (
+                <MatrixRow key={i} columns={columns} label={r.what} values={[r.before, r.after]} />
+              ))}
+              {example && (
+                <MatrixRow label={example.case} columns={columns} values={[example.before, example.after]} />
+              )}
+            </MatrixTable>
+          )}
+      </div>
+    </section>
+  );
+}
+type ImageResult = { src?: string; message?: string; too_tall?: unknown };
+function Media({ c }: { c: Item }) {
+  const [zoom, setZoom] = useState<number | null>(null);
+  const [images, setImages] = useState<ImageResult[]>([]);
+  const [clips, setClips] = useState<string[]>([]);
+  const [failed, setFailed] = useState<Set<number>>(new Set());
+  const photos = c.data.pictures ?? [], videos = c.data.videos ?? [];
+  const id = c.data.id, post = c.pr?.post;
+  useEffect(() => {
+    let live = true;
+    photos.forEach((_, index) => {
+      rpc.call<ImageResult>(c.kind + ".picture", { id, post, index }).catch(() => ({
+        message: "Picture unavailable",
+      })).then((result) => {
+        if (!live) return;
+        setImages((prev) => {
+          const a = prev.slice();
+          a[index] = result;
+          return a;
+        });
+      });
+    });
+    videos.forEach((_, index) => {
+      rpc.call<{ url: string }>("card.video", { id, kind: c.kind, post, index }).then(({ url }) => {
+        if (live) {
+          setClips((prev) => {
+            const a = prev.slice();
+            a[index] = url;
+            return a;
+          });
+        }
+      }).catch(() => {
+        if (live) toast("error", "Couldn’t load this clip.");
+      });
+    });
+    return () => {
+      live = false;
+    };
+  }, [id, post, c.kind]);
+  if (!photos.length && !videos.length) return null;
+  const pictures = photos.map((p, i) => ({ ...p, ...images[i] }));
+  return (
+    <section class="a-sect">
+      <h2 class="h2">
+        See it{" "}
+        <span>
+          {[
+            photos.length ? photos.length + (photos.length === 1 ? " picture" : " pictures") : "",
+            videos.length ? videos.length + (videos.length === 1 ? " clip" : " clips") : "",
+          ].filter(Boolean).join(" and ")}
+        </span>
+      </h2>
+      <div class="a-pair">
+        {pictures.map((p, i) => (
+          <figure key={i} class="media">
+            {p.src
+              ? (
+                <button
+                  type="button"
+                  class="photo"
+                  aria-label={"Zoom " + p.caption}
+                  onClick={() => setZoom(i)}
+                >
+                  <img src={p.src} alt={p.caption} />
+                  {p.side && <b class={p.side}>{p.side === "before" ? "Before" : "After"}</b>}
+                  <b class="zoom">Zoom</b>
+                </button>
+              )
+              : <div class="missing">{p.too_tall ? "Too tall to preview" : p.message ?? "Loading…"}</div>}
+            <figcaption>{p.caption}</figcaption>
+          </figure>
+        ))}
+        {videos.map((v, i) => (
+          <figure key={"v" + i} class="media">
+            {clips[i] && (
+              <video
+                controls
+                playsInline
+                preload="metadata"
+                src={clips[i]}
+                aria-label={v.caption}
+                onError={() => setFailed((old) => new Set(old).add(i))}
+              />
+            )}
+            {failed.has(i) && (
+              <div role="status">
+                This player couldn’t load the clip. Reopen the card or check your video codecs.
+              </div>
+            )}
+            <figcaption>{v.caption}{v.duration_s != null && " · " + v.duration_s + " s"}</figcaption>
+          </figure>
+        ))}
+      </div>
+      {zoom != null && pictures[zoom] && (
+        <PictureViewer
+          pictures={pictures}
+          index={zoom}
+          onClose={() => setZoom(null)}
+          onStep={(n) => setZoom((zoom + n + pictures.length) % pictures.length)}
+        />
+      )}
+    </section>
+  );
+}
+function CardBody({ c }: { c: Item }) {
+  const { tab, question: q, pr: p, action: a, data: d } = c;
+  const now = clock.value, read = p?.github?.at;
+  const age = now - (read ?? d.updated_at);
+  const number = p ? "#" + p.number : q ? q.number : "A" + a!.id;
+  const context = { tab, card: number };
+  const open = p ? stillWaits(p) : d.status === "open";
+  const action = a?.primary_action;
+  const details = [
+    ["Who notices", p?.who_notices],
+    ["Tests", p?.tests],
+    ["Undo", p?.undo],
+    ["After merge", p?.after_merge],
+    ["Commit", p?.head_sha],
+    ["Background", q?.background],
+    ["If you don't answer", q?.if_no_answer],
+    ["Holding up", q?.holding_up],
+    ["Technical notes", q?.technical ?? p?.technical],
+    ["Notes", d.details],
+  ];
+  const links = q?.links ?? a?.links ??
+    (p?.github?.url ? [{ label: "Open on GitHub", url: p.github.url }] : []);
+  useEffect(() => () => closePeek(tab, false), [tab]);
+  useEffect(() => {
+    if (!p || !open) return;
+    // A restored tab or a tab selected from the strip can also have an old reading.
+    if (!p.github || Date.now() - p.github.at > REFRESH_EVERY_MS) {
+      refreshPrs(p.id, false).catch(() => {});
+    }
+    const id = setInterval(() => refreshPrs(p.id, false).catch(() => {}), REFRESH_EVERY_MS);
+    return () => clearInterval(id);
+  }, [p?.id, open]);
+  return (
+    <CardCtx.Provider value={context}>
+      <div class="pbar">
+        <b>
+          <IconPanel size={12} />Card
+        </b>
+        <span>from Needs you · posted by {c.who}</span>
+        <span class="sp" />
+        <span class="ok">
+          <i />
+          {p?.read_error
+            ? "GitHub read failed"
+            : (read ? "read from GitHub " : "updated ") + (age < 60000 ? "just now" : span(age) + " ago")}
+        </span>
+      </div>
+      <div class="pscroll">
+        <div class="a-page">
+          <div class="a-chips">
+            <span class="chip proj" style={{ "--pc": projectColor(c.project) }}>
+              <i />
+              {c.project}
+            </span>
+            <span class="chip">
+              <SymbolIcon name={c.kind} />
+              {c.type}
+              {!a && " · " + number}
+              {d.est_minutes != null && " · about " + d.est_minutes + " min"}
+            </span>
+            {d.due_at != null && (
+              <span class="chip warn" title={new Date(d.due_at).toLocaleString()}>
+                {deadline(d.due_at, now)}
+                {d.due_label && " · " + d.due_label}
+              </span>
+            )}
+          </div>
+          <h1 class="mk-title">{c.title}</h1>
+          <p class="mk-take">
+            <LinkedText text={c.summary} />
+          </p>
+          {(q || p) && <RewriteLine card={(q || p)!} />}
+          {p &&
+            resultIssues(p).map((n, i) => (
+              <p class="qv-warn" key={i}>
+                The result hasn’t reached {n.delivery.to ?? p.poster.label}. {n.delivery.note}
+              </p>
+            ))}
+          {q?.example && (
+            <p>
+              <LinkedText text={q.example} />
+            </p>
+          )}
+          <Comparison c={c} />
+          <Media key={a?.media_version ?? p?.post ?? 0} c={c} />
+          {!!d.copy_blocks?.length && (
+            <section class="a-sect">
+              <h2 class="h2">Ready to copy</h2>
+              {d.copy_blocks.map((b, i) => <CopyBlock key={i + "-" + b.text} b={b} />)}
+            </section>
+          )}
+          {!!a?.steps?.length && (
+            <section class="a-sect">
+              <h2 class="h2">Your steps</h2>
+              {a.steps.map((s, index) => (
+                <label class="step" key={index}>
+                  <input
+                    type="checkbox"
+                    checked={s.done}
+                    disabled={!open}
+                    onChange={(event) => {
+                      // Keep the saved value until the server accepts this revision.
+                      event.currentTarget.checked = s.done;
+                      void update(c, "toggle_step", { index });
+                    }}
+                  />
+                  {s.text}
+                </label>
+              ))}
+            </section>
+          )}
+          <details class="a-sect">
+            <summary>Details</summary>
+            <p>{number} · {c.who} · {new Date(d.created_at).toLocaleString()}</p>
+            {(q || p) && <RewriteDetails card={(q || p)!} />}
+            {p && (
+              <button
+                type="button"
+                class="qv-link"
+                onClick={() => refreshPrs(p.id).catch((e) => toast("error", String(e)))}
+              >
+                Check GitHub again
+              </button>
+            )}
+            {p?.costs && Object.entries(p.costs).map(([label, value]) => (
+              <p key={label}>
+                <strong>{label}</strong> {value}
+              </p>
+            ))}
+            {details.map(([label, value]) =>
+              value && (
+                <p key={label}>
+                  <strong>{label}</strong>
+                  <br />
+                  <LinkedText text={value} />
+                </p>
+              )
+            )}
+            {links.map((l) => (
+              <button
+                type="button"
+                key={l.url}
+                class="qv-link"
+                onClick={(e) => openLink(l.url, context, e.currentTarget)}
+              >
+                {l.label}
+              </button>
+            ))}
+          </details>
+          {q?.answer && <Answered q={q} now={now} />}
+        </div>
+      </div>
+      <footer class="a-dock">
+        {!open ? <span>{d.status.replaceAll("_", " ")} {d.rejected?.reason}</span> : p
+          ? (
+            <Dock
+              p={p}
+              key={p.post}
+              now={now}
+              order={String(p.post)}
+              onPick={(next) => {
+                const n = Array.from(allItems.peek().values()).find((i) => i.pr?.id === next.id);
+                if (n) startCard(n);
+              }}
+              compact={<QuickActions c={c} dock />}
+            />
+          )
+          : (
+            <>
+              {q && (
+                <div class="answer">
+                  <Answering q={q} now={now} compact />
+                </div>
+              )}
+              <div class="bt">
+                {a && (
+                  <button type="button" class="btn primary" onClick={() => void update(c, "complete")}>
+                    <IconCheck size={14} />
+                    {action?.label ?? "Mark as done"}
+                  </button>
+                )}
+                {action?.url && (
+                  <button
+                    type="button"
+                    class="btn"
+                    onClick={(e) => openLink(action.url!, context, e.currentTarget)}
+                  >
+                    Open {URL.canParse(action.url) ? new URL(action.url).hostname : "link"}
+                  </button>
+                )}
+                <span class="sp" />
+                <QuickActions c={c} dock />
+              </div>
+            </>
+          )}
+      </footer>
+      <CardPeek tab={tab} />
+    </CardCtx.Provider>
+  );
+}
+export function CardPanelView({ tab }: { tab: number }) {
+  const c = allItems.value.get(tab);
+  const [missing, set] = useState(false);
+  useEffect(() => {
+    if (!c) {
+      const info = parseCardTab(tab)!;
+      fetchItem(info.kind, info.id).catch(() => set(true));
+    }
+  }, [tab, !!c]);
+  return (
+    <div class={"card-panel-view" + (c?.pr ? " prs-view" : "")} tabIndex={-1} data-card-tab={tab}>
+      {c ? <CardBody c={c} /> : <p>{missing ? "This card is unavailable." : "Loading card…"}</p>}
+    </div>
+  );
+}

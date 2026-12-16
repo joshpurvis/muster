@@ -21,7 +21,7 @@ pub struct ToolOutput {
 
 /// Tool names in the order `tools/list` returns them (deterministic, per spec guidance).
 #[cfg(test)]
-pub const TOOL_NAMES: [&str; 43] = [
+pub const TOOL_NAMES: [&str; 47] = [
     "request_session", "reply_session", "session_messages", "subscribe_channel", "channel_updates",
     "whoami",
     "list_channels",
@@ -44,6 +44,7 @@ pub const TOOL_NAMES: [&str; 43] = [
     "list_schedules", "propose_schedule", "set_reminder", "pause_schedule", "delete_schedule",
     "post_question", "list_questions", "withdraw_question", "record_answer",
     "post_pr", "withdraw_pr",
+    "post_card", "update_card", "withdraw_card", "list_cards",
 ];
 
 const STATE_NAMES: [&str; 8] = [
@@ -407,6 +408,12 @@ pub fn tool_definitions() -> Vec<Value> {
     ]);
     tools.extend(question_definitions());
     tools.extend(pr_definitions());
+    tools.extend(card_definitions());
+    for definition in &mut tools {
+        if matches!(definition["name"].as_str(), Some("post_question" | "post_pr" | "post_card" | "update_card")) {
+            definition["inputSchema"]["properties"].as_object_mut().unwrap().extend(extra_fields());
+        }
+    }
     tools
 }
 
@@ -453,7 +460,7 @@ fn pr_definitions() -> Vec<Value> {
     let number = json!({"type":"integer","minimum":1,"description":"The pull request's number on GitHub."});
     vec![
         tool("post_pr", "Post a pull request for the human to merge",
-            "When enabled, card-writer rewords your facts before the owner sees the card. Put a pull request you want merged in the human's PRs to merge tab, as a card: what changes, before and after pictures, the tests you ran, how to undo it and what comes after. The human merges it there with one click, and Muster's own code merges it (never a model): it reads the pull request from GitHub again and merges only if it is open and not a draft, its newest commit is head_sha, it fits onto its base without conflicts and no GitHub check failed or is still running; then a merge commit (never squash), the branch kept. Returns at once, without calling GitHub. You get a message starting \"Merge result for <repo> #<n>\" (merged as commit X, or not and why) or \"Changes asked on\" with the human's words, by name if you are a named agent (also after a restart or fresh start), else to this session or the one that started it. Push first: if GitHub's newest commit isn't head_sha, the card goes stale, Merge is off and you are told to post it again. Posting the same repo and number again replaces your card (new commit, new pictures). Write for someone who knows the product but not the code: no file names or internal labels in summary or who_notices (put them in details). Pictures: screenshots of what changes, before and after, posted in pairs in order (first before with first after); a new page has an after alone. A picture more than 3 times as tall as it is wide (a full-page phone screenshot, 390 x 8000) is too tall to read and is left out of the card, its place kept: the result lists it under left_out; post one screen (a phone: about 390 x 844), or a few such crops, instead. Muster keeps its own copy of each picture when you post. Refused, with every problem listed, without summary, who_notices, tests, undo or after_merge, or with a bad repo, number, commit id or picture. At most 20 open cards per poster. Optional changes show a before/after table with a number on both sides of row 1. Send changes with costs or worked_example because they appear only in the before/after table. You can also add a subject, picture focus and folded technical notes.",
+            "When enabled, card-writer rewords your facts before the owner sees the card. Put a pull request you want merged in the human's Needs you rail, as a card: what changes, before and after pictures, the tests you ran, how to undo it and what comes after. The human merges it there with one click, and Muster's own code merges it (never a model): it reads the pull request from GitHub again and merges only if it is open and not a draft, its newest commit is head_sha, it fits onto its base without conflicts and no GitHub check failed or is still running; then a merge commit (never squash), the branch kept. Returns at once, without calling GitHub. You get a message starting \"Merge result for <repo> #<n>\" (merged as commit X, or not and why) or \"Changes asked on\" with the human's words, by name if you are a named agent (also after a restart or fresh start), else to this session or the one that started it. Push first: if GitHub's newest commit isn't head_sha, the card goes stale, Merge is off and you are told to post it again. Posting the same repo and number again replaces your card (new commit, new pictures). Write for someone who knows the product but not the code: no file names or internal labels in summary or who_notices (put them in details). Pictures: screenshots of what changes, before and after, posted in pairs in order (first before with first after); a new page has an after alone. A picture more than 3 times as tall as it is wide (a full-page phone screenshot, 390 x 8000) is too tall to read and is left out of the card, its place kept: the result lists it under left_out; post one screen (a phone: about 390 x 844), or a few such crops, instead. Muster keeps its own copy of each picture when you post. Refused, with every problem listed, without summary, who_notices, tests, undo or after_merge, or with a bad repo, number, commit id or picture. At most 20 open cards per poster. Optional changes show a before/after table with a number on both sides of row 1. Send changes with costs or worked_example because they appear only in the before/after table. You can also add a subject, picture focus and folded technical notes.",
             json!({"type":"object","properties":{
                 "repo":repo,
                 "number":number,
@@ -504,7 +511,7 @@ fn question_definitions() -> Vec<Value> {
             "List the questions agents posted for the human: number (Q<n>), asker, product, question, options with the asker's pick, what it holds up, and for open ones the asker's state now (running, asleep, cold: whether its next message re-reads its whole conversation). Answered ones carry the answer, who recorded it and how it was delivered. Oldest first, the newest limit; shown are those you may read: your own, those of sessions you started, those asked in your workspace or one whose output a sharing rule lets you read (named agents read all). With number: that one question in full (its note_to_self included). With mine=true: only yours (as a named agent, also those you asked before a restart), e.g. to check an answer before asking again.",
             json!({"type":"object","properties":{
                 "number":number,
-                "status":{"type":"string","enum":["open","writing","answered","withdrawn","all"],"default":"open"},
+                "status":{"type":"string","enum":["open","writing","answered","withdrawn","rejected","all"],"default":"open"},
                 "mine":{"type":"boolean","default":false},
                 "limit":{"type":"integer","minimum":1,"maximum":200,"default":200,"description":"At most this many (the newest)."}
             },"additionalProperties":false}), true),
@@ -721,7 +728,7 @@ pub async fn call_tool<B: Backend>(
         "note_list" | "note_read" | "note_write" | "note_append" | "note_open" => note_tool(st, caller, name, map),
         "list_schedules" | "propose_schedule" | "set_reminder" | "pause_schedule" | "delete_schedule" => schedule_tool(st, caller, name, map),
         "post_question" | "list_questions" | "withdraw_question" | "record_answer" => question_tool(st, caller, name, map).await,
-        "post_pr" | "withdraw_pr" => pr_tool(st, caller, name, map),
+        "post_card" | "list_cards" | "update_card" | "withdraw_card" | "post_pr" | "withdraw_pr" => pr_tool(st, caller, name, map),
         _ => return Err(()),
     };
     Ok(match res {
@@ -813,10 +820,14 @@ async fn question_tool<B: Backend>(st: &McpState<B>, caller: SessionId, name: &s
 /// rate limit, so a loop can't flood the human's tab.
 fn pr_tool<B: Backend>(st: &McpState<B>, caller: SessionId, name: &str, args: &Map<String, Value>) -> TResult {
     caller_session(st, caller)?;
-    if let Err(wait_s) = st.edit_guard(|g| g.posts.check_and_record(
+    if name != "list_cards" && let Err(wait_s) = st.edit_guard(|g| g.posts.check_and_record(
         caller, now_ms(), st.limits.post_per_window, st.limits.send_window_ms,
     ))? {
         return Err(format!("rate limit: at most {} cards, questions, note writes or posts per minute; try again in {wait_s}s", st.limits.post_per_window));
+    }
+    if name.ends_with("_card") || name == "list_cards" {
+        return st.backend.card_tool(caller, name, Value::Object(args.clone()))
+            .map(|v| pretty(&v)).map_err(|e| format!("{e:#}"));
     }
     st.backend.pr_tool(caller, name, Value::Object(args.clone()))
         .map(|v| pretty(&v)).map_err(|e| format!("{e:#}"))
@@ -2182,4 +2193,43 @@ mod tests {
         );
         assert_eq!(parse_state("nope"), None);
     }
+}
+
+fn extra_fields() -> Map<String, Value> {
+    json!({
+        "project":card_text(80), "due_at":{"type":"integer","description":"Unix milliseconds"},
+        "due_label":card_text(120), "est_minutes":{"type":"integer","minimum":0},
+        "copy_blocks":{"type":"array","maxItems":20,"items":{"type":"object","required":["label","text"],
+            "properties":{"label":card_text(120),"text":card_text(65536),"hint":card_text(200),"mono":{"type":"boolean"}}}},
+        "videos":{"type":"array","maxItems":8,"items":{"type":"object","required":["path","caption"],
+            "properties":{"path":{"type":"string","description":"Absolute mp4 or webm path, 32 MiB each, 64 MiB total."},
+            "caption":card_text(200),"duration_s":{"type":"integer","minimum":0}}}}
+    }).as_object().unwrap().clone()
+}
+
+fn card_definitions() -> Vec<Value> {
+    let id = json!({"type":"integer","minimum":1});
+    let question = &question_definitions()[0]["inputSchema"]["properties"];
+    let mut fields = json!({
+        "title":card_text(200),"summary":card_text(1200),"external_id":card_text(200),
+        "kind":{"type":"string","enum":["action","outreach","review","approval"]},
+        "changes":comparison_rows(false),"worked_example":worked_example(false),
+        "steps":{"type":"array","items":{"type":"object","properties":{"text":card_text(500),"done":{"type":"boolean"}},"required":["text"]}},
+        "pictures":question["pictures"],"links":question["links"],"details":card_text(4000),"note_to_self":card_text(4000),
+        "callback_url":{"type":"string","description":"Optional loopback HTTP endpoint for human outcomes."},
+        "primary_action":{"type":"object","properties":{"label":card_text(60),"url":card_text(2048),"style":card_text(40)},"required":["label"]}
+    });
+    let post = tool("post_card","Post an action card",
+        "Ask the human to do something in Needs you. Give a 4–200 character title and 10–1200 character summary. Reuse your external_id to replace an open card.",
+        json!({"type":"object","properties":fields,"required":["title","summary","project"],"additionalProperties":false}),false);
+    fields.as_object_mut().unwrap().remove("external_id");
+    fields["id"] = id.clone();
+    vec![post,
+        tool("update_card","Update an action card","Change the supplied fields on your open card.",
+            json!({"type":"object","properties":fields,"required":["id"],"additionalProperties":false}),false),
+        tool("withdraw_card","Withdraw an action card","Withdraw an open action card you posted.",
+            json!({"type":"object","properties":{"id":id,"reason":card_text(500)},"required":["id","reason"],"additionalProperties":false}),false),
+        tool("list_cards","List action cards","List open action cards by default. Unnamed sessions see their own.",
+            json!({"type":"object","properties":{"project":card_text(80),"mine":{"type":"boolean"},"limit":{"type":"integer","minimum":1,"maximum":200},
+                "status":{"type":"string","enum":["open","done","withdrawn","rejected","all"]}},"additionalProperties":false}),true)]
 }

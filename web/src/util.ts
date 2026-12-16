@@ -43,18 +43,27 @@ export async function copyText(text: string): Promise<boolean> {
     await navigator.clipboard.writeText(text);
     return true;
   } catch {
-    // Fallback for non-secure contexts.
+    // WebKitGTK may expose the async API but deny writes in an embedded window.
+    const active = document.activeElement as HTMLElement | null;
+    const selection = getSelection();
+    const saved = selection?.rangeCount ? selection.getRangeAt(0).cloneRange() : null;
     const ta = document.createElement("textarea");
     ta.value = text;
-    ta.style.position = "fixed";
-    ta.style.opacity = "0";
+    ta.style.cssText = "position:fixed;left:0;top:0;opacity:0;user-select:text;-webkit-user-select:text;pointer-events:none";
     document.body.appendChild(ta);
+    ta.focus({ preventScroll:true });
     ta.select();
+    ta.setSelectionRange(0, text.length);
     let ok = false;
     try {
       ok = document.execCommand("copy");
     } catch { /* ignore */ }
     ta.remove();
+    active?.focus({ preventScroll:true });
+    if (saved && selection) {
+      selection.removeAllRanges();
+      selection.addRange(saved);
+    }
     return ok;
   }
 }

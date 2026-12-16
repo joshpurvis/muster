@@ -69,6 +69,8 @@ pub enum Status {
     Stale,
     /// The human asked for changes: out of the list until it is posted again.
     ChangesAsked,
+    /// The human declined the card. GitHub is unchanged.
+    Rejected,
     /// Its poster took it back.
     Withdrawn,
     /// Closed on GitHub, or merged there by something other than this card.
@@ -87,6 +89,7 @@ impl Status {
             Status::Merged => "merged",
             Status::Stale => "stale",
             Status::ChangesAsked => "changes_asked",
+            Status::Rejected => "rejected",
             Status::Withdrawn => "withdrawn",
             Status::Closed => "closed",
         }
@@ -305,6 +308,8 @@ pub struct Note {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Pr {
+    #[serde(flatten, default)]
+    pub extra: crate::cards::Extra,
     #[serde(flatten)]
     pub rewrite: crate::card_writer::Rewrite,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -740,6 +745,7 @@ pub(crate) fn check_fields(mut c: NewPr, copied: bool) -> Result<Checked, Vec<St
 pub fn post(hub: &Hub, caller: SessionId, args: Value) -> anyhow::Result<Value> {
     let poster = crate::relay::who(hub, caller).context("calling session no longer exists")?;
     anyhow::ensure!(poster.kind != SessionKind::Shell, "only agent sessions post pull requests");
+    let (extra, args) = crate::cards::enrichment(hub, caller, args)?;
     let new: NewPr = serde_json::from_value(args.clone()).map_err(|e| anyhow::anyhow!("{e}"))?;
     let c = check(new).map_err(|problems| anyhow::anyhow!(
         "Muster refused the card. Fix all of these and post it again:\n- {}", problems.join("\n- ")))?;
@@ -751,7 +757,7 @@ pub fn post(hub: &Hub, caller: SessionId, args: Value) -> anyhow::Result<Value> 
         file: if x.too_tall.is_some() { String::new() } else { format!("{post}/{i}.{}", ext_of(x.mime)) },
     }).collect::<Vec<_>>();
     let card = Pr {
-        id: 0, status: if rewrite.writing.is_some() { Status::Writing } else { Status::Waiting }, rewrite, created_at: now, updated_at: now, poster: poster.clone(), origin: route.origin.clone(),
+        extra, id: 0, status: if rewrite.writing.is_some() { Status::Writing } else { Status::Waiting }, rewrite, created_at: now, updated_at: now, poster: poster.clone(), origin: route.origin.clone(),
         hop: route.hop, repo: c.repo.clone(), number: c.number, head_sha: c.head_sha.clone(), summary: c.summary.clone(),
         who_notices: c.who_notices.clone(), pictures: pictures_of(1), tests: c.tests.clone(), undo: c.undo.clone(),
         comparison_rows: c.changes.clone(), subject: c.subject.clone(), worked_example: c.worked_example.clone(),
@@ -844,12 +850,13 @@ pub fn post(hub: &Hub, caller: SessionId, args: Value) -> anyhow::Result<Value> 
 /// Write post `pr.post`'s pictures into its own directory (a later post never overwrites them).
 /// On failure the directory goes again.
 fn store_pictures(hub: &Hub, pr: &Pr, c: &Checked) -> anyhow::Result<()> {
-    if c.pictures.is_empty() {
+    if c.pictures.is_empty() && pr.extra.videos.is_empty() {
         return Ok(());
     }
     let dir = hub.store().pr_dir(pr.id).join(pr.post.to_string());
     let written = (|| {
         crate::paths::ensure_private_dir(&dir).with_context(|| format!("creating {}", dir.display()))?;
+        crate::cards::copy_videos(&dir, &pr.extra.videos)?;
         for (pic, x) in pr.pictures.iter().zip(&c.pictures).filter(|(p, _)| p.too_tall.is_none()) {
             let data = &x.data;
             let file = hub.store().pr_dir(pr.id).join(&pic.file);
@@ -1328,7 +1335,7 @@ pub fn merge(hub: &Arc<Hub>, gh: Arc<Gh>, id: i64, sha: &str, base: &str, post: 
                 p.repo, p.number),
             Status::ChangesAsked => anyhow::bail!("you asked for changes on {} #{}: it comes back when it is posted again",
                 p.repo, p.number),
-            Status::Writing | Status::Withdrawn | Status::Closed => anyhow::bail!("{} #{} is no longer waiting ({})", p.repo, p.number, p.status.as_str()),
+            Status::Writing | Status::Rejected | Status::Withdrawn | Status::Closed => anyhow::bail!("{} #{} is no longer waiting ({})", p.repo, p.number, p.status.as_str()),
         }
         anyhow::ensure!(p.post == post && p.head_sha == sha,
             "the card for {} #{} changed since you looked (it was posted again): look at it again", p.repo, p.number);

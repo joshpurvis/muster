@@ -10,6 +10,7 @@ mod auto_reset;
 mod addon;
 mod cache;
 mod card_writer;
+mod cards;
 mod cli;
 mod client;
 mod codex_usage;

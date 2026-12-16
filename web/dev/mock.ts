@@ -13,7 +13,7 @@ import { iconNames } from "../src/panels/kit/icons.ts";
 // Not part of the production bundle.
 
 import { DEFAULT_CACHE_TTL, ttlFor } from "../src/cache.ts";
-import type { Note, NoteAuthor, NoteSummary, Pr, Panel, PanelResource } from "../src/types.ts";
+import type { ActionCard, Note, NoteAuthor, NoteSummary, Pr, Panel, PanelResource } from "../src/types.ts";
 import { isPreviewUrl } from "../src/panels/preview.ts";
 import { hiddenCharsOrSpaces, memoryFileNameError } from "../src/agents.ts";
 import { servePanelHtml } from "./build_panels.ts";
@@ -559,7 +559,7 @@ function spawn(req: any): Session {
   startProcess(s);
   if (req.prompt) {
     logEvent(ch.id, s.id, "prompt", { text: req.prompt, session_id: s.id, from: "human", queued: false });
-    setTimeout(() => write(s.id, `# ${req.prompt}\r`), 700);
+    setTimeout(() => write(s.id, `# ${String(req.prompt).replace(/[^ -~]/g," ")}\r`), 700);
   }
   return s;
 }
@@ -1938,6 +1938,30 @@ async function handle(method: string, p: any, ws?: WebSocket): Promise<unknown> 
     return {};
   }
   if (method.startsWith("schedule.") || method.startsWith("trigger.")) return sched.handle(method, p);
+  if (method === "mock.rail_seed") return seedRail();
+  if (method === "card.list") return { cards: [...actions.values()].filter(c=>!p.status||p.status===c.status) };
+  if (method === "card.video") return {url:"/api/cards/video/"+clipKey};
+  if (method === "card.picture") return {src:checkout(p.index>0)};
+  if (/^pr\.(snooze|unsnooze|reject)$/.test(method)) {
+    const c=prsMock.handle("pr.get",p) as Pr;
+    c.updated_at=Math.max(c.updated_at+1,now());
+    c.snoozed_until=p.snoozed_until;
+    if (method==="pr.reject"){c.status="rejected";c.rejected={reason:p.reason,at:now()}}
+    broadcast("pr_upserted",c);
+    return c;
+  }
+  if (method.startsWith("card.")) {
+    const c=actions.get(p.id);
+    if (!c) throw new Error("Unknown action");
+    if(method==="card.get")return c;
+    if(method==="card.toggle_step"&&c.steps)c.steps[p.index].done=!c.steps[p.index].done;
+    if(method==="card.complete")c.status="done";
+    if(method==="card.reject"){c.status="rejected";c.rejected={reason:p.reason,at:now()}}
+    if(method==="card.snooze"||method==="card.unsnooze")c.snoozed_until=p.snoozed_until;
+    c.updated_at=Math.max(c.updated_at+1,now());
+    broadcast("card_upserted",c);
+    return c;
+  }
   if (method === "mock.matrix_seed") return addCards({ questions: sampleQuestions, prs: samplePrs });
   if (method === "pr.picture") {
     const src = fixtureImages.get(`${p.id}:${p.post}:${p.index}`);
@@ -2053,6 +2077,7 @@ async function handle(method: string, p: any, ws?: WebSocket): Promise<unknown> 
     case "hello":
       return {
         ui_protocol: 2,
+        cards: true,
         version: "0.0.0-mock",
         workspaces,
         channels: channels.filter((c) => !c.archived),
@@ -2623,6 +2648,17 @@ const TYPES: Record<string, string> = {
 
 Deno.serve({ port: PORT, hostname: "127.0.0.1" }, async (req) => {
   const url = new URL(req.url);
+  if(url.pathname==="/api/cards/video/"+clipKey){
+    const bytes=await Deno.readFile(new URL("./checkout.webm",import.meta.url));
+    const headers=new Headers({"accept-ranges":"bytes","content-type":"video/webm","cache-control":"no-store"});
+    const range=req.headers.get("range");
+    if(!range)return new Response(bytes,{headers});
+    const parts=/^bytes=(\d+)-(\d*)$/.exec(range);
+    const start=Number(parts?.[1]),end=Math.min(bytes.length-1,Number(parts?.[2]||bytes.length-1));
+    if(!parts||start>end)return new Response(null,{status:416});
+    headers.set("content-range","bytes "+start+"-"+end+"/"+bytes.length);
+    return new Response(bytes.slice(start,end+1),{headers,status:206});
+  }
   const cookie = /(?:^|;\s*)muster_device=mock-device(?:;|$)/.test(req.headers.get("cookie") ?? "");
   if (url.pathname === "/api/device/me" && req.method === "GET") {
     return cookie
@@ -2702,3 +2738,184 @@ Deno.serve({ port: PORT, hostname: "127.0.0.1" }, async (req) => {
 });
 
 console.log(`mock daemon: http://127.0.0.1:${PORT}/#token=${TOKEN}`);
+
+// The rail fixture is opt-in so empty-window and arrival tests start with an empty inbox.
+const actions=new Map<number,ActionCard>();
+const clipKey = crypto.randomUUID();
+function checkout(after: boolean) {
+  const svg =
+    `<svg xmlns="http://www.w3.org/2000/svg" width="480" height="300" font-family="sans-serif" fill="#222334">
+    <rect width="480" height="300" fill="#f1f2f6"/><rect width="480" height="40" fill="white"/>
+    <rect x="25" y="15" width="14" height="14" rx="4" fill="#6758dd"/>
+    <rect x="36" y="58" width="408" height="222" rx="12" fill="white" stroke="#dedee7"/>
+    <text x="60" y="96" font-size="20" font-weight="bold">Order summary</text>
+    <g font-size="16"><text x="60" y="134">Subtotal</text><text x="345" y="134">$59.97</text>
+    <text x="60" y="164">Coupon WELCOME5</text><text x="340" y="164">−$5.00</text>
+    <text x="60" y="194">Sales tax 8.25%</text><text x="350" y="194">${after ? "$4.54" : "$4.95"}</text></g>
+    <path d="M60 216H420" stroke="#dedee7"/><g font-size="20" font-weight="bold"><text x="60" y="251">Total</text>
+    <text x="330" y="251">${after ? "$59.51" : "$59.92"}</text></g>
+    <rect x="318" y="226" width="105" height="38" rx="9" fill="none" stroke="${
+      after ? "#158049" : "#bf2536"
+    }" stroke-width="4"/></svg>`;
+  return "data:image/svg+xml;charset=utf-8," + encodeURIComponent(svg);
+}
+function seedRail() {
+  const h = 3600000, t = now();
+  const videos = [{ path: "/sample/checkout.webm", caption: "Coupon applied", duration_s: 4 }];
+  const copy_blocks = [{
+    label: "Release note",
+    hint: "1 sentence",
+    text: "Orders with a coupon now calculate sales tax after the discount.",
+  }];
+  const { prs } = addCards({
+    prs: [{
+      n: 482,
+      title: "Fix the checkout total when a coupon and tax both apply",
+      repo: "acme/northstar",
+      agent: "builder",
+      summary:
+        "Customers paid 41 cents too much on a typical order. We now apply the coupon before calculating tax.",
+      subject: "What changes for customers",
+      who_notices: "Customers using a coupon at checkout.",
+      tests: "All five checkout tests passed.",
+      undo: "Revert the checkout change.",
+      after_merge: "The release team publishes the update.",
+      pictures: [{ caption: "Before", side: "before", src: checkout(false) }, {
+        caption: "After",
+        side: "after",
+        src: checkout(true),
+      }],
+      changes: [
+        ["Tax is charged on", "$59.97 full price", "$54.97 after coupon"],
+        ["Sales tax", "$4.95", "$4.54"],
+        ["Order total", "$59.92", "$59.51"],
+        ["Without a coupon", "Correct", "Same as before"],
+      ].map(([what, b, a]) => ({ what, before: { text: b }, after: { text: a } })),
+    }, {
+      n: 32,
+      repo: "acme/slate",
+      title: "Make the settings page load faster",
+      summary: "Loads in 0.4 seconds, down from 1.9 seconds.",
+    }, {
+      n: 35,
+      repo: "acme/beacon",
+      title: "Show a retry button when an upload fails",
+      summary: "People can retry the upload without choosing another file.",
+    }],
+  });
+  Object.assign(prs[0], {
+    project: "Northstar",
+    due_at: t + 6 * h,
+    due_label: "release this evening",
+    copy_blocks,
+    videos,
+  });
+  Object.assign(prs[1], { project: "Slate", created_at: t - 48 * h });
+  Object.assign(prs[2], { project: "Beacon", created_at: t - 2 * h });
+  for (const p of prs) {
+    p.updated_at++;
+    broadcast("pr_upserted", p);
+  }
+  questionsMock.post({
+    number: 12,
+    asker: "designer",
+    asker_session: 42,
+    product: "Slate",
+    question: "Which price should the yearly plan show?",
+    context: "Monthly stays at $9.60. The agent suggests $96 a year, shown as 2 months free.",
+    example: "Someone paying monthly would spend $115.20 over a year.",
+    options: [{ text: "$96 a year", why: "Show 2 months free." }, {
+      text: "$108 a year",
+      why: "Earn $12 more per year.",
+    }, { text: "Monthly only", why: "Review it after launch." }],
+    pick: ["a"],
+    due_at: t + 26 * h,
+    if_no_answer: "Keep the monthly plan.",
+    changes: [{
+      what: "Per year",
+      today: { text: "$115.20" },
+      after: { a: { text: "$96.00" }, b: { text: "$108.00" }, c: { text: "$115.20" } },
+    }, {
+      what: "Saved per year",
+      today: { text: "$0" },
+      after: { a: { text: "$19.20" }, b: { text: "$7.20" }, c: { text: "$0" } },
+    }, {
+      what: "Up front",
+      today: { text: "$9.60" },
+      after: { a: { text: "$96.00" }, b: { text: "$108.00" }, c: { text: "$9.60" } },
+    }],
+    copy_blocks: [{ label: "Price", text: "$96 a year" }],
+  });
+  questionsMock.post({
+    asker: "builder",
+    asker_session: 44,
+    product: "Northstar",
+    question: "Keep the old CSV export or remove it?",
+    context: "Nine customers used it last month.",
+    kind: "own_words",
+    age_min: 300,
+    if_no_answer: "Keep it.",
+  });
+  const samples: Partial<ActionCard>[] = [
+    {
+      project: "Beacon",
+      title: "Send the launch email to 42 beta testers",
+      summary: "The draft is ready. Copy it into the mailing list and send it before the announcement.",
+      due_at: t + 3 * h,
+      est_minutes: 2,
+      primary_action: { label: "Mark as sent", url: "https://beacon.example/invite" },
+      steps: ["Copy the subject", "Copy the body", "Send to the beta list"].map((text) => ({
+        text,
+        done: false,
+      })),
+      copy_blocks: [{ label: "Subject", text: "Beacon is open. Your invite is inside." }, {
+        label: "Body",
+        hint: "Launch email",
+        text:
+          "Hi {first_name},\n\nThanks for waiting. Beacon opens today for everyone on the beta list. Your first three projects are free.\n\nReply if you have any questions. A person reads every reply.\n\nThe Beacon team",
+      }, { label: "Link", mono: true, text: "https://beacon.example/invite" }],
+    },
+    {
+      project: "Pebble",
+      title: "List Pebble in the Toolshelf directory",
+      summary: "The listing text and three screenshots are ready to paste into the form.",
+      due_at: t + 51 * h,
+    },
+    {
+      project: "Harbor",
+      title: "Approve a reply to a refund request",
+      summary: "The proposed reply offers store credit.",
+      created_at: t - 26 * h,
+    },
+    {
+      project: "Slate",
+      title: "Review the checkout clip",
+      summary: "Check the discount on a sample order.",
+      videos,
+      snoozed_until: t + h,
+    },
+    {
+      project: "Beacon",
+      title: "Publish the launch recap",
+      summary: "The recap is ready for review.",
+      snoozed_until: t + 3 * h,
+    },
+  ];
+  samples.forEach((sample, i) => {
+    const card: ActionCard = {
+      id: i + 1,
+      kind: "action",
+      project: "Beacon",
+      title: "",
+      summary: "",
+      source: "app:demo",
+      created_at: t,
+      updated_at: t,
+      status: "open",
+      ...sample,
+    };
+    actions.set(card.id, card);
+    broadcast("card_upserted", card);
+  });
+  return { count: samples.length };
+}

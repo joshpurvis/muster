@@ -27,6 +27,9 @@ pub trait Backend: Send + Sync + 'static {
         async { anyhow::bail!("questions unavailable in this backend") }
     }
     /// Pull requests for the human to merge (src/prs.rs).
+    fn card_tool(&self, _caller: SessionId, _name: &str, _args: serde_json::Value) -> anyhow::Result<serde_json::Value> {
+        anyhow::bail!("cards unavailable")
+    }
     fn pr_tool(&self, _caller: SessionId, _name: &str, _args: serde_json::Value) -> anyhow::Result<serde_json::Value> {
         anyhow::bail!("pull request cards unavailable in this backend")
     }
@@ -154,6 +157,9 @@ impl Backend for HubBackend {
     }
     async fn question_tool(&self, caller: SessionId, name: &str, args: serde_json::Value) -> anyhow::Result<serde_json::Value> {
         crate::questions::tool(&self.0, caller, name, args).await
+    }
+    fn card_tool(&self, caller: SessionId, name: &str, args: serde_json::Value) -> anyhow::Result<serde_json::Value> {
+        crate::cards::tool(&self.0, caller, name, args)
     }
     fn pr_tool(&self, caller: SessionId, name: &str, args: serde_json::Value) -> anyhow::Result<serde_json::Value> {
         crate::prs::tool(&self.0, caller, name, args)

@@ -1,6 +1,8 @@
 // Entry point: wires rpc -> state -> terminals, renders the shell.
 import "@xterm/xterm/css/xterm.css";
 import "./styles.css";
+import "./cards.css";
+import { ActionRail } from "./components/ActionRail.tsx";
 import { render } from "preact";
 import { effect } from "@preact/signals";
 import { useEffect, useRef, useState } from "preact/hooks";
@@ -468,6 +470,7 @@ function App() {
     <div class={fullscreen.value === null ? "app" : "app fullscreen"}>
       <div class="app-body">
         <Sidebar />
+        <ActionRail />
         <main class="content">
           <div class="panes">
             {l && visibleIds.value.size ? <SplitView key={activeChannelId.value ?? "empty"} layout={l} />

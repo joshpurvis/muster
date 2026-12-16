@@ -2172,6 +2172,9 @@
   });
   var mk = {
     data: void 0,
+    copy: (text) => call("muster/copy", {
+      text
+    }),
     fmt,
     icon,
     icons: iconNames,

@@ -20,9 +20,9 @@ kills it, and reopening restores the window's channel selection, layouts and sid
   does not automatically change channel membership. Closing the last terminal leaves the channel
   available to launch again.
 - **Group**: one tile in a channel's split tree, with its own tab strip and one visible tab.
-- **Tab**: a terminal session, panel or note. Each belongs to a window and channel. The same
-  channel can have tabs in several windows, with an independent layout in each. The
-  Questions tab is the exception: one per window, in whichever channel is shown (see "Questions").
+- **Tab**: a terminal session, panel, card or note. Each belongs to a window and channel. The same
+  channel can have tabs in several windows, with an independent layout in each.
+  The Needs you rail belongs to the window.
 - **Project**: the API's `Workspace`, a known folder. The sidebar does not group by it.
 
 ## Channels sidebar
@@ -264,7 +264,7 @@ the app never sent `ui/initialize`, or it never sent `ui/notifications/initializ
 app's last error and Reload panel. A load cut off by a dropped connection retries on reconnect.
 Jump lists every panel by title (pulling one from another window), and the status line counts
 panel tabs with terminals.
-Saved layouts still use numbers: positive session IDs, panel tab IDs `-(panel_id + 1)`, note tab IDs `-(2^40 + note_id)`, the Questions tab `-(2^52)`;
+Saved layouts still use numbers: positive session IDs, panel tab IDs `-(panel_id + 1)`, note tab IDs `-(2^40 + note_id)`, and card ids `-(kind × 2^50 + id)` with kind 1 for actions, 2 for questions and 3 for PRs.
 `-1` remains the internal empty-pane sentinel. Legacy window trees migrate as described below.
 
 ### Notes
@@ -381,224 +381,61 @@ closed (Today, Yesterday, weekday, then the date).
   A tab whose start failed never ran and isn't listed either. The list reloads while open when a
   tab closes. The phone UI has none.
 
+### Needs you
+
+Each window has one **Needs you** rail for pull requests, questions and actions from every
+project. **Alt+I** and **needs you** on the status line hide or show it. Use the arrows in
+the header to move it between the right edge and the space beside Channels. The command
+palette offers both controls. Drag the inside edge, or focus it and use the arrow keys,
+to resize between 260 and 440 pixels. Double-click the edge to return to 310 pixels.
+Each window remembers its side, visibility and width.
+
+The badge counts active items across all projects, including failed deliveries that still
+need attention. Choose a type and a project to narrow the list. **Deadline first** shows
+the earliest deadlines first, followed by undated cards in order of longest wait. You can
+also sort by age in either direction or group by project.
+
+- **Start** opens a detail tab in the posting channel if it’s in this window. Otherwise
+  Muster tries the project, repository or folder name, then the current channel. A single
+  terminal splits to make room on the right. In a split, the card opens in the last group.
+  An outlined card with **Open** already has a tab. Closing the tab leaves the work pending.
+- **Discuss** starts a fresh agent tab beside the card with its context and an instruction
+  to wait for your question. It uses your last agent choice, defaulting to Codex when the
+  last choice was a shell. It leaves existing conversations alone.
+- **Snooze** offers one or three hours, tomorrow at 09:00, next Monday at 09:00 or a duration
+  such as `30m`, `2 hours` or `1w`. Use the **snoozed** filter to see wake times or **Wake now**.
+  At the chosen time the card rejoins the active count automatically.
+- **Reject** closes the card. Pick a reason or write one if useful. The poster receives the
+  decision. Rejecting a PR card leaves the pull request on GitHub unchanged.
+
+A card can include a comparison, screenshots, video, ready-to-copy text and technical details.
+Click a picture to zoom. Video uses the desktop’s native controls and installed codecs.
+**Copy** shows **Copied** on success. Text can also be selected directly. A sandboxed panel
+can ask the host to copy plain text using `mk.copy(text)` from a click in its focused frame.
+
+Action cards can have a checklist and a link to the work. Opening the link leaves the card
+pending. Use **Mark as done** or the poster’s completion button to report the outcome.
+
 ### Questions
 
-Agents that need the human post a question and carry on (docs/MCP.md "Questions for the
-human"); the **Questions** tab is where the human sees and answers them (`web/src/components/QuestionsView.tsx`,
-`web/src/questions.ts`).
-
-- **The tab**: one per window, in whichever channel is shown (it moves with the channel you
-  select). It starts first in the top-left group. It drags like any tab: to another place in its
-  strip, into another group, or onto a group's edge for a split of its own; its menu's **Split
-  right** / **Split down**, Alt+Shift+[ / ] and Ctrl+Alt+arrows move it too. It never goes to
-  another window or channel. **Each channel remembers its own place** for it (`questionsIn` in the
-  saved layout, per channel): put it somewhere in a channel and that channel shows it there every
-  time you come back to it, after switching channels, Hide then show, a reload or a restart.
-  Moving it in one channel never changes where it is in another. The place is exact: the same
-  group and place in its strip (and the open tab there if it was), or a group of its own beside
-  the same groups at the same size, including one inside a column or row (say under the right-hand
-  terminal), not only along a window edge. A resize, or tabs moved around it, counts too: the
-  channel records where it is each time it leaves. A channel where you never put it gets the place
-  you last put it in any channel (`questionsAt`), in terms any channel can follow: the same group
-  counting from the first, or the last group when it was in the last one, at the same place in the
-  strip (or its end); a group of its own along a whole window edge becomes one along that edge with
-  the same share of the window. Before you have put it anywhere, that is first in the first group.
-  A channel it only passed through, without being moved or resized there, keeps following that
-  place. Saves from before per-channel places use their one window place this way. Groups added or
-  closed beside it while you were elsewhere (a panel opened next to a terminal) don't lose its
-  place; only when every group it was next to is gone does it go where that channel's place says in
-  those general terms. When it leaves a channel, the group it had alone there closes; when it
-  comes back it is put at that channel's place again, so it is never lost or doubled. Pin icon,
-  "Questions" and an amber badge counting open questions plus answers marked **Not delivered**. It doesn't rename or close: its
-  menu (and Alt+W) **Hide Questions tab**, which the window remembers; the palette's
-  **Questions**, Alt+J or the status line's "needs you" shows it again, wherever it is. Shown only
-  when the backend has questions.
-- The status line and window title count open questions alongside sessions that need you.
-- **Matrix questions** open with the usual title, context and one-line example. The table below
-  compares Today with each choice, change by change, followed by the worked example, Time,
-  Money, Usage, Risk and any action needed from you. An amber dashed “not on the card” marks
-  a missing fact. Column heads stick as you scroll. The asker's pick is labelled and the
-  columns you select are tinted. Below 760px of card space, or with five or six options,
-  the table shows Today beside one choice. The dock buttons switch the shown choice and
-  select your answer. An own-words card compares Today with After. The dock keeps your
-  answer box and Send together. Picture pairs show their focus area at natural size;
-  **Enlarge** grows both inside the card so you can scroll them together. Background and
-  technical notes are in **Details**. Cards without change rows keep the original layout.
-- **Card pictures** open over the whole Muster window when you click a preview or press Enter on it.
-  The whole picture fits on opening and when you resize the window. For a height-limited picture,
-  click it or select **Full width** to read it by scrolling vertically. Click again or select **Fit**
-  to see it all. Use ← and → or **Previous** and **Next** to cycle through the card’s pictures.
-  Each opens fitted, with its caption. Esc, **Close**, or a click on the backdrop returns focus to the preview.
-- **Layout**: a bar with **Open N** and **Answered N**; the list on the left (340px), "Holding up
-  work" first, then "Can wait", oldest first in each, each row its number, the question, product,
-  asker and age; the question on the right: its number, product, asker ("passed on by" a lead),
-  when it was asked, an amber **Holding up work** tag, the question, its context, **Example**, its
-  pictures on the original layout, the lettered options (each with its why;
-  the asker's pick is marked "<asker>'s pick" and starts out chosen), a box for the human's own
-  words (every question; the only box for an "own words" question), then **If you don't answer**,
-  **Holding up** and **After you answer** (where the asker is now: working, idle, cold, asleep or
-  not running, and so how the answer reaches it; when its conversation is cold and large, that the
-  answer starts it in a new conversation: "builder-2 is idle and its conversation has gone cold and
-  is large (about 216k): your answer starts it in a new conversation, which reads its notes
-  first.", read from the backend's `asker_now.new_conversation` again whenever the asker's state
-  or cold mark changes, so it matches what the delivery then does), **Send answer**, the question's links and
-  **Open <asker>'s tab**. **Details** (closed) has the asker's details, its note to itself (which
-  comes back with the answer), the picture paths and what it is about (a merge, money, …).
-- **Links on a card**: a `[label](url)` in the context, example, options or details shows as its
-  label, underlined, when the url is a Muster link (`muster://panel/393`, `note/`, `tab/`,
-  `agent/`; [Links](#links)) or an http(s) address; nothing else from Markdown is read, so any
-  other text shows as written. The question's links (under **Send answer**) take the same two
-  kinds. A Muster link opens over the card, in the same tab and channel. A panel stays live.
-  A note shows its text. A tab link, an agent link or **Open Builder's tab** shows recent
-  terminal output you can read. The header names what you opened. **‹ Back to Q339** (with your card's
-  number) or Esc returns to the link, with the card's scroll position, choices and draft intact.
-  **Open as a tab** goes to the item itself. For an item in another channel, the button reads
-  **Open in <channel name>**. A missing item shows a short message. A web link opens in the browser
-  (only http(s), with a host and no user name before it). An image (`![alt](url)`) or an escaped
-  bracket stays as written. In an option, a click on its link follows the link and leaves the
-  option as it was; the keyboard reaches those links again on an "In the options:" line under them. The answer preview ("Sends a) …") shows a link as its label.
-- **Answering**: click an option (pick several: tick any number; a chosen option clicked again is
-  unchosen) or type, then **Send answer** (or Ctrl+Enter in the box). The first words typed replace
-  the chosen options ("or answer in your own words": typing "No, hold it" under a preselected "Yes,
-  merge it" never sends the yes too); an option clicked after typing goes with the words. A line
-  under the box says what Send sends. What was picked or typed is kept per question while you
-  look at others. The answer goes after 8 seconds; a toast says so with **Undo**, and the next
-  open question is shown. Only a click in the window answers as the human (`question.answer`).
-- **Undo**: until the asker has read the answer (in those 8 seconds, or while it waits in the
-  asker's input queue because it is busy and was never typed into its box, or when it couldn't be
-  delivered), the answered page and the toast offer **Undo**: the question is open again with your
-  answer kept to change. Each answer's toast takes back that answer only, never one given after it.
-  Once the asker has it, or it was typed into the asker's box (a dialog then put it back in the
-  queue), Undo is refused.
-- **Answered** includes the 50 most recent answers and all undismissed delivery failures. A temporary
-  refusal leaves an amber line on the card, for example “Muster tries again at 05:40.” Muster
-  retries every ten minutes for up to 24 hours, including after a backend restart. A permanent
-  failure or an expired retry shows a red **Not delivered** mark on the row and counts in the
-  Questions tab badge. Delivery clears the mark; **Dismiss** on the card (or **Dismiss N not delivered**
-  in the toolbar) clears the warning from the badge and marks the row **Dismissed**. Undo returns a
-  tab answer to Open. Removing a named agent withdraws its open questions so orphaned cards don't pile up.
-  Each page shows **Your answer** (or "The answer" when a lead
-  recorded it from chat), what was not chosen, **How** (here, or told to a lead in chat) and
-  **What happened** (on its way, waiting for the asker's current step, read at a time, or why it
-  didn't arrive; first, when Muster started the asker in a new conversation for it, that and why:
-  "Muster started builder-2 in a new conversation for it, because the old one was cold and large,
-  about 216k tokens and idle 3 h.", docs/MCP.md "Questions for the human").
-- **Narrow** (the tab's group under 760px wide): the list and the question take turns; **‹
-  Questions** goes back, and the send button spans the width. A peek fills the question area.
-- Later steps add the key sheet and one-key answers, Later and Skip, filters by product and age,
-  find, one question at a time, and pasting a picture into an answer.
-
-When the owner enables card writing, a pending question or pull request stays out of the
-lists, counts and arrival notices until its wording is ready. A rewritten card has an
-**Asker's own words** fold in Details. If Muster publishes the original wording, the grey
-**Not rewritten** line gives the reason, and Details lists any guard problems with the original.
-A late reply leaves the displayed card as it was.
+Pick one or several options as appropriate, or type an answer. **Suggested** marks the
+asker’s recommendation. In a comparison the chosen columns are highlighted. Check the text
+that will be sent, then use **Send answer** or Ctrl+Enter in the answer box. **Undo** in the
+toast takes the answer back during the eight-second hold. The card also shows delivery and
+whether you can still take it back. An undelivered answer stays visible until resolved or
+dismissed. See [question delivery](MCP.md#questions-for-the-human).
 
 ### PRs to merge
 
-Agents that want a pull request merged post a card for it (docs/MCP.md "Pull requests to merge");
-the **PRs to merge** tab is where the human looks at it and merges it with a click
-(`web/src/components/PrsView.tsx`, `web/src/prs.ts`, `web/src/prs_model.ts`, `web/src/prs_merges.ts`). Muster's own code
-merges, never a model.
+Opening a PR card reads GitHub again. The dock checks that the request is open and ready
+for review, the latest commit matches the posted one, it merges cleanly into its base and
+checks have finished without failure. A stale commit needs a new post. **Details** includes
+the commit, tests, risks when supplied, how to undo the change and a manual refresh.
 
-- **The tab**: one per window, in whichever channel is shown, placed, moved, remembered per channel
-  and hidden like an add-on tab (pinned key `prs` in the saved layout). Pin icon, "PRs to merge" and
-  an amber badge counting waiting cards and cards with a **Not delivered** result, once per card.
-  A delayed merge result or change request shows the next retry time. If delivery fails permanently
-  or times out, the card and its list row show a red mark. The tab stays available while a result
-  has a delivery problem. It is also shown while a card waits, or one was merged or closed in the
-  last day, and the human hasn't hidden it; its menu (and Alt+W) **Hide PRs to merge tab**; the
-  palette's **PRs to merge** shows it again. Not on the phone.
-- **A new card**: a card an agent posts, or posts again, while the window is open is new until
-  the human looks at it in the tab (`web/src/prs.ts` `arrivedPrs`). Cards there when the window
-  opened are not new, and a refresh or **Not now** brings no new one; a card posted while the
-  window was disconnected is new once the list is reloaded after the reconnect. One that arrives
-  with the tab on screen is read from GitHub at once. With the tab on screen: when it shows a card
-  that is done with (merged, closed, withdrawn) or nothing, the new card takes its place, unless
-  the pointer is on a dock button, the keyboard is in the dock or strip, or the reader has
-  opened the list, a large picture or a card link; otherwise the bar shows **N new: <title>**, a button that shows it (on
-  a narrow tab, on a line of its own), and the strip scrolls to the new pill, ringed (and flashed
-  as it comes) until it is looked at. The card shown, posted again while shown, gets **Posted
-  again: <title>** until it is clicked. A screen reader hears each. Elsewhere (another tab in
-  front, the tab hidden, or its group covered by a zoomed one): a toast **New PR to merge: <repo>
-  #<n>** with **Show**, which opens the tab on that card; a hidden tab comes back only then
-  (`web/src/prs_notice.ts`). Several new cards share one toast ("3 new PRs to merge: <the first>
-  and 2 more"); a card that stops waiting leaves it, and a toast that has gone (timed out or
-  dismissed) isn't named again by the next. While the window is out of sight the toast waits
-  until it is back.
-- **Reading GitHub**: Muster reads every waiting card's pull request when the tab is shown and every
-  2 minutes while it is (never in the background), and the card's **Check again** reads it now.
-- **Matrix PR cards** put Before and After the merge side by side, including in a phone-sized
-  window. Below the summary, the table shows changes, a worked example, picture pairs and
-  the four costs of merging. Missing facts show as amber dashed “not on the card” cells.
-  **Enlarge** grows each picture in the pair in place with linked scrolling; a click on a picture
-  opens it over the window, as on question cards. Who notices,
-  tests, undo and after-merge steps follow. Technical notes are folded in **Details**.
-  The GitHub checks and merge controls use the same dock on both layouts.
-- **Layout**: a bar with **Waiting N**, **Merged N** and **All N with titles ▾** (a list grouped
-  **Ready to merge**, **Can't merge yet**, **Not now**, oldest first in each; Esc or the keyboard
-  leaving it closes it); a strip of pills, one per pull request, each with a mark for its state (✓
-  ready, ○ no checks or set aside, … checks running, ! new commits, ✕ refused or a failed check; a set-aside
-  pill is dimmed; ← and → move between them); then one
-  card fills the tab: repo, number, poster and when it was posted, the title as GitHub has it, a
-  banner when its state has one, what changes and (on the original layout) **Who notices**, the pictures (before beside after,
-  in posting order), **<agent>'s words** (the tests it ran, how to undo it, what comes after the
-  merge: marked as the agent's claim, not Muster's reading) and **Details** (the full commit, the
-  agent's details, GitHub's words, the picture paths, the exact merge command).
-  Muster links in the summary, the agent's words and its details open over the card.
-  The **Open Builder's tab** button uses the poster's name and shows its recent output here. **‹ Back to #245**
-  uses the PR number shown on the card. Esc also returns to the link.
-- **The dock** (at the bottom, always in view): **Read from GitHub by Muster** with when, **Check
-  again** and the size; the four rules (open and not a draft; the commit the agent posted; fits onto
-  the base without conflicts; checks), each with a mark (✓ ✕ ! … ○), never colour alone; **Ask for
-  changes**, **Not now** and **Merge <owner/repo> #<n>** (the target always on the button). Merge is
-  off, with why, unless the last read passes every rule and no refusal stands. In a pane under 620px
-  tall the dock ends the card instead of staying at the bottom.
-- **Merge**: a click (a real pointer click) or Ctrl+Enter on the focused button starts that card's 5
-  second countdown: the dock keeps its layout, says **Merging in N s**, the target and the commit,
-  and **Cancel** takes Merge's exact place (a double click lands on Cancel). The countdown runs in
-  the background (`web/src/prs_merges.ts`): moving to another card, clicking its Merge, opening a
-  picture or the list, going to another tab or hiding the window never stops it, so several cards
-  can count down and merge at once. Only that card's Cancel (or Esc in the tab while the card is
-  shown, with the list, pictures and card links closed) stops it, or the card changing under it (posted again, no longer mergeable: a toast says
-  why); its pill and its row in the list show … ("merging soon") until it ends. Nothing is sent
-  until the countdown ends, nothing at all if the window has lost its connection then or its timer
-  ran over 30 s late (a window asleep), and closing or reloading the window ends every countdown not
-  yet sent. A send that fails says why on the card (and in a toast) until Merge is clicked again
-  or the card is posted again; when the send went out but Muster's answer was lost (the
-  connection dropped), the card says Muster may be merging it and keeps its place until Muster
-  answers (a second Merge can't merge it twice: Muster refuses a card already merging).
-  Then Muster asks GitHub to merge ("Asking GitHub to merge"), and the card ends merged ("<repo> #<n> is in master as commit abc1234", whether its poster
-  was told, with **Next waiting** at the dock's other end), refused (a red banner with why and
-  GitHub's first line; Merge off until a read passes), or "Not known yet" when Muster asked GitHub
-  but couldn't confirm the result (Check again settles it). A result never takes focus, changes
-  the card shown or switches to **Merged** (a new card posted afterwards may take a merged card's
-  place: "A new card"): wherever the human is typing stays focused, and a card
-  sent to merge from here keeps its place in the Waiting strip (marked ✓ once merged) until the tab
-  is shown again or the filter changes after its merge has ended. Esc with the large view or the
-  list open closes that, not the countdown. Plain Enter and Space on Merge do nothing; Merge ignores clicks for 0.6 s
-  after its card appears or changes, a Cancel, a reorder, or the large view or list closing, and
-  says so under the button when it ignores one. There is no other shortcut for it.
-- **Stale**: when GitHub's newest commit isn't the one posted, the card says **Changed since it was
-  posted: new commits**, its pictures are marked "older version", Merge is off, and the poster is
-  told to post it again.
-- **Ask for changes**: the dock becomes a box for your words (Ctrl+Enter sends; Esc or **Back**
-  returns); they go to the poster and the card leaves the list until it is posted again. **Not now**
-  moves it down the list and shows the next waiting card; on a card set aside the button reads
-  **Undo Not now**.
-- **Original-layout pictures**: a tall picture is shown at most 60% of the window high; click (or Enter) for the
-  large view, on a solid ground with the rest of the tab out of reach: **Before | After** flips the
-  pair in place, ← and → step through before 1, after 1, before 2…, Esc or a click outside the
-  picture closes.
-- **Too tall to read**: a picture more than 3 times as tall as it is wide (a full-page phone
-  screenshot) is never shown, since fitted to the window it is an unreadable sliver. `post_pr` leaves
-  it out and tells the poster; a card stored before that rule gets only its size from Muster. Its
-  place in the pair keeps its Before or After label and shows a line instead ("Left out: “<caption>”
-  is 390 × 8000 px, too tall to read here. <poster> was told to post a crop of one screen
-  instead."; on an older card "Not shown: … Ask <poster> for a crop of one screen."), the picture on
-  the other side shows as it is, the other pairs stay as posted, and the large view skips it.
-- **Narrow** (under 760px): the pictures stay side by side, smaller; the dock stacks, Merge full
-  width.
+**Merge pull request** starts a five-second countdown. **Cancel** stops it. Switching tabs
+leaves it running. Muster checks the exact post, commit and base again before merging, makes
+a merge commit and keeps the branch. **Ask for changes** sends your words to the poster.
+See [merge checks and results](PROTOCOL.md#pull-requests-to-merge).
 
 ### Links
 
@@ -808,9 +645,8 @@ conversation uncached: an estimate).
 ### Status line (optional, on by default, toggle in the palette)
 22px, muted: the focused tab's task name (only once it has a real name, not just its folder's;
 truncated with an ellipsis, the full name in the tooltip, click copies), its folder (truncated
-from the left, click copies), branch (click copies) and the number of tabs in the window (not
-counting the Questions tab). Right: "needs you: N", the sessions that need you plus the open
-questions (same as Alt+J), and a connection dot.
+from the left, click copies), branch (click copies) and the number of tabs. The right side shows
+the active card count, a separate jump to waiting sessions and the connection indicator.
 
 **Typing latency monitor** (palette, off by default, not kept across reloads): a small overlay above the status line timing each key typed into a terminal by stage, from keydown to the next animation frame after the first output that follows it (an estimate: output is not matched to keys, and the real paint time is not measured), with Copy (plain-text report) and Clear (`web/src/latency_monitor.ts`).
 
@@ -1299,7 +1135,8 @@ Enable **Terminal gets Alt keys** to use Antigravity’s Alt+J shortcut in its f
 | Ctrl+Tab / Ctrl+Shift+Tab, Alt+] / Alt+[ | Next / previous tab in the focused group |
 | Alt+Shift+[ / Alt+Shift+] | Move the tab left / right within its group |
 | Ctrl+Alt+←↑→↓ | Move the tab to the neighbouring group in that direction (splitting at the window edge) |
-| Alt+J | Jump to the next session that needs you (all windows; pulls its tab here, or raises its window with "Jump focuses the other window"), then to the Questions tab while questions are open. Order: most urgent state, then longest waiting; repeated presses cycle |
+| Alt+I | Show or hide the Needs you rail |
+| Alt+J | Cycle through sessions that need you, by urgency and then longest wait |
 | Alt+D / Alt+Shift+D | Split the focused group right / down with a new shell in the focused tab's task (picker via menu) |
 | Alt+W | Close the focused tab (inline confirm if working; a named agent's tab is hidden, its agent keeps running); an emptied group closes |
 | Alt+←↑→↓ | Focus the group in that direction |

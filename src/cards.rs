@@ -1,0 +1,656 @@
+//! Local action cards and the fields shared by all three kinds of inbox item.
+use crate::{
+    hub::{Hub, ServerEvent},
+    model::{SessionId, now_ms},
+    prs,
+    questions::{self, Link, Picture},
+    relay::{self, Who},
+};
+use anyhow::{Context, Result, bail, ensure};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+
+mod media;
+#[cfg(test)]
+mod tests;
+pub use media::{Tickets, copy_videos, video};
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Extra {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub due_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub due_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub est_minutes: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snoozed_until: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rejected: Option<Rejection>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub copy_blocks: Vec<CopyBlock>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub videos: Vec<Video>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Rejection {
+    reason: Option<String>,
+    at: i64,
+}
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CopyBlock {
+    label: String,
+    hint: Option<String>,
+    text: String,
+    mono: Option<bool>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Video {
+    path: String,
+    caption: String,
+    duration_s: Option<u32>,
+}
+
+fn length(s: &str, min: usize, max: usize) -> bool {
+    (min..=max).contains(&s.trim().chars().count())
+}
+impl Extra {
+    fn validate(&self) -> Result<()> {
+        ensure!(
+            self.project.as_ref().is_none_or(|s| length(s, 1, 80)),
+            "project needs 1 to 80 characters"
+        );
+        ensure!(
+            self.due_label.as_ref().is_none_or(|s| length(s, 1, 120)),
+            "use a short deadline label"
+        );
+        ensure!(
+            self.due_at
+                .is_none_or(|at| (0..=8640000000000000).contains(&at)),
+            "use a Unix timestamp in milliseconds"
+        );
+        ensure!(
+            self.copy_blocks.len() <= 20
+                && self
+                    .copy_blocks
+                    .iter()
+                    .all(|b| length(&b.label, 1, 120) && length(&b.text, 1, 65536)),
+            "check the copy block labels and text"
+        );
+        ensure!(
+            self.videos.len() <= 8 && self.videos.iter().all(|v| length(&v.caption, 1, 200)),
+            "use up to eight captioned videos"
+        );
+        Ok(())
+    }
+}
+
+// Separate presentation metadata before passing the original facts to the card writer.
+pub fn enrichment(hub: &Hub, caller: SessionId, mut args: Value) -> Result<(Extra, Value)> {
+    let mut fields = json!({"channel_id":hub.session(caller).map(|s|s.channel_id)});
+    for k in [
+        "project",
+        "due_at",
+        "due_label",
+        "est_minutes",
+        "copy_blocks",
+        "videos",
+    ] {
+        if let Some(v) = args.as_object_mut().and_then(|o| o.remove(k)) {
+            fields[k] = v
+        }
+    }
+    let extra: Extra = serde_json::from_value(fields)?;
+    extra.validate()?;
+    Ok((extra, args))
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+struct Step {
+    text: String,
+    #[serde(default)]
+    done: bool,
+}
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+struct Primary {
+    label: String,
+    url: Option<String>,
+    style: Option<String>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Fields {
+    pub title: String,
+    summary: String,
+    #[serde(default = "action")]
+    pub kind: String,
+    pub external_id: Option<String>,
+    callback_url: Option<String>,
+    #[serde(default)]
+    steps: Vec<Step>,
+    #[serde(default)]
+    pictures: Vec<Picture>,
+    #[serde(default)]
+    links: Vec<Link>,
+    #[serde(default)]
+    changes: Vec<prs::PrRow>,
+    worked_example: Option<prs::PrExample>,
+    primary_action: Option<Primary>,
+    details: Option<String>,
+    note_to_self: Option<String>,
+    #[serde(flatten)]
+    pub extra: Extra,
+}
+fn action() -> String {
+    "action".into()
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Card {
+    pub id: i64,
+    pub source: String,
+    pub status: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+    poster: Option<Who>,
+    withdraw_reason: Option<String>,
+    media_version: i64,
+    #[serde(flatten)]
+    pub fields: Fields,
+}
+impl Card {
+    fn dir(&self, hub: &Hub) -> PathBuf {
+        hub.store()
+            .card_dir(self.id)
+            .join(self.media_version.to_string())
+    }
+    fn publish(&self, hub: &Hub) -> Value {
+        let v = json!(self);
+        hub.emit(ServerEvent::CardUpserted(v.clone()));
+        v
+    }
+    fn save(&mut self, hub: &Hub) -> Result<Value> {
+        hub.store()
+            .save_card(self, Some(self.updated_at), |_| Ok(()))?;
+        Ok(self.publish(hub))
+    }
+}
+fn local(hub: &Hub, url: &str) -> Result<crate::web_preview::Target> {
+    let target = crate::web_preview::parse(url, &crate::panels::own_ports(hub))?;
+    ensure!(!target.https, "use a local http URL");
+    Ok(target)
+}
+fn validate(hub: &Hub, f: &Fields) -> Result<()> {
+    f.extra.validate()?;
+    ensure!(f.extra.project.is_some(), "project is required");
+    ensure!(
+        length(&f.title, 4, 200) && !f.title.contains(['\r', '\n']),
+        "title needs 4 to 200 characters on one line"
+    );
+    ensure!(
+        length(&f.summary, 10, 1200),
+        "summary needs 10 to 1200 characters"
+    );
+    ensure!(
+        matches!(
+            f.kind.as_str(),
+            "action" | "outreach" | "review" | "approval"
+        ),
+        "unknown card kind"
+    );
+    ensure!(
+        f.external_id.as_ref().is_none_or(|s| length(s, 1, 200)),
+        "invalid external_id"
+    );
+    ensure!(
+        f.steps.len() <= 100 && f.steps.iter().all(|s| length(&s.text, 1, 500)),
+        "check the steps"
+    );
+    ensure!(
+        f.pictures.len() <= 6
+            && f.pictures
+                .iter()
+                .all(|p| length(&p.caption, 1, 200) && Path::new(&p.path).is_absolute()),
+        "use up to six captioned pictures with absolute paths"
+    );
+    ensure!(
+        f.links
+            .iter()
+            .all(|l| questions::web_address(&l.url) || crate::links::is_link(&l.url)),
+        "invalid link"
+    );
+    if let Some(a) = &f.primary_action {
+        ensure!(length(&a.label, 1, 60), "invalid button label");
+        if let Some(url) = &a.url {
+            ensure!(
+                (url.starts_with("https://") && url.parse::<axum::http::Uri>().is_ok_and(|u| u.host().is_some()) && questions::web_address(url))
+                    || local(hub, url).is_ok(),
+                "use https or local http"
+            );
+        }
+    }
+    if let Some(url) = &f.callback_url {
+        local(hub, url)?;
+    }
+    ensure!(
+        serde_json::to_vec(f)?.len() <= 256 * 1024,
+        "card text exceeds 256 KiB"
+    );
+    Ok(())
+}
+fn app_source(args: &Value) -> Result<&str> {
+    let source = args["source"].as_str().context("source required")?;
+    let slug = source.strip_prefix("app:").context("use app:<slug>")?;
+    ensure!(
+        (1..=64).contains(&slug.len())
+            && slug
+                .bytes()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
+            && !slug.starts_with('-')
+            && !slug.ends_with('-'),
+        "invalid app slug"
+    );
+    Ok(source)
+}
+fn external(hub: &Hub, source: &str, args: &Value) -> Result<Option<Card>> {
+    let key = args["external_id"]
+        .as_str()
+        .context("external_id required")?;
+    Ok(hub
+        .store()
+        .cards(Some(source), Some(key), None, None, 1)?
+        .pop())
+}
+
+fn post(hub: &Hub, source: &str, poster: Option<Who>, args: Value, patch: bool) -> Result<Value> {
+    let old = if patch {
+        Some(hub.store().card(id(&args)?)?)
+    } else if args.get("external_id").is_some() || poster.is_none() {
+        external(hub, source, &args)?
+    } else {
+        None
+    };
+    if let Some(c) = &old {
+        ensure!(c.source == source, "only the poster can update this card");
+        if !patch && poster.is_none() && c.status != "open" {
+            return Ok(json!(c));
+        }
+        ensure!(c.status == "open", "card is already closed");
+    }
+    let mut raw = if patch {
+        json!(&old.as_ref().unwrap().fields)
+    } else {
+        json!({})
+    };
+    for (k, v) in args.as_object().context("expected a card")? {
+        ensure!(
+            !matches!(
+                k.as_str(),
+                "rejected" | "snoozed_until" | "channel_id" | "status" | "poster" | "media_version"
+            ) && !(patch && k == "external_id"),
+            "cannot set {k}"
+        );
+        raw[k] = v.clone();
+    }
+    let mut fields: Fields = serde_json::from_value(raw)?;
+    // A feed may resend its snapshot after the human has checked some steps.
+    if !patch && let Some(previous) = &old {
+        for (index, step) in fields.steps.iter_mut().enumerate() {
+            if args["steps"][index].get("done").is_none()
+                && let Some(prior) = previous.fields.steps.get(index)
+                && prior.text == step.text
+            {
+                step.done = prior.done;
+            }
+        }
+    }
+    fields.extra.snoozed_until = old.as_ref().and_then(|c| c.fields.extra.snoozed_until);
+    fields.extra.channel_id = poster
+        .as_ref()
+        .and_then(|p| hub.session(p.session_id))
+        .map(|s| s.channel_id);
+    validate(hub, &fields)?;
+    if let Some(old) = &old
+        && old.fields == fields
+        && (poster.is_none() || old.poster == poster)
+    {
+        return Ok(json!(old));
+    }
+
+    // A changed patch refreshes explicitly supplied files. A feed resends
+    // the entire snapshot, so reuse the stored files for unchanged lists.
+    let (pictures_changed, videos_changed) = match &old {
+        None => (true, true),
+        Some(_) if patch => (args.get("pictures").is_some(), args.get("videos").is_some()),
+        Some(old) => (
+            old.fields.pictures != fields.pictures,
+            old.fields.extra.videos != fields.extra.videos,
+        ),
+    };
+    let now = now_ms();
+    let mut c = Card {
+        id: old.as_ref().map_or(0, |c| c.id),
+        created_at: old.as_ref().map_or(now, |c| c.created_at),
+        updated_at: now,
+        source: source.into(),
+        poster,
+        status: "open".into(),
+        withdraw_reason: None,
+        fields,
+        media_version: old.as_ref().map_or(0, |c| c.media_version),
+    };
+    hub.store()
+        .save_card(&mut c, old.as_ref().map(|c| c.updated_at), |c| {
+            if !pictures_changed && !videos_changed {
+                return Ok(());
+            }
+            c.media_version = c.updated_at;
+            media::store(hub, c, old.as_ref(), pictures_changed, videos_changed)
+        })?;
+    if let Some(old) = old
+        && old.media_version != c.media_version
+    {
+        let _ = std::fs::remove_dir_all(old.dir(hub));
+    }
+    Ok(c.publish(hub))
+}
+fn id(args: &Value) -> Result<i64> {
+    args["id"].as_i64().context("card id required")
+}
+fn index(args: &Value) -> Result<usize> {
+    args["index"]
+        .as_u64()
+        .map(|n| n as usize)
+        .context("index required")
+}
+pub fn app(hub: &Hub, method: &str, args: Value) -> Result<Value> {
+    match method {
+        "upsert" => post(hub, app_source(&args)?, None, args.clone(), false),
+        "resolve" => {
+            let mut c = if args.get("id").is_some() {
+                hub.store().card(id(&args)?)?
+            } else {
+                external(hub, app_source(&args)?, &args)?.context("unknown card")?
+            };
+            ensure!(
+                c.source.starts_with("app:") && args.get("source").is_none_or(|s| s == &c.source),
+                "wrong source"
+            );
+            let status = args["status"].as_str().context("status required")?;
+            ensure!(
+                matches!(status, "done" | "withdrawn"),
+                "use done or withdrawn"
+            );
+            if c.status == status {
+                return Ok(json!(c));
+            }
+            ensure!(c.status == "open", "already closed");
+            c.status = status.into();
+            c.save(hub)
+        }
+        "list" => list(hub, &args, args["source"].as_str()),
+        _ => bail!("unknown operation"),
+    }
+}
+fn list(hub: &Hub, args: &Value, source: Option<&str>) -> Result<Value> {
+    let status = args["status"].as_str().filter(|s| *s != "all");
+    let limit = args["limit"]
+        .as_u64()
+        .unwrap_or(i64::MAX as u64)
+        .min(i64::MAX as u64) as usize;
+    Ok(json!({"cards":hub.store().cards(source,None,status,args["project"].as_str(),limit)?}))
+}
+pub fn tool(hub: &Hub, caller: SessionId, name: &str, args: Value) -> Result<Value> {
+    let me = relay::who(hub, caller).context("missing caller")?;
+    ensure!(
+        me.kind != crate::model::SessionKind::Shell,
+        "only agent sessions post cards"
+    );
+    let source = me
+        .agent_id
+        .map_or_else(|| format!("session:{caller}"), |n| format!("agent:{n}"));
+    match name {
+        "post_card" | "update_card" => post(hub, &source, Some(me), args, name == "update_card"),
+        "withdraw_card" => {
+            let mut c = hub.store().card(id(&args)?)?;
+            ensure!(
+                c.source == source && c.status == "open",
+                "only your open cards can be withdrawn"
+            );
+            let why = args["reason"]
+                .as_str()
+                .filter(|s| length(s, 1, 500))
+                .context("give a short reason")?;
+            c.withdraw_reason = Some(why.into());
+            c.status = "withdrawn".into();
+            c.save(hub)
+        }
+        "list_cards" => {
+            let mine = args["mine"] == true || me.agent_id.is_none();
+            let mut opts = args;
+            opts["limit"] = json!(opts["limit"].as_u64().unwrap_or(50).min(200));
+            if opts.get("status").is_none() {
+                opts["status"] = json!("open");
+            }
+            list(hub, &opts, mine.then_some(source.as_str()))
+        }
+        _ => bail!("unknown card tool"),
+    }
+}
+
+pub fn read(hub: &Hub, method: &str, args: Value) -> Result<Value> {
+    match method {
+        "card.list" => list(hub, &args, None),
+        "card.get" => Ok(json!(hub.store().card(id(&args)?)?)),
+        "card.picture" => media::picture(hub, &hub.store().card(id(&args)?)?, index(&args)?),
+        "card.video" => media::ticket(hub, &args),
+        _ => bail!("unknown method"),
+    }
+}
+fn notify(hub: &Arc<Hub>, poster: Who, label: String, text: String) {
+    let h = hub.clone();
+    tokio::spawn(async move {
+        let prefix = format!("[muster card {label} ");
+        let letter = relay::Letter {
+            id: None,
+            poster: &poster,
+            recorder: None,
+            from: "human".into(),
+            from_session: None,
+            prov: None,
+            text: &|note| format!("{text}\n{}", note.unwrap_or_default()),
+            envelope: &|from, origin, hop| {
+                format!("{prefix}from={from} origin={} hop={hop}]", origin.as_str())
+            },
+            prefix: prefix.clone(),
+            fresh: None,
+        };
+        let delivery = relay::deliver(&h, &letter).await;
+        tracing::info!(?label,status=?delivery.status,"card outcome");
+    });
+}
+fn callback(hub: &Hub, c: &Card, action: &str, reason: Option<&str>) {
+    let Some(url) = &c.fields.callback_url else {
+        return;
+    };
+    let Ok(t) = local(hub, url) else { return };
+    let body =
+        json!({"card_id":c.id,"external_id":c.fields.external_id,"action":action,"reason":reason,
+        "snoozed_until":c.fields.extra.snoozed_until,"at":now_ms()})
+        .to_string();
+    // Connect directly to loopback. No proxy, credentials, DNS lookup or redirects.
+    let id = c.id;
+    tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let request = async {
+            let mut socket =
+                match tokio::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, t.port)).await
+                {
+                    Ok(s) => s,
+                    Err(_) if t.host == crate::web_preview::Host::Localhost => {
+                        tokio::net::TcpStream::connect((std::net::Ipv6Addr::LOCALHOST, t.port))
+                            .await?
+                    }
+                    Err(e) => return Err(e.into()),
+                };
+            let path = t.rest.split('#').next().unwrap();
+            let host = t.origin();
+            socket.write_all(format!("POST {path} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",&host[7..],body.len()).as_bytes()).await?;
+            let mut status = [0; 12];
+            socket.read_exact(&mut status).await?;
+            ensure!(status[9] == b'2', "callback declined");
+            anyhow::Ok(())
+        };
+        if !matches!(
+            tokio::time::timeout(std::time::Duration::from_secs(4), request).await,
+            Ok(Ok(()))
+        ) {
+            tracing::warn!(id, "card callback failed")
+        }
+    });
+}
+pub fn human(hub: &Arc<Hub>, method: &str, args: Value) -> Result<Value> {
+    let id = id(&args)?;
+    let (kind, action) = method.split_once('.').context("unknown method")?;
+    let reason = args["reason"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    ensure!(
+        reason.is_none_or(|s| length(s, 1, 500)),
+        "keep the reason under 501 characters"
+    );
+    let at = now_ms();
+    let change = |e: &mut Extra| -> Result<()> {
+        e.snoozed_until = match action {
+            "snooze" => Some(
+                args["snoozed_until"]
+                    .as_i64()
+                    .filter(|t| *t > at && *t <= 8640000000000000)
+                    .context("choose a future time")?,
+            ),
+            "unsnooze" => None,
+            "reject" => {
+                e.rejected = Some(Rejection {
+                    at,
+                    reason: reason.map(str::to_owned),
+                });
+                None
+            }
+            _ => bail!("unknown action"),
+        };
+        Ok(())
+    };
+    let why = reason.unwrap_or("Reason left blank.");
+    match kind {
+        "question" => {
+            let (q, ()) = hub.store().update_question(id, |q| {
+                ensure!(
+                    q.status == questions::Status::Open,
+                    "question already closed"
+                );
+                change(&mut q.extra)?;
+                if action == "reject" {
+                    q.status = questions::Status::Rejected;
+                }
+                Ok(())
+            })?;
+            questions::publish(hub, &q);
+            if action == "reject" {
+                notify(
+                    hub,
+                    q.asker.clone(),
+                    format!("Q{id}"),
+                    format!(
+                        "The human rejected Q{id}: {}\n{why}\n{}",
+                        q.question, q.note_to_self
+                    ),
+                );
+            }
+            Ok(questions::view(hub, &q, true))
+        }
+        "pr" => {
+            let (p, ()) = hub.store().update_pr(id, |p| {
+                ensure!(
+                    matches!(p.status, prs::Status::Waiting | prs::Status::Stale)
+                        && args["post"] == p.post,
+                    "check the current pull request"
+                );
+                change(&mut p.extra)?;
+                if action == "reject" {
+                    p.status = prs::Status::Rejected;
+                }
+                Ok(())
+            })?;
+            prs::publish(hub, &p);
+            if action == "reject" {
+                notify(
+                    hub,
+                    p.poster.clone(),
+                    format!("P{id}"),
+                    format!(
+                        "The human rejected the card for {} #{}. The pull request is unchanged.\n{why}\n{}",
+                        p.repo, p.number, p.summary
+                    ),
+                );
+            }
+            Ok(prs::view(&p))
+        }
+        "card" => {
+            let mut c = hub.store().card(id)?;
+            ensure!(
+                c.status == "open" && args.get("updated_at").is_none_or(|v| v == c.updated_at),
+                "check the latest card"
+            );
+            match action {
+                "complete" => {
+                    c.status = "done".into();
+                    c.fields.extra.snoozed_until = None;
+                }
+                "toggle_step" => {
+                    let s = c
+                        .fields
+                        .steps
+                        .get_mut(index(&args)?)
+                        .context("unknown step")?;
+                    s.done = !s.done;
+                }
+                _ => {
+                    change(&mut c.fields.extra)?;
+                    if action == "reject" {
+                        c.status = "rejected".into();
+                    }
+                }
+            }
+            let v = c.save(hub)?;
+            if matches!(action, "complete" | "snooze" | "reject") {
+                callback(hub, &c, action, reason);
+            }
+            if c.status != "open"
+                && let Some(p) = c.poster
+            {
+                notify(
+                    hub,
+                    p,
+                    format!("A{id}"),
+                    format!(
+                        "The human marked A{id} ({}) {}.\n{}\n{}\n{}",
+                        c.fields.title,
+                        c.status,
+                        c.fields.summary,
+                        reason.unwrap_or_default(),
+                        c.fields.note_to_self.unwrap_or_default()
+                    ),
+                );
+            }
+            Ok(v)
+        }
+        _ => bail!("unknown card type"),
+    }
+}

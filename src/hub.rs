@@ -105,6 +105,7 @@ pub enum ServerEvent {
     /// A pull request card was posted, read from GitHub, merged, refused, withdrawn, or a message
     /// to its poster moved on (`prs::view`). The desktop window's PRs to merge tab.
     PrUpserted(serde_json::Value),
+    CardUpserted(serde_json::Value),
     /// A paired device's phone-alert subscription or its delivery status changed (src/push.rs).
     /// Sent only to that device's own connections, which ask `push.status` again.
     PushChanged {
@@ -555,6 +556,7 @@ pub struct Hub {
     /// Agents (PLAN.md §10): records, and every session's provenance and active agent message.
     agents: crate::agents::Registry,
     /// Wake the card worker on a new post or a writer reply.
+    pub(crate) video_tickets: crate::cards::Tickets,
     pub(crate) card_work: tokio::sync::Notify,
     /// The agent messages an ask is waiting for (a late `reply` goes to it; src/agent_reply.rs).
     pub(crate) replies: crate::agent_reply::Waiters,
@@ -1039,6 +1041,7 @@ impl Hub {
             cfg,
             devices,
             agents,
+            video_tickets: Default::default(),
             card_work: Default::default(),
             replies: Default::default(),
             injection,

@@ -1,3 +1,4 @@
+import { copyText } from "../util.ts";
 // Panel apps live in one layer per window, positioned over their tab's slot in the layout
 // (placement.ts). A web preview is drawn by WebPreview.tsx instead of the sandbox proxy.
 import { closePeek, panelPeek } from "../card_peek.ts";
@@ -202,6 +203,7 @@ function PanelView({ panel }: { panel: Panel }) {
         call: (method, params) => rpc.call(method, params),
         context,
         userActive: () => visible.current && frame.getClientRects().length > 0 && document.activeElement === frame,
+        copyText,
         openLink: (url) => { globalThis.open(url, "_blank", "noopener,noreferrer"); },
         // An app's own request zooms its group (the user's fullscreen, below, is theirs to
         // leave); asking for inline also ends a fullscreen showing it.

@@ -80,8 +80,6 @@ import {
   workspaces,
   accountProfiles,
   accountProfilesSupported,
-  questionsShown,
-  prsShown,
   arriveFromLink,
   linkOrigin,
   setPanelPeekOnly,
@@ -89,9 +87,11 @@ import {
 import { drawerHeight, folderChannel, rememberPlace, type TerminalDrawerState } from "./layout/channels.ts";
 import type { ScheduleOverlay } from "./state.ts";
 import * as native from "./native.ts";
-import { isAddonTab, noteId, noteTab, panelId, panelTab, PRS_TAB, QUESTIONS_TAB } from "./layout/tree.ts";
-import { prs, prsFilter, prsSupported, selectedPr, worthShowing } from "./prs.ts";
-import { openQuestionCount, questions, questionsFilter, questionsSupported, selectedQuestion } from "./questions.ts";
+import { isAddonTab, noteId, noteTab, panelId, panelTab, cardTab, parseCardTab, removeSession, allPanes } from "./layout/tree.ts";
+import { refreshPrs, seenPr } from "./prs.ts";
+import { railSettings, type Rail } from "./layout/channels.ts";
+import { allItems, railProject, railType, sleeping } from "./cards.ts";
+import { type Item, channelFor, discussion } from "./cards_model.ts";
 import { flushAllDrafts, flushDraft, knowNote, notes, persistAllDrafts, unsavedNotes } from "./notes.ts";
 import { approvalParams, type HelloResult, type Note } from "./types.ts";
 import { inheritedProfile } from "./account_profiles.ts";
@@ -518,79 +518,80 @@ export function renameNote(id: number, title: string) {
 let lastNeedsYou: SessionId | null = null;
 
 export function nextNeedsYou() {
-  // The sessions that need you, then the Questions tab while questions are open.
-  const list: { id: number }[] = [...needsYou.value, ...(openQuestionCount.value > 0 ? [{ id: QUESTIONS_TAB }] : [])];
+  const list = needsYou.value;
   // Cycle from the focused session when it needs you; else from the last one we went to (it may
   // be in another window that was raised, so focus here didn't move).
-  const focused = focusedTabId.value === QUESTIONS_TAB ? QUESTIONS_TAB : focusedSession.value?.id ?? null;
+  const focused = focusedSession.value?.id ?? null;
   const from = focused !== null && list.some((s) => s.id === focused) ? focused : lastNeedsYou;
   const next = nextInCycle(list, from);
   if (!next) {
-    toast("info", "Nothing needs you", 1500);
+    toast("info", "All sessions are caught up", 1500);
     return;
   }
   lastNeedsYou = next.id;
-  if (next.id === QUESTIONS_TAB) openQuestionsTab();
-  else gotoSession(next.id);
+  gotoSession(next.id);
 }
 
-/** Show the Questions tab (shown again if it was hidden), on the open questions, or on
- * question `id`. */
-export function openQuestionsTab(id?: number) {
-  if (!questionsSupported.value) return toast("info", "This Muster has no questions yet: restart it after updating");
+export function setRail(change: Partial<Rail>) {
   const s = channelLayout.peek();
-  if (!s || activeChannelId.peek() === null) return toast("info", "Open a channel first: the Questions tab sits in its tab strip");
-  if (s.questions === false) {
-    const { questions: _hidden, ...shown } = s;
-    channelLayout.value = shown;
-  }
-  if (id !== undefined) selectedQuestion.value = id;
-  else if (openQuestionCount.value > 0) {
-    // On the open questions: a question picked before that is answered by now isn't one.
-    questionsFilter.value = "open";
-    if (selectedQuestion.value !== null && questions.value.get(selectedQuestion.value)?.status !== "open") selectedQuestion.value = null;
-  }
+  if (s) channelLayout.value = { ...s, rail: railSettings({ ...s.rail, ...change }) };
+}
+export function toggleRail() {
   exitFullscreen(false);
-  if (questionsShown.peek()) revealSession(QUESTIONS_TAB);
+  setRail({ hidden: !channelLayout.peek()?.rail?.hidden });
 }
-
-/** Hide the Questions tab in this window (the palette's Questions, or "needs you", shows
- * it again). */
-export function hideQuestionsTab() {
-  const s = channelLayout.peek();
-  if (!s) return;
-  channelLayout.value = { ...s, questions: false };
-  toast("info", "Questions tab hidden. \"Questions\" in the palette, or \"needs you\" in the status line, shows it again", 5000);
-  focusActiveTerminalSoon();
+export function moveRail() {
+  setRail({ side: channelLayout.peek()?.rail?.side === "left" ? "right" : "left", hidden: false });
 }
-
-/** Show the PRs to merge tab (shown again if it was hidden), on the waiting cards, or on card `id`. */
+function showCards(kind: "pr" | "question", id?: number) {
+  exitFullscreen(false);
+  setRail({ hidden: false });
+  railType.value = kind;
+  railProject.value = "";
+  sleeping.value = false;
+  const c = id && allItems.peek().get(cardTab(kind, id));
+  if (c) startCard(c);
+}
 export function openPrsTab(id?: number) {
-  if (!prsSupported.value) return toast("info", "This Muster has no PRs to merge tab yet: restart it after updating");
-  const s = channelLayout.peek();
-  if (!s || activeChannelId.peek() === null) return toast("info", "Open a channel first: the PRs to merge tab sits in its tab strip");
-  if (s.pinned?.prs?.hidden) {
-    const { hidden: _, ...pin } = s.pinned.prs;
-    channelLayout.value = { ...s, pinned: { ...s.pinned, prs: pin } };
-  }
-  if (!worthShowing(prs.value.values(), Date.now())) {
-    return toast("info", "No pull requests are waiting for you. The tab shows when an agent posts one for your merge", 5000);
-  }
-  if (id !== undefined) {
-    selectedPr.value = id;
-    prsFilter.value = prs.value.get(id)?.status === "merged" ? "merged" : "waiting";
-  }
-  exitFullscreen(false);
-  if (prsShown.peek()) revealSession(PRS_TAB);
+  showCards("pr", id);
+}
+export function openQuestionsTab(id?: number) {
+  showCards("question", id);
 }
 
-/** Hide the PRs to merge tab in this window (the palette's "PRs to merge" shows it again). */
-export function hidePrsTab() {
-  const s = channelLayout.peek();
-  if (!s) return;
-  channelLayout.value = { ...s, pinned: { ...s.pinned, prs: { ...(s.pinned?.prs ?? { tab: PRS_TAB }), hidden: true } } };
-  toast("info", "PRs to merge tab hidden. \"PRs to merge\" in the palette shows it again", 5000);
-  focusActiveTerminalSoon();
+export function startCard(c: Item, discuss = false) {
+  const channel = channelFor(
+    c,
+    windowChannels.peek(),
+    workspaceById.peek(),
+    tabChannel(c.tab) ?? activeChannelId.peek(),
+  );
+  if (!channel) return toast("info", "Open a channel to view this card.");
+  selectChannel(channel);
+  updateLayout((l) => {
+    if (paneOfSession(l.root, c.tab)) return activateTabTree(l, c.tab);
+    const panes = allPanes(l.root);
+    if (panes.length > 1) return addTab(l, c.tab, panes.at(-1)!.id);
+    if (!panes[0].tabs.length) return addTab(l, c.tab);
+    const split = splitPane(l, "right", c.tab);
+    if (split.root.type === "split") split.root = { ...split.root, sizes: [0.33, 0.67] };
+    return split;
+  });
+  if (c.pr) {
+    seenPr(c.pr.id);
+    refreshPrs(c.pr.id).catch((e) => toast("error", errText(e)));
+  }
+  if (discuss) {
+    const l = layout.peek()!;
+    const other = allPanes(l.root).find((p) => !p.tabs.includes(c.tab));
+    const kind = lastKind();
+    void spawn(
+      channel,
+      kind === "shell" ? "codex" : kind,
+      other ? { type: "tab", group: other.id } : { type: "split", side: "left" },
+      discussion(c),
+    );
+  } else focusActiveTerminalSoon();
 }
 
 export function showAddon(id: string, show = true) {
@@ -624,8 +625,7 @@ export function focusActiveTerminalSoon() {
         if (id !== null) document.querySelector<HTMLIFrameElement>(`iframe[data-panel-id="${id}"]`)?.focus();
         else if (note !== null) document.querySelector<HTMLTextAreaElement>(`textarea[data-note-id="${note}"]`)?.focus();
         else if (tab !== null && isAddonTab(tab)) document.querySelector<HTMLIFrameElement>(`iframe[data-addon-tab="${tab}"]`)?.focus();
-        else if (tab === QUESTIONS_TAB) document.querySelector<HTMLElement>(".questions-view:not(.prs-view)")?.focus();
-        else if (tab === PRS_TAB) document.querySelector<HTMLElement>(".prs-view")?.focus();
+        else if (tab !== null && parseCardTab(tab)) document.querySelector<HTMLElement>('[data-card-tab="'+tab+'"]')?.focus();
         else if (tab === null) document.querySelector<HTMLElement>(".welcome.empty")?.focus();
       }
     })
@@ -676,8 +676,8 @@ export function toggleFullscreen(tab: SessionId | null = focusedTabId.value) {
   revealSession(tab, false);
   focusGroup(pane.id);
   fullscreen.value = pane.id;
-  // A note's editor and the Questions tab keep Esc too (text boxes in them use it).
-  const note = noteId(tab) !== null || isPinnedTab(tab);
+  // A note's editor and card tabs keep Esc too (text boxes in them use it).
+  const note = noteId(tab) !== null || isPinnedTab(tab) || !!parseCardTab(tab);
   const terminal = panelId(tab) === null && !note;
   toast("info", isAddonTab(tab) ? "Fullscreen. Use the Exit fullscreen button to go back."
     : terminal ? "Fullscreen. Alt+Shift+Z goes back (Esc stays with the terminal)"
@@ -1005,9 +1005,11 @@ export function splitFocused(side: Side, kind: SessionKind = "shell") {
  * agent's session), so closing before the agent list has loaded can't stop one.
  */
 export function closeTab(sid: SessionId, force = false) {
-  // The Questions tab hides (questions stay; the palette shows it again).
-  if (sid === QUESTIONS_TAB) return hideQuestionsTab();
-  if (sid === PRS_TAB) return hidePrsTab();
+  if (parseCardTab(sid)) {
+    updateLayout(l=>removeSession(l,sid));
+    focusActiveTerminalSoon();
+    return;
+  }
   const addon = addons.value.find((a) => addonTab(a.id) === sid);
   if (addon) return showAddon(addon.id, false);
   const nid = noteId(sid);
@@ -1766,7 +1768,7 @@ export function openChannel(id: number, focus = true) {
 /** A session and its owned panels move together. Notes move independently. Running terminal
  * directories and permission flags stay as they were; restart applies the new channel profile. */
 export async function moveTabToChannel(tab: number, channel: number) {
-  // The Questions tab is in whichever channel is shown; it doesn't belong to one.
+  // Pinned add-ons follow the visible channel.
   if (isPinnedTab(tab) || tabChannel(tab) === channel) return;
   const target = windowChannels.peek().find((c) => c.id === channel);
   if (!target) return toast("error", "That channel is no longer in this window");

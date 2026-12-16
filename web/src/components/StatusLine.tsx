@@ -17,7 +17,7 @@ import * as A from "../actions.ts";
 import { IconBranch, IconFolder, IconTerminal } from "../icons.tsx";
 import { cx, tildify } from "../util.ts";
 import { taskLabel } from "../model.ts";
-import { openQuestionCount } from "../questions.ts";
+import { actionItems } from "../cards.ts";
 import { isPinnedTab } from "../layout/tree.ts";
 
 const CONN_LABEL = {
@@ -31,11 +31,9 @@ const CONN_LABEL = {
 export function StatusLine() {
   const c = focusedTask.value;
   const waiting = needsYou.value.length;
-  const asked = openQuestionCount.value;
-  // Sessions that need you, and open questions (the Questions tab).
-  const n = waiting + asked;
+  const n = actionItems.value.length;
   const status = connStatus.value;
-  // Terminal, panel and note tabs alike (not the Questions tab).
+  // Count ordinary tabs, including cards. Add-on pins are shared across channels.
   const count = [...visibleIds.value].filter((id) => !isPinnedTab(id)).length;
   const s = focusedSession.value;
   // Where the focused tab is now: a shell's `cd` or Claude's `/cd` moves it off the task folder.
@@ -101,19 +99,8 @@ export function StatusLine() {
           <IconTerminal size={14} />
         </button>
       )}
-      {n > 0 && (
-        <button
-          type="button"
-          class="sl-needs"
-          data-tip={asked === 0 ? "Go to the next session that needs you"
-            : waiting === 0 ? `${asked} open ${asked === 1 ? "question" : "questions"}: show the Questions tab`
-            : `${waiting} ${waiting === 1 ? "session" : "sessions"} and ${asked} open ${asked === 1 ? "question" : "questions"}: go to the next`}
-          data-keys="Alt+J"
-          onClick={() => A.nextNeedsYou()}
-        >
-          needs you: {n}
-        </button>
-      )}
+      {waiting>0 && <button type="button" class="sl-needs" data-tip="Next session that needs you" data-keys="Alt+J" onClick={A.nextNeedsYou}>sessions: {waiting}</button>}
+      <button type="button" class="sl-needs" data-tip="Show or hide Needs you" data-keys="Alt+I" onClick={A.toggleRail}>needs you: {n}</button>
       <span class={cx("sl-item sl-conn", "conn-" + status)} role="status">
         <span class="conn-dot" />
         {CONN_LABEL[status]}

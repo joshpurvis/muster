@@ -202,7 +202,7 @@ Deno.test("drawer data rejects invalid session ids and clamps saved heights", ()
   equal(allSessions(state.layouts[10].root), [2]);
 });
 
-Deno.test("the Questions tab starts first in the first group of whichever channel is shown", async () => {
+Deno.test("legacy Questions placement is recognized and removed on migration", async () => {
   const { QUESTIONS_TAB: Q, activateTab, noteId, panelId, pinFirst } = await import("./tree.ts");
   equal([noteId(Q), panelId(Q)], [null, null]);
   // Two groups; the tab arrives in the focused (right) one, not selected, and moves to the front
@@ -235,10 +235,10 @@ Deno.test("the Questions tab starts first in the first group of whichever channe
   equal(sig(w.layouts[10].root), "[1]");
   equal(sig(w.layouts[20].root), `[${Q},2]`);
   equal(allPanes(w.layouts[20].root)[0].active, 2);
-  // Hiding it is saved with the window; a saved layout without the field shows it.
+  // Current windows drop the obsolete visibility preference with the old tab.
   const hidden = loadChannelLayout(JSON.parse(JSON.stringify({ ...w, questions: false })), [10, 20],
     tabs(20).slice(0, 2));
-  equal(hidden.questions, false);
+  equal(hidden.questions, undefined);
   equal(sig(hidden.layouts[20].root), "[2]");
   equal(loadChannelLayout(JSON.parse(JSON.stringify(w)), [10, 20], tabs(20)).questions, undefined);
 });

@@ -66,6 +66,7 @@ addEventListener("message", (e) => {
 
 const mk: Json = {
   data: undefined,
+  copy: (text: string) => call("muster/copy", { text }),
   fmt, icon, icons: iconNames, color: seriesColor, spark, ring, meter, upgrade, send,
   chart: (el: HTMLElement, spec: never, o?: never) => chart(el, spec, o),
   onData: (fn: (d: unknown) => void) => { dataFns.push(fn); if (data !== undefined) fn(data); },

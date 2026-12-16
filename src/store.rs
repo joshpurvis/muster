@@ -747,6 +747,17 @@ const MIGRATIONS: &[&str] = &[
     "#,
     // v40: replay stored readings through the same window rules as new reports (repair_usage).
     "",
+    // v41: agent and local app action cards.
+    r#"
+    CREATE TABLE cards (
+      id INTEGER PRIMARY KEY AUTOINCREMENT, source TEXT NOT NULL, external_id TEXT,
+      status TEXT NOT NULL, kind TEXT NOT NULL, project TEXT NOT NULL, title TEXT NOT NULL,
+      due_at INTEGER, snoozed_until INTEGER, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+      record TEXT NOT NULL
+    );
+    CREATE INDEX cards_status ON cards(status, id);
+    CREATE UNIQUE INDEX cards_external ON cards(source, external_id) WHERE external_id IS NOT NULL;
+    "#,
 ];
 
 /// The first non-blank line of `head`, trimmed, at most 120 characters (a note's preview).
@@ -1424,6 +1435,7 @@ impl Store {
             params![q.status.as_str(), q.asker.agent_id, q.asker.session_id, q.created_at, q.updated_at, serde_json::to_string(q)?])?;
         let id = tx.last_insert_rowid();
         if q.rewrite.writing.is_some() { self.copy_question_pictures(id, &q.pictures)?; }
+        crate::cards::copy_videos(&self.question_dir(id), &q.extra.videos)?;
         tx.commit()?;
         Ok(Ok(id))
     }
@@ -4300,6 +4312,7 @@ mod tests {
     fn usage_upgrade_repairs_history_entry_points_inserts_and_quota() {
         let store = Store::open_memory().unwrap();
         store.conn.lock().execute_batch(r#"
+            DROP TABLE cards;
             PRAGMA user_version=39;
             INSERT INTO usage_history VALUES
                 ('antigravity','gemini',10080,10,24,5000),
@@ -5105,5 +5118,50 @@ mod tests {
         assert_eq!(s.session_sids().unwrap().len(), 1);
         s.clear_session_sids(&Default::default()).unwrap();
         assert!(s.session_sids().unwrap().is_empty());
+    }
+}
+
+impl Store {
+    pub fn card_dir(&self, id: i64) -> std::path::PathBuf {
+        self.directory.join("cards").join(id.to_string())
+    }
+
+    pub fn card(&self, id: i64) -> anyhow::Result<crate::cards::Card> {
+        let record: String = self.conn.lock().query_row("SELECT record FROM cards WHERE id=?1", [id], |r| r.get(0))
+            .with_context(|| format!("unknown action card {id}"))?;
+        Ok(serde_json::from_str(&record)?)
+    }
+
+    pub fn cards(&self, source: Option<&str>, external: Option<&str>, status: Option<&str>,
+        project: Option<&str>, limit: usize) -> anyhow::Result<Vec<crate::cards::Card>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare("SELECT record FROM cards WHERE (?1 IS NULL OR source=?1)
+            AND (?2 IS NULL OR external_id=?2) AND (?3 IS NULL OR status=?3) AND (?4 IS NULL OR project=?4)
+            ORDER BY id DESC LIMIT ?5")?;
+        let rows = stmt.query_map(params![source,external,status,project,limit], |r| r.get::<_, String>(0))?;
+        rows.map(|r| Ok(serde_json::from_str(&r?)?)).collect()
+    }
+
+    /// Compare the revision inside the transaction. A delayed app sync must never undo a click.
+    pub fn save_card(&self, c: &mut crate::cards::Card, expected: Option<i64>,
+        media: impl FnOnce(&mut crate::cards::Card) -> anyhow::Result<()>) -> anyhow::Result<()> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        if let Some(at) = expected {
+            c.updated_at = now_ms().max(at + 1);
+            anyhow::ensure!(tx.execute("UPDATE cards SET updated_at=?1 WHERE id=?2 AND updated_at=?3",
+                params![c.updated_at,c.id,at])? == 1, "This card changed. Check it again.");
+        } else {
+            tx.execute("INSERT INTO cards(source,external_id,status,kind,project,title,created_at,updated_at,record)
+                VALUES (?1,?2,'open',?3,?4,?5,?6,?6,'{}')",
+                params![c.source,c.fields.external_id,c.fields.kind,c.fields.extra.project,c.fields.title,c.created_at])?;
+            c.id = tx.last_insert_rowid();
+        }
+        media(c)?;
+        tx.execute("UPDATE cards SET status=?1,kind=?2,project=?3,title=?4,due_at=?5,snoozed_until=?6,record=?7 WHERE id=?8",
+            params![c.status,c.fields.kind,c.fields.extra.project,c.fields.title,c.fields.extra.due_at,
+                c.fields.extra.snoozed_until,serde_json::to_string(c)?,c.id])?;
+        tx.commit()?;
+        Ok(())
     }
 }

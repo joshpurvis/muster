@@ -16,7 +16,7 @@
   // this panel. A click on the host's tab strip activates the host and its same-origin frames,
   // never this cross-origin proxy; a click or key inside the app activates the app and its
   // ancestors, this proxy included.
-  const gated = new Set(["ui/message", "ui/open-link"]);
+  const gated = new Set(["ui/message", "ui/open-link", "muster/copy"]);
   const BUDGET = 3;
   // Browsers keep transient activation for 5 s. Still active well after the first counted
   // message means the user acted again since.

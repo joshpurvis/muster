@@ -58,6 +58,7 @@ pub enum Status {
     Writing,
     Open,
     Answered,
+    Rejected,
     Withdrawn,
 }
 
@@ -67,6 +68,7 @@ impl Status {
             Status::Writing => "writing",
             Status::Open => "open",
             Status::Answered => "answered",
+            Status::Rejected => "rejected",
             Status::Withdrawn => "withdrawn",
         }
     }
@@ -292,6 +294,8 @@ pub struct Answer {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Question {
+    #[serde(flatten, default)]
+    pub extra: crate::cards::Extra,
     #[serde(flatten)]
     pub rewrite: crate::card_writer::Rewrite,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -679,7 +683,7 @@ pub(crate) fn check_fields(mut q: NewQuestion, copied: bool) -> Result<Checked, 
 /// An http(s) address a card may open (as web/src/links.ts `webAddress`): no spaces, control
 /// characters or backslashes, a host, and no user name or password before it
 /// (`https://docs.example@other.example/` reads as the first and goes to the second).
-fn web_address(url: &str) -> bool {
+pub(crate) fn web_address(url: &str) -> bool {
     let Some(rest) = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://")) else { return false };
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
     url.len() <= 2000
@@ -695,6 +699,7 @@ fn web_address(url: &str) -> bool {
 pub fn post(hub: &Hub, caller: SessionId, args: Value) -> anyhow::Result<Value> {
     let asker = who(hub, caller).context("calling session no longer exists")?;
     anyhow::ensure!(asker.kind != SessionKind::Shell, "only agent sessions post questions");
+    let (extra, args) = crate::cards::enrichment(hub, caller, args)?;
     let new: NewQuestion = serde_json::from_value(args.clone()).map_err(|e| anyhow::anyhow!("{e}"))?;
     let c = check(new).map_err(|problems| anyhow::anyhow!(
         "Muster refused the question. Fix all of these and post it again:\n- {}", problems.join("\n- ")))?;
@@ -702,7 +707,7 @@ pub fn post(hub: &Hub, caller: SessionId, args: Value) -> anyhow::Result<Value> 
     let route = agents::outgoing(hub.agents().prov(caller));
     let now = now_ms();
     let q = Question {
-        id: 0, status: if rewrite.writing.is_some() { Status::Writing } else { Status::Open }, rewrite, created_at: now, updated_at: now, asker, origin: route.origin, hop: route.hop,
+        extra, id: 0, status: if rewrite.writing.is_some() { Status::Writing } else { Status::Open }, rewrite, created_at: now, updated_at: now, asker, origin: route.origin, hop: route.hop,
         passed_on_by: None, product: c.product, question: c.question, context: c.context, example: c.example,
         kind: c.kind, options: c.options, pick: c.pick, if_no_answer: c.if_no_answer, holding_up: c.holding_up,
         area: c.area, pictures: c.pictures, links: c.links, details: c.details, note_to_self: c.note_to_self,
@@ -846,6 +851,7 @@ pub async fn record(hub: &Arc<Hub>, caller: SessionId, args: Record) -> anyhow::
     let (stored, ()) = hub.store().update_question(args.number, |q| {
         match q.status {
             Status::Writing => anyhow::bail!("card-writer is still writing this question"),
+            Status::Rejected => anyhow::bail!("Q{} was rejected", q.id),
             Status::Open => {}
             Status::Answered => {
                 let Some(a) = q.answer.as_mut() else { anyhow::bail!("Q{} was answered already", q.id) };
@@ -924,6 +930,7 @@ pub async fn answer_in_tab(hub: &Arc<Hub>, number: i64, pick: Vec<String>, words
     let (q, ()) = hub.store().update_question(number, |q| {
         match q.status {
             Status::Writing => anyhow::bail!("card-writer is still writing this question"),
+            Status::Rejected => anyhow::bail!("Q{} was rejected", q.id),
             Status::Open => {}
             Status::Answered => anyhow::bail!("Q{} was answered already{}", q.id, answered_by(q.answer.as_ref())),
             Status::Withdrawn => anyhow::bail!("Q{} was withdrawn by {}{}", q.id, q.asker.label,
@@ -1509,6 +1516,7 @@ pub enum Filter {
     #[default]
     Open,
     Answered,
+    Rejected,
     Withdrawn,
     All,
 }
@@ -1519,6 +1527,7 @@ impl Filter {
             Filter::Writing => Some(Status::Writing),
             Filter::Open => Some(Status::Open),
             Filter::Answered => Some(Status::Answered),
+            Filter::Rejected => Some(Status::Rejected),
             Filter::Withdrawn => Some(Status::Withdrawn),
             Filter::All => None,
         }
@@ -1713,6 +1722,32 @@ mod tests {
             "holding_up": "the build that puts the new cards on the site",
             "product": "Shop",
         })
+    }
+
+    #[tokio::test]
+    async fn rail_outcomes_keep_the_poster_and_close_only_the_selected_card() {
+        use crate::cards::{human,tool};
+        let hub = fixture();
+        let mut q = good();
+        q["due_at"] = json!(now_ms()+3600000);
+        q["project"] = json!("Slate");
+        q["copy_blocks"] = json!([{"label":"Title","text":"Sign up"}]);
+        post(&hub, 2, q).unwrap();
+        let q = human(&hub,"question.reject",json!({"id":1,"reason":"Already done"})).unwrap();
+        assert_eq!(q["project"],"Slate");
+        assert_eq!(q["rejected"]["reason"],"Already done");
+        assert_eq!(q["copy_blocks"][0]["text"],"Sign up");
+        assert!(answer_in_tab(&hub,1,vec!["a".into()],"",std::time::Duration::ZERO).await.is_err());
+
+        let args = json!({"title":"Send an invite","project":"Slate","external_id":"one",
+            "summary":"The invitation is ready to send.","note_to_self":"Check the list afterwards."});
+        let a = tool(&hub,2,"post_card",args.clone()).unwrap();
+        assert_eq!(tool(&hub,2,"post_card",args.clone()).unwrap()["id"],a["id"]);
+        assert_ne!(tool(&hub,3,"post_card",args).unwrap()["id"],a["id"]);
+        assert!(tool(&hub,3,"update_card",json!({"id":1,"title":"New title"})).is_err());
+        assert_eq!(tool(&hub,2,"update_card",json!({"id":1,"title":"New title"})).unwrap()["title"],"New title");
+        assert_eq!(human(&hub,"card.complete",json!({"id":1})).unwrap()["status"],"done");
+        assert_eq!(tool(&hub,3,"withdraw_card",json!({"id":2,"reason":"Changed plans"})).unwrap()["status"],"withdrawn");
     }
 
     fn checked(v: Value) -> Result<Checked, Vec<String>> {

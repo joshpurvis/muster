@@ -1,72 +1,92 @@
-// The PRs to merge tab's place in a window (docs/UI.md "PRs to merge"): pinned key "prs", one id
-// below every add-on's, placed and remembered like an add-on tab, hidden and shown again.
+// Migration from duplicate inbox pins to independent detail tabs.
+import { loadChannelLayout, railSettings, reconcileChannels } from "./channels.ts";
 import {
-  changeChannelLayout, defaultSidebar, loadChannelLayout, reconcileChannels, rememberPlace, type TabHome,
-  type WindowLayoutState,
-} from "./channels.ts";
-import {
-  addonTab, allPanes, allSessions, emptyLayout, isAddonTab, isPinnedTab, moveTab, PRS_TAB, QUESTIONS_TAB, sig, splitPane,
+  addonTab,
+  allSessions,
+  cardTab,
+  emptyLayout,
+  noteId,
+  noteTab,
+  panelId,
+  panelTab,
+  parseCardTab,
+  PRS_TAB,
+  QUESTIONS_TAB,
+  removeSession,
+  sig,
+  splitPane,
 } from "./tree.ts";
-
+import { duration, hour, type Item, morning, sections } from "../cards_model.ts";
 function equal(a: unknown, b: unknown) {
-  if (JSON.stringify(a) !== JSON.stringify(b)) throw new Error(`Expected ${JSON.stringify(b)}, got ${JSON.stringify(a)}`);
-}
-
-const tabs = (channel: number, prs = true): TabHome[] => [
-  { id: 1, channel: 10 }, { id: 2, channel: 10 }, { id: 3, channel: 20 }, { id: 4, channel: 20 },
-  { id: QUESTIONS_TAB, channel, questions: true },
-  ...(prs ? [{ id: PRS_TAB, channel, pinned: "prs" }] : []),
-];
-
-function fixture(): WindowLayoutState {
-  return reconcileChannels({
-    v: 2, active: 10, sidebar: defaultSidebar(),
-    layouts: { 10: splitPane(emptyLayout([1]), "right", 2), 20: splitPane(emptyLayout([3]), "right", 4) },
-  }, [10, 20], tabs(10));
-}
-
-Deno.test("the PRs tab's id is pinned, below every add-on's, and not an add-on", () => {
-  equal(isPinnedTab(PRS_TAB), true);
-  equal(isAddonTab(PRS_TAB), false);
-  equal(isAddonTab(QUESTIONS_TAB), false);
-  for (const id of ["counter", "a", "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"]) {
-    equal(isAddonTab(addonTab(id)), true);
-    equal(addonTab(id) > PRS_TAB, true);
+  if (JSON.stringify(a) !== JSON.stringify(b)) {
+    throw Error("Expected " + JSON.stringify(b) + ", got " + JSON.stringify(a));
   }
-  equal(Number.isSafeInteger(PRS_TAB), true);
+}
+
+Deno.test("legacy pins and empty splits disappear while card and add-on tabs survive a window reload", () => {
+  const addon = addonTab("counter"), tab = cardTab("question", 5);
+  const saved = {
+    v: 2,
+    active: 10,
+    questions: false,
+    questionsAt: { group: 1, index: 0 },
+    pinned: { prs: { tab: PRS_TAB }, "addon:counter": { tab: addon } },
+    rail: { side: "left", width: 371, hidden: true },
+    layouts: {
+      10: splitPane(emptyLayout([QUESTIONS_TAB, 1, addon, tab]), "right", PRS_TAB),
+      20: emptyLayout([QUESTIONS_TAB, 2]),
+    },
+  };
+  const tabs = [{ id: 1, channel: 10 }, { id: 2, channel: 20 }, {
+    id: addon,
+    channel: 10,
+    pinned: "addon:counter",
+  }];
+  const s = loadChannelLayout(saved, [10, 20], tabs);
+  equal(s.rail, { side: "left", hidden: true, width: 371 });
+  equal(sig(s.layouts[10].root), "[1," + addon + "," + tab + "]");
+  equal(allSessions(s.layouts[20].root), [2]);
+  equal(Object.keys(s.pinned ?? {}), ["addon:counter"]);
+  equal(s.questionsAt, undefined);
+  equal(s.questions, undefined);
+  s.layouts[10] = removeSession(s.layouts[10], tab);
+  equal(allSessions(reconcileChannels(s, [10, 20], tabs).layouts[10].root), [1, addon]);
+  equal(railSettings(), { side: "right", hidden: false, width: 310 });
+  equal(railSettings({ width: 0 }).width, 260);
+  equal(railSettings({ width: 900 }).width, 440);
 });
 
-Deno.test("the PRs tab arrives in the shown channel, keeps a place per channel, and hides", () => {
-  let s = fixture();
-  equal(allSessions(s.layouts[10].root).includes(PRS_TAB), true);
-  // Moved into the second group of channel 10, and remembered there.
-  s = rememberPlace(changeChannelLayout(s, 10, (l) => moveTab(l, PRS_TAB, allPanes(l.root)[1].id, "center", 0)), PRS_TAB);
-  const there = sig(s.layouts[10].root);
-  equal(there, `row([${QUESTIONS_TAB},1] [${PRS_TAB},2])`);
-  s = reconcileChannels({ ...s, active: 20 }, [10, 20], tabs(20));
-  equal(allSessions(s.layouts[10].root).includes(PRS_TAB), false);
-  equal(allSessions(s.layouts[20].root).includes(PRS_TAB), true);
-  s = reconcileChannels({ ...s, active: 10 }, [10, 20], tabs(10));
-  equal(sig(s.layouts[10].root), there);
-  // Saved and loaded: the place and the "prs" key survive; a hidden tab stays hidden.
-  s = reconcileChannels({ ...s, pinned: { ...s.pinned, prs: { ...s.pinned!.prs, hidden: true } } }, [10, 20], tabs(10));
-  equal(allSessions(s.layouts[10].root).includes(PRS_TAB), false);
-  const back = loadChannelLayout(JSON.parse(JSON.stringify(s)), [10, 20], tabs(10));
-  equal(back.pinned!.prs.hidden, true);
-  equal(back.pinned!.prs.tab, PRS_TAB);
-  delete back.pinned!.prs.hidden;
-  const shown = reconcileChannels(back, [10, 20], tabs(10));
-  equal(sig(shown.layouts[10].root), there);
-  // Nothing waits (the tab isn't among the window's tabs): it leaves, and comes back at its place.
-  const gone = reconcileChannels(shown, [10, 20], tabs(10, false));
-  equal(allSessions(gone.layouts[10].root).includes(PRS_TAB), false);
-  equal(sig(reconcileChannels(gone, [10, 20], tabs(10)).layouts[10].root), there);
+Deno.test("card ids round-trip in disjoint numeric bands", () => {
+  for (const kind of ["card", "pr", "question"] as const) {
+    for (const id of [1, 2 ** 32, 2 ** 50 - 1]) {
+      const tab = cardTab(kind, id);
+      equal(parseCardTab(tab), { kind, id });
+      equal(noteId(tab), null);
+      equal(panelId(tab), null);
+      equal(tab > QUESTIONS_TAB && tab < -(2 ** 40), true);
+    }
+  }
+  for (const tab of [1, 0, -1, panelTab(2), noteTab(999), QUESTIONS_TAB, PRS_TAB, addonTab("demo")]) {
+    equal(parseCardTab(tab), null);
+  }
 });
 
-Deno.test("only known pinned keys load", () => {
-  const s = fixture();
-  const saved = JSON.parse(JSON.stringify(s));
-  saved.pinned = { ...saved.pinned, "prs-2": { tab: 5 }, "PRS": { tab: 6 }, "addon:Bad Key": { tab: 7 } };
-  const back = loadChannelLayout(saved, [10, 20], tabs(10));
-  equal(Object.keys(back.pinned ?? {}).sort(), ["prs"]);
+Deno.test("deadlines take priority and undated cards keep their place in line", () => {
+  const rows = [[1, 0], [3, 20], [4, 10], [2, 0]].map((
+    [created_at, due],
+  ) => ({ data: { created_at, due_at: due || undefined } } as Item));
+  equal(sections(rows, "deadline").map(([, list]) => list.map((c) => c.data.created_at)), [[4, 3], [1, 2]]);
+  equal(["30m", "2 hours", "4h", "2 days", "1w", "-1m", "5", "2h later"].map((s) => duration(s) / hour), [
+    .5,
+    2,
+    4,
+    48,
+    168,
+    0,
+    0,
+    0,
+  ]);
+  const monday = new Date(2026, 5, 1, 17).getTime();
+  equal(morning(monday), new Date(2026, 5, 2, 9).getTime());
+  equal(morning(monday, true), new Date(2026, 5, 8, 9).getTime());
 });

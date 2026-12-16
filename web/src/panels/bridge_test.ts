@@ -24,6 +24,7 @@ function fixture() {
     call: (method, params) => { calls.push({ method, params }); return Promise.resolve({ content: [] }); },
     context: () => ({ theme: "dark", displayMode: mode }),
     userActive: () => shown,
+    copyText: (text) => { calls.push({ method: "copy", params: { text } }); return Promise.resolve(true); },
     openLink: (url) => { calls.push({ method: "link", params: { url } }); },
     displayMode: (next) => { mode = next; return next; },
     resized: () => {},
@@ -100,6 +101,19 @@ Deno.test("panel context does not create an event; custom event kinds share the 
   check((await f.request("ui/message", message)).error?.code === -32000);
   f.activate(); await f.request("ui/message", message);
   check(f.calls[1].params.kind === "approve_hunk");
+});
+
+Deno.test("copy needs both a visible focused frame and a recent gesture inside it", async () => {
+  const f = fixture();
+  await f.init();
+  for (const state of [{ shown: true, verdict: false }, { shown: false, verdict: true }]) {
+    f.set(state);
+    check(!!(await f.request("muster/copy", { text: "blocked" })).error);
+  }
+  f.activate();
+  check(!!(await f.request("muster/copy", { text: 17 })).error);
+  check(!(await f.request("muster/copy", { text: "two\nlines" })).error);
+  check(f.calls.length === 1 && f.calls[0].method === "copy" && f.calls[0].params.text === "two\nlines");
 });
 
 Deno.test("panel links need a gesture and accept only safe URL schemes", async () => {

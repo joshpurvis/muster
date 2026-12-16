@@ -524,7 +524,7 @@ export function MatrixPictures({ pair, columns, openAllCrops = false }: {
   </div></section>;
 }
 
-function QuestionMatrix({ q, narrow, shown, picked }: { q: Question; narrow: boolean; shown: string; picked: string[] }) {
+export function QuestionMatrix({ q, narrow, shown, picked }: { q: Question; narrow: boolean; shown: string; picked: string[] }) {
   const choices = matrixLetters(q, narrow, shown).map((l) => q.options.find((o) => o.letter === l));
   const columns: MatrixColumn[] = [{ key: "today", title: "Today" }, ...choices.map((o) => ({
     key: o?.letter ?? "after", chosen: o ? picked.includes(o.letter) : true,
@@ -544,7 +544,7 @@ function QuestionMatrix({ q, narrow, shown, picked }: { q: Question; narrow: boo
     {q.changes?.map((r) => row(r.what, r.today, (l) => r.after[l]))}
     {example && <><MatrixBand count={columns.length} label={`Example · ${example.case}`} />
       {row("In that case", example.today, (l) => example.after[l])}</>}
-    {!!q.options.length && <><MatrixBand count={columns.length} label="What it costs" />
+    {q.options.some(o => o.costs) && <><MatrixBand count={columns.length} label="What it costs" />
       {costSlots.map((k) => row(k[0].toUpperCase() + k.slice(1), "—", (_, o) => o?.costs?.[k]))}</>}
     {q.options.some((o) => o.needs_you) && row("Needs from you", "—", (_, o) => o?.needs_you)}
   </MatrixTable>;
@@ -584,7 +584,7 @@ function QuestionPage({ q, now, narrow, onBack, children }: {
   );
 }
 
-function Answering({ q, now }: { q: Question; now: number }) {
+export function Answering({ q, now, compact=false }: { q: Question; now: number; compact?:boolean }) {
   const d = draftFor(q, drafts.value);
   const [busy, setBusy] = useState(false);
   const { agent, gone, session } = askerSession(q);
@@ -623,7 +623,7 @@ function Answering({ q, now }: { q: Question; now: number }) {
     }
   };
 
-  const matrix = !!q.changes?.length;
+  const matrix = !compact && !!q.changes?.length;
   const fate = (
     <div class="qv-fate">
       <div><span>If you don't answer</span><span><LinkedText text={q.if_no_answer} /></span></div>
@@ -650,7 +650,7 @@ function Answering({ q, now }: { q: Question; now: number }) {
                     <span class="qv-lbl"><LinkedText text={o.text} inButton /></span>
                     {!matrix && o.why && <span class="qv-why"><LinkedText text={o.why} inButton /></span>}
                   </span>
-                  {!matrix && theirs && !many && <span class="qv-pick">{q.asker.label}'s pick</span>}
+                  {!matrix && theirs && !many && <span class="qv-pick">{compact?"Suggested":q.asker.label+"’s pick"}</span>}
                   {!matrix && theirs && many && <span class="qv-pick">picked by {q.asker.label}</span>}
                 </button>
               );
@@ -662,7 +662,7 @@ function Answering({ q, now }: { q: Question; now: number }) {
       <div class="qv-say">
         <textarea class={cx(q.kind === "own_words" && "big")} rows={q.kind === "own_words" ? 7 : 1}
           aria-label={q.kind === "own_words" ? "Your answer" : "Or answer in your own words"}
-          placeholder={q.kind === "own_words" ? "Type or paste your answer" : "Or answer in your own words"}
+          placeholder={q.kind === "own_words" ? "Type or paste your answer" : "Or answer in your own words…"}
           value={d.words}
           onInput={(e) => update(typeWords(d, (e.target as HTMLTextAreaElement).value))}
           onKeyDown={(e) => {
@@ -673,14 +673,14 @@ function Answering({ q, now }: { q: Question; now: number }) {
           }} />
       </div>
       {q.kind !== "own_words" && sendsText(q, d) && <p class="qv-sends" aria-live="polite">{sendsText(q, d)}</p>}
-      {!matrix && fate}
+      {!matrix && !compact && fate}
       <div class="qv-acts">
         <button type="button" class="qv-btn primary" disabled={!ready || busy} onClick={() => void send()}
           data-tip={ready ? `Goes to ${q.asker.label} after ${HOLD_SECONDS} seconds; you can undo it until it reads it` : undefined}
           data-keys={ready ? "Ctrl+Enter" : undefined}>
           {busy ? "Sending…" : "Send answer"}
         </button>
-        <Links q={q} />
+        {!compact && <Links q={q} />}
       </div>
     </>
   );
@@ -725,7 +725,7 @@ async function undo(q: Question) {
   }
 }
 
-function Answered({ q, now }: { q: Question; now: number }) {
+export function Answered({ q, now }: { q: Question; now: number }) {
   const a = q.answer!;
   const happened = whatHappened(q, now);
   const chosen = pickedText(q, a.picked);

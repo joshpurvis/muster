@@ -568,6 +568,59 @@ Saving before a reload or Close window waits for any write on its way and then s
 typed meanwhile; if typing could be neither saved nor kept (storage blocked), the window asks
 before it goes.
 
+## Action cards
+
+Migration 41 adds `cards`, indexed by status and id and uniquely by source and non-null
+external id. Questions and PRs keep their existing tables and gain optional fields in
+their JSON records. See [card fields](MCP.md#action-cards). Times are Unix milliseconds.
+The desktop receives `cards: true` and `capabilities.cards: true` in `hello`. It loads open
+actions with `card.list` and applies `card_upserted` events with the entire current record.
+Questions and PRs retain their existing lists and events. Older revisions lose to newer
+`updated_at` values.
+
+| Local read | Result |
+| --- | --- |
+| `card.list {status?, project?, limit?}` | `{cards}`, descending id. Omit status for all states. |
+| `card.get {id}` | One action card. |
+| `card.picture {id,index}` | `{src,caption}` with a data URI. Media and step indexes start at zero. |
+| `card.video {kind,id,index,post?}` | `{url}` with a same-origin, one-file access token valid for an hour. Use kind `card`, `question` or `pr`. PRs require the current post number. |
+
+The native player sends the token in the path of `GET /api/cards/video/<token>`.
+Treat the URL as private. The endpoint checks the origin, refuses proxied requests and
+serves `video/mp4` or `video/webm` with `Accept-Ranges: bytes`. A single valid range gets
+206 and `Content-Range`, an unsatisfiable range gets 416. The player never gets the
+desktop bearer credential.
+
+Only the claimed desktop window can send the following writes, under the same checks as
+`question.answer`. They return the updated record. Send `id`, plus `post` on PRs.
+Action writes can include the observed `updated_at` to reject stale clicks.
+
+- `card.complete` marks the action done. `card.toggle_step` flips the step at `index`.
+- Each of `card`, `question` and `pr` accepts `.snooze` with a future `snoozed_until`,
+  `.unsnooze` to clear it and `.reject` with optional `reason` (up to 500 characters).
+  Snooze is active only while `snoozed_until > now`. Expiry needs neither a write nor
+  a timer on the server. Rejection sets status `rejected` and `rejected: {at,reason?}`,
+  then notifies the poster. It leaves GitHub unchanged.
+
+### Local app feed
+
+Use the local client token in `Authorization: Bearer <token>` and JSON request bodies.
+A source is `app:<slug>` with 1–64 lowercase ASCII letters, digits or interior hyphens.
+
+- `POST /api/cards/upsert` takes a complete action card with `source` and `external_id`.
+  It returns the existing or new card. Replays preserve closed outcomes, snoozes and
+  matching step progress when `done` is omitted.
+- `POST /api/cards/resolve` takes `id` or the pair `source` and `external_id`, and
+  `status` set to `done` or `withdrawn`. Only app cards can be resolved here.
+- `GET /api/cards` returns `{cards}` with optional `source` and `status` query filters.
+
+An optional `callback_url` takes HTTP on `127.0.0.1` or `localhost` with an explicit port
+outside Muster’s own ports. On a human completion, snooze or rejection Muster sends a
+best-effort asynchronous JSON POST with `card_id`, `external_id`, `action` (`complete`,
+`snooze` or `reject`), `reason`, `snoozed_until` and `at`. Missing values can be null.
+Muster connects directly to loopback, follows no redirects and times out after four seconds.
+Use the list endpoint to reconcile missed updates.
+
 ## Questions
 
 Questions agents posted for the human (`src/questions.rs`; the agents' side is docs/MCP.md
@@ -578,12 +631,12 @@ reused). Desktop client token only: devices have no `question.*` methods and get
 
 | Method | Params | Result |
 |---|---|---|
-| `question.list` | `{status?: "open" \| "answered" \| "withdrawn" \| "all" (default "open"), limit? (≤ 200), full?}` | `{questions: [...], shown, total}`, oldest first (the newest `limit`), as MCP `list_questions` returns them; every question, whatever its workspace. `full`: each one whole, as `question.get` returns it (the Questions tab); with `status: "answered"` the history includes the most recently answered `limit` plus all undismissed refusals and undelivered answers. |
+| `question.list` | `{status?: "open" \| "answered" \| "rejected" \| "withdrawn" \| "all" (default "open"), limit? (≤ 200), full?}` | `{questions: [...], shown, total}`, oldest first (the newest `limit`), as MCP `list_questions` returns them; every question, whatever its workspace. `full`: each one whole, as `question.get` returns it (the detail panel); with `status: "answered"` the history includes the most recently answered `limit` plus all undismissed refusals and undelivered answers. |
 | `question.get` | `{id}` | The whole question, as MCP `list_questions` with `number` returns it, plus (answered) `can_undo` and `read_at` (below). |
 | `question.picture` | `{id, index}` (from 0) | `{src, caption}`: the question's picture as a `data:` URI. Read like the image panel reads a file (a regular file, no symlink at the end, at most 8 MiB, an image by its content: PNG, JPEG, GIF, WebP or SVG); anything else is refused. |
 | `question.answer` | `{id, pick?: [letters], words?}` | The question, answered. The human's own answer: **only a click in Muster's window** (the WebSocket checks, as for `schedule.approve`: the UI's origin, a claimed window, no `from_session`, a program outside every session); refused from `/api/rpc`, the CLI and any other WebSocket. Letters must be the question's (one for `pick_one`/`yes_no`); an `own_words` question needs `words`, the others a letter or words (at most 4000 characters). Refused once answered or withdrawn. Stored at once with `how: "tab"`, no recorder, sender `human`, delivery `pending`; sent 8 seconds later (`TAB_HOLD`) unless taken back, along the same path as a recorded answer (the asking agent by name, else the session that asked, else its lead), as the human's own message (origin human, hop 0, `[muster msg <id> from human origin=human hop=0]`). A restart during the hold sends it at the next start. |
 | `question.undo` | `{id, at?}` | The question, open again. Click only, as `question.answer`. `at`: the `answer.at` of the answer meant; a newer answer is refused rather than taken back. Takes back an answer given in the tab until its asker has read it: still in the hold, still waiting in the asker's input queue and never typed in (not being typed, nor typed and put back in the queue by a dialog, when its text may still be in the input box; it is taken out, and its message is marked refused, "taken back"), or never delivered (refused, undeliverable, not dismissed). Refused for an answer a lead recorded from chat, while it is being delivered, once dismissed, and once the asker has it. |
-| `question.dismiss` | `{id}` or `{ids: [...]}` (1 to 200) | `{dismissed: [...], skipped}`. Click only, as `question.answer`. Sets `answer.delivery.dismissed_at` on answered questions whose delivery permanently failed (`refused` or `undelivered` with no `retry_at` and not already dismissed), clearing them from the Questions tab badge and emitting `question_upserted` for each. A single `id` refuses missing or ineligible questions; a batch `ids` skips them idempotently. |
+| `question.dismiss` | `{id}` or `{ids: [...]}` (1 to 200) | `{dismissed: [...], skipped}`. Click only, as `question.answer`. Sets `answer.delivery.dismissed_at` on answered questions whose delivery permanently failed (`refused` or `undelivered` with no `retry_at` and not already dismissed), clearing them from the Needs you count and emitting `question_upserted` for each. A single `id` refuses missing or ineligible questions; a batch `ids` skips them idempotently. |
 | `question.start_at` | `{first}` (1 to 1000000) | `{first}`. The first question posted gets number `first`. Refused once any question exists, from a paired device, and from a session (`from_session`: the CLI inside one). |
 
 An answered question also carries `can_undo` (the human may still take it back, as
@@ -1261,10 +1314,12 @@ The UI's structure is window → channel → split groups → tabs. A session st
 window directly. A channel holds folder, worktree, permissions, port block and name; its
 `window_id` is its default window for new sessions and what `Window.channel_ids` lists. A
 channel with tabs in multiple windows has a separate split layout in each window. UI protocol
-2 stores `{v:2, active, layouts, sidebar, drawers?, questions?, questionsIn?, questionsAt?, previous?}`
-in `Window.layout` (`questions: false` hides the Questions tab, `questionsIn` is its place in each
-channel by channel id, `questionsAt` where it was last put, for channels without one; docs/UI.md
-"Questions"); `previous` preserves the old window tree during migration. Notes gain `channel_id` in store migration v26.
+2 stores `{v:2, active, layouts, sidebar, drawers?, rail?, pinned?, previous?}` in `Window.layout`.
+The optional `rail` holds `{side: "left" | "right", hidden: boolean, width: number}`. Width
+defaults to 310 pixels and is clamped to 260–440. Add-on pins remain. The UI removes
+legacy Questions and PR pins and collapses empty splits. Open detail tabs use
+`-(kind × 2^50 + id)` with kind 1 for actions, 2 for questions and 3 for PRs.
+`previous` preserves the old window tree during migration. Notes gain `channel_id` in store migration v26.
 
 - `SessionInfo.window_id: number | null`: the window the session is a tab in. Store migration
   v5: every existing session gets its channel's `window_id`; windows gain a `layout` column.

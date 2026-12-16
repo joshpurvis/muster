@@ -12,9 +12,9 @@
 //! - The hook ([`hook_body`]) forwards the current context token count and capacity, plus the four allowlisted buckets as a used
 //!   percentage and a reset time, to `POST /usage/antigravity` with the run's session token. The
 //!   payload's email, account, plan, paths and everything else never leave the hook.
-//! - The daemon checks the shape again ([`parse_report`]) and keeps the newest reading of each
-//!   bucket, with when it arrived, in `runtime_state` (so a restart keeps it). Every Antigravity
-//!   tab on this machine shares one agy login, so the newest report wins.
+//! - The daemon checks the shape again ([`parse_report`]). All tabs share one login, but
+//!   each redraws its own cached quota. A report with progress and no stale readings
+//!   also confirms its unchanged buckets. Timestamps survive restarts in `runtime_state`.
 //! - Muster sends no request for it: a pool is known once an Antigravity tab has reported it, and
 //!   its age shows how long ago that was (`antigravity_usage.get`).
 
@@ -36,12 +36,8 @@ pub const POOLS: &[(&str, &str)] = &[("gemini", "Gemini models"), ("3p", "Gemini
 /// Where the daemon keeps the readings (`runtime_state` key).
 pub const STATE_KEY: &str = "antigravity-usage";
 
-/// The hook's record of its last report (in the session folder), so an unchanged reading is sent
-/// again only after [`RENEW_EVERY_MS`].
+/// Last successful callback payload for this run, so an idle redraw sends nothing.
 pub const LAST_REPORT: &str = "antigravity-usage-last";
-
-/// An unchanged reading is still reported this often, so its age shows agy still reads it so.
-pub const RENEW_EVERY_MS: u128 = 60 * 1000;
 
 /// Upper bound for a reset time (Unix seconds, year 2286): anything later is not a time.
 const MAX_RESET_S: i64 = 9_999_999_999;
@@ -136,16 +132,46 @@ pub struct Stored {
     pub buckets: BTreeMap<String, Bucket>,
 }
 
-/// Take a report's readings: each replaces its bucket's, dated `now`. Returns whether anything
-/// besides the dates changed.
-pub fn merge(stored: &mut Stored, report: &[Reported], now: i64) -> bool {
-    let mut changed = false;
+impl Bucket {
+    pub fn point(&self) -> crate::usage_history::Point {
+        crate::usage_history::Point { at: self.observed_at, used: self.used_percentage, resets_at: self.resets_at }
+    }
+}
+
+#[derive(Default)]
+pub struct Merged {
+    pub advances: Vec<Reported>,
+    pub renewals: Vec<Reported>,
+}
+
+/// Progress is useful even in a mixed report. Wait until every bucket has been
+/// checked before treating the report as proof that agy fetched the whole quota.
+pub fn merge(stored: &mut Stored, report: &[Reported], now: i64) -> Merged {
+    use crate::usage_history::Change;
+    let mut merged = Merged::default();
+    let mut repeats = Vec::new();
+    let mut stale = false;
     for r in report {
         let next = Bucket { used_percentage: r.used_percentage, resets_at: r.resets_at, observed_at: now };
-        let old = stored.buckets.insert(r.bucket.to_string(), next);
-        changed |= old.is_none_or(|o| o.used_percentage != r.used_percentage || o.resets_at != r.resets_at);
+        let old = stored.buckets.get(r.bucket).map(Bucket::point);
+        match next.point().change(old) {
+            Change::Advance => {
+                stored.buckets.insert(r.bucket.to_string(), next);
+                merged.advances.push(r.clone());
+            }
+            Change::Repeat => repeats.push(r.bucket),
+            Change::Stale => stale = true,
+        }
     }
-    changed
+    if !stale && !merged.advances.is_empty() {
+        for bucket in repeats {
+            let b = stored.buckets.get_mut(bucket).expect("a repeat has a stored bucket");
+            b.observed_at = now;
+            // Keep the stored reset in both the snapshot and any history heartbeat.
+            merged.renewals.push(Reported { bucket, used_percentage: b.used_percentage, resets_at: b.resets_at });
+        }
+    }
+    merged
 }
 
 /// One window of a pool, for `antigravity_usage.get`.
@@ -273,6 +299,26 @@ mod tests {
     }
 
     #[test]
+    fn usage_idle_tabs_cannot_renew_lower_or_revive_expired_buckets() {
+        let mut s = Stored::default();
+        let reading = |used_percentage, resets_at| [Reported { bucket: "3p-weekly", used_percentage, resets_at }];
+        merge(&mut s, &reading(24.0, Some(5000)), 1000);
+        let active = s.clone();
+        for r in [reading(23.8, Some(5022)), reading(24.0, Some(4999)), reading(0.0, None),
+                  reading(100.0, Some(3000)), reading(24.0, Some(5000))] {
+            merge(&mut s, &r, 2000);
+            assert_eq!(s, active);
+        }
+        merge(&mut s, &reading(0.0, None), 5_000_000);
+        let idle = s.clone();
+        assert_eq!(idle.buckets["3p-weekly"].resets_at, None);
+        merge(&mut s, &reading(100.0, Some(5000)), 5_100_000);
+        assert_eq!(s, idle);
+        merge(&mut s, &reading(1.0, Some(9000)), 5_200_000);
+        assert_eq!(s.buckets["3p-weekly"].used_percentage, 1.0);
+    }
+
+    #[test]
     fn the_newest_reading_of_each_bucket_is_kept_and_shown_by_pool() {
         let mut s = Stored::default();
         assert_eq!(view(&s), None);
@@ -280,18 +326,18 @@ mod tests {
             "gemini-weekly": {"used_percentage": 80, "resets_at": 2000},
             "gemini-5h": {"used_percentage": 30, "resets_at": 1000},
         }}));
-        assert!(merge(&mut s, &first, 10));
-        // The same figures again only renew the date.
-        assert!(!merge(&mut s, &first, 20));
-        assert_eq!(s.buckets["gemini-5h"].observed_at, 20);
+        assert_eq!(merge(&mut s, &first, 10).advances, first);
+        assert!(merge(&mut s, &first, 20).advances.is_empty());
+        assert_eq!(s.buckets["gemini-5h"].observed_at, 10);
         // A partial report updates its own bucket and keeps the others.
-        assert!(merge(&mut s, &parse_report(&json!({"quota": {"3p-5h": {"used_percentage": 4, "resets_at": 3000}}})), 30));
+        let partial = parse_report(&json!({"quota": {"3p-5h": {"used_percentage": 4, "resets_at": 3000}}}));
+        assert_eq!(merge(&mut s, &partial, 30).advances, partial);
         let v = view(&s).unwrap();
         assert_eq!(v.pools.len(), 2);
         assert_eq!((v.pools[0].id, v.pools[0].name), ("gemini", "Gemini models"));
         assert_eq!(v.pools[0].windows, vec![
-            WindowView { window_minutes: 300, used_percentage: 30.0, resets_at: Some(1000), observed_at: 20 },
-            WindowView { window_minutes: 10080, used_percentage: 80.0, resets_at: Some(2000), observed_at: 20 },
+            WindowView { window_minutes: 300, used_percentage: 30.0, resets_at: Some(1000), observed_at: 10 },
+            WindowView { window_minutes: 10080, used_percentage: 80.0, resets_at: Some(2000), observed_at: 10 },
         ]);
         assert_eq!(v.pools[1].windows, vec![
             WindowView { window_minutes: 300, used_percentage: 4.0, resets_at: Some(3000), observed_at: 30 },

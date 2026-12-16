@@ -62,11 +62,11 @@ export interface UsageSuggestion {
   reason: string;
 }
 
-/** `codex_usage.get`: Codex's plan limits as its newest session log on this machine saw them. */
+/** `codex_usage.get`: Codex's plan limits across recent session logs on this machine. */
 export interface CodexUsage {
-  /** Unix ms of the event that carried the figures. */
+  /** Unix ms of the latest accepted event. Older backends omit per-window times. */
   observed_at: number;
-  windows: { window_minutes: number; used_percentage: number; resets_at: number | null }[];
+  windows: { window_minutes: number; used_percentage: number; resets_at: number | null; observed_at?: number }[];
   plan: string | null;
   /** Codex refused a run at its usage limit after these figures: when (Unix ms), the time it
    * said to try again (Unix seconds) when it gave one, and the window that ran out (the one that

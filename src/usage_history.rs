@@ -7,14 +7,14 @@
 //! - Codex: every `token_count` reading in the tails of its newest session logs
 //!   (src/codex_usage.rs), read by [`spawn`]'s sampler every [`CODEX_EVERY`] and whenever a
 //!   client reads `usage_history.get`, each dated by its own event.
-//! - Antigravity: each report a tab sends (src/antigravity_usage.rs), dated on arrival.
+//! - Antigravity: advances and repeats confirmed by a fresh quota report (src/antigravity_usage.rs).
 //! - Earlier readings another tool logged on this machine ([`TapLogs`]): status-line logs of
 //!   Claude's bars (which also cover sessions Muster didn't start) and a Codex readings cache,
 //!   read on the same sampler from where the last read stopped.
 //!
-//! A reading is stored when it differs from its series' newest, or when that is older than
-//! [`HEARTBEAT_MS`] (so a flat line still shows where Muster was watching); never one older
-//! than the newest. Numbers and times only, like the observations they come from.
+//! Keep advances within a window and genuine resets. Keep confirmed repeats after
+//! [`HEARTBEAT_MS`] so a flat line shows where Muster was watching. Only numbers
+//! and times are recorded.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -45,13 +45,63 @@ pub struct Sample {
     pub resets_at: Option<i64>,
 }
 
-/// Whether `s` goes into its series, given the series' newest stored reading
-/// `(at, used, resets_at)`.
-pub fn worth_storing(newest: Option<(i64, f64, Option<i64>)>, s: &Sample) -> bool {
-    match newest {
-        None => true,
-        Some((at, _, _)) if s.at <= at => false,
-        Some((at, used, resets_at)) => used != s.used || resets_at != s.resets_at || s.at - at >= HEARTBEAT_MS,
+/// One reading as a client gets it.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct Point {
+    pub at: i64,
+    pub used: f64,
+    pub resets_at: Option<i64>,
+}
+
+/// Reset times this close (seconds) identify one window even across different clients.
+const SAME_WINDOW_S: u64 = 600;
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Change {
+    Stale,
+    Repeat,
+    Advance,
+}
+
+impl Point {
+    /// Compare a report at its own timestamp (including historical imports). A running
+    /// window can only gain usage. A missing reset can describe an unused pool after
+    /// expiry, or an unknown period, so it cannot displace a running window.
+    pub fn change(self, previous: Option<Self>) -> Change {
+        use Change::*;
+        if self.resets_at.is_some_and(|r| r <= self.at.div_euclid(1000)) {
+            return Stale;
+        }
+        let Some(old) = previous else { return Advance };
+        if self.at < old.at {
+            return Stale;
+        }
+        match (old.resets_at, self.resets_at) {
+            (Some(a), Some(b)) if a.abs_diff(b) <= SAME_WINDOW_S => {
+                if self.used < old.used { Stale } else if self.used == old.used { Repeat } else { Advance }
+            }
+            (Some(a), Some(b)) if b < a => Stale,
+            (Some(a), None) if a > self.at.div_euclid(1000) => Stale,
+            (None, None) if self.used == old.used => Repeat,
+            _ => Advance,
+        }
+    }
+
+    pub fn worth_storing(self, previous: Option<Self>) -> bool {
+        if previous.is_some_and(|p| self.at <= p.at) {
+            return false;
+        }
+        match self.change(previous) {
+            Change::Stale => false,
+            Change::Repeat => previous.is_some_and(|p| self.at.abs_diff(p.at) >= HEARTBEAT_MS as u64),
+            Change::Advance => true,
+        }
+    }
+}
+
+impl Sample {
+    pub fn point(&self) -> Point {
+        Point { at: self.at, used: self.used, resets_at: self.resets_at }
     }
 }
 
@@ -66,8 +116,8 @@ pub fn claude_sample(folder_key: &str, window: crate::usage::Window, o: &crate::
 }
 
 pub fn codex_samples(u: &crate::codex_usage::CodexUsage) -> Vec<Sample> {
-    u.windows.iter().filter(|w| w.used_percentage.is_finite() && (0.0..=100.0).contains(&w.used_percentage))
-        .map(|w| Sample { tool: "codex", account: "codex".into(), window_minutes: w.window_minutes, at: u.observed_at,
+    u.windows.iter()
+        .map(|w| Sample { tool: "codex", account: "codex".into(), window_minutes: w.window_minutes, at: w.observed_at,
             used: w.used_percentage, resets_at: w.resets_at })
         .collect()
 }
@@ -87,14 +137,6 @@ pub fn antigravity_samples(report: &[crate::antigravity_usage::Reported], now: i
         Some(Sample { tool: "antigravity", account: (*pool).into(), window_minutes: *minutes, at: now,
             used: r.used_percentage, resets_at: r.resets_at })
     }).collect()
-}
-
-/// One reading as a client gets it.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
-pub struct Point {
-    pub at: i64,
-    pub used: f64,
-    pub resets_at: Option<i64>,
 }
 
 /// One window of one account over time.
@@ -130,10 +172,31 @@ pub fn build(rows: &[Row], claude: &[crate::usage::HistoryAccount], now: i64, si
         windows.sort_unstable();
         windows.dedup();
         for w in windows {
-            let mut points: Vec<Point> = rows.iter().filter(|r| r.2 == w && pick(r)).map(|r| r.3).collect();
-            points.sort_by_key(|p| p.at);
-            // Two folders of one account can report the same moment: keep one.
-            points.dedup_by_key(|p| p.at);
+            // Different Claude folders can belong to one account. Reconcile again after
+            // grouping, including their entry points, before taking the last one before since.
+            let mut readings: Vec<Point> = rows.iter().filter(|r| r.2 == w && pick(r)).map(|r| r.3).collect();
+            readings.sort_by_key(|p| p.at);
+            let mut points: Vec<Point> = Vec::new();
+            for p in readings {
+                let change = p.change(points.last().copied());
+                if change == Change::Stale {
+                    continue;
+                }
+                if let Some(last) = points.last_mut() {
+                    // The chart drops to zero at a reset. Don't draw a gap if the
+                    // same window was still running just after its estimated end.
+                    if let (Some(a), Some(b)) = (last.resets_at, p.resets_at)
+                        && a.abs_diff(b) <= SAME_WINDOW_S && a <= p.at.div_euclid(1000) {
+                        last.resets_at = Some(b);
+                    }
+                    if p.at < since || last.at == p.at {
+                        points.pop();
+                    } else if change == Change::Repeat && p.at.abs_diff(last.at) < HEARTBEAT_MS as u64 {
+                        continue;
+                    }
+                }
+                points.push(p);
+            }
             series.push(Series { key: key.clone(), tool, name: name.clone(), window_minutes: w, points });
         }
     };
@@ -356,9 +419,6 @@ pub struct Peak {
     pub used: f64,
 }
 
-/// Reset times this close (s) are one window: a reset time may be reported a little differently.
-const SAME_WINDOW_S: i64 = 600;
-
 /// Keep what a chart needs from imported samples: per series in time order, drop a stale redraw
 /// and repeats. A status line redraws its session's last numbers, so an idle session logs older,
 /// lower figures between fresh ones (or an earlier window's, after a reset). Usage only grows
@@ -369,27 +429,16 @@ pub fn thin(mut samples: Vec<Sample>, peaks: &mut std::collections::BTreeMap<Str
     samples.sort_by(|a, b| (a.tool, &a.account, a.window_minutes, a.at).cmp(&(b.tool, &b.account, b.window_minutes, b.at)));
     let mut out: Vec<Sample> = Vec::new();
     for s in samples {
-        if let Some(r) = s.resets_at {
-            let key = format!("{}|{}|{}", s.tool, s.account, s.window_minutes);
-            match peaks.get_mut(&key) {
-                Some(p) if r < p.resets_at - SAME_WINDOW_S => continue,
-                Some(p) if r <= p.resets_at + SAME_WINDOW_S => {
-                    if s.used < p.used {
-                        continue;
-                    }
-                    p.used = s.used;
-                    p.resets_at = p.resets_at.max(r);
-                }
-                _ => {
-                    peaks.insert(key, Peak { resets_at: r, used: s.used });
-                }
-            }
+        let key = format!("{}|{}|{}", s.tool, s.account, s.window_minutes);
+        let previous = peaks.get(&key).map(|p| Point { at: s.at, used: p.used, resets_at: Some(p.resets_at) });
+        if s.point().change(previous) == Change::Stale {
+            continue;
         }
-        let keep = match out.last() {
-            Some(p) if p.tool == s.tool && p.account == s.account && p.window_minutes == s.window_minutes =>
-                worth_storing(Some((p.at, p.used, p.resets_at)), &s),
-            _ => true,
-        };
+        if let Some(resets_at) = s.resets_at {
+            peaks.insert(key, Peak { resets_at, used: s.used });
+        }
+        let previous = out.last().filter(|p| (p.tool, &p.account, p.window_minutes) == (s.tool, &s.account, s.window_minutes));
+        let keep = s.point().worth_storing(previous.map(Sample::point));
         if keep {
             out.push(s);
         }
@@ -425,16 +474,53 @@ mod tests {
 
     #[test]
     fn changes_are_kept_and_repeats_only_as_a_heartbeat() {
-        assert!(worth_storing(None, &s(10, 5.0, Some(1))));
-        // Older than or as old as the newest: never.
-        assert!(!worth_storing(Some((10, 5.0, Some(1))), &s(10, 6.0, Some(1))));
-        assert!(!worth_storing(Some((10, 5.0, Some(1))), &s(9, 6.0, Some(1))));
-        // A new figure or a new reset time: always.
-        assert!(worth_storing(Some((10, 5.0, Some(1))), &s(11, 6.0, Some(1))));
-        assert!(worth_storing(Some((10, 5.0, Some(1))), &s(11, 5.0, Some(2))));
-        // The same figure: only once the newest is a heartbeat old.
-        assert!(!worth_storing(Some((10, 5.0, Some(1))), &s(10 + HEARTBEAT_MS - 1, 5.0, Some(1))));
-        assert!(worth_storing(Some((10, 5.0, Some(1))), &s(10 + HEARTBEAT_MS, 5.0, Some(1))));
+        let old = Some(s(10, 5.0, Some(1000)).point());
+        let keep = |at, used, reset| s(at, used, Some(reset)).point().worth_storing(old);
+        assert!(s(10, 5.0, Some(1000)).point().worth_storing(None));
+        assert!(!keep(10, 6.0, 1000));
+        assert!(!keep(9, 6.0, 1000));
+        assert!(keep(11, 6.0, 1000));
+        assert!(keep(11, 5.0, 2000));
+        assert!(!keep(10 + HEARTBEAT_MS - 1, 5.0, 1000));
+        assert!(keep(10 + HEARTBEAT_MS, 5.0, 1001));
+    }
+
+    #[test]
+    fn usage_history_rejects_jitter_regressions_and_expired_windows() {
+        let active = Some(s(10, 18.0, Some(5000)).point());
+        for p in [s(20, 18.0, Some(5001)), s(30, 17.0, Some(5022)), s(40, 99.0, Some(3000)),
+                  s(50, 0.0, None), s(HEARTBEAT_MS + 100, 17.0, Some(5000))] {
+            assert!(!p.point().worth_storing(active), "{p:?}");
+        }
+        assert!(s(20, 19.0, Some(4999)).point().worth_storing(active));
+        assert!(s(20, 0.0, Some(9000)).point().worth_storing(active));
+        let idle = s(5_000_000, 0.0, None).point();
+        assert!(idle.worth_storing(active));
+        let expired = s(5_000_100, 100.0, Some(5000)).point();
+        assert!(!expired.worth_storing(Some(idle)));
+        assert!(!expired.worth_storing(None));
+    }
+
+    #[test]
+    fn usage_grouping_filters_across_folders_at_the_chart_edge() {
+        let row = |folder: &str, at, used| ("claude".into(), folder.into(), 300, Point { at, used, resets_at: Some(5000) });
+        let rows = [row("a", 10, 11.0), row("b", 20, 9.0), row("b", 30, 10.0), row("a", 40, 12.0)];
+        let group = crate::usage::HistoryAccount { account: "group".into(), name: "A · B".into(),
+            folders: vec!["a".into(), "b".into()] };
+        let h = build(&rows, &[group], 50, 25);
+        assert_eq!(h.series[0].points, [rows[0].3, rows[3].3]);
+    }
+
+    #[test]
+    fn usage_reset_jitter_cannot_draw_a_brief_drop_to_zero() {
+        // The chart drops to zero at the first reset if it precedes the next point.
+        let rows = [(1000, 18.0, 5000), (5_000_500, 19.0, 5001), (5_002_000, 0.0, 23000)]
+            .map(|(at, used, r)| ("codex".into(), "codex".into(), 300, Point { at, used, resets_at: Some(r) }));
+        let h = build(&rows, &[], 5_003_000, 0);
+        let points = &h.series[0].points;
+        assert_eq!(points[0].resets_at, Some(5001));
+        assert_eq!(points[1].resets_at, Some(5001));
+        assert_eq!(points[2].used, 0.0);
     }
 
     #[test]

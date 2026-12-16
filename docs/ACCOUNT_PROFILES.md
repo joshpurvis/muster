@@ -173,7 +173,8 @@ can be: a lost callback followed by a redraw an hour later is dated before the h
 stale. The reporter's API-time-only report at a run's start is the baseline that lets the run's
 first response count. Without an earlier report to compare with (a session started before this
 version, a first report whose start report was lost) a report is "not confirmed fresh". A fresh
-report replaces an observation only if not older than it. Anything else (a redraw, changed numbers
+report can replace a confirmed observation only if it is at least as recent and passes the
+window checks below. Rejected readings still update the run's API time baseline. Anything else (a redraw, changed numbers
 without more API time, API time that went down, which becomes the new baseline) never replaces or
 renews a confirmed observation or another run's; it is kept, as "not confirmed fresh", only where
 nothing was stored or over the run's own unconfirmed numbers. The price of dating by the previous
@@ -189,7 +190,7 @@ in Muster stay unknown: Muster never probes.
 **One account, several rows.** A profile on Default's folder is Default (one row, see
 "Default"). The human
 can declare two profiles one account ("Signs in to: the same account as …",
-`muster profile same-account`); their newest observations are shared and never added together.
+`muster profile same-account`); their observations are combined per window using the same checks as concurrent sessions.
 "Login changed" (`muster profile login-changed`, for a profile or `default`) forgets the folder's
 observations and the same-account declaration of every profile on that folder.
 
@@ -218,10 +219,22 @@ filed per configuration folder in the same transaction as the observation, and g
 snapshot's accounts when read. Codex's come from every `token_count` event in the tails of its six
 newest session logs that hold plan limits (logs of runs Codex refused hold none; a refusal at
 the usage limit is stored as a 100% reading of the window that ran out, docs/PROTOCOL.md `CodexUsage`), read every 5 minutes and on each `usage_history.get`, each dated by its event.
-Antigravity's are each tab report, dated on arrival. A reading is stored when it differs from its
-series' newest or that is 10 minutes old, never when older than the newest. Readings older than 35
-days go with the hourly retention. **Login changed** forgets that folder's history with its
-observations. The migration seeds the history with the confirmed Claude observations already held.
+Antigravity records each bucket's advances on arrival. If at least one bucket advances and
+none is stale, agy has fetched fresh quota. The other reported buckets then get a new
+observation time while keeping their stored reset times. A report with any stale bucket
+or no advances leaves unchanged buckets alone.
+
+For each account and window length, reset times within ten minutes count as one window.
+Usage can rise within it or start lower in a later window. A report from an earlier window,
+one already expired when reported, or a null reset during a running window is ignored.
+A null reset after expiry can mark an unused Antigravity pool. All three providers store
+confirmed repeats at most once per window every ten minutes. These checks also apply when
+combining Claude folders. Migration v40 discards pre-upgrade Antigravity repeats because
+idle tabs could have sent them. It repairs existing series in time order and reconciles
+Antigravity's saved quota with the surviving history. The hourly retention pass deletes
+readings older than 35 days.
+**Login changed** forgets that folder's history with its observations.
+
 **Earlier readings another tool logged.** Muster also reads status-line reading logs kept on this
 machine by another tool (`usage_history::TapLogs`): any folder directly under `$XDG_STATE_HOME`
 (default `~/.local/state`, folders named `*.bak*` skipped) holding `claude-bar.jsonl` (the
@@ -237,7 +250,9 @@ holds now is skipped. These logs cover sessions Muster didn't start too. Muster 
 last numbers, so an idle session logs older, lower figures between fresh ones: usage only grows
 within a window, so a figure below the highest already seen for its window, or one from an earlier
 window, is dropped), drops repeats (a changed figure or one every 10 minutes per
-window), and stores each unless its window already has a reading at that moment.
+window), and merges them with the live readings in time order. Existing readings win ties.
+A backfill can expose stale readings later in the same series, so Muster rechecks that part
+of the series before committing the import.
 The window's pace is the window's average since it started (reset time minus its length), carried
 from now to the reset; it is not shown in the first 5% of a window. Nothing here sends a request
 anywhere.

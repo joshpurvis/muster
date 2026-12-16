@@ -3,6 +3,7 @@
 //!
 //! Lock order: callers may hold a Hub lock while calling into the store, never the reverse.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use anyhow::Context;
@@ -10,6 +11,7 @@ use parking_lot::Mutex;
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use crate::model::*;
+use crate::usage_history::{Change, Point, Sample};
 
 /// A persisted window row.
 #[derive(Debug, Clone, PartialEq)]
@@ -743,6 +745,8 @@ const MIGRATIONS: &[&str] = &[
         SELECT 'agent-turn:' || id FROM agents WHERE kind = 'antigravity'
     );
     "#,
+    // v40: replay stored readings through the same window rules as new reports (repair_usage).
+    "",
 ];
 
 /// The first non-blank line of `head`, trimmed, at most 120 characters (a note's preview).
@@ -758,18 +762,92 @@ pub struct PanelEventMoves {
     pub park: Vec<PanelEvent>,
 }
 
-/// Store one usage reading if it is worth storing (`usage_history::worth_storing`).
-fn insert_history(conn: &Connection, s: &crate::usage_history::Sample) -> anyhow::Result<bool> {
-    let newest: Option<(i64, f64, Option<i64>)> = conn.query_row(
-        "SELECT at, used, resets_at FROM usage_history WHERE tool=?1 AND account=?2 AND window_minutes=?3
-         ORDER BY at DESC LIMIT 1",
-        params![s.tool, s.account, s.window_minutes], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional()?;
-    if !crate::usage_history::worth_storing(newest, s) {
+fn history_point(r: &Row<'_>) -> rusqlite::Result<Point> {
+    Ok(Point { at: r.get(0)?, used: r.get(1)?, resets_at: r.get(2)? })
+}
+
+fn latest_point(conn: &Connection, tool: &str, account: &str, minutes: i64, before: i64) -> rusqlite::Result<Option<Point>> {
+    conn.prepare_cached("SELECT at, used, resets_at FROM usage_history
+        WHERE tool=?1 AND account=?2 AND window_minutes=?3 AND at < ?4 ORDER BY at DESC LIMIT 1")?
+        .query_row(params![tool, account, minutes, before], history_point).optional()
+}
+
+fn write_point(conn: &Connection, tool: &str, account: &str, minutes: i64, p: Point) -> rusqlite::Result<usize> {
+    conn.prepare_cached("INSERT OR REPLACE INTO usage_history(tool, account, window_minutes, at, used, resets_at)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6)")?
+        .execute(params![tool, account, minutes, p.at, p.used, p.resets_at])
+}
+
+fn insert_history(conn: &Connection, s: &Sample) -> anyhow::Result<bool> {
+    let newest = latest_point(conn, s.tool, &s.account, s.window_minutes, i64::MAX)?;
+    if !s.point().worth_storing(newest) {
         return Ok(false);
     }
-    conn.execute("INSERT OR IGNORE INTO usage_history(tool, account, window_minutes, at, used, resets_at)
-        VALUES (?1, ?2, ?3, ?4, ?5, ?6)", params![s.tool, s.account, s.window_minutes, s.at, s.used, s.resets_at])?;
+    write_point(conn, s.tool, &s.account, s.window_minutes, s.point())?;
     Ok(true)
+}
+
+/// Replay the affected suffix in time order. A backfill can itself lag a live reading
+/// or reveal that later rows were stale. Only write the differences, so chart entry
+/// points and the next live insert both use the repaired sequence.
+fn reconcile_history(conn: &Connection, tool: &str, account: &str, minutes: i64,
+    incoming: Vec<Point>) -> anyhow::Result<usize> {
+    // Existing readings take precedence over imports at the same millisecond.
+    let mut points: BTreeMap<_, _> = incoming.into_iter().map(|p| (p.at, (p, true))).collect();
+    let from = points.keys().next().copied().unwrap_or(i64::MIN);
+    let mut last = latest_point(conn, tool, account, minutes, from)?;
+    {
+        let mut st = conn.prepare("SELECT at, used, resets_at FROM usage_history
+            WHERE tool=?1 AND account=?2 AND window_minutes=?3 AND at >= ?4")?;
+        for row in st.query_map(params![tool, account, minutes, from], history_point)? {
+            let p = row?;
+            points.insert(p.at, (p, false));
+        }
+    }
+    let mut stored = 0;
+    for (at, (p, new)) in points {
+        let keep = if tool == "antigravity" { p.change(last) == Change::Advance } else { p.worth_storing(last) };
+        if keep {
+            last = Some(p);
+            if new {
+                stored += write_point(conn, tool, account, minutes, p)?;
+            }
+        } else if !new {
+            conn.prepare_cached("DELETE FROM usage_history WHERE tool=?1 AND account=?2 AND window_minutes=?3 AND at=?4")?
+                .execute(params![tool, account, minutes, at])?;
+        }
+    }
+    Ok(stored)
+}
+
+fn repair_usage(conn: &Connection) -> anyhow::Result<()> {
+    use crate::antigravity_usage::{BUCKETS, Bucket, STATE_KEY, Stored};
+    let mut st = conn.prepare("SELECT DISTINCT tool, account, window_minutes FROM usage_history")?;
+    let series = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get(2)?)))?
+        .collect::<Result<Vec<_>, _>>()?;
+    for (tool, account, minutes) in series {
+        reconcile_history(conn, &tool, &account, minutes, Vec::new())?;
+    }
+
+    // The old snapshot and history were separate writes. Preserve a valid advance
+    // missing from history, but never give a repaired peak a stale callback's date.
+    let record: Option<String> = conn.query_row("SELECT record FROM runtime_state WHERE key=?1", [STATE_KEY], |r| r.get(0)).optional()?;
+    let mut stored: Stored = record.as_deref().and_then(|s| serde_json::from_str(s).ok()).unwrap_or_default();
+    for &(id, pool, minutes) in BUCKETS {
+        let last = latest_point(conn, "antigravity", pool, minutes, i64::MAX)?;
+        if stored.buckets.get(id).is_some_and(|b| b.point().change(last) == Change::Advance) {
+            continue;
+        }
+        if let Some(p) = last {
+            stored.buckets.insert(id.into(), Bucket { observed_at: p.at, used_percentage: p.used, resets_at: p.resets_at });
+        } else {
+            stored.buckets.remove(id);
+        }
+    }
+    if record.is_some() || !stored.buckets.is_empty() {
+        conn.execute("INSERT OR REPLACE INTO runtime_state(key, record) VALUES (?1, ?2)", params![STATE_KEY, serde_json::to_string(&stored)?])?;
+    }
+    Ok(())
 }
 
 /// Remove exactly these queued events; each must still be there, so two consumers can never
@@ -866,6 +944,9 @@ impl Store {
             }
             let tx = conn.transaction()?;
             tx.execute_batch(sql).with_context(|| format!("migration v{v}"))?;
+            if v == 40 {
+                repair_usage(&tx).context("migration v40")?;
+            }
             tx.pragma_update(None, "user_version", v)?;
             tx.commit()?;
         }
@@ -3136,7 +3217,7 @@ impl Store {
             |r| r.get::<_, String>(0)).optional()?.and_then(|j| serde_json::from_str(&j).ok());
         let Some(run) = run.filter(|r| r.generation == generation) else { return Ok(false) };
         let Some(account) = run.config_dir.as_deref().map(crate::usage::folder_key) else { return Ok(false) };
-        let mut stored = std::collections::BTreeMap::new();
+        let mut stored = BTreeMap::new();
         {
             let mut st = tx.prepare("SELECT window, record FROM usage_observations WHERE account=?1")?;
             let rows = st.query_map([&account], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
@@ -3175,6 +3256,28 @@ impl Store {
         Ok(())
     }
 
+    /// All tabs share one quota. Serialize their merges and commit the accepted
+    /// buckets and history together, including when two callbacks arrive in one ms.
+    pub fn record_antigravity_usage(&self, report: &[crate::antigravity_usage::Reported], now: i64) -> anyhow::Result<()> {
+        use crate::antigravity_usage::{STATE_KEY, Stored, merge};
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        let record: Option<String> = tx.query_row("SELECT record FROM runtime_state WHERE key=?1", [STATE_KEY], |r| r.get(0)).optional()?;
+        let mut stored: Stored = record.as_deref().and_then(|s| serde_json::from_str(s).ok()).unwrap_or_default();
+        let merged = merge(&mut stored, report, now);
+        if !merged.advances.is_empty() {
+            tx.execute("INSERT OR REPLACE INTO runtime_state(key, record) VALUES (?1, ?2)", params![STATE_KEY, serde_json::to_string(&stored)?])?;
+            for s in crate::usage_history::antigravity_samples(&merged.advances, now) {
+                write_point(&tx, s.tool, &s.account, s.window_minutes, s.point())?;
+            }
+            for s in crate::usage_history::antigravity_samples(&merged.renewals, now) {
+                insert_history(&tx, &s)?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     // ----- usage history (src/usage_history.rs) -----
 
     /// Store the readings worth storing, in one transaction. Returns how many were stored.
@@ -3201,13 +3304,13 @@ impl Store {
         }
         let mut conn = self.conn.lock();
         let tx = conn.transaction()?;
+        let mut by_series = BTreeMap::new();
+        for s in samples {
+            by_series.entry((s.tool, s.account.as_str(), s.window_minutes)).or_insert_with(Vec::new).push(s.point());
+        }
         let mut stored = 0;
-        {
-            let mut st = tx.prepare("INSERT OR IGNORE INTO usage_history(tool, account, window_minutes, at, used, resets_at)
-                VALUES (?1, ?2, ?3, ?4, ?5, ?6)")?;
-            for s in samples {
-                stored += st.execute(params![s.tool, s.account, s.window_minutes, s.at, s.used, s.resets_at])?;
-            }
+        for ((tool, account, minutes), points) in by_series {
+            stored += reconcile_history(&tx, tool, account, minutes, points)?;
         }
         tx.commit()?;
         Ok(stored)
@@ -4118,6 +4221,123 @@ mod tests {
         assert!(store.pending_final_messages().unwrap().is_empty());
         drop(store);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn usage_callbacks_coalesce_same_millisecond_advances_and_ignore_idle_repeats() {
+        use crate::antigravity_usage::{Reported, STATE_KEY, Stored};
+        let store = Store::open_memory().unwrap();
+        let report = |short, week| [
+            Reported { bucket: "gemini-5h", used_percentage: short, resets_at: Some(5000) },
+            Reported { bucket: "gemini-weekly", used_percentage: week, resets_at: Some(9000) },
+        ];
+        store.record_antigravity_usage(&report(10.0, 24.0), 10).unwrap();
+        store.record_antigravity_usage(&report(11.0, 23.8), 20).unwrap();
+        store.record_antigravity_usage(&report(12.0, 24.0), 20).unwrap();
+        store.record_antigravity_usage(&report(12.0, 24.0), 700_000).unwrap();
+        let saved: Stored = store.load_runtime(STATE_KEY).unwrap().unwrap();
+        assert_eq!(saved.buckets["gemini-weekly"].observed_at, 20);
+        assert_eq!(saved.buckets["gemini-5h"].observed_at, 20);
+        let rows = store.usage_history(0).unwrap();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[2].3, saved.buckets["gemini-5h"].point());
+    }
+
+    #[test]
+    fn usage_fresh_antigravity_reports_renew_repeats_and_space_history_heartbeats() {
+        use crate::antigravity_usage::{Reported, STATE_KEY, Stored};
+        use crate::usage_history::HEARTBEAT_MS;
+        let store = Store::open_memory().unwrap();
+        let send = |at, short, weekly_reset, opus| {
+            store.record_antigravity_usage(&[
+                Reported { bucket: "gemini-weekly", used_percentage: 24.0, resets_at: Some(weekly_reset) },
+                Reported { bucket: "3p-weekly", used_percentage: 0.0, resets_at: None },
+                Reported { bucket: "gemini-5h", used_percentage: short, resets_at: Some(5000) },
+                Reported { bucket: "3p-5h", used_percentage: opus, resets_at: Some(5000) },
+            ], at).unwrap();
+        };
+        let snapshot = || store.load_runtime::<Stored>(STATE_KEY).unwrap().unwrap();
+        let weekly = || store.usage_history(0).unwrap().into_iter().filter(|r| r.2 == 10080)
+            .map(|r| (r.3.at, r.3.resets_at)).collect::<Vec<_>>();
+        send(0, 10.0, 9000, 5.0);
+        send(HEARTBEAT_MS - 1, 11.0, 9001, 5.0);
+        assert_eq!(snapshot().buckets["gemini-weekly"].observed_at, HEARTBEAT_MS - 1);
+        assert_eq!(weekly().len(), 2);
+        send(HEARTBEAT_MS, 12.0, 8999, 5.0);
+        let saved = snapshot();
+        assert_eq!(saved.buckets["gemini-weekly"].resets_at, Some(9000));
+        assert_eq!(saved.buckets["3p-weekly"].observed_at, HEARTBEAT_MS);
+        let rows = weekly();
+        assert_eq!(rows.len(), 4);
+        assert!(rows.contains(&(HEARTBEAT_MS, Some(9000))));
+        assert!(rows.contains(&(HEARTBEAT_MS, None)));
+
+        // A stale bucket at the end vetoes renewals, even alongside an advance.
+        send(2 * HEARTBEAT_MS, 13.0, 9002, 4.0);
+        let mixed = snapshot();
+        assert_eq!(mixed.buckets["gemini-5h"].used_percentage, 13.0);
+        assert_eq!(mixed.buckets["3p-5h"], saved.buckets["3p-5h"]);
+        assert_eq!(mixed.buckets["gemini-weekly"], saved.buckets["gemini-weekly"]);
+        assert_eq!(mixed.buckets["3p-weekly"], saved.buckets["3p-weekly"]);
+        send(3 * HEARTBEAT_MS, 13.0, 9002, 5.0);
+        assert_eq!(snapshot(), mixed);
+        assert_eq!(weekly(), rows);
+    }
+
+    #[test]
+    fn usage_antigravity_recovers_from_invalid_runtime_json() {
+        use crate::antigravity_usage::{Reported, STATE_KEY, Stored};
+        let store = Store::open_memory().unwrap();
+        store.conn.lock().execute("INSERT INTO runtime_state(key, record) VALUES (?1, '{')", [STATE_KEY]).unwrap();
+        let report = [Reported { bucket: "gemini-5h", used_percentage: 10.0, resets_at: Some(5000) }];
+        store.record_antigravity_usage(&report, 10).unwrap();
+        let saved: Stored = store.load_runtime(STATE_KEY).unwrap().unwrap();
+        assert_eq!(saved.buckets["gemini-5h"].used_percentage, 10.0);
+        assert_eq!(store.usage_history(0).unwrap()[0].3, saved.buckets["gemini-5h"].point());
+    }
+
+    #[test]
+    fn usage_upgrade_repairs_history_entry_points_inserts_and_quota() {
+        let store = Store::open_memory().unwrap();
+        store.conn.lock().execute_batch(r#"
+            PRAGMA user_version=39;
+            INSERT INTO usage_history VALUES
+                ('antigravity','gemini',10080,10,24,5000),
+                ('antigravity','gemini',10080,20,24,5001),
+                ('antigravity','gemini',10080,700000,24,5000),
+                ('antigravity','gemini',10080,30,18,5000),
+                ('antigravity','3p',300,5000000,0,NULL),
+                ('antigravity','3p',300,5100000,100,5000),
+                ('codex','codex',300,10,18,5000),
+                ('codex','codex',300,20,18,5001),
+                ('codex','codex',300,30,17,5000);
+            INSERT INTO runtime_state VALUES ('antigravity-usage',
+                '{"buckets":{"gemini-weekly":{"used_percentage":18,"resets_at":5000,"observed_at":30},
+                "3p-5h":{"used_percentage":100,"resets_at":5000,"observed_at":5100000}}}');
+        "#).unwrap();
+        store.migrate().unwrap();
+        assert_eq!(store.usage_history(0).unwrap().len(), 3);
+        assert!(store.usage_history(40).unwrap().iter().all(|r| r.3.at == 10 || r.3.at == 5_000_000));
+        let saved: crate::antigravity_usage::Stored = store.load_runtime(crate::antigravity_usage::STATE_KEY).unwrap().unwrap();
+        assert_eq!(saved.buckets["gemini-weekly"].used_percentage, 24.0);
+        assert_eq!(saved.buckets["gemini-weekly"].observed_at, 10);
+        assert_eq!(saved.buckets["3p-5h"].resets_at, None);
+        let lag = crate::usage_history::Sample { tool: "codex", account: "codex".into(), window_minutes: 300,
+            at: 40, used: 17.5, resets_at: Some(5001) };
+        assert_eq!(store.record_usage_history(&[lag]).unwrap(), 0);
+    }
+
+    #[test]
+    fn usage_backfills_merge_with_live_history_before_selecting_the_entry_point() {
+        let store = Store::open_memory().unwrap();
+        let sample = |at, used| crate::usage_history::Sample { tool: "claude", account: "dir:/a".into(),
+            window_minutes: 300, at, used, resets_at: Some(5000) };
+        store.record_usage_history(&[sample(20, 11.0), sample(40, 12.0)]).unwrap();
+        store.import_usage_history(&[sample(10, 8.0), sample(30, 9.0), sample(50, 11.0)]).unwrap();
+        assert_eq!(store.usage_history(35).unwrap().iter().map(|r| r.3.at).collect::<Vec<_>>(), [20, 40]);
+        store.import_usage_history(&[sample(15, 13.0)]).unwrap();
+        assert_eq!(store.usage_history(60).unwrap()[0].3.at, 15);
+        assert_eq!(store.record_usage_history(&[sample(70, 12.5)]).unwrap(), 0);
     }
 
     #[test]

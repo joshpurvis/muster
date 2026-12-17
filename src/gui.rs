@@ -66,9 +66,9 @@ fn web_link_command(target: &str, activation: impl FnOnce() -> Option<String>) -
     Some(desktop_command(target, activation()))
 }
 
-pub fn open_link(target: &str, activation: impl FnOnce() -> Option<String>) -> anyhow::Result<()> {
+pub fn open_link(target: &str, activation: Option<String>) -> anyhow::Result<()> {
     let target = crate::terminal_links::open_target(target)?;
-    spawn_detached(desktop_command(&target, activation()), None)
+    spawn_detached(desktop_command(&target, activation), None)
 }
 
 fn desktop_command(target: &str, activation: Option<String>) -> Command {
@@ -382,7 +382,7 @@ fn spawn_detached(mut cmd: Command, stderr: Option<Stdio>) -> anyhow::Result<()>
             Ok(())
         });
     }
-    let mut child = cmd.spawn().context("launching the UI")?;
+    let mut child = cmd.spawn().with_context(|| format!("launching {}", cmd.get_program().to_string_lossy()))?;
     // setsid detaches the session, not the parent: without a wait, every child that exits
     // (each xdg-open, a closed window) stays a zombie until this process does.
     let _ = std::thread::Builder::new().name("reap-child".into()).spawn(move || {
@@ -926,9 +926,14 @@ mod native {
                 } => *control_flow = ControlFlow::Exit,
                 Event::UserEvent(UserEvent::Title(title)) if !title.trim().is_empty() => window.set_title(&title),
                 Event::UserEvent(UserEvent::Ipc(IpcMessage::Open(target))) => {
-                    if let Err(err) = super::open_link(&target, super::link_activation) {
-                        eprintln!("muster: could not open link: {err}");
-                    }
+                    // GTK owns the activation context. Filesystem checks and spawning
+                    // may block on a slow mount, so do both off the event loop.
+                    let activation = super::link_activation();
+                    std::thread::spawn(move || {
+                        if let Err(err) = super::open_link(&target, activation) {
+                            eprintln!("muster: could not open link: {err:#}");
+                        }
+                    });
                 }
                 Event::UserEvent(UserEvent::Ipc(IpcMessage::Decorations(on))) => window.set_decorations(on),
                 Event::UserEvent(UserEvent::Ipc(IpcMessage::Close)) => *control_flow = ControlFlow::Exit,
@@ -1058,6 +1063,14 @@ mod tests {
             "", "https://x.example/a b", "https://x.example/\n"] {
             assert!(super::web_link_command(bad, || panic!("requested activation for {bad}")).is_none(), "{bad}");
         }
+    }
+
+    #[test]
+    fn spawn_errors_name_the_missing_program() {
+        let dir = tempfile::tempdir().unwrap();
+        let cmd = std::process::Command::new(dir.path().join("xdg-open"));
+        let error = super::spawn_detached(cmd, None).unwrap_err().to_string();
+        assert!(error.contains("xdg-open"), "{error}");
     }
 
     #[test]

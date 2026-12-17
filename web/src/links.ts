@@ -47,17 +47,45 @@ export type TerminalLink =
   | { kind: "muster" | "web" | "app"; uri: string }
   | { kind: "file" | "path"; uri: string; path: string; suffix: string };
 
+const BIDI = /\p{Bidi_Control}/u;
+
+function cleanUri(uri: string): boolean {
+  if (uri.length > 8192 || /[\s\\\p{Cc}]/u.test(uri) || BIDI.test(uri)) return false;
+  try {
+    return !uri.includes("%") || !/[\p{Cc}\p{Bidi_Control}]/u.test(decodeURIComponent(uri));
+  } catch {
+    return false;
+  }
+}
+
+export function launcherPath(path: string): boolean {
+  return /\.(?:desktop|appimage|command|terminal|workflow|action|app|bundle|jar|exe|msi|bat|cmd|vbs|scr|lnk|pkg|dmg)\/*$/i.test(path);
+}
+
+/** Only local editor file links, optionally with a line and column. */
+export function editorPath(uri: string): string | null {
+  const m = /^(?:vscode|vscode-insiders|cursor|windsurf|zed):\/\/file(\/.+)$/.exec(uri);
+  if (!m || !cleanUri(uri)) return null;
+  const decoded = decodeURIComponent(m[1]);
+  const path = /^(\/(?!\/)[^\\\s?#:]+)(?::\d+(?::\d+)?)?$/.exec(decoded)?.[1];
+  return path && !launcherPath(path) ? path : null;
+}
+
+function mailto(uri: string): boolean {
+  const m = /^mailto:([a-z0-9][a-z0-9._+-]*)@([a-z0-9.-]+)$/i.exec(uri);
+  return !!m && uri.length <= 261 && !m[1].endsWith(".") && !m[1].includes("..") &&
+    m[2].includes(".") && m[2].split(".").every((s) => !!s && !s.startsWith("-") && !s.endsWith("-"));
+}
+
 /** OSC 8 supplies an opaque target. Never infer a destination from the label.
  * Keep app schemes in sync with src/terminal_links.rs. The daemon checks the file host. */
 export function terminalUri(uri: string): TerminalLink | null {
-  if (uri.length > 8192 || /[\s\\\p{Cc}]/u.test(uri)) return null;
+  if (!cleanUri(uri)) return null;
   if (parseMusterLink(uri)) return { kind: "muster", uri };
   if (/^https?:\/\//i.test(uri)) {
     return validWebAddress(uri) ? { kind: "web", uri } : null;
   }
-  if (/^(?:(?:vscode|vscode-insiders|cursor|windsurf|obsidian|zed|subl|idea):\/\/.+|mailto:[^-].*)$/i.test(uri)) {
-    return { kind: "app", uri };
-  }
+  if (mailto(uri) || editorPath(uri)) return { kind: "app", uri };
   const m = /^(?:cci:\d+:\/\/)?file:\/\/[^/?#@:]*(\/[^?#]*)(?:\?[^#]*)?(#L\d+(?:-L\d+)?)?$/i.exec(uri);
   if (!m) return null;
   try {
@@ -81,9 +109,12 @@ export function terminalText(uri: string): TerminalLink {
   return { kind: "path", uri, path: uri.slice(0, uri.length - suffix.length), suffix };
 }
 
-function terminalTokens(text: string) {
+function terminalTokens(text: string, includeUnsafeWeb = false) {
+  if (BIDI.test(text)) return [];
   const addresses = findTextLinks(text);
-  const out: { start: number; end: number; uri: string }[] = addresses.filter((l) => l.kind === "muster" || terminalUri(l.uri));
+  const out: { start: number; end: number; uri: string }[] = addresses.filter((l) =>
+    includeUnsafeWeb || l.kind === "muster" || terminalUri(l.uri)
+  );
   let i = 0;
   for (const m of text.matchAll(PATH_TOKEN)) {
     const start = m.index + m[0].length - m[1].length;
@@ -117,9 +148,10 @@ export function linkColumns(
     text += s;
   });
   const n = before.length;
-  const joined = next ? findMusterLinks(before + text + next) : [];
+  // Even a rejected continuation (such as @another-host) invalidates the prefix.
+  const joined = new Map(next ? terminalTokens(before + text + next, true).map((l) => [l.start, l.uri]) : []);
   return terminalTokens(before + text)
-    .filter((l) => l.start >= n && (!l.uri.startsWith("muster://") || !joined.some((j) => j.start === l.start && j.uri !== l.uri)))
+    .filter((l) => l.start >= n && (!joined.has(l.start) || joined.get(l.start) === l.uri))
     .map((l) => {
       const last = col[l.end - n - 1];
       return { start: col[l.start - n] + 1, end: last + cells[last].width, uri: l.uri };
@@ -312,7 +344,7 @@ export function webAddress(url: string): boolean {
 }
 
 function validWebAddress(url: string): boolean {
-  if (/[\s\\\p{Cc}]/u.test(url) || !/^https?:\/\/[^/?#]/i.test(url)) return false;
+  if (!cleanUri(url) || !/^https?:\/\/[^/?#]/i.test(url)) return false;
   if (/^https?:\/\/[^/?#]*@/i.test(url)) return false;
   try {
     const u = new URL(url);

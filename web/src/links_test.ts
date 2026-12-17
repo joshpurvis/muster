@@ -104,7 +104,7 @@ Deno.test("linkColumns: a link the next row would turn into another is none, nev
 Deno.test("terminal OSC targets keep applications intact, decode file paths and preserve locations", () => {
   for (const uri of [
     "vscode://file/home/me/links.ts:1", "vscode-insiders://file/a", "cursor://file/a",
-    "windsurf://file/a", "obsidian://open?vault=work", "mailto:a@example.org",
+    "windsurf://file/a", "zed://file/tmp/a:2:3", "mailto:a+news@example.org",
   ]) assertEquals(terminalUri(uri), { kind: "app", uri });
   for (const prefix of ["file://", "file://localhost", "file://my-host", "cci:42://file://"]) {
     const uri = prefix + "/my%20project/a%23b.ts?query#L10-L20";
@@ -113,6 +113,39 @@ Deno.test("terminal OSC targets keep applications intact, decode file paths and 
   assertEquals(terminalUri("file:///a#L1"), { kind: "file", uri: "file:///a#L1", path: "/a", suffix: "#L1" });
   assertEquals(terminalUri("muster://note/3")?.kind, "muster");
   assertEquals(terminalUri("https://example.org/?to=a@b")?.kind, "web");
+});
+
+Deno.test("only editor file links and simple mail addresses reach application handlers", () => {
+  for (const uri of [
+    "obsidian://open?vault=work", "subl://file/a", "idea://open", "zed://ssh/server",
+    "vscode://publisher.extension/action", "vscode://file@ext/foo", "cursor://command/open",
+    "vscode://file/", "vscode://file//remote/path", "vscode://file/a?command=open", "zed://file/a#foo",
+    "vscode-insiders://file/tmp/a%20b", "windsurf://file/%0a", "cursor://file/a%5cb", "zed://file/a:x",
+    "vscode://file/tmp/a.desktop:1:2", "cursor://file/a%2EAPP/", "zed://file/a.jar",
+    "mailto:-name@example.org", "mailto:me", "mailto:a@b.org?body=text", "mailto:a@b.org,c@d.org",
+    "mailto:a@-b.org", "mailto:a..b@example.org", "mailto:a@b.org%0A",
+  ]) assertEquals(terminalUri(uri), null, uri);
+});
+
+Deno.test("terminal URIs reject bidi controls, including percent-encoded ones", () => {
+  for (const c of "\u200e\u200f\u061c\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069") {
+    for (const prefix of ["https://example.org/", "file:///tmp/", "vscode://file/tmp/"]) {
+      assertEquals(terminalUri(prefix + c + "link"), null);
+      assertEquals(terminalUri(prefix + encodeURIComponent(c) + "link"), null);
+    }
+    assertEquals(linkColumns([..."src/gui.rs" + c + ".exe"].map((chars) => ({ chars, width: 1 }))), []);
+  }
+});
+
+Deno.test("replay-cut web and file destinations cannot open a shorter target", () => {
+  const cells = (s: string) => [...s].map((chars) => ({ chars, width: 1 }));
+  for (const [prefix, next] of [
+    ["web/src/", "links.ts"], ["/tmp/repo", "/src"], ["src/main.rs:4", "2:7"],
+    ["https://example.org", "@other.example/"], ["https://example.org", ".invalid/login"], ["https://example.org/a", "b?q=1"],
+  ]) {
+    assertEquals(linkColumns(cells("see " + prefix), { next }), [], prefix);
+    assertEquals(linkColumns(cells(prefix), { next: " other" }).map((l) => l.uri), [prefix]);
+  }
 });
 
 Deno.test("terminal OSC rejects unsafe and malformed targets", () => {

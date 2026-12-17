@@ -1,8 +1,8 @@
 // Terminal links. xterm paints the underline, but we own both halves of a click:
 // activating through xterm would already have sent the press to a mouse-tracking TUI.
-import type { IBufferRange, Terminal } from "@xterm/xterm";
+import type { IBufferRange, IMarker, Terminal } from "@xterm/xterm";
 import {
-  linkRanges, MAX_LINK, type MusterLink, parseMusterLink, type TerminalLink, terminalText, terminalUri,
+  editorPath, linkRanges, MAX_LINK, type MusterLink, parseMusterLink, type TerminalLink, terminalText, terminalUri,
 } from "./links.ts";
 import { isNative, openNativeLink } from "./native.ts";
 import { rpc } from "./rpc.ts";
@@ -10,6 +10,7 @@ import { rpc } from "./rpc.ts";
 interface Found {
   resolved: string;
   is_dir: boolean;
+  refusal?: string;
 }
 
 export interface LinkAction {
@@ -24,7 +25,11 @@ export interface LinkAction {
 function pathsFor(sid: number) {
   const cache = new Map<string, { until: number; hit: Found | null }>();
   const pending = new Map<string, Promise<Found | null>>();
+  // Keep the exact destination in the tooltip usable while the pointer rests
+  // on it. Leaving restores the normal TTL. Opening always checks the file again.
+  let active: { path: string; hit?: Found | null } | null = null;
   const get = (path: string) => {
+    if (active?.path === path && active.hit) return active.hit;
     const entry = cache.get(path);
     return entry && entry.until > Date.now() ? entry.hit : undefined;
   };
@@ -44,7 +49,27 @@ function pathsFor(sid: number) {
     }
     return Promise.all(paths.map((p) => pending.get(p) ?? get(p) ?? null));
   }
-  return { get, lookup };
+  function hover(path: string, show: (hit: Found) => void) {
+    const current = { path, hit: get(path) };
+    active = current;
+    if (current.hit) return show(current.hit);
+    // xterm may reuse the row's link provider reply after our cache expired.
+    void lookup([path]).then(([hit]) => {
+      if (active !== current || !hit) return;
+      current.hit = hit;
+      show(hit);
+    });
+  }
+  return { get, lookup, hover, leave() { active = null; } };
+}
+
+// Replay can redraw soft wraps as hard breaks at the previous width. A marker
+// follows that history as it scrolls, so two short, live output lines (such
+// as a list of files) don't get treated as fragments of the same path.
+const replayEnd = new WeakMap<Terminal, IMarker>();
+export function markReplayEnd(term: Terminal) {
+  replayEnd.get(term)?.dispose();
+  replayEnd.set(term, term.registerMarker(0));
 }
 
 /** Read the logical line across soft wraps, bounded by the longest URI.
@@ -77,7 +102,8 @@ function textLinks(term: Terminal, row: number) {
   while (cells.length > (bottom - top) * cols && !cells.at(-1)?.chars) cells.pop();
   const full = (r: number) => !!b.getLine(r)?.getCell(cols - 1)?.getChars();
   const before = top > 0 && (b.getLine(top)?.isWrapped || full(top - 1)) ? cellsOf(top - 1).at(-1)?.chars || " " : "";
-  const next = b.getLine(bottom + 1)?.translateToString(false, 0, MAX_LINK) ?? "";
+  const mayContinue = full(bottom) || bottom < (replayEnd.get(term)?.line ?? -1);
+  const next = mayContinue ? b.getLine(bottom + 1)?.translateToString(false, 0, MAX_LINK) ?? "" : "";
   return linkRanges(cells, cols, top, { before, next });
 }
 
@@ -89,6 +115,7 @@ export function installLinks(
   let hovered: { range: IBufferRange; uri: string } | null = null;
   const leave = () => {
     hovered = null;
+    paths.leave();
     el.removeAttribute("title");
   };
   term.options.linkHandler = {
@@ -119,10 +146,12 @@ export function installLinks(
       const provide = () => {
         if (seq !== request) return;
         const found = links.flatMap(({ range, link }) => {
-          const hit = link.kind === "path" ? paths.get(link.path) : null;
-          if (link.kind === "path" && !hit) return [];
-          const title = link.kind === "path" && hit ? hit.resolved + link.suffix : link.uri;
-          return [{ range, text: link.uri, activate() {}, hover() { el.title = title; }, leave }];
+          if (link.kind === "path" && !paths.get(link.path)) return [];
+          const hover = () => {
+            if (link.kind === "path") paths.hover(link.path, (hit) => el.title = hit.resolved + link.suffix);
+            else el.title = link.uri;
+          };
+          return [{ range, text: link.uri, activate() {}, hover, leave }];
         });
         callback(found.length ? found : undefined);
       };
@@ -161,14 +190,19 @@ export function installLinks(
       globalThis.open(link.uri, "_blank", "noopener,noreferrer");
       return;
     }
-    let target = link.uri;
     try {
-      if ("path" in link) {
-        // Check the exact displayed destination again, even on a cache hit.
-        const path = hit?.resolved ?? (link.kind === "file" ? link.uri : link.path);
+      let target = link.kind === "web" ? new URL(link.uri).href : link.uri;
+      // Native IPC is one-way. Surface refusals before handing off, including
+      // executable editor targets. Only editors may name a file yet to be created.
+      const path = "path" in link ? hit?.resolved ?? (link.kind === "file" ? link.uri : link.path)
+        : link.kind === "app" ? editorPath(link.uri) : null;
+      if (path) {
         const [current] = await rpc.call<(Found | null)[]>("link.resolve", { id: sid, paths: [path] });
-        if (!current) return error("File or folder not found: " + (hit?.resolved ?? link.path));
-        target = current.resolved;
+        if (current?.refusal) return error(current.refusal);
+        if ("path" in link) {
+          if (!current) return error("File or folder not found: " + (hit?.resolved ?? link.path));
+          target = current.resolved;
+        }
       }
       if (!openNativeLink(target)) await rpc.call("link.open", { target });
     } catch (e) {
@@ -176,53 +210,31 @@ export function installLinks(
     }
   }
 
-  // Keep a cold path's press until verification completes. If it was just
-  // ordinary text, give xterm the original button sequence back.
-  let pressed: { link: TerminalLink; hit?: Found | null; up?: MouseEvent } | null = null;
-  const replay = new WeakSet<MouseEvent>();
-  function pass(ev: MouseEvent) {
-    const copy = new MouseEvent(ev.type, ev);
-    replay.add(copy);
-    ev.target?.dispatchEvent(copy);
-  }
-  const plain = (ev: MouseEvent) => !ev.ctrlKey && !ev.shiftKey && !ev.altKey && !ev.metaKey;
+  // Decide at press time. An unverified path belongs to xterm, as do the
+  // second and third clicks that select a word or line.
+  let pressed: { link: TerminalLink; hit?: Found } | null = null;
+  const activates = (ev: MouseEvent) => ev.detail < 2 && !ev.shiftKey && !ev.altKey;
   el.addEventListener("mousedown", (ev) => {
-    if (ev.button !== 0 || replay.has(ev)) return;
+    if (ev.button !== 0) return;
     pressed = null;
-    if (!plain(ev)) return;
+    if (!activates(ev)) return;
     const link = at(ev);
     if (!link) return;
-    const hit = link.kind === "path" ? paths.get(link.path) : null;
-    if (link.kind === "path" && hit === null) return;
+    const hit = link.kind === "path" ? paths.get(link.path) : undefined;
+    if (link.kind === "path" && !hit) return;
     ev.preventDefault();
     ev.stopPropagation();
-    pressed = { link, hit };
-    if (link.kind === "path" && hit === undefined) {
-      const pending = pressed;
-      void paths.lookup([link.path]).then(([result]) => {
-        if (pressed !== pending) return;
-        pending.hit = result;
-        if (!result) {
-          pressed = null;
-          pass(ev);
-          if (pending.up) pass(pending.up);
-        } else if (pending.up) release(pending.up);
-      });
-    }
+    pressed = { link, hit: hit ?? undefined };
   }, true);
-  function release(ev: MouseEvent) {
-    if (!pressed || replay.has(ev) || ev.button !== 0) return;
+  el.addEventListener("mouseup", (ev) => {
+    if (!pressed || ev.button !== 0) return;
+    const { link, hit } = pressed;
+    pressed = null;
+    if (ev.detail >= 2) return;
     ev.preventDefault();
     ev.stopPropagation();
-    const { link, hit } = pressed;
-    if (link.kind === "path" && hit === undefined) {
-      pressed.up = ev;
-      return;
-    }
-    pressed = null;
-    if (plain(ev) && at(ev)?.uri === link.uri) void open(link, hit);
-  }
-  el.addEventListener("mouseup", release, true);
+    if (activates(ev) && at(ev)?.uri === link.uri) void open(link, hit);
+  }, true);
 
   return async (ev: MouseEvent): Promise<LinkAction | null> => {
     const link = at(ev);

@@ -180,6 +180,7 @@ export async function linkChecks(a: Browser, shots: string, ok: (m: string) => v
   const osc = (uri: string, label: string) => `\x1b]8;;${uri}\x1b\\${label}\x1b]8;;\x1b\\`;
   const editor = "vscode://file" + file + ":10:2";
   const cols = await a.eval(`${M}.term(${sid}).cols`);
+  const launcher = await Deno.makeTempFile({ suffix: ".desktop" });
   const chunk = [
     "\x1b[2J\x1b[HFile: " + osc("file://localhost" + file + "?q#L10-L20", "source file"),
     "Code: " + osc(editor, "open editor"),
@@ -193,7 +194,9 @@ export async function linkChecks(a: Browser, shots: string, ok: (m: string) => v
     "Missing: absent/fake.rs",
     "Local: " + osc("muster://note/99997", "old note"),
     "Home: ~/",
-    "Cold: also/missing.rs",
+    "Cold: and/or v2/api",
+    "Blocked: " + osc("file://" + launcher, "desktop entry"),
+    "Extension: " + osc("vscode://ext/action", "unsafe command"),
   ].join("\r\n");
   await a.eval(`(() => {
     globalThis.__targets = []; globalThis.__copied = []; globalThis.__input = 0;
@@ -205,10 +208,10 @@ export async function linkChecks(a: Browser, shots: string, ok: (m: string) => v
   await a.wait(`(${M}.termText(${sid}) ?? '').includes('Local: old note')`);
   check(await a.eval(`${M}.term(${sid}).modes.mouseTrackingMode !== "none"`), "mouse reporting still on");
 
-  const pressOnly = async (marker: string, text: string) => {
+  const pressOnly = async (marker: string, text: string, modifiers = 0) => {
     const [x, y] = await at(marker, text);
-    await a.send("Input.dispatchMouseEvent", { type: "mousePressed", x, y, button: "left", clickCount: 1, buttons: 1 });
-    await a.send("Input.dispatchMouseEvent", { type: "mouseReleased", x, y, button: "left", clickCount: 1 });
+    await a.send("Input.dispatchMouseEvent", { type: "mousePressed", x, y, button: "left", clickCount: 1, buttons: 1, modifiers });
+    await a.send("Input.dispatchMouseEvent", { type: "mouseReleased", x, y, button: "left", clickCount: 1, modifiers });
   };
   const target = async (n: number, path: string) => {
     await a.wait(`globalThis.__targets.length === ${n}`, 3000);
@@ -223,16 +226,20 @@ export async function linkChecks(a: Browser, shots: string, ok: (m: string) => v
   await target(1, editor);
   await pressOnly("Local:", "old note");
   await a.wait(`[...document.querySelectorAll('.toast')].some(t => t.textContent.includes('Note 99997'))`);
-  await pressOnly("Relative:", "src/gui.rs");
+  await pressOnly("File:", "source file");
   await target(2, file);
-  ok("without a mousemove, OSC editor and Muster links and a cold relative path open from the clicked cell");
+  ok("without a mousemove, OSC editor, Muster and file links open from the clicked cell");
 
   await clickLink("File:", "source file", "links-5-file");
   await title(file + "#L10-L20");
   await target(3, file);
-  await clickLink("Relative:", "src/gui.rs");
-  await title(file + ":42:7");
+  const [rx, ry] = await at("Relative:", "src/gui.rs");
+  await a.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: rx, y: ry });
+  await a.wait(`${termEl}.title === ${JSON.stringify(file + ":42:7")}`);
+  await a.sleep(3100); // Longer than the path cache's TTL.
+  await pressOnly("Relative:", "src/gui.rs");
   await target(4, file);
+  ok("a verified path stays clickable while the pointer rests over the tooltip");
   await clickLink("Absolute:", file);
   await title(file + "#L10");
   await target(5, file);
@@ -256,6 +263,12 @@ export async function linkChecks(a: Browser, shots: string, ok: (m: string) => v
   check((await a.eval("globalThis.__input")) === 0, "no TUI press or release on any link kind");
   check(!(await a.eval(`${M}.term(${sid}).hasSelection()`)), "no stray selection");
   ok("plain and wrapped web and Muster links work on a plain click without sending mouse reports");
+
+  const opened = await a.eval("globalThis.__opened.length");
+  for (const mod of [2, 4]) await pressOnly("Web:", "https://", mod);
+  check((await a.eval("globalThis.__opened.length")) === opened + 2, "Ctrl and Meta each open the web link once");
+  check((await a.eval("globalThis.__input")) === 0, "modified link clicks don't reach the TUI");
+  ok("Ctrl-click and Command-click open web links even without a preceding move");
 
   const menu = async (marker: string, text: string, openLabel: string, copyLabel: string, index: number) => {
     const [x, y] = await at(marker, text);
@@ -289,8 +302,26 @@ export async function linkChecks(a: Browser, shots: string, ok: (m: string) => v
   check((await a.eval("globalThis.__targets.length")) === 8, "Shift drag selects without opening");
   await a.eval(`${M}.term(${sid}).clearSelection(); globalThis.__input = 0`);
   ok("home-relative paths resolve and Shift-drag selects link text");
-  await pressOnly("Cold:", "also/missing.rs");
+  await clickLink("Blocked:", "desktop entry");
+  await a.wait(`[...document.querySelectorAll('.toast')].some(t => t.textContent.includes("Refused to open executable") && t.textContent.includes("Copy full path"))`);
+  await menu("Blocked:", "desktop entry", "Open file", "Copy full path", 1);
+  check((await a.eval("globalThis.__copied.at(-1)")) === launcher, "blocked launchers remain copyable");
+  await Deno.remove(launcher);
+  await clickLink("Extension:", "unsafe command");
+  await title("");
+  check((await a.eval("globalThis.__targets.length")) === 8, "launcher and editor extension were never sent to the opener");
+  ok("launchers show a refusal, Copy full path still works and extension actions are ignored");
+
+  // Listen inside the capture handler's boundary. Synthetic replay would be untrusted.
+  await a.eval(`(() => {
+    globalThis.__input = 0; globalThis.__mouse = [];
+    const t = ${M}.term(${sid}).element;
+    for (const type of ["mousedown", "mouseup"]) t.addEventListener(type, ev => globalThis.__mouse.push(ev.isTrusted), { capture: true, once: true });
+  })()`);
+  await pressOnly("Cold:", "and/or");
   await a.wait("globalThis.__input >= 2");
+  check(await a.eval("globalThis.__mouse.length === 2 && globalThis.__mouse.every(Boolean)"), "xterm got the original events on unverified prose");
+  ok("uncached path-shaped prose receives the original mouse events");
   await a.eval("globalThis.__input = 0");
   const [mx, my] = await at("Missing:", "absent/fake.rs");
   await a.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: mx, y: my });
@@ -301,6 +332,15 @@ export async function linkChecks(a: Browser, shots: string, ok: (m: string) => v
   await a.wait("globalThis.__input >= 2");
   check((await a.eval("globalThis.__targets.length")) === 8, "missing path is ordinary text");
   ok("a missing plain path is left to the terminal");
+
+  // Disable mouse tracking so xterm's normal second press selects a word.
+  await a.eval(`${M}.term(${sid}).write("\\x1b[?1000l\\x1b[?1006l")`);
+  await a.wait(`${M}.term(${sid}).modes.mouseTrackingMode === "none"`);
+  const [wx, wy] = await at("Web:", "example");
+  await a.clickAt(wx, wy, { count: 2 });
+  await a.wait(`${M}.term(${sid}).hasSelection()`);
+  check((await a.eval("globalThis.__opened.length")) === opened + 3, "double-click opens only once");
+  ok("the second click selects the word in xterm without opening the link again");
 }
 
 /** Links in a note's text: hovering one says what Ctrl+click opens, Ctrl underlines it, Ctrl+click
@@ -556,18 +596,18 @@ if (import.meta.main) {
       const r = ${M}.rpc, call = r.call.bind(r);
       window.__fallback = [];
       r.call = (m, p) => { if (m === "link.open") window.__fallback.push(p.target); return call(m, p); };
-      ${M}.term(${sid}).write("\\x1b[2J\\x1b[Hhttps://example.org/native");
+      ${M}.term(${sid}).write("\\x1b[2J\\x1b[Hhttps://bücher.de/native");
     })()`);
-    await a.wait(`${M}.term(${sid}).buffer.active.getLine(${M}.term(${sid}).buffer.active.viewportY).translateToString(true).startsWith("https://example.org/native")`);
+    await a.wait(`${M}.term(${sid}).buffer.active.getLine(${M}.term(${sid}).buffer.active.viewportY).translateToString(true).startsWith("https://bücher.de/native")`);
     const screen = await a.rect(`.term-el[data-sid="${sid}"] .xterm-screen`);
     if (!screen) throw new Error("missing native test terminal");
     await a.clickAt(screen.x + 20, screen.y + 8);
     await a.wait('window.__messages.length === 1');
-    check(await a.eval('window.__messages[0].open === "https://example.org/native" && window.__messages[0].secret === "mock-window" && !window.__fallback.length'), "authenticated native open");
+    check(await a.eval('window.__messages[0].open === "https://xn--bcher-kva.de/native" && window.__messages[0].secret === "mock-window" && !window.__fallback.length'), "authenticated native open");
     await a.eval("window.__musterNative.ipc = 3");
     await a.clickAt(screen.x + 20, screen.y + 8);
-    await a.wait('window.__fallback[0] === "https://example.org/native" && window.__messages.length === 1');
-    ok("native IPC 4 sends authenticated opens, older native windows use the daemon fallback");
+    await a.wait('window.__fallback[0] === "https://xn--bcher-kva.de/native" && window.__messages.length === 1');
+    ok("native IPC 4 sends authenticated opens and IPC 3 uses the daemon fallback, both with ASCII IDN hosts");
     const errors = a.console.filter((l) => /^(error|exception)/.test(l));
     if (errors.length) throw new Error("console errors:\n  " + errors.join("\n  "));
     console.log("link checks passed");

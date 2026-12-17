@@ -465,23 +465,29 @@ transcripts and pasted elsewhere (src/links.rs, web/src/links.ts):
 - **On a question or PR card**: click an underlined label to see the live panel, note text or
   recent terminal output over the card. Back or Esc returns to the card. The question's own
   links work the same way. Web links open in the browser. See [Links on a card](#questions).
-- **In a terminal**, left-click without modifiers to open a link. Muster takes the press and
-  release before the program can receive mouse reports. Shift-drag still selects text and
-  middle-click still pastes. Hover to see the destination, especially when a hyperlink's label
-  differs from its address. Right-click for Open and Copy at the top of the terminal menu.
+- **In a terminal**, click a link to open it. Ctrl-click and ⌘-click also work. Muster takes
+  the first press and release before the program can receive mouse reports. The second click
+  in a double-click goes to the terminal for word selection. Shift-drag still selects text
+  and middle-click still pastes. Hover to see the destination. Right-click for Open and Copy
+  at the top of the terminal menu.
 - **Web and app links** work in OSC 8 hyperlinks from Antigravity, Codex and Claude Code.
   Written-out HTTP(S) and Muster addresses also work across soft wraps. Muster addresses stay
-  inside Muster. Web links go to the browser. App links such as `vscode://`, `cursor://`,
-  `windsurf://`, `obsidian://` and `mailto:` go unchanged to the desktop's registered handler.
+  inside Muster. Web links go to the browser. Editor links must name an absolute local path
+  using `vscode://file/`, `vscode-insiders://file/`, `cursor://file/`, `windsurf://file/` or
+  `zed://file/`, optionally with a line and column. For example, `vscode://file/tmp/main.rs:8:2`
+  goes unchanged to VS Code. Extension actions and remote editor commands are blocked.
+  A `mailto:` link can name one simple address without headers.
   Only open external links you trust. New Codex sessions run with `features.tui_workspace=false`
   so Codex's workspace panel doesn't take over link clicks.
 - **Files and folders** open in the desktop's default application. A local `file://` hyperlink
   can include escaped spaces, a query and a line range. A missing target shows a message.
   Plain paths like `/tmp/report.txt`, `~/src/` and `web/src/links.ts:42:7` become links only
-  after Muster finds them on disk. Relative paths use the tab's live directory, then its
+  after Muster verifies them on hover. Until then the terminal receives clicks as usual.
+  Relative paths use the tab's live directory, then its
   starting directory, the channel folder and its repository root. Hover shows the full path
   with any `:line`, `:line:column` or `#L10-L20` suffix. Open and Copy full path use the
-  filesystem path alone.
+  filesystem path alone. Muster refuses to open executable files, launchers, installer images
+  and application bundles directly. You can still right-click and choose Copy full path.
 - **In a note**, Muster and web addresses open on Ctrl+click or Ctrl+Enter ("Notes", "Links").
 - **Gone**: a link to a deleted note, a closed panel or tab, or an agent that doesn't exist (or
   has never started) shows a short message saying so.

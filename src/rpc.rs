@@ -800,7 +800,7 @@ async fn dispatch_inner(hub: &Arc<Hub>, who: &Principal, method: &str, params: V
             #[derive(Deserialize)]
             struct P { target: String }
             let p: P = parse(params)?;
-            tokio::task::spawn_blocking(move || crate::gui::open_link(&p.target, || None)).await??;
+            tokio::task::spawn_blocking(move || crate::gui::open_link(&p.target, None)).await??;
             Ok(json!({}))
         }
         "session.spawn" => {

@@ -1,4 +1,4 @@
-import { terminalUri } from "../src/links.ts";
+import { launcherPath, terminalUri } from "../src/links.ts";
 import { type Addon } from "../src/addons.ts";
 import { iconNames } from "../src/panels/kit/icons.ts";
 // Dev-only mock daemon: serves web/dist and speaks the client protocol with in-memory state.
@@ -2401,7 +2401,11 @@ async function handle(method: string, p: any, ws?: WebSocket): Promise<unknown> 
         for (const resolved of path.startsWith("/") ? [path] : dirs.map((d) => d + "/" + path.replace(/^\.\//, ""))) {
           try {
             const stat = await Deno.stat(resolved);
-            if (stat.isDirectory || stat.isFile) return { resolved, is_dir: stat.isDirectory };
+            if (stat.isDirectory || stat.isFile) {
+              const blocked = launcherPath(resolved) || stat.isFile && ((stat.mode ?? 0) & 0o111) !== 0;
+              const refusal = blocked ? `Refused to open executable or app bundle directly: ${resolved} (use Copy full path)` : undefined;
+              return { resolved, is_dir: stat.isDirectory, refusal };
+            }
           } catch { /* try the next directory */ }
         }
         return null;

@@ -16,7 +16,7 @@ import { isRightButtonReport, RIGHT_BUTTON } from "./mousereport.ts";
 import { copyText } from "./util.ts";
 import { measure, metricsEnabled, onMetricsFlush } from "./metrics.ts";
 import type { MusterLink } from "./links.ts";
-import { installLinks, type LinkAction } from "./terminal_links.ts";
+import { installLinks, type LinkAction, markReplayEnd } from "./terminal_links.ts";
 
 const MAX_WEBGL = 10;
 
@@ -220,7 +220,7 @@ function create(sid: number): Entry {
   const search = new SearchAddon();
   term.loadAddon(fit);
   term.loadAddon(search);
-  const linkAt = installLinks(term, el, sid, linkListener, terminalError);
+  const linkAt = installLinks(term, el, sid, (link, sid) => linkListener(link, sid), (msg) => terminalError(msg));
   try {
     term.loadAddon(new Unicode11Addon());
     term.unicode.activeVersion = "11";
@@ -420,7 +420,10 @@ function installQueryHandlers(term: Terminal, inReplay: () => boolean, setReplay
   const p = term.parser;
   p.registerOscHandler(REPLAY_OSC, (data) => {
     if (data === `${REPLAY_NONCE};start`) setReplay(true);
-    else if (data === `${REPLAY_NONCE};end`) setReplay(false);
+    else if (data === `${REPLAY_NONCE};end`) {
+      setReplay(false);
+      markReplayEnd(term);
+    }
     return true;
   });
   // Always swallowed: the daemon is the only responder.

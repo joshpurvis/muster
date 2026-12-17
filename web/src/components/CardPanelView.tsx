@@ -191,8 +191,7 @@ function CardBody({ c }: { c: Item }) {
   const { tab, question: q, pr: p, action: a, data: d } = c;
   const now = clock.value, read = p?.github?.at;
   const age = now - (read ?? d.updated_at);
-  const number = p ? "#" + p.number : q ? q.number : "A" + a!.id;
-  const context = { tab, card: number };
+  const context = { tab, card: c.number };
   const open = p ? stillWaits(p) : d.status === "open";
   const action = a?.primary_action;
   const details = [
@@ -244,7 +243,7 @@ function CardBody({ c }: { c: Item }) {
             <span class="chip">
               <SymbolIcon name={c.kind} />
               {c.type}
-              {!a && " · " + number}
+              {" · " + c.number}
               {d.est_minutes != null && " · about " + d.est_minutes + " min"}
             </span>
             {d.due_at != null && (
@@ -300,7 +299,7 @@ function CardBody({ c }: { c: Item }) {
           )}
           <details class="a-sect">
             <summary>Details</summary>
-            <p>{number} · {c.who} · {new Date(d.created_at).toLocaleString()}</p>
+            <p>{c.number} · {c.who} · {new Date(d.created_at).toLocaleString()}</p>
             {(q || p) && <RewriteDetails card={(q || p)!} />}
             {p && (
               <button

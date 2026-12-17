@@ -248,6 +248,7 @@ function Row({ c, first }: { c: Item; first: boolean }) {
         <span class="ty">
           <SymbolIcon name={c.kind} />
           {c.type}
+          <span class="a-num">{c.number}</span>
         </span>
       </div>
       <h4>{c.title}</h4>

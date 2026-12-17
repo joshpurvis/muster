@@ -1698,7 +1698,7 @@ pub fn unfinished(hub: &Hub) -> Vec<Unfinished> {
             delivering: p.outbox.iter().enumerate()
                 .filter(|(_, n)| n.delivery.status == DeliveryStatus::Delivering).map(|(i, _)| i).collect(),
             merging: (p.status == Status::Merging).then(|| p.merge.as_ref().map_or(0, |m| m.at)),
-            fresh: p.outbox.iter().any(|n| n.delivery.status == DeliveryStatus::Delivering && n.delivery.fresh.is_some()),
+            fresh: p.outbox.iter().any(|n| n.delivery.unfinished() && n.delivery.fresh.is_some()),
         })
     }).collect()
 }

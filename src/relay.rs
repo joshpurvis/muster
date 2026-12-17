@@ -462,8 +462,9 @@ pub fn kept_transcript(hub: &Hub, a: &Agent) -> Option<String> {
     let id = a.resume_id.as_deref().filter(|id| agents::valid_resume_id(id))?;
     let home = crate::account_profiles::own_home()?;
     let path = match a.kind {
-        SessionKind::Antigravity => home.join(".gemini/antigravity-cli/brain").join(id)
-            .join(".system_generated/logs/transcript_full.jsonl"),
+        SessionKind::Antigravity => [".gemini/antigravity-cli/brain", ".gemini/antigravity/brain"].iter()
+            .map(|brain| home.join(brain).join(id).join(".system_generated/logs/transcript_full.jsonl"))
+            .find(|f| f.is_file())?,
         SessionKind::Claude => {
             let dir = a.account_profile_id
                 .and_then(|p| hub.account_profiles().ok()?.into_iter().find(|x| x.id == p))
@@ -497,6 +498,8 @@ fn letter_text(l: &Letter<'_>, fresh: Option<&Fresh>, note: Option<&str>) -> Str
 /// An answer to a question waiting this long since the human's own prompt in the conversation
 /// leaves that conversation alone (they worked in it lately).
 pub const HUMAN_RECENT_MS: i64 = 24 * 60 * 60 * 1000;
+/// An Antigravity size reading counts only if it is no older than this before the last turn.
+const AGY_SIZE_SLACK_MS: i64 = 10 * 60_000;
 /// Keys typed into the agent this recently: the human is at it (as for a schedule's fresh start).
 const HUMAN_TYPING_MS: u128 = 120_000;
 
@@ -589,6 +592,11 @@ pub fn rule_verdict(f: &FreshFacts, rule: Rule) -> Verdict {
     if !f.claude && !f.antigravity {
         return Keep("only Claude and Antigravity agents report their conversation's size");
     }
+    // Antigravity reports no task counts: a command it started can still run while it looks idle,
+    // and a restart would kill it. Asleep, nothing runs.
+    if f.antigravity && !f.asleep {
+        return Keep("a running Antigravity agent may have a task under way that Muster can't see");
+    }
     let Some(tokens) = f.tokens else { return Keep("its conversation's size is unknown") };
     match f.cold_for {
         Some(_) if tokens < crate::cache::FRESH_ANSWER_MIN_TOKENS => return Keep("its conversation is small"),
@@ -649,7 +657,12 @@ pub fn fresh_facts(hub: &Hub, a: &Agent, session: Option<&SessionInfo>, now: i64
         // Since it last came to rest or talked to its model (the human's keys count as `typing`);
         // asleep, since its last turn (stopping the process isn't activity).
         idle_for: info.last_turn_at.map(|t| (now - if live { crate::sleep::idle_since(info, None) } else { t }).max(0)),
-        tokens: hub.agents().context_size(a, hub.session_run(info.id)),
+        tokens: hub.agents().context_reading(a, hub.session_run(info.id))
+            // Antigravity's reading is bound to the run, not the conversation: one from well before
+            // the last turn may be an earlier conversation's (a report lost since), so it is unknown.
+            .filter(|c| a.kind != SessionKind::Antigravity
+                || c.observed_at.zip(info.last_turn_at).is_some_and(|(seen, turn)| seen + AGY_SIZE_SLACK_MS >= turn))
+            .map(|c| c.tokens),
         others_waiting: !f.queue_idle || f.deliveries > 0 || f.waking,
         typing: keys || (idle && f.draft),
         human_prompt_at: hub.agents().human_prompt_at(a.id),
@@ -1100,8 +1113,11 @@ mod tests {
         assert_eq!(keep(&FreshFacts { tokens: None, ..c() }, false), "its conversation's size is unknown");
         assert_eq!(keep(&FreshFacts { claude: false, ..c() }, false), "only Claude and Antigravity agents report their conversation's size");
         // Antigravity reports its size too: an answer or a card's result follows the same rule.
-        let agy = FreshFacts { claude: false, antigravity: true, ..c() };
+        let agy = FreshFacts { claude: false, antigravity: true, idle: false, asleep: true, ..c() };
         assert_eq!(fresh_verdict(&agy, false), fresh_verdict(&c(), false));
+        // Only asleep: running, a command it started may still be going.
+        assert_eq!(keep(&FreshFacts { idle: true, asleep: false, ..agy.clone() }, false),
+            "a running Antigravity agent may have a task under way that Muster can't see");
         assert_eq!(keep(&FreshFacts { tokens: None, ..agy.clone() }, false), "its conversation's size is unknown");
         // Mid-turn, starting, waiting on the human, exited without being asleep: never restarted.
         assert_eq!(keep(&FreshFacts { idle: false, ..c() }, false), "it is in a turn, starting, or not running");

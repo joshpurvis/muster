@@ -2573,9 +2573,17 @@ mod tests {
         // Reported by its tab (src/hub.rs `record_antigravity_usage`), for the run it still has.
         hub.agents().record_context(a.id, crate::agents::ContextSize {
             conversation: String::new(), session: Some(3), tokens: 277_400, run: hub.session_run(3),
-            window_size: Some(1_048_576), observed_at: Some(now), api_ms: None,
+            window_size: Some(1_048_576), observed_at: Some(now - idle - 60 * MIN), api_ms: None,
         }).unwrap();
+        // A reading from an hour before its last turn may be an earlier conversation's: unknown.
         let d = answered(&hub, m).await;
+        assert_eq!((d.fresh, resume_of(&hub, &a).as_deref()), (None, Some("conv-old")));
+        hub.agents().record_context(a.id, crate::agents::ContextSize {
+            conversation: String::new(), session: Some(3), tokens: 277_400, run: hub.session_run(3),
+            window_size: Some(1_048_576), observed_at: Some(now - idle + MIN), api_ms: None,
+        }).unwrap();
+        let k = ask_n(&hub, 3, 3);
+        let d = answered(&hub, k).await;
         let f = d.fresh.expect("a new conversation");
         assert_eq!((f.why.as_str(), f.replaces.as_deref()),
             ("the old one was cold and large, about 277k tokens and idle 3 h", Some("conv-old")));

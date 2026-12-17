@@ -1432,7 +1432,9 @@ Antigravity agent whose conversation is cold (its prompt cache has likely expire
 whether or not the cold warnings are shown: docs/PROTOCOL.md "Cold prompt cache") and at least
 100,000 tokens (its last request's input: for Claude as its status line reported it for that
 conversation, a report that arrives after a newer one, or without the run's API time to order it
-by, being dropped; for Antigravity as its tab's usage report gave it for the run it still has),
+by, being dropped; for Antigravity as its tab's usage report gave it for the run it still has, no older than ten
+minutes before its last turn, and only while the agent is asleep: running, a command it started
+may still be going where Muster can't see it),
 Muster starts the agent in a new
 conversation first, the way Start fresh does (persona, memory and the start lock as usual), and
 the answer is that conversation's first message: it is queued under the same hold of the start

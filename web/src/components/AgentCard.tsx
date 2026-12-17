@@ -16,13 +16,16 @@ import {
   schedulesSupported,
   scheduleToOpen,
   sessions,
+  sessionsByChannel,
+  agents,
+  revealChannelRow,
   windowPrefs,
 } from "../state.ts";
 import * as A from "../actions.ts";
 import { agentBilling, agentStatus, ago, firstLine, OPENROUTER_BADGE, pendingMove } from "../agents.ts";
 import { cacheDot, CACHE_DOT_LABEL, idleText, isCold, wakeCold } from "../cache.ts";
 import { sortSchedules } from "../schedules.ts";
-import { cardKey } from "../sidebar.ts";
+import { cardKey, sessionSummary } from "../sidebar.ts";
 import type { Agent, Channel } from "../types.ts";
 import { KIND_LABEL } from "../types.ts";
 import { cx, tildify } from "../util.ts";
@@ -61,7 +64,7 @@ export function agentFacts(a: Agent, now: number) {
   const cold = !!s && (st.asleep ? wakeCold(s, cacheNow()) : isCold(s, cacheNow()));
   const dot = s && st.live ? cacheDot(s, cacheNow(), windowPrefs.value?.cache_warn !== false) : null;
   const time = st.since !== null ? ago(st.since, now) : null;
-  return { s, st, cold, dot, status: time ? `${st.label} · ${time}` : st.label };
+  return { s, st, cold, dot, time, status: time ? `${st.label} · ${time}` : st.label };
 }
 
 /** Today's agent dot: its session's state and cache colour, half filled asleep, hollow stopped. */
@@ -189,6 +192,11 @@ export function closeCard(focusRow = false) {
 export function openCardByKey(agent: number) {
   clearTimeout(openTimer);
   clearTimeout(closeTimer);
+  const channel = agents.peek().find((a) => a.id === agent)?.channel_id;
+  if (channel && !rowButton(agent)) {
+    revealChannelRow(channel);
+    requestAnimationFrame(() => rowButton(agent)?.scrollIntoView({ block: "nearest" }));
+  }
   const row = rowButton(agent);
   row?.scrollIntoView({ block: "nearest" });
   agentCard.value = { agent, byKey: true, n: (agentCard.peek()?.n ?? 0) + 1 };
@@ -379,6 +387,11 @@ export function AgentCard(
           </span>
         )}
       </div>
+      {channel && (sessionsByChannel.value.get(channel.id) ?? [])
+        .filter((other) => other.id !== a.session_id && other.state !== "exited")
+        .map((other) => <div key={other.id} class="ac-line ac-session">
+          <StateDot state={other.state} /> {sessionSummary(other)}
+        </div>)}
       {move && <div class="ap-move ac-line" data-tip={moveTip(move)}>{move.text}<span class="sr-only">. {moveTip(move)}</span></div>}
       {billing.badge && (
         <div class="ac-line">

@@ -1,3 +1,5 @@
+import { aggregateState } from "./model.ts";
+import { KIND_LABEL, needsHuman, STATE_LABEL } from "./types.ts";
 // The sidebar's one list (docs/UI.md "Channels sidebar"): each channel in its saved order, with
 // the named agent that owns it, agents whose channel isn't in this window after them, the
 // "Needs you" box, and what each agent's row flags. Pure functions, tested in sidebar_test.ts.
@@ -161,4 +163,26 @@ export function cardKey(key: string, where: "row" | "card", onButton = true): "o
   if (key === "Escape") return "close";
   if (key === "ArrowLeft" && onButton) return "close";
   return null;
+}
+
+/** A row describes the whole channel, independent of cache lifetime and agent ownership.
+ * A stopped or sleeping owner only speaks for the channel when every session has ended. */
+export function channelActivity(items: SessionInfo[], owner?: string) {
+  const state = aggregateState(items);
+  const attention = items.filter((s) => needsHuman(s.state)).length;
+  const working = items.filter((s) => s.state === "working").length;
+  let label: string;
+  if (attention > 1) label = `${attention} need you`;
+  else if (state === "asking_question") label = "Question";
+  else if (state === "needs_approval") label = "Needs approval";
+  else if (working > 1 && !attention) label = `${working} working`;
+  else if (!state || state === "exited") label = owner ?? (state ? "Exited" : "No sessions");
+  else label = STATE_LABEL[state];
+  return { state, label: label[0].toUpperCase() + label.slice(1), attention, working };
+}
+
+export function sessionSummary(s: SessionInfo) {
+  const kind = KIND_LABEL[s.kind];
+  const who = s.name.toLowerCase() === kind.toLowerCase() ? kind : `${s.name} (${kind})`;
+  return `${who} · ${STATE_LABEL[s.state]}`;
 }

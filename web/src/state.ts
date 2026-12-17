@@ -681,7 +681,16 @@ export function tabChannel(tab: number): number | null {
   return s ? savedChannel(s, tab) : null;
 }
 
+/** Jump, Needs you and schedule links must also reach rows in closed folders. */
+export function revealChannelRow(id: number) {
+  const folders = channelLayout.peek()?.sidebar.folders;
+  if (folders?.some((f) => f.collapsed && f.members.includes(id))) {
+    updateSidebar({ folders: folders.map((f) => f.members.includes(id) ? { ...f, collapsed: false } : f) });
+  }
+}
+
 export function selectChannel(id: number) {
+  revealChannelRow(id);
   const s = channelLayout.peek();
   if (!s || (id !== 0 && !windowChannels.peek().some((c) => c.id === id))) return;
   batch(() => {

@@ -1,35 +1,35 @@
 import { useRef, useState } from "preact/hooks";
 import {
-  activeChannelId, agents, agentsSupported, channelLayout, channels, channelsPanelOpen, cacheNow, hereIds, meta, overlay,
-  prefs, schedules, schedulesSupported, sessionsByChannel, toast, unread, updateSidebar, windowChannels, windowPrefs,
+  activeChannelId, agents, agentsSupported, channelLayout, channelsPanelOpen, hereIds, meta, overlay,
+  prefs, schedules, schedulesSupported, sessionsByChannel, unread, updateSidebar, windowChannels,
   workspaceById,
 } from "../state.ts";
-import { CACHE_DOT_LABEL, channelCacheDot } from "../cache.ts";
-import { needsHuman, type Channel } from "../types.ts";
-import { aggregateState } from "../model.ts";
-import { rpc } from "../rpc.ts";
+import type { Channel } from "../types.ts";
+import { FolderHeader, moveItems, NewFolder } from "./ChannelFolders.tsx";
+import { channelDrag } from "./channelDrag.ts";
+import { folderOf } from "../layout/channelFolders.ts";
 import * as A from "../actions.ts";
 import { SIDEBAR_MAX, SIDEBAR_MIN, sidebarWidth } from "../layout/channels.ts";
 import { allSessions } from "../layout/tree.ts";
 import { drag } from "../layout/dnd.tsx";
 import {
-  IconArchive, IconChannels, IconChevron, IconClock, IconMore, IconNote, IconPlus, IconShieldAlert, IconSpark,
+  IconArchive, IconChannels, IconChevron, IconClock, IconFolder, IconMore, IconNote, IconPlus, IconShieldAlert, IconSpark,
 } from "../icons.tsx";
 import { notes, notesSupported } from "../notes.ts";
 import { endedSupported } from "../ended.ts";
-import { cardKey, otherName, rowChip, type RowChip as Chip, sidebarRows, type SidebarRow } from "../sidebar.ts";
+import { cardKey, channelActivity, sessionSummary, otherName, rowChip, type RowChip as Chip, sidebarRows, type SidebarRow } from "../sidebar.ts";
 import { cx, tildify } from "../util.ts";
-import { InlineEdit, StateDot } from "./common.tsx";
+import { InlineEdit } from "./common.tsx";
 import { contextMenu, openMenuAt, type MenuItem } from "./Menu.tsx";
 import { Feed, useNow } from "./Agents.tsx";
 import { UsageCard } from "./AccountProfiles.tsx";
 import { NeedsYou, scheduleHeaderItems, SchedulesPausedNotice } from "./Schedules.tsx";
 import {
-  AgentCard, agentCard, AgentDot, agentFacts, channelHere, closeCard, hoverCard, leaveCard, openCardByKey,
+  AgentCard, agentCard, agentFacts, channelHere, closeCard, hoverCard, leaveCard, openCardByKey,
   rowAgentAction, rowFocusOut, rowMenuItems,
 } from "./AgentCard.tsx";
 
-/** From this width the rows show each agent's state and time, cold, and its schedule count. */
+/** Wide rows add elapsed time, cache warnings, schedule counts and tab counts. */
 const WIDE = 300;
 
 function channelViewItems(): MenuItem[] {
@@ -42,11 +42,12 @@ function channelViewItems(): MenuItem[] {
 
 /** The Channels header's ⋯ (and its right-click): new channel, agent and schedule, the schedules'
  * pause and settings, session communication, and hiding. */
-function headerItems(): MenuItem[] {
+function headerItems(newFolder: () => void): MenuItem[] {
   const ag = agentsSupported.value;
   const sch = scheduleHeaderItems();
   return [
     { label: "New channel…", keys: "Alt+Shift+N", run: () => A.newTabDialog() },
+    { label: "New folder…", run: newFolder },
     ...(ag ? ["sep" as const, { label: "New agent…", run: () => A.newAgentDialog() }] : []),
     ...sch,
     ...(ag ? [{ label: "Session communication…", run: () => (overlay.value = { kind: "communication" }) }] : []),
@@ -88,7 +89,7 @@ export function Sidebar() {
       <UsageCard />
       <div class="sidebar-edge" role="separator" aria-label="Sidebar width" aria-orientation="vertical"
         aria-valuemin={SIDEBAR_MIN} aria-valuemax={SIDEBAR_MAX} aria-valuenow={side.width} tabIndex={0}
-        data-tip="Drag to widen: wider rows show each agent's state and schedules"
+        data-tip="Drag to see tab counts, elapsed time and schedules"
         onPointerDown={resize} onDblClick={() => updateSidebar({ width: sidebarWidth(NaN) })}
         onKeyDown={(e) => {
           if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(e.key)) return;
@@ -104,21 +105,38 @@ export function Sidebar() {
  * "Needs you" box above them while anything waits for the human. */
 function ChannelsPanel({ now }: { now: number }) {
   const open = channelsPanelOpen.value;
+  const [creating, create] = useState(false);
+  const newFolder = () => {
+    updateSidebar({ channels: true });
+    create(true);
+  };
+  const header = () => headerItems(newFolder);
+  const folders = channelLayout.value?.sidebar.folders ?? [];
   const list = windowChannels.value;
   const rows = sidebarRows(list, agentsSupported.value ? agents.value : []);
+  const groups = new Map<number, SidebarRow[]>();
+  for (const row of rows) {
+    const id = row.channel ? folderOf(folders, row.channel.id) : -1;
+    if (!groups.has(id)) groups.set(id, []);
+    groups.get(id)!.push(row);
+  }
+  const renderRows = (group: number) => groups.get(group)?.map((r) =>
+    <Row key={r.key} row={r} group={group} context={r.channel ? qualifier(r.channel, list) : null} now={now} />);
   const fallback = channelLayout.value?.layouts[0];
   return (
-    <section class="channels-panel" aria-label="Channels" {...contextMenu(headerItems)}>
+    <section class="channels-panel" aria-label="Channels" {...contextMenu(header)}>
       <div class="ap-head">
         <button type="button" class="sidebar-heading" aria-expanded={open} onClick={A.toggleChannelsPanel}>
           <IconChevron size={12} class={open ? "open" : ""} /><IconChannels size={14} /><span>Channels</span>
           <span class="ap-count">{list.length}</span>
         </button>
+        <button type="button" class="ap-icon-btn" aria-label="New folder" data-tip="New channel folder"
+          onClick={newFolder}><IconFolder size={14} /></button>
         <button type="button" class="ap-icon-btn" aria-label="New channel" data-tip="New channel" data-keys="Alt+Shift+N"
           onClick={() => A.newTabDialog()}><IconPlus size={13} /></button>
         <button type="button" class="ap-icon-btn ap-head-more" aria-label="Channels menu" aria-haspopup="menu"
           data-tip={agentsSupported.value ? "New agent or schedule, pause all, settings" : "New channel"}
-          onClick={(e) => openMenuAt(e.currentTarget, headerItems(), { minWidth: 210, alignRight: false })}>
+          onClick={(e) => openMenuAt(e.currentTarget, header(), { minWidth: 210, alignRight: false })}>
           <IconMore size={13} />
         </button>
       </div>
@@ -127,7 +145,7 @@ function ChannelsPanel({ now }: { now: number }) {
         <NeedsYou now={now} openAgent={openCardByKey} />
         <nav aria-label="Channels" onKeyDown={(e) => {
           const t = e.target as HTMLElement;
-          if (!t.matches(".channel-select")) return;
+          if (!t.matches(".channel-select, .folder-toggle")) return;
           const id = Number(t.closest<HTMLElement>(".channel-row")?.dataset.agentId);
           if (id && cardKey(e.key, "row") === "open") {
             e.preventDefault();
@@ -136,12 +154,23 @@ function ChannelsPanel({ now }: { now: number }) {
           if (e.key === "Escape" && agentCard.peek()) return closeCard();
           if (!["ArrowUp", "ArrowDown", "Home", "End"].includes(e.key)) return;
           e.preventDefault();
-          const all = [...e.currentTarget.querySelectorAll<HTMLButtonElement>(".channel-select")];
+          const all = [...e.currentTarget.querySelectorAll<HTMLButtonElement>(".channel-select, .folder-toggle")];
           const i = all.indexOf(t as HTMLButtonElement);
           all[e.key === "Home" ? 0 : e.key === "End" ? all.length - 1 :
             Math.max(0, Math.min(all.length - 1, i + (e.key === "ArrowDown" ? 1 : -1)))]?.focus();
         }}>
-          {rows.map((r) => <Row key={r.key} row={r} context={r.channel ? qualifier(r.channel, list) : null} now={now} />)}
+          {creating && <NewFolder done={() => create(false)} />}
+          {folders.map((f) => {
+            const ids = (groups.get(f.id) ?? []).map((r) => r.channel!.id);
+            return <div key={f.id} class="channel-folder">
+              <FolderHeader folder={f} ids={ids} />
+              {!f.collapsed && (ids.length ? renderRows(f.id) :
+                <div class="folder-empty" data-folder={f.id}>Drop channels here</div>)}
+            </div>;
+          })}
+          {folders.length > 0 && <div class="unfiled-head" data-folder="0">Unfiled</div>}
+          {renderRows(0)}
+          {renderRows(-1)}
           {!rows.length && <div class="ap-empty">
             Keep a project's terminals, notes and panels together.
             <button type="button" class="side-create" onClick={() => A.newTabDialog()}><IconPlus size={12} /> New channel</button>
@@ -189,8 +218,7 @@ function channelItems(c: Channel, rename: () => void): MenuItem[] {
     { label: "New channel in this project…",
       run: () => A.newTabDialog(false, workspaceById.peek().get(c.workspace_id)?.path ?? c.cwd) },
     "sep",
-    { label: "Move up", disabled: !canReorder(c, -1), run: () => reorder(c, -1) },
-    { label: "Move down", disabled: !canReorder(c, 1), run: () => reorder(c, 1) },
+    ...moveItems(c.id),
     "sep",
     { label: "Archive channel…", danger: true, run: () => A.archiveChannelAsk(c) },
   ];
@@ -201,42 +229,42 @@ function channelItems(c: Channel, rename: () => void): MenuItem[] {
 const DOUBLE_MS = 450;
 
 /** A channel (with its agent, if one owns it), or an agent whose channel isn't in this window. */
-function Row({ row, context, now }: { row: SidebarRow; context: string | null; now: number }) {
+function Row({ row, group, context, now }: { row: SidebarRow; group: number; context: string | null; now: number }) {
   const { channel: c, agent: a } = row;
   const [editing, setEditing] = useState(false);
   const ref = useRef<HTMLDivElement>(null);
   const clickTimer = useRef(0);
   const items = c ? sessionsByChannel.value.get(c.id) ?? [] : [];
-  const attention = items.filter((s) => needsHuman(s.state)).length;
-  const state = aggregateState(items);
-  const cache = state === "idle"
-    ? channelCacheDot(items, cacheNow(), windowPrefs.value?.cache_warn !== false) : null;
+  const dragged = useRef(false);
+  const facts = a ? agentFacts(a, now) : null;
+  const activity = channelActivity(c ? items : facts?.s ? [facts.s] : [], facts?.st.label);
+  const { state, label: status, attention } = activity;
+  const ownerOnly = facts && (!c || !items.some((s) => s.state !== "exited" && s.id !== a?.session_id));
   const active = !!c && activeChannelId.value === c.id;
   const count = c && channelLayout.value?.layouts[c.id] ? allSessions(channelLayout.value.layouts[c.id].root).length : 0;
   const d = drag.value;
-  const own = c ? channelItems(c, () => setEditing(true)) : [];
-  const menu = (): MenuItem[] => a
-    ? rowMenuItems(a, c, [...own, ...(own.length ? ["sep" as const] : []), ...channelViewItems()])
-    : [...own, "sep", ...channelViewItems()];
+  const menu = (): MenuItem[] => {
+    const own = c ? channelItems(c, () => setEditing(true)) : [];
+    const items = [...own, ...(own.length ? ["sep" as const] : []), ...channelViewItems()];
+    return a ? rowMenuItems(a, c, items) : items;
+  };
   const cardOpen = !!a && agentCard.value?.agent === a.id;
-  const facts = a ? agentFacts(a, now) : null;
   const chip = a && schedulesSupported.value ? rowChip(a.id, schedules.value, prefs.value.hiddenRuns) : null;
   const other = otherName(c, a);
   const name = c?.name ?? a!.name;
-  const label = a
-    ? [
-      `${name}${other ? `, agent ${other}` : ", agent"}`,
-      facts!.status,
-      facts!.cold ? "prompt cache likely expired" : null,
-      c ? (attention ? `${attention} need you` : `${count} ${count === 1 ? "tab" : "tabs"}`) : "no channel in this window",
-      chip?.label,
-    ].filter(Boolean).join(", ")
-    : undefined;
+  const label = [
+    a ? `${name}${other ? `, agent ${other}` : ", agent"}` : name,
+    ownerOnly ? facts.status : status,
+    ownerOnly ? null : items.map(sessionSummary).join(" · "),
+    facts?.cold ? "prompt cache likely expired" : null,
+    c ? `${count} ${count === 1 ? "tab" : "tabs"}` : "no channel in this window",
+    chip?.label,
+  ].filter(Boolean).join(", ");
   // The channel opens at once; starting or bringing back its agent waits out a double-click.
   const open = (e: MouseEvent) => {
     clearTimeout(clickTimer.current);
     // The second click of a double-click: it renames (dblclick), nothing more.
-    if (e.detail >= 2) return;
+    if ((dragged.current && e.detail > 0) || e.detail >= 2) return;
     if (c) A.openChannel(c.id);
     const act = a ? rowAgentAction(a, c, hereIds.peek()) : null;
     if (!act) return;
@@ -254,8 +282,8 @@ function Row({ row, context, now }: { row: SidebarRow; context: string | null; n
   };
   return <div ref={ref} class={cx("channel-row", active && "active", c && unread.value.has(c.id) && !active && "unread",
     c && d?.channel === c.id && "channel-drop", a && "agent-row", cardOpen && "card-open")}
-    data-channel-id={c?.id} data-agent-id={a?.id} data-agent={a?.name}
-    onMouseEnter={a ? () => hoverCard(a.id) : undefined} onMouseLeave={a ? leaveCard : undefined}
+    data-group={group} data-channel-id={c?.id} data-agent-id={a?.id} data-agent={a?.name}
+    onMouseEnter={a ? () => { if (!document.body.classList.contains("dragging")) hoverCard(a.id); } : undefined} onMouseLeave={a ? leaveCard : undefined}
     onFocusOut={a ? (e) => rowFocusOut(a.id, e.currentTarget, e.relatedTarget as HTMLElement | null) : undefined}
     {...contextMenu(menu)}>
     {editing && c ? <div class="channel-rename"><InlineEdit fields={[{ value: c.name, label: "Channel name" }]}
@@ -265,18 +293,25 @@ function Row({ row, context, now }: { row: SidebarRow; context: string | null; n
         aria-haspopup={a ? "dialog" : undefined} aria-expanded={a ? cardOpen : undefined}
         aria-controls={cardOpen ? `agent-card-${a!.id}` : undefined} aria-keyshortcuts={a ? "ArrowRight" : undefined}
         data-tip={a ? undefined :
-          `${c!.name} · ${tildify(c!.cwd, meta.value.home)}${c!.branch ? ` · ${c!.branch}` : ""}${attention ? ` · ${attention} need you` : ""}${cache ? ` · ${CACHE_DOT_LABEL[cache]}` : ""}`}
-        onClick={open} onDblClick={c ? rename : undefined}>
-        {a ? <AgentDot a={a} /> : <StateDot state={state} cache={cache} />}
+          [label, tildify(c!.cwd, meta.value.home), c!.branch].filter(Boolean).join(" · ")}
+        onPointerDown={c ? (e) => {
+          dragged.current = false;
+          channelDrag(e, c.id, () => { dragged.current = true; clearTimeout(clickTimer.current); });
+        } : undefined}
+        onClick={open} onDblClick={c ? () => { if (!dragged.current) rename(); } : undefined}>
+        <span aria-hidden="true" class={cx("dot", state ? `st-${state}` : "dot-none",
+          facts?.st.asleep && ownerOnly && "dot-asleep")} />
         {context ? <span class="channel-label">
           <span class="channel-name">{name}{other && <span class="channel-agent"> {other}</span>}</span>
           <span class="channel-context">{context}</span></span> :
           <span class="channel-name">{name}{other && <span class="channel-agent"> {other}</span>}</span>}
-        {facts && <span class="row-wide row-state">{facts.status}</span>}
+        <span class={cx("row-state", attention > 0 && "attention", state === "working" && "busy",
+          (state === "error" || state === "stuck") && "failed")}>
+          {status}{ownerOnly && <span class="row-wide">{facts.time && ` · ${facts.time}`}</span>}
+        </span>
         {facts?.cold && <span class="row-wide ap-cold row-cold">cold</span>}
         {chip && <RowChip chip={chip} onClick={() => openCardByKey(a!.id)} />}
-        {!c ? null : attention > 0 ? <span class="channel-attention" aria-label={`${attention} need you`}>{attention}</span> :
-          <span class="channel-count" aria-label={`${count} tabs`}>{count}</span>}
+        {c && <span class="row-wide channel-count" aria-label={`${count} tabs`}>{count}</span>}
       </button>}
     <button type="button" class="ap-icon-btn channel-more" aria-label={`Menu for ${name}`} aria-haspopup="menu"
       onClick={(e) => openMenuAt(e.currentTarget, menu(), { alignRight: false, minWidth: a ? 200 : undefined })}><IconMore size={12} /></button>
@@ -299,26 +334,4 @@ function RowChip({ chip, onClick }: { chip: Chip; onClick: () => void }) {
       {chip.count}
     </span>
   );
-}
-
-function canReorder(c: Channel, delta: number) {
-  const list = windowChannels.peek();
-  const i = list.findIndex((x) => x.id === c.id);
-  return i + delta >= 0 && i + delta < list.length;
-}
-
-async function reorder(c: Channel, delta: number) {
-  if (!canReorder(c, delta)) return;
-  const all = [...channels.peek()].sort((a, b) => a.sort_order - b.sort_order || a.id - b.id);
-  const shown = windowChannels.peek();
-  const neighbour = shown[shown.findIndex((x) => x.id === c.id) + delta];
-  const a = all.findIndex((x) => x.id === c.id), b = all.findIndex((x) => x.id === neighbour.id);
-  [all[a], all[b]] = [all[b], all[a]];
-  try {
-    await rpc.call("channel.reorder", { ids: all.map((x) => x.id) });
-    const order = new Map(all.map((x, i) => [x.id, i]));
-    channels.value = channels.peek().map((x) => ({ ...x, sort_order: order.get(x.id) ?? x.sort_order }));
-  } catch (e) {
-    toast("error", `Couldn't reorder channels: ${e instanceof Error ? e.message : e}`);
-  }
 }

@@ -120,8 +120,10 @@ try {
   const note = await r(a, "note.create", { title: "Project notes", channel_id: alpha, window_id: await a.eval(`${M}.windowId.value`) });
   const nt = -(2 ** 40 + note.id);
   await a.wait(`!!document.querySelector('[data-tab-sid="${nt}"]')`);
+  // The rail can leave the new tab outside the visible part of its strip.
+  await a.eval(`document.querySelector('[data-tab-sid="${nt}"]').scrollIntoView({ inline: 'center' })`);
   await a.click(`[data-tab-sid="${nt}"]`);
-  await a.wait(`!!document.querySelector('textarea[data-note-id="${note.id}"]')`);
+  await a.wait(`!!document.querySelector('textarea[data-note-id="${note.id}"]')?.getClientRects().length`);
   await a.click(`textarea[data-note-id="${note.id}"]`);
   await a.type("Keep this draft while I switch projects.");
   await select(a, beta);
@@ -141,17 +143,18 @@ try {
   ok("Dragging to a channel moves the terminal and its panels together");
 
   // Resize with the keyboard and restore both layouts on page reload.
-  await a.eval(`document.querySelector('.sidebar-divider').focus()`);
-  await a.key("Down");
-  const ratio = await a.eval(`${M}.channelLayout.value.sidebar.split`);
+  await a.eval(`document.querySelector('.sidebar-edge').focus()`);
+  await a.key("Right");
+  const width = await a.eval(`${M}.channelLayout.value.sidebar.width`);
+  check(width === 260, "keyboard widened the sidebar");
   const layouts = await a.eval(`JSON.stringify(${M}.channelLayout.value.layouts)`);
   await a.sleep(650);
   await a.goto(url);
   await a.wait(`!!document.querySelector('.app')`, 10000);
   check(await current(a) === beta, "selected channel persisted");
   check(await a.eval(`JSON.stringify(${M}.channelLayout.value.layouts)`) === layouts, "all layouts persisted");
-  check(await a.eval(`${M}.channelLayout.value.sidebar.split`) === ratio, "divider persisted");
-  ok("Reload restores selection, every channel layout and sidebar divider");
+  check(await a.eval(`${M}.channelLayout.value.sidebar.width`) === width, "width persisted");
+  ok("Reload restores selection, every channel layout and sidebar width");
 
   const empty = await create(a, "Scratch", "Empty");
   await a.wait(`!!document.querySelector('.empty-channel')`);

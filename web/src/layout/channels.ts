@@ -1,6 +1,7 @@
 // A window contains independently tiled channels. The split-tree reducers remain unchanged;
 // this envelope owns channel selection and the shared sidebar. Zero is the Notes fallback for
 // old, unassigned notes in a window with no channels (never a backend channel id).
+import { type ChannelFolder, readFolders } from "./channelFolders.ts";
 import { addonTab, parseCardTab } from "./tree.ts";
 import {
   allPanes, allSessions, emptyLayout, FIRST_PLACE, findPane, generalPlace, type LayoutState, parseLayout,
@@ -68,6 +69,7 @@ export interface TabHome {
 }
 
 export interface SidebarState {
+  folders?: ChannelFolder[];
   hidden: boolean;
   channels: boolean;
   /** The dock's width in CSS pixels (drag its right edge). Wider rows show more of each agent. */
@@ -305,6 +307,7 @@ export function loadChannelLayout(raw: unknown, channels: number[], tabs: TabHom
       ...(questionsAt ? { questionsAt: generalPlace(questionsAt) } : {}),
       ...(Object.keys(questionsIn).length ? { questionsIn } : {}),
       sidebar: {
+        ...(Array.isArray(side.folders) ? { folders: readFolders(side.folders, channels) } : {}),
         hidden: side.hidden === true,
         // The list now holds the agents too: a window that showed the old Agents section shows it.
         channels: side.channels !== false || (side as { agents?: unknown }).agents === true,

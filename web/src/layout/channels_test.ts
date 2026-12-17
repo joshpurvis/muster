@@ -1,3 +1,4 @@
+import { channelOrder } from "./channelFolders.ts";
 import {
   changeChannelLayout, folderChannel, followingChannel, loadChannelLayout, reconcileChannels, rememberPlace,
   savedChannel, sidebarWidth, type TabHome, type WindowLayoutState,
@@ -666,4 +667,22 @@ Deno.test("a note or panel a link brings in joins the clicked tab's group, ahead
   // Once there, a later reconcile (the link done, `into` gone) leaves it where it is.
   equal(sig(reconcileChannels(linked, [10], [...sessions, { id: noteTab(5), channel: 10, beside: 1 },
     { id: panelTab(6), channel: 10, beside: 2 }]).layouts[10].root), sig(linked.layouts[10].root));
+});
+
+Deno.test("window reload restores folders once per channel and drops stale members", () => {
+  const folder = { id: 1, name: "Work", collapsed: true, members: [1, 2, 3, 1] };
+  const folders = [folder, null, { id: 2, name: "Home", members: [2, 4] }, folder, { id: 3, name: "" }];
+  const state = loadChannelLayout({ v: 2, sidebar: { folders } }, [1, 2, 4, 5], []);
+  equal(state.sidebar.folders, [
+    { ...folder, members: [1, 2] },
+    { id: 2, name: "Home", collapsed: false, members: [4] },
+  ]);
+  equal(loadChannelLayout(state, [1, 2, 4, 5], []).sidebar, state.sidebar);
+});
+
+Deno.test("inserting into a folder keeps the slots of other folders and windows", () => {
+  const all = [1, 2, 3, 4, 5, 6];
+  equal(channelOrder(all, [1, 3, 5], 6, { folder: 1, anchor: 3 }), [1, 2, 6, 4, 3, 5]);
+  equal(channelOrder(all, [1, 3, 5], 1, { folder: 1, anchor: 3, after: true }), [3, 2, 1, 4, 5, 6]);
+  equal(channelOrder(all, [1, 3, 5], 1, { folder: 1, anchor: 99 }), all);
 });

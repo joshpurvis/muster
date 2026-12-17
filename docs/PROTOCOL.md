@@ -1269,8 +1269,12 @@ above. Each value is a whole number from 0 (never cold) to 1440 minutes. Older s
 get 60 for `antigravity`. A call such as `prefs.set {cache_ttl: {antigravity: 90}}` changes only
 the fields given. An out-of-range value or unknown key rejects the whole call.
 
-Antigravity uses the same cold send and wake warnings as other agents. Its cache estimate does
-not enable automated messages or trigger automatic resets or fresh conversations for answers.
+Antigravity uses the same cold send and wake warnings as other agents, and the cold-answer rule
+(docs/MCP.md "Questions for the human": answers and card results start a cold, large conversation
+fresh). Its cache estimate does not enable automated messages or trigger idle agent resets.
+Measured on this machine's transcripts (10 Nov to 17 Dec 2026, requests of 30k tokens and over):
+after 30 to 55 idle minutes 85% of Antigravity requests still read 80% or more from cache, after
+65 to 120 minutes 49%, after 2 to 6 hours 6%, after 6 hours none.
 
 **Cold sends.** When the injector submits a prompt Muster delivers (an agent message, a
 schedule run's message, panel events; not the human's own `session.send`) to a cold session, it
@@ -1294,7 +1298,7 @@ the last 24 hours, its size known from its status line, and either cold (past `c
 least 100,000 tokens, or warm, resting at least 15 minutes since its last turn (a follow-up
 within minutes belongs in the conversation that knows the work) and at least 200,000 tokens.
 Answers to questions keep warm conversations. Codex agents, agents of unknown size and plain
-sessions: never. Each agent is decided under the same per-agent lock as an answer and the start lock.
+sessions: never. Antigravity agents: answers and card results only, never an idle reset. Each agent is decided under the same per-agent lock as an answer and the start lock.
 
 - A running agent is put to sleep first, as `agent.sleep` does ("Sleep and wake"): the last
   check and the stop are one step against keys typed, messages and prompts on their way, and keys

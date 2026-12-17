@@ -9,10 +9,13 @@
 //!   the words (`check_reach`).
 //! - One delivery (`deliver`), and, after a restart that came while one was under way, whether it
 //!   got through (`found_after_restart`), so it is neither lost nor typed in twice.
-//! - The cold-answer rule (`FreshRule`, `fresh_verdict`), for answers to questions only: a named
-//!   agent whose conversation is cold (past its cache lifetime, src/cache.rs) and large (at least
-//!   `cache::FRESH_ANSWER_MIN_TOKENS`, from its status line: src/statusline.rs) gets the answer
-//!   in a new conversation, started the way Start fresh starts one (`agents::start_fresh_if`).
+//! - The cold-answer rule (`FreshRule`, `fresh_verdict`), for answers to questions, results of
+//!   pull request cards and outcomes of action cards (what the human's click sends back): a named
+//!   Claude or Antigravity agent whose conversation is cold (past its cache lifetime,
+//!   src/cache.rs) and large (at least `cache::FRESH_ANSWER_MIN_TOKENS`, from Claude's status
+//!   line, src/statusline.rs, or Antigravity's usage report) gets it in a new conversation,
+//!   started the way Start fresh starts one (`agents::start_fresh_if`). The message names the
+//!   file the old conversation is kept in (`kept_transcript`), to search, never to resume.
 //!   Only while it rests (idle or asleep) with nothing else waiting for it, and not when the
 //!   human typed into it in the last two minutes or had a prompt of their own taken in by it in
 //!   the last 24 hours. Whatever Muster can't tell keeps the current conversation. The decision
@@ -107,6 +110,10 @@ pub struct Fresh {
     /// finds that run still there knows the fresh start didn't happen yet.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run: Option<u64>,
+    /// The file the replaced conversation is kept in (`kept_transcript`), when Muster found it.
+    /// Saved with the decision, so the message reads the same after a backend restart.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kept: Option<String>,
 }
 
 pub const RETRY_WINDOW: i64 = 24 * 60 * 60_000;
@@ -419,7 +426,8 @@ pub struct Letter<'a> {
     pub envelope: &'a (dyn Fn(&str, Origin, u32) -> String + Sync),
     /// How that first line starts, whatever the sender (to find it in a queue).
     pub prefix: String,
-    /// The cold-answer rule, for the deliveries it covers (answers to questions; None for the rest).
+        /// The cold-answer rule, for the deliveries it covers (answers to questions, results of pull
+    /// request cards, outcomes of action cards; None for the rest).
     pub fresh: Option<FreshRule<'a>>,
 }
 
@@ -439,8 +447,33 @@ pub const READ_NOTES: &str = "Read your memory/ notes first";
 
 /// The first line of a message that starts a new conversation.
 pub fn fresh_line(f: &Fresh) -> String {
+    let kept = f.kept.as_ref().map(|path| format!(" The old conversation is kept in {path}: if a detail is \
+        missing, search that file for it (never read it whole, and never resume it: that re-reads all of it at full price)."))
+        .unwrap_or_default();
     format!("Muster started you in a new conversation for this message, because {}. \
-             {READ_NOTES}; the message below has everything it is about.", f.why)
+             {READ_NOTES}; the message below has everything it is about.{kept}", f.why)
+}
+
+/// The file agent `a`'s CLI keeps its current conversation in, when Muster finds it there:
+/// Antigravity's full transcript (checked with 1.5.13), or Claude Code's
+/// `projects/<project>/<id>.jsonl` in the agent's account folder
+/// (`account_profiles::has_conversation`). Only names are looked at; None for anything else.
+pub fn kept_transcript(hub: &Hub, a: &Agent) -> Option<String> {
+    let id = a.resume_id.as_deref().filter(|id| agents::valid_resume_id(id))?;
+    let home = crate::account_profiles::own_home()?;
+    let path = match a.kind {
+        SessionKind::Antigravity => home.join(".gemini/antigravity-cli/brain").join(id)
+            .join(".system_generated/logs/transcript_full.jsonl"),
+        SessionKind::Claude => {
+            let dir = a.account_profile_id
+                .and_then(|p| hub.account_profiles().ok()?.into_iter().find(|x| x.id == p))
+                .map_or_else(|| home.join(".claude"), |p| std::path::PathBuf::from(p.config_dir));
+            let file = format!("{id}.jsonl");
+            std::fs::read_dir(dir.join("projects")).ok()?.flatten().map(|p| p.path().join(&file)).find(|f| f.is_file())?
+        }
+        _ => return None,
+    };
+    path.is_file().then(|| path.to_string_lossy().into_owned())
 }
 
 /// The note an idle agent reset leaves for the new conversation (src/auto_reset.rs), `why` as
@@ -471,6 +504,8 @@ const HUMAN_TYPING_MS: u128 = 120_000;
 #[derive(Debug, Clone, Default)]
 pub struct FreshFacts {
     pub claude: bool,
+    /// An Antigravity agent: answers and card results follow the rule, idle agent resets don't.
+    pub antigravity: bool,
     /// Running and resting: idle, nothing queued.
     pub idle: bool,
     /// Running, but a sub-agent, a background task or a turn just typed in is under way (the
@@ -510,7 +545,8 @@ pub enum Verdict {
 /// Who asks `rule_verdict` whether to replace a resting agent's conversation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Rule {
-    /// An answer to one of its questions: cold and at least `cache::FRESH_ANSWER_MIN_TOKENS`.
+    /// An answer to one of its questions, or a card's result: cold and at least
+    /// `cache::FRESH_ANSWER_MIN_TOKENS`.
     Answer,
     /// An answer the human asked to go into a new conversation: the resting checks only.
     Asked,
@@ -547,8 +583,11 @@ pub fn rule_verdict(f: &FreshFacts, rule: Rule) -> Verdict {
     if rule == Rule::Asked {
         return Verdict::Fresh { why: "the human asked for a fresh start".into(), size_k: None };
     }
-    if !f.claude {
-        return Keep("only Claude agents report their conversation's size");
+    if f.antigravity && rule == Rule::Sweep {
+        return Keep("idle agent resets cover Claude agents only");
+    }
+    if !f.claude && !f.antigravity {
+        return Keep("only Claude and Antigravity agents report their conversation's size");
     }
     let Some(tokens) = f.tokens else { return Keep("its conversation's size is unknown") };
     match f.cold_for {
@@ -601,6 +640,7 @@ pub fn fresh_facts(hub: &Hub, a: &Agent, session: Option<&SessionInfo>, now: i64
     let idle = live && agents::session_idle(info);
     FreshFacts {
         claude: a.kind == SessionKind::Claude,
+        antigravity: a.kind == SessionKind::Antigravity,
         idle,
         working: live && (info.subagents > 0 || info.background > 0 || f.active_at.is_some_and(|at| at >= info.state_since)),
         asleep: !live && a.asleep_at.is_some(),
@@ -688,7 +728,8 @@ fn fresh_plan(hub: &Hub, to: &Agent, rule: &FreshRule<'_>) -> Result<Plan, Strin
         // A decision saved before a restart keeps its words (the message is found by them).
         (Verdict::Fresh { .. }, Some(f)) => Ok(Plan::Start { fresh: f.clone(), expect: to.resume_id.clone(), sized, asked }),
         (Verdict::Fresh { why, .. }, None) => {
-            let fresh = Fresh { why, replaces: to.resume_id.clone(), run: to.session_id.and_then(|s| hub.pty_generation(s)) };
+            let fresh = Fresh { why, replaces: to.resume_id.clone(), run: to.session_id.and_then(|s| hub.pty_generation(s)),
+                kept: kept_transcript(hub, &sized_as(to, &sized)) };
             if let Err(e) = (rule.save)(Some(&fresh)) {
                 tracing::warn!(agent = to.name, "not starting a new conversation: saving the decision failed: {e:#}");
                 return Ok(Plan::Current);
@@ -1027,7 +1068,7 @@ mod tests {
     /// A named Claude agent at rest, its cache gone 3 hours ago, 216k tokens, nothing else going on.
     fn cold_large() -> FreshFacts {
         FreshFacts {
-            claude: true, idle: true, working: false, asleep: false, cold_for: Some(3 * HOUR), idle_for: Some(3 * HOUR),
+            claude: true, antigravity: false, idle: true, working: false, asleep: false, cold_for: Some(3 * HOUR), idle_for: Some(3 * HOUR),
             tokens: Some(216_003), others_waiting: false, typing: false, human_prompt_at: None, reset_due: false, now: NOW,
         }
     }
@@ -1057,7 +1098,11 @@ mod tests {
         assert_eq!(keep(&FreshFacts { cold_for: None, tokens: Some(199_999), ..c() }, false), "its prompt cache is still warm");
         assert_eq!(keep(&FreshFacts { tokens: Some(99_999), ..c() }, false), "its conversation is small");
         assert_eq!(keep(&FreshFacts { tokens: None, ..c() }, false), "its conversation's size is unknown");
-        assert_eq!(keep(&FreshFacts { claude: false, ..c() }, false), "only Claude agents report their conversation's size");
+        assert_eq!(keep(&FreshFacts { claude: false, ..c() }, false), "only Claude and Antigravity agents report their conversation's size");
+        // Antigravity reports its size too: an answer or a card's result follows the same rule.
+        let agy = FreshFacts { claude: false, antigravity: true, ..c() };
+        assert_eq!(fresh_verdict(&agy, false), fresh_verdict(&c(), false));
+        assert_eq!(keep(&FreshFacts { tokens: None, ..agy.clone() }, false), "its conversation's size is unknown");
         // Mid-turn, starting, waiting on the human, exited without being asleep: never restarted.
         assert_eq!(keep(&FreshFacts { idle: false, ..c() }, false), "it is in a turn, starting, or not running");
         assert_eq!(keep(&FreshFacts { working: true, ..c() }, false), "it has a sub-agent, a background task or a new turn under way");
@@ -1107,7 +1152,12 @@ mod tests {
         assert_eq!(sweep_keep(&FreshFacts { tokens: None, ..warm(250_000, grace) }), "its conversation's size is unknown");
         // A Codex agent: never.
         assert_eq!(sweep_keep(&FreshFacts { claude: false, ..warm(250_000, grace) }),
-            "only Claude agents report their conversation's size");
+            "only Claude and Antigravity agents report their conversation's size");
+        // An Antigravity agent: answers and card results only, cold or warm.
+        assert_eq!(sweep_keep(&FreshFacts { claude: false, antigravity: true, ..warm(250_000, grace) }),
+            "idle agent resets cover Claude agents only");
+        assert_eq!(sweep_keep(&FreshFacts { claude: false, antigravity: true, ..cold_large() }),
+            "idle agent resets cover Claude agents only");
         // Mid-turn, queued, typing, a reset or move already due: never.
         let w = || warm(250_000, grace);
         assert_eq!(sweep_keep(&FreshFacts { idle: false, ..w() }), "it is in a turn, starting, or not running");
@@ -1146,12 +1196,25 @@ mod tests {
             text: &text, envelope: &envelope, prefix: String::new(),
             fresh: Some(FreshRule { asked: false, decided: None, save: &save }) };
         assert_eq!(letter_text(&l, None, None), "Answer to your question Q1: a.");
-        let f = Fresh { why: "the old one was cold and large, about 216k tokens and idle 3 h".into(), replaces: Some("c-1".into()), run: None };
+        let f = Fresh { why: "the old one was cold and large, about 216k tokens and idle 3 h".into(), replaces: Some("c-1".into()), run: None, kept: None };
         let t = letter_text(&l, Some(&f), None);
         assert!(t.starts_with("Muster started you in a new conversation for this message, because the old one was cold and large, \
             about 216k tokens and idle 3 h. Read your memory/ notes first;"), "{t}");
         assert!(t.ends_with("\n\nAnswer to your question Q1: a."), "{t}");
         // Built again for the same decision (after a restart): the same text, so it is found.
         assert_eq!(t, letter_text(&l, Some(&f.clone()), None));
+        // The old conversation's file, when Muster found it: to search, never to resume.
+        let kept = Fresh { kept: Some("/home/u/brain/c-1/transcript_full.jsonl".into()), ..f };
+        let t = letter_text(&l, Some(&kept), None);
+        assert!(t.contains("the message below has everything it is about. The old conversation is kept in \
+            /home/u/brain/c-1/transcript_full.jsonl: if a detail is missing, search that file for it (never read it whole, \
+            and never resume it: that re-reads all of it at full price).\n\nAnswer to your question Q1: a."), "{t}");
+    }
+
+    #[test]
+    fn an_older_saved_decision_reads_without_the_kept_file() {
+        let f: Fresh = serde_json::from_str(r#"{"why":"w","replaces":"c-1"}"#).unwrap();
+        assert_eq!(f.kept, None);
+        assert!(!serde_json::to_string(&f).unwrap().contains("kept"));
     }
 }

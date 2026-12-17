@@ -2498,8 +2498,13 @@ mod tests {
     /// A fresh start forgets its conversation and reports done (the fixture has no terminal
     /// host): `Registry::fake_fresh_start`.
     fn resting_claude(hub: &Arc<Hub>, name: &str, sid: SessionId, tokens: Option<u64>, idle: i64) -> Agent {
-        hub.agents().fake_fresh_start.store(true, std::sync::atomic::Ordering::Relaxed);
         let a = agent(hub, name, SessionKind::Claude, sid);
+        resting_claude_as(hub, &a, sid, tokens, idle)
+    }
+
+    /// `resting_claude` for an agent that exists already.
+    fn resting_claude_as(hub: &Arc<Hub>, a: &Agent, sid: SessionId, tokens: Option<u64>, idle: i64) -> Agent {
+        hub.agents().fake_fresh_start.store(true, std::sync::atomic::Ordering::Relaxed);
         hub.agents().update(hub.store(), a.id, |b| b.resume_id = Some("conv-old".into())).unwrap();
         let now = now_ms();
         hub.agents().set_asleep(hub.store(), a.id, Some(now - idle), None).unwrap();
@@ -2543,6 +2548,64 @@ mod tests {
         // This fixture has no terminal host, so the message itself isn't typed in here (the smoke
         // test runs it for real); what the human reads says the conversation was replaced.
         assert_eq!(d.to.as_deref(), Some("builder-2"));
+    }
+
+    #[tokio::test]
+    async fn an_answer_starts_a_cold_large_antigravity_agent_in_a_new_conversation() {
+        let hub = fixture();
+        crate::agy_switch::set(&hub, true, true).unwrap();
+        hub.agents().fake_fresh_start.store(true, std::sync::atomic::Ordering::Relaxed);
+        hub.edit_session_for_test(3, |i| i.kind = SessionKind::Antigravity);
+        let a = agent(&hub, "alpha", SessionKind::Antigravity, 3);
+        hub.agents().update(hub.store(), a.id, |b| b.resume_id = Some("conv-old".into())).unwrap();
+        let n = ask_n(&hub, 3, 1);
+        let m = ask_n(&hub, 3, 2);
+        let now = now_ms();
+        let idle = 3 * 60 * MIN;
+        hub.agents().set_asleep(hub.store(), a.id, Some(now - idle), None).unwrap();
+        hub.edit_session_for_test(3, |i| {
+            i.state = AgentState::Exited;
+            i.last_turn_at = Some(now - idle);
+        });
+        // Its size unknown (no usage report from this run yet): the conversation stays.
+        let d = answered(&hub, n).await;
+        assert_eq!((d.fresh, resume_of(&hub, &a).as_deref()), (None, Some("conv-old")));
+        // Reported by its tab (src/hub.rs `record_antigravity_usage`), for the run it still has.
+        hub.agents().record_context(a.id, crate::agents::ContextSize {
+            conversation: String::new(), session: Some(3), tokens: 277_400, run: hub.session_run(3),
+            window_size: Some(1_048_576), observed_at: Some(now), api_ms: None,
+        }).unwrap();
+        let d = answered(&hub, m).await;
+        let f = d.fresh.expect("a new conversation");
+        assert_eq!((f.why.as_str(), f.replaces.as_deref()),
+            ("the old one was cold and large, about 277k tokens and idle 3 h", Some("conv-old")));
+        assert_eq!(resume_of(&hub, &a), None);
+    }
+
+    #[tokio::test]
+    async fn an_action_cards_outcome_starts_a_cold_large_agent_in_a_new_conversation() {
+        use crate::cards::{human, tool};
+        let hub = fixture();
+        let a = agent(&hub, "builder-2", SessionKind::Claude, 2);
+        let args = |id: &str| json!({"title": "Send an invite", "project": "Slate", "external_id": id,
+            "summary": "The invitation is ready to send.", "note_to_self": "Check the list afterwards."});
+        tool(&hub, 2, "post_card", args("one")).unwrap();
+        tool(&hub, 2, "post_card", args("two")).unwrap();
+        let waited = |hub: Arc<Hub>, want: Option<&'static str>| async move {
+            for _ in 0..300 {
+                if hub.agents().by_id(a.id).unwrap().resume_id.as_deref() == want { return true }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            false
+        };
+        // Warm: the outcome goes into the conversation it has.
+        hub.agents().update(hub.store(), a.id, |b| b.resume_id = Some("conv-warm".into())).unwrap();
+        human(&hub, "card.complete", json!({"id": 1})).unwrap();
+        assert!(!waited(hub.clone(), None).await);
+        // Cold and large: a new one.
+        resting_claude_as(&hub, &a, 2, Some(216_003), 3 * 60 * MIN);
+        human(&hub, "card.complete", json!({"id": 2})).unwrap();
+        assert!(waited(hub.clone(), None).await, "the old conversation is forgotten");
     }
 
     #[tokio::test]
@@ -2901,7 +2964,7 @@ mod tests {
 
     fn decided() -> crate::relay::Fresh {
         crate::relay::Fresh { why: "the old one was cold and large, about 216k tokens and idle 3 h".into(), replaces: Some("conv-old".into()),
-            run: None }
+            run: None, kept: None }
     }
 
     #[tokio::test]

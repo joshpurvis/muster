@@ -469,7 +469,10 @@ fn notify(hub: &Arc<Hub>, poster: Who, label: String, text: String) {
                 format!("{prefix}from={from} origin={} hop={hop}]", origin.as_str())
             },
             prefix: prefix.clone(),
-            fresh: None,
+            // The cold-answer rule (src/relay.rs): a cold, large conversation gets the outcome
+            // in a new one. Nothing is saved for it: an outcome a backend restart cuts off is
+            // not sent again either way.
+            fresh: Some(relay::FreshRule { asked: false, decided: None, save: &|_| Ok(()) }),
         };
         let delivery = relay::deliver(&h, &letter).await;
         tracing::info!(?label,status=?delivery.status,"card outcome");

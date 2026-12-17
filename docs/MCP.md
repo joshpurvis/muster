@@ -1427,12 +1427,13 @@ its message was already queued, it is taken out and marked refused ("taken back"
 A message for a named agent that was removed, and another made with its name, in the moment
 before it is typed in is refused (as every agent message now is).
 
-**A cold, large conversation starts fresh.** When the answer goes to a named Claude agent whose
-conversation is cold (its prompt cache has likely expired by its lifetime in `prefs.cache_ttl`,
+**A cold, large conversation starts fresh.** When the answer goes to a named Claude or
+Antigravity agent whose conversation is cold (its prompt cache has likely expired by its lifetime in `prefs.cache_ttl`,
 whether or not the cold warnings are shown: docs/PROTOCOL.md "Cold prompt cache") and at least
-100,000 tokens (its last request's input, as its status line reported it for that conversation;
-a report that arrives after a newer one, or without the run's API time to order it by, is
-dropped), Muster starts the agent in a new
+100,000 tokens (its last request's input: for Claude as its status line reported it for that
+conversation, a report that arrives after a newer one, or without the run's API time to order it
+by, being dropped; for Antigravity as its tab's usage report gave it for the run it still has),
+Muster starts the agent in a new
 conversation first, the way Start fresh does (persona, memory and the start lock as usual), and
 the answer is that conversation's first message: it is queued under the same hold of the start
 lock, before any other message can start the agent. Every delivery check (accepted origins, hop
@@ -1449,8 +1450,13 @@ smaller ones. The same function, with one more line for warm conversations of 20
 over, decides idle agent resets when the owner turns them on (docs/PROTOCOL.md "Idle agent
 resets"). The message then starts with one line: `Muster started you in a new conversation
 for this message, because the old one was cold and large, about 216k tokens and idle 3 h. Read
-your memory/ notes first; the message below has everything it is about.`, and the answer's
-delivery says so (`delivery.fresh: {why, replaces, run}`; its note starts `started <agent> in a new
+your memory/ notes first; the message below has everything it is about.`, followed, when Muster
+finds the file the CLI keeps the old conversation in (Antigravity's
+`~/.gemini/antigravity-cli/brain/<id>/.system_generated/logs/transcript_full.jsonl`, Claude Code's
+`projects/<project>/<id>.jsonl` in the agent's account folder), by `The old conversation is kept
+in <path>: if a detail is missing, search that file for it (never read it whole, and never resume
+it: that re-reads all of it at full price).` The answer's
+delivery says so (`delivery.fresh: {why, replaces, run, kept?}`; its note starts `started <agent> in a new
 conversation, because ...`). The decision is saved with the delivery, with the run it replaces, before the agent is
 restarted, so a backend restart in between neither restarts it twice nor types the answer in
 twice (a restart that finds the old run still there decides again, on the old conversation's
@@ -1461,8 +1467,15 @@ an answer refused after a backend restart cut its fresh start off gives it back 
 restarting, giving back and queuing happen under one hold of the start lock. A second answer to the same agent waits for
 the first and goes into the new conversation. The same rule determines `asker_now.new_conversation`.
 An answer whose `into` is `fresh` (nothing sets it yet) gets a new conversation whatever the size,
-under the same resting checks. Other messages (`ask_agent`, `tell_agent`, `send_message`, late replies, quiet messages,
-schedules, reminders, pull request cards) always go into the current conversation.
+under the same resting checks.
+
+The same rule covers what the human's click sends back from the other cards: a pull request
+card's merge result (merged, or not and why) and "Changes asked" (saved with that message's
+delivery, and finished first after a backend restart, as an answer is), and an action card's
+outcome or a rejected question or pull request card (nothing is saved for those: an outcome a
+backend restart cuts off is not sent again either way). A stale notice, which no click sent,
+keeps the conversation. Other messages (`ask_agent`, `tell_agent`, `send_message`, late replies,
+quiet messages, schedules, reminders) always go into the current conversation.
 
 The message starts `Answer to your question Q<n>: <letter>) <option>.`, says who recorded it and
 quotes the words it recorded, then repeats the whole question (context, example, options with the

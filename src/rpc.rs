@@ -140,7 +140,7 @@ pub fn hello(hub: &Hub) -> Value {
     })
 }
 
-/// Methods that restart or stop Muster: refused to paired devices and to calls made on a
+/// Methods for the local owner (including restart and terminal links) refuse paired devices and calls made on a
 /// session's behalf (`from_session`, as the CLI sends inside a session); the MCP server has no
 /// tool for them and session tokens (MCP, hooks) can't reach this API. That is the whole
 /// guarantee: any process of this user that holds the client token (or runs `muster stop`
@@ -777,6 +777,32 @@ async fn dispatch_inner(hub: &Arc<Hub>, who: &Principal, method: &str, params: V
             Ok(json!({ "diff": hub.channel_diff(p.id).await? }))
         }
 
+        "link.resolve" => {
+            human_only(who, method, &params)?;
+            #[derive(Deserialize)]
+            struct P {
+                id: SessionId,
+                paths: Vec<String>,
+            }
+            let p: P = parse(params)?;
+            if p.paths.len() > crate::terminal_links::MAX_BATCH {
+                return Err(RpcError("too many paths".into()));
+            }
+            let s = hub.session(p.id).ok_or_else(|| RpcError(format!("no such session: {}", p.id)))?;
+            let channel = hub.channel(s.channel_id).map(|c| c.cwd).unwrap_or_default();
+            to_value(tokio::task::spawn_blocking(move || {
+                crate::terminal_links::resolve(&p.paths, s.live_cwd.as_deref(), &s.cwd, &channel)
+            }).await?)
+        }
+        "link.open" => {
+            human_only(who, method, &params)?;
+            if via != Via::Window { return Err(RpcError("open links in Muster's window".into())); }
+            #[derive(Deserialize)]
+            struct P { target: String }
+            let p: P = parse(params)?;
+            tokio::task::spawn_blocking(move || crate::gui::open_link(&p.target, || None)).await??;
+            Ok(json!({}))
+        }
         "session.spawn" => {
             if params["kind"] == "antigravity" && params["provider"] == "openrouter" {
                 return Err(RpcError("only Claude and Codex sessions can run on OpenRouter".into()));
@@ -1824,12 +1850,12 @@ fn widening(method: &str) -> bool {
 }
 
 /// The WebSocket calls the router checks the window for before they run (`from_window`): those
-/// that make or widen unattended work (`widening`), and the settings only a click there changes
+/// that open external links, make or widen unattended work (`widening`), and settings only a click there changes
 /// as asked: idle agent resets (`prefs.set {auto_reset}`) and automated messages to Antigravity
 /// (`prefs.set {antigravity_messaging}`, what the ⋯ menu sends, and `antigravity_messaging.set`).
 fn by_window(method: &str, params: &Value) -> bool {
     widening(method)
-        || matches!(method, "antigravity_messaging.set" | "card_writer.set")
+        || matches!(method, "antigravity_messaging.set" | "card_writer.set" | "link.open")
         || (method == "prefs.set" && ["auto_reset", "antigravity_messaging"].iter().any(|k| params.get(*k).is_some()))
 }
 
@@ -3269,6 +3295,24 @@ mod tests {
 
     async fn call(hub: &Arc<Hub>, method: &str, params: Value) -> Result<Value, String> {
         dispatch(hub, &Principal::Local, method, params).await.map_err(|e| e.0)
+    }
+
+    #[tokio::test]
+    async fn terminal_link_access_and_resolution() {
+        let (hub, _st) = fixture();
+        assert!(by_window("link.open", &json!({})));
+        let p = json!({"target":"javascript:bad"});
+        assert!(call(&hub, "link.open", p.clone()).await.unwrap_err().contains("window"));
+        let err = dispatch_via(&hub, &Principal::Local, "link.open", p, Via::Window).await.unwrap_err();
+        assert!(err.0.contains("unsafe"));
+        for method in ["link.resolve", "link.open"] {
+            assert!(devices::method_scope(method).is_none());
+            assert!(call(&hub, method, json!({"from_session":1})).await.unwrap_err().contains("session"));
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let result = call(&hub, "link.resolve", json!({"id":1, "paths":[dir.path(), "missing/file"]})).await.unwrap();
+        assert_eq!(result, json!([{"resolved":dir.path(), "is_dir":true}, null]));
+        assert!(call(&hub, "link.resolve", json!({"id":1, "paths":vec!["a"; 65]})).await.unwrap_err().contains("too many"));
     }
 
     const SCHED: Prov = Prov { origin: Origin::Schedule, hop: 1, msg_id: None };

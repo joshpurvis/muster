@@ -54,6 +54,7 @@ import { STATE_LABEL } from "../types.ts";
 import { connStatus } from "../rpc.ts";
 import * as A from "../actions.ts";
 import * as terms from "../terms.ts";
+import type { LinkAction } from "../terminal_links.ts";
 import { drag, startTabDrag } from "./dnd.tsx";
 import { InlineEdit, SessionDot } from "../components/common.tsx";
 import { type MenuItem, openMenu, openMenuAt } from "../components/Menu.tsx";
@@ -190,6 +191,7 @@ function tabMenu(s: SessionInfo, c: Channel | undefined, paneId: string, tabsInG
 
 /** Right-click menu of a group's terminal (also over programs that track the mouse). */
 function bodyMenu(
+  link: LinkAction | null,
   paneId: string,
   s: SessionInfo,
   multi: boolean,
@@ -221,6 +223,13 @@ function bodyMenu(
       submenu: splitMenu(s, "bottom", paneId, tabsInGroup),
     },
   ];
+  if (link) {
+    items.unshift(
+      { label: link.openLabel, run: link.open },
+      { label: link.copyLabel, run: () => A.copy(link.copy) },
+      "sep",
+    );
+  }
   if ((multi || zoomed) && !full) {
     items.push({
       label: zoomed ? "Restore layout" : "Zoom group",
@@ -297,13 +306,14 @@ export function Group(
     }
   };
 
-  const onContext = (e: MouseEvent) => {
+  const onContext = async (e: MouseEvent) => {
     if (!active || (e.target as HTMLElement).closest?.(".approval, .exited-bar, .input-paused-bar, .cache-bar, .findbar, input")) return;
     // Never the browser's own menu over a terminal. The right button is Muster's even over a
     // program that tracks the mouse; terms.ts keeps its reports from the program.
     e.preventDefault();
     A.focusGroup(pane.id);
-    openMenu({ x: e.clientX, y: e.clientY, items: bodyMenu(pane.id, active, multi, zoomed, tabs.length, fullscreen) });
+    const link = await terms.linkAt(active.id, e);
+    openMenu({ x: e.clientX, y: e.clientY, items: bodyMenu(link, pane.id, active, multi, zoomed, tabs.length, fullscreen) });
   };
 
   return (

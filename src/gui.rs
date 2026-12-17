@@ -54,9 +54,7 @@ pub fn run_window(
 /// dropped, since `xdg-open` would hand it to whatever program claims it.
 #[cfg_attr(not(feature = "gui"), allow(dead_code))]
 pub fn opens_in_browser(target: &str) -> bool {
-    let lower = target.get(..8).unwrap_or(target).to_ascii_lowercase();
-    (lower.starts_with("https://") || lower.starts_with("http://"))
-        && !target.chars().any(|c| c.is_whitespace() || c.is_control())
+    crate::terminal_links::web_uri(target)
 }
 
 /// Ask for activation only after accepting the link, while still handling the click.
@@ -65,9 +63,18 @@ fn web_link_command(target: &str, activation: impl FnOnce() -> Option<String>) -
     if !opens_in_browser(target) {
         return None;
     }
+    Some(desktop_command(target, activation()))
+}
+
+pub fn open_link(target: &str, activation: impl FnOnce() -> Option<String>) -> anyhow::Result<()> {
+    let target = crate::terminal_links::open_target(target)?;
+    spawn_detached(desktop_command(&target, activation()), None)
+}
+
+fn desktop_command(target: &str, activation: Option<String>) -> Command {
     let mut cmd = Command::new(if cfg!(target_os = "macos") { "open" } else { "xdg-open" });
     cmd.arg(target);
-    let token = activation().filter(|id| !id.is_empty());
+    let token = activation.filter(|id| !id.is_empty());
     // GIO's desktop launcher exports the same startup ID under both names.
     for key in ["XDG_ACTIVATION_TOKEN", "DESKTOP_STARTUP_ID"] {
         if let Some(id) = &token {
@@ -76,7 +83,7 @@ fn web_link_command(target: &str, activation: impl FnOnce() -> Option<String>) -
             cmd.env_remove(key);
         }
     }
-    Some(cmd)
+    cmd
 }
 
 #[cfg(feature = "gui")]
@@ -147,6 +154,8 @@ pub enum IpcMessage {
     /// The page claimed Muster window `.0` (`{"window": id}`); a reload of a frozen page asks
     /// for it again.
     Window(i64),
+    /// External link from the trusted main frame only.
+    Open(String),
 }
 
 #[cfg_attr(not(feature = "gui"), allow(dead_code))]
@@ -161,6 +170,9 @@ pub fn parse_ipc(body: &str, secret: &str) -> Option<IpcMessage> {
     }
     if let Some(w) = v.get("window").and_then(|w| w.as_i64()).filter(|w| *w > 0) {
         return Some(IpcMessage::Window(w));
+    }
+    if let Some(target) = v.get("open").and_then(|s| s.as_str()) {
+        return Some(IpcMessage::Open(target.to_owned()));
     }
     (v.get("close") == Some(&serde_json::Value::Bool(true))).then_some(IpcMessage::Close)
 }
@@ -195,7 +207,7 @@ pub fn init_script(origin: &str, token: &str, window: Option<i64>, secret: &str)
         format!("sessionStorage.setItem(\"muster.window\",{});", q(&w.to_string()))
     });
     format!(
-        "(function(){{try{{if(window===window.top&&location.origin==={o}){{window.__musterNative={{ipc:3,secret:{s}}};sessionStorage.setItem(\"muster.token\",{t});{win}}}}}catch(e){{}}}})();",
+        "(function(){{try{{if(window===window.top&&location.origin==={o}){{window.__musterNative={{ipc:4,secret:{s}}};sessionStorage.setItem(\"muster.token\",{t});{win}}}}}catch(e){{}}}})();",
         o = q(origin),
         s = q(secret),
         t = q(token)
@@ -913,6 +925,11 @@ mod native {
                     ..
                 } => *control_flow = ControlFlow::Exit,
                 Event::UserEvent(UserEvent::Title(title)) if !title.trim().is_empty() => window.set_title(&title),
+                Event::UserEvent(UserEvent::Ipc(IpcMessage::Open(target))) => {
+                    if let Err(err) = super::open_link(&target, super::link_activation) {
+                        eprintln!("muster: could not open link: {err}");
+                    }
+                }
                 Event::UserEvent(UserEvent::Ipc(IpcMessage::Decorations(on))) => window.set_decorations(on),
                 Event::UserEvent(UserEvent::Ipc(IpcMessage::Close)) => *control_flow = ControlFlow::Exit,
                 #[cfg(target_os = "linux")]
@@ -1027,7 +1044,7 @@ mod tests {
         assert!(s.contains(r#"sessionStorage.setItem("muster.token","ab\"c")"#), "{s}");
         assert!(!s.contains("muster.window"), "{s}");
         assert!(s.contains("window===window.top"), "{s}");
-        assert!(s.contains(r#"window.__musterNative={ipc:3,secret:"secret"};"#), "{s}");
+        assert!(s.contains(r#"window.__musterNative={ipc:4,secret:"secret"};"#), "{s}");
         let s = super::init_script("http://127.0.0.1:7433", "t", Some(3), "secret");
         assert!(s.contains(r#"sessionStorage.setItem("muster.window","3");"#), "{s}");
     }
@@ -1037,9 +1054,27 @@ mod tests {
         for ok in ["https://x.example/pr/1", "http://127.0.0.1:8750/promote", "HTTPS://X.EXAMPLE/"] {
             assert!(super::opens_in_browser(ok), "{ok}");
         }
-        for bad in ["file:///etc/passwd", "muster://panel/3", "javascript:alert(1)", "mailto:a@x.example", "ssh://x",
+        for bad in ["file:///etc/passwd", "muster://panel/3", "javascript:alert(1)", "mailto:a@x.example", "ssh://x", "vscode://file/a", "https://a@b/",
             "", "https://x.example/a b", "https://x.example/\n"] {
             assert!(super::web_link_command(bad, || panic!("requested activation for {bad}")).is_none(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn trusted_links_use_one_argument_and_a_fresh_token() {
+        use std::ffi::OsStr;
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("-a b");
+        std::fs::write(&file, "").unwrap();
+        for target in [file.to_str().unwrap(), "vscode://file/a:10"] {
+            assert!(!super::opens_in_browser(target));
+            let arg = crate::terminal_links::open_target(target).unwrap();
+            let cmd = super::desktop_command(&arg, Some("fresh".to_owned()));
+            assert!(cmd.get_args().eq([OsStr::new(target)]));
+            let env: std::collections::BTreeMap<_, _> = cmd.get_envs().collect();
+            for key in ["XDG_ACTIVATION_TOKEN", "DESKTOP_STARTUP_ID"] {
+                assert_eq!(env[OsStr::new(key)], Some(OsStr::new("fresh")));
+            }
         }
     }
 
@@ -1261,6 +1296,10 @@ mod tests {
     #[test]
     fn ipc_messages() {
         use super::{IpcMessage, parse_ipc};
+        let open = r#"{"open":"vscode://file/a","secret":"s"}"#;
+        assert_eq!(parse_ipc(open, "s"), Some(IpcMessage::Open("vscode://file/a".into())));
+        assert_eq!(parse_ipc(open, "wrong"), None);
+        assert_eq!(parse_ipc(r#"{"open":"file:///etc/passwd"}"#, "s"), None);
         assert_eq!(parse_ipc(r#"{"decorations":false,"secret":"s"}"#, "s"), Some(IpcMessage::Decorations(false)));
         assert_eq!(parse_ipc(r#"{"decorations":true,"secret":"s"}"#, "s"), Some(IpcMessage::Decorations(true)));
         assert_eq!(parse_ipc(r#"{"close":true,"secret":"s"}"#, "s"), Some(IpcMessage::Close));

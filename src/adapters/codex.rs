@@ -106,6 +106,8 @@ pub fn config_overrides(muster_bin: &str, daemon_url: &str, with_hooks: bool) ->
         // separately so read-only, workspace/network and full-access profiles keep their bounds.
         "approval_policy=\"on-request\"".to_string(),
         "approvals_reviewer=\"auto_review\"".to_string(),
+        // Muster handles terminal links, including paths printed by Codex.
+        "features.tui_workspace=false".to_string(),
     ];
     if with_hooks {
         let bin = sh_quote(muster_bin);
@@ -763,7 +765,9 @@ mod tests {
             == r#"hooks.Stop=[{hooks=[{type="command",command="'/opt/my apps/muster' hook codex Stop",timeout=10}]}]"#));
         assert_eq!(o[3], "mcp_servers.muster.tool_timeout_sec=1900");
         let without_hooks = config_overrides("/m", "http://x", false);
-        assert_eq!(without_hooks.len(), 6);
+        assert_eq!(without_hooks.len(), 7);
+        assert_eq!(without_hooks[6], "features.tui_workspace=false");
+        assert!(o.contains(&without_hooks[6]));
         assert_eq!(without_hooks[4], "approval_policy=\"on-request\"");
         assert_eq!(without_hooks[5], "approvals_reviewer=\"auto_review\"");
     }

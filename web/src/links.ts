@@ -43,6 +43,60 @@ export function findMusterLinks(text: string): { start: number; end: number; uri
   return out;
 }
 
+export type TerminalLink =
+  | { kind: "muster" | "web" | "app"; uri: string }
+  | { kind: "file" | "path"; uri: string; path: string; suffix: string };
+
+/** OSC 8 supplies an opaque target. Never infer a destination from the label.
+ * Keep app schemes in sync with src/terminal_links.rs. The daemon checks the file host. */
+export function terminalUri(uri: string): TerminalLink | null {
+  if (uri.length > 8192 || /[\s\\\p{Cc}]/u.test(uri)) return null;
+  if (parseMusterLink(uri)) return { kind: "muster", uri };
+  if (/^https?:\/\//i.test(uri)) {
+    return validWebAddress(uri) ? { kind: "web", uri } : null;
+  }
+  if (/^(?:(?:vscode|vscode-insiders|cursor|windsurf|obsidian|zed|subl|idea):\/\/.+|mailto:[^-].*)$/i.test(uri)) {
+    return { kind: "app", uri };
+  }
+  const m = /^(?:cci:\d+:\/\/)?file:\/\/[^/?#@:]*(\/[^?#]*)(?:\?[^#]*)?(#L\d+(?:-L\d+)?)?$/i.exec(uri);
+  if (!m) return null;
+  try {
+    const path = decodeURIComponent(m[1]);
+    if (/\p{Cc}/u.test(path)) return null;
+    return { kind: "file", uri, path, suffix: m[2] ?? "" };
+  } catch {
+    return null;
+  }
+}
+
+// Only path-shaped tokens go to the resolver. A slash or a filename extension
+// distinguishes them from prose, version numbers and standalone line numbers.
+const PATH_TOKEN = /(?:^|[\s("'`\[<{])((?:~\/|[\p{L}\p{N}_./@+])[\p{L}\p{N}_./@+-]*(?::\d+(?::\d+)?|#L\d+(?:-L\d+)?)?)(?=$|[\s)"'`\]}>!,;]|[.:](?=\s|$))/gu;
+
+/** Classify one of the already validated tokens returned by linkRanges. */
+export function terminalText(uri: string): TerminalLink {
+  if (uri.startsWith("muster://")) return { kind: "muster", uri };
+  if (/^https?:\/\//i.test(uri)) return { kind: "web", uri };
+  const suffix = /(?::\d+(?::\d+)?|#L\d+(?:-L\d+)?)$/.exec(uri)?.[0] ?? "";
+  return { kind: "path", uri, path: uri.slice(0, uri.length - suffix.length), suffix };
+}
+
+function terminalTokens(text: string) {
+  const addresses = findTextLinks(text);
+  const out: { start: number; end: number; uri: string }[] = addresses.filter((l) => l.kind === "muster" || terminalUri(l.uri));
+  let i = 0;
+  for (const m of text.matchAll(PATH_TOKEN)) {
+    const start = m.index + m[0].length - m[1].length;
+    const uri = m[1].replace(/\.+$/, "");
+    if (!uri || uri === "/" || uri.includes("//") || uri.length > 4096) continue;
+    if (!uri.includes("/") && !/\.[a-z][\w-]*(?:[:#]|$)/i.test(uri)) continue;
+    while (i < addresses.length && addresses[i].end <= start) i++;
+    if (i < addresses.length && addresses[i].start < start + uri.length) continue;
+    out.push({ start, end: start + uri.length, uri });
+  }
+  return out.sort((a, b) => a.start - b.start);
+}
+
 /** Links in one terminal row as 1-based, inclusive cell columns (xterm's `IBufferRange.x`).
  * `cells` are the row's cells left to right; a wide character takes two, the second with width 0
  * and no text, so columns after one differ from string offsets. `before` is the character just
@@ -64,9 +118,12 @@ export function linkColumns(
   });
   const n = before.length;
   const joined = next ? findMusterLinks(before + text + next) : [];
-  return findMusterLinks(before + text)
-    .filter((l) => l.start >= n && !joined.some((j) => j.start === l.start && j.uri !== l.uri))
-    .map((l) => ({ start: col[l.start - n] + 1, end: col[l.end - n - 1] + 1, uri: l.uri }));
+  return terminalTokens(before + text)
+    .filter((l) => l.start >= n && (!l.uri.startsWith("muster://") || !joined.some((j) => j.start === l.start && j.uri !== l.uri)))
+    .map((l) => {
+      const last = col[l.end - n - 1];
+      return { start: col[l.start - n] + 1, end: last + cells[last].width, uri: l.uri };
+    });
 }
 
 /** Links in a logical line (a row and the rows wrapped from it) as xterm buffer ranges, 1-based
@@ -251,7 +308,12 @@ function unescapeLabel(s: string): string {
  * (`https://docs.example@other.example/` reads as the first and goes to the second) and no
  * backslash (a Markdown escape, `report\)`, would make it another address than the one written). */
 export function webAddress(url: string): boolean {
-  if (url.length > 2000 || /[\s\\]/.test(url) || !/^https?:\/\//.test(url)) return false;
+  return url.length <= 2000 && /^https?:\/\//.test(url) && validWebAddress(url);
+}
+
+function validWebAddress(url: string): boolean {
+  if (/[\s\\\p{Cc}]/u.test(url) || !/^https?:\/\/[^/?#]/i.test(url)) return false;
+  if (/^https?:\/\/[^/?#]*@/i.test(url)) return false;
   try {
     const u = new URL(url);
     return (u.protocol === "https:" || u.protocol === "http:") && !!u.hostname && !u.username && !u.password;

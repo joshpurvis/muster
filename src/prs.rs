@@ -835,7 +835,7 @@ pub fn post(hub: &Hub, caller: SessionId, args: Value) -> anyhow::Result<Value> 
             pull request from GitHub when the human opens the tab, and merges only commit {} with the human's click. You get a \
             message that starts \"Merge result for {} #{}\" (merged, or not and why), or \"Changes asked on\" with the human's \
             words. If you push new commits, the card goes stale and Merge is off: post it again with post_pr (new commit, new \
-            pictures); withdraw_pr takes it back.",
+            pictures); withdraw_pr takes it back. If your conversation is cold and large by then, that message starts you             in a new conversation: it repeats after_merge and the card, so put there what you will need.",
             if replaced { "Posted again" } else { "Posted" }, pr.id, &pr.head_sha[..7], pr.repo, pr.number),
     });
     if pr.status == Status::Writing { out["note"] = json!(crate::card_writer::post_note(&format!("P{}", pr.id))); }
@@ -1552,16 +1552,35 @@ fn note_text(pr: &Pr, n: &Note, note: Option<&str>) -> String {
     plain(&t)
 }
 
-fn letter<T>(pr: &Pr, index: usize, run: impl FnOnce(&crate::relay::Letter<'_>) -> T) -> T {
+/// Save the cold-answer rule's decision (src/relay.rs `FreshRule`) with note `index` of card `id`
+/// while it is being delivered (as src/questions.rs `save_fresh` does for an answer).
+fn save_fresh(hub: &Hub, id: i64, index: usize, f: Option<&crate::relay::Fresh>) -> anyhow::Result<()> {
+    let (_, saved) = hub.store().update_pr(id, |p| Ok(match p.outbox.get_mut(index) {
+        Some(n) if n.delivery.status == DeliveryStatus::Delivering => {
+            n.delivery.fresh = f.cloned();
+            true
+        }
+        _ => false,
+    }))?;
+    anyhow::ensure!(saved, "the message for P{id} changed meanwhile");
+    Ok(())
+}
+
+/// Note `index` of `pr` as the letter src/relay.rs delivers, with the cold-answer rule for what
+/// the human's click sends back (a merge's result, changes asked): a cold, large conversation
+/// gets it in a new one. A stale notice no click sent keeps the conversation.
+fn letter<T>(hub: &Hub, pr: &Pr, index: usize, run: impl FnOnce(&crate::relay::Letter<'_>) -> T) -> T {
     let n = &pr.outbox[index];
     let text = |note: Option<&str>| note_text(pr, n, note);
     let id = pr.id;
     let envelope = move |from: &str, origin: Origin, hop: u32| note_envelope(id, index, from, origin, hop);
+    let save = |f: Option<&crate::relay::Fresh>| save_fresh(hub, id, index, f);
     run(&crate::relay::Letter {
         id: Some(crate::relay::LetterId::Pr(id, index)), poster: note_to(pr, n), recorder: None, from: n.from.clone(), from_session: None, prov: note_prov(pr, n),
         text: &text, envelope: &envelope, prefix: note_prefix(pr.id, index),
-        // The cold-answer rule covers answers to questions only (src/relay.rs).
-        fresh: None,
+        fresh: (n.kind != NoteKind::Stale).then_some(crate::relay::FreshRule {
+            asked: false, decided: n.delivery.fresh.as_ref(), save: &save,
+        }),
     })
 }
 
@@ -1589,16 +1608,10 @@ pub async fn send_notes(hub: &Arc<Hub>, id: i64) {
         let Some(index) = index else { return };
         let mut done = {
             let n = &pr.outbox[index];
-            let text = |note: Option<&str>| note_text(&pr, n, note);
-            let envelope = |from: &str, origin: Origin, hop: u32| note_envelope(id, index, from, origin, hop);
-            let l = crate::relay::Letter {
-                id: Some(crate::relay::LetterId::Pr(id, index)), poster: note_to(&pr, n), recorder: None, from: n.from.clone(), from_session: None, prov: note_prov(&pr, n),
-                text: &text, envelope: &envelope, prefix: note_prefix(id, index), fresh: None,
-            };
             // A stale notice goes to the poster itself or nowhere: it carries the poster's own words,
             // and no click of the human's sent it, so it is never passed on to a lead.
             let live: std::collections::HashSet<SessionId> = hub.live_session_ids().into_iter().collect();
-            let elsewhere = n.kind == NoteKind::Stale && match crate::relay::target(hub, l.poster, None, &live) {
+            let elsewhere = n.kind == NoteKind::Stale && match crate::relay::target(hub, note_to(&pr, n), None, &live) {
                 crate::relay::Target::Agent(_, note) | crate::relay::Target::Session(_, note) => note.is_some(),
                 _ => false,
             };
@@ -1606,6 +1619,16 @@ pub async fn send_notes(hub: &Arc<Hub>, id: i64) {
                 crate::relay::outcome(DeliveryStatus::Undelivered,
                     "not delivered: the poster has ended, and Muster doesn't pass a stale notice on to its lead".into())
             } else {
+                let text = |note: Option<&str>| note_text(&pr, n, note);
+                let envelope = |from: &str, origin: Origin, hop: u32| note_envelope(id, index, from, origin, hop);
+                let save = |f: Option<&crate::relay::Fresh>| save_fresh(hub, id, index, f);
+                let l = crate::relay::Letter {
+                    id: Some(crate::relay::LetterId::Pr(id, index)), poster: note_to(&pr, n), recorder: None, from: n.from.clone(), from_session: None, prov: note_prov(&pr, n),
+                    text: &text, envelope: &envelope, prefix: note_prefix(id, index),
+                    fresh: (n.kind != NoteKind::Stale).then_some(crate::relay::FreshRule {
+                        asked: false, decided: n.delivery.fresh.as_ref(), save: &save,
+                    }),
+                };
                 crate::relay::deliver(hub, &l).await
             }
         };
@@ -1646,6 +1669,14 @@ pub struct Unfinished {
     pub id: i64,
     pub delivering: Vec<usize>,
     pub merging: Option<i64>,
+    /// One of `delivering` had started its poster in a new conversation (`Delivery::fresh`).
+    pub fresh: bool,
+}
+
+/// Cards whose message had started its poster in a new conversation, then the rest: that message
+/// is the new conversation's first, as an answer's is (src/questions.rs `started_first`).
+pub fn started_first(cards: Vec<Unfinished>) -> (Vec<Unfinished>, Vec<Unfinished>) {
+    cards.into_iter().partition(|u| u.fresh)
 }
 
 /// Cards a previous backend left unfinished (a merge under way, a message on its way). Read at
@@ -1667,6 +1698,7 @@ pub fn unfinished(hub: &Hub) -> Vec<Unfinished> {
             delivering: p.outbox.iter().enumerate()
                 .filter(|(_, n)| n.delivery.status == DeliveryStatus::Delivering).map(|(i, _)| i).collect(),
             merging: (p.status == Status::Merging).then(|| p.merge.as_ref().map_or(0, |m| m.at)),
+            fresh: p.outbox.iter().any(|n| n.delivery.unfinished() && n.delivery.fresh.is_some()),
         })
     }).collect()
 }
@@ -1736,7 +1768,7 @@ async fn resume_one(hub: &Arc<Hub>, gh: &Arc<Gh>, u: &Unfinished) -> anyhow::Res
     let pr = hub.store().pr(id)?.context("the card is gone")?;
     for &i in &u.delivering {
         if pr.outbox.get(i).is_none_or(|n| n.delivery.status != DeliveryStatus::Delivering) { continue }
-        let found = letter(&pr, i, |l| crate::relay::found_after_restart(hub, l, &pr.outbox[i].delivery, pr.outbox[i].at))?;
+        let found = letter(hub, &pr, i, |l| crate::relay::found_after_restart(hub, l, &pr.outbox[i].delivery, pr.outbox[i].at))?;
         hub.store().update_pr(id, |p| {
             if let Some(n) = p.outbox.get_mut(i)
                 && n.delivery.status == DeliveryStatus::Delivering

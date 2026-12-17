@@ -938,7 +938,7 @@ async fn a_restart_resends_only_what_the_previous_backend_was_delivering() {
         Ok(())
     }).unwrap();
     let cards = unfinished(&hub);
-    assert_eq!(cards, vec![Unfinished { id: 1, delivering: vec![0], merging: None }]);
+    assert_eq!(cards, vec![Unfinished { id: 1, delivering: vec![0], merging: None, fresh: false }]);
     // This backend claims note 2 before the restart's work reaches the card: it isn't reset.
     hub.store().update_pr(1, |p| { p.outbox[1].delivery.status = DeliveryStatus::Delivering; Ok(()) }).unwrap();
     let gh = FakeGh::new(CHECKS_PASSED);
@@ -1087,6 +1087,91 @@ fn a_reply_without_a_field_the_rules_need_or_with_a_disguised_base_fails() {
     // A plain name with other characters git allows is kept exactly.
     assert_eq!(read_view(&serde_json::from_str::<Value>(&view_with(|v| v["baseRefName"] = json!("release+2026"))).unwrap(), 1).base,
         "release+2026");
+}
+
+/// Make `a` (a Claude agent on session `sid`) rest asleep in conversation "conv-old", cold (its
+/// last turn 3 h ago) and large (216k by its status line). A fresh start forgets the
+/// conversation and reports done (`Registry::fake_fresh_start`: no terminal host here).
+fn cold_and_large(hub: &Arc<Hub>, a: &Agent, sid: SessionId) {
+    const HOUR: i64 = 3_600_000;
+    hub.agents().fake_fresh_start.store(true, std::sync::atomic::Ordering::Relaxed);
+    hub.agents().update(hub.store(), a.id, |b| b.resume_id = Some("conv-old".into())).unwrap();
+    let now = now_ms();
+    hub.agents().set_asleep(hub.store(), a.id, Some(now - 3 * HOUR), None).unwrap();
+    hub.agents().note_context(a.id, "conv-old", 216_003, 1, 1.0).unwrap();
+    hub.edit_session_for_test(sid, |i| {
+        i.state = AgentState::Exited;
+        i.last_turn_at = Some(now - 3 * HOUR);
+        i.cache_cold_at = Some(now - 2 * HOUR);
+    });
+}
+
+/// The first note of `kind` on card 1, once its delivery has ended.
+async fn delivered(hub: &Hub, kind: NoteKind) -> Note {
+    for _ in 0..500 {
+        if let Some(n) = notes(hub, 1, kind).into_iter().next()
+            && !matches!(n.delivery.status, DeliveryStatus::Pending | DeliveryStatus::Delivering)
+        {
+            return n;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("the note was never delivered");
+}
+
+#[tokio::test]
+async fn what_a_click_sends_back_starts_a_cold_large_poster_in_a_new_conversation() {
+    let hub = fixture();
+    let a = agent(&hub, "builder-2", SessionKind::Claude, 2);
+    post(&hub, 2, good()).unwrap();
+    cold_and_large(&hub, &a, 2);
+    ask_changes(&hub, 1, 1, "Keep the old heading on the 404 page.").await.unwrap();
+    let n = delivered(&hub, NoteKind::ChangesAsked).await;
+    let f = n.delivery.fresh.clone().expect("a new conversation");
+    assert!(f.why.starts_with("the old one was cold and large, about 216k tokens and idle 3 h"), "{}", f.why);
+    assert_eq!(f.replaces.as_deref(), Some("conv-old"));
+    // Started the way Start fresh starts it: the old conversation is forgotten.
+    assert_eq!(hub.agents().by_id(a.id).unwrap().resume_id, None);
+    assert_eq!(n.delivery.to.as_deref(), Some("builder-2"));
+}
+
+#[tokio::test]
+async fn a_stale_notice_no_click_sent_keeps_a_cold_large_conversation() {
+    let hub = fixture();
+    let a = agent(&hub, "builder-2", SessionKind::Claude, 2);
+    post(&hub, 2, good()).unwrap();
+    cold_and_large(&hub, &a, 2);
+    let gh = FakeGh::new(&view_with(|v| v["headRefOid"] = json!(OTHER)));
+    for _ in 0..3 {
+        refresh_all(&hub, &gh).await;
+        age(&hub, 1);
+    }
+    let n = delivered(&hub, NoteKind::Stale).await;
+    assert_eq!(n.delivery.fresh, None);
+    assert_eq!(hub.agents().by_id(a.id).unwrap().resume_id.as_deref(), Some("conv-old"));
+}
+
+#[tokio::test]
+async fn a_restart_resumes_the_result_that_started_a_new_conversation_first() {
+    let hub = fixture();
+    agent(&hub, "builder-2", SessionKind::Claude, 2);
+    agent(&hub, "builder-3", SessionKind::Codex, 3);
+    post(&hub, 2, good()).unwrap();
+    post(&hub, 3, with(|v| v["number"] = json!(15069))).unwrap();
+    for id in [1, 2] {
+        hub.store().update_pr(id, |p| {
+            push(p, NoteKind::ChangesAsked, "human", "Changes asked".into());
+            p.outbox[0].delivery.claim(now_ms());
+            if id == 2 {
+                p.outbox[0].delivery.fresh = Some(crate::relay::Fresh { why: "the old one was cold and large".into(),
+                    replaces: Some("conv-old".into()), run: None, kept: None });
+            }
+            Ok(())
+        }).unwrap();
+    }
+    let (first, rest) = started_first(unfinished(&hub));
+    assert_eq!(first.iter().map(|u| u.id).collect::<Vec<_>>(), [2]);
+    assert_eq!(rest.iter().map(|u| u.id).collect::<Vec<_>>(), [1]);
 }
 
 #[tokio::test]

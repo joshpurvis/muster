@@ -2078,7 +2078,7 @@ async fn daemon_main(openrouter_key: Option<openrouter::ApiKey>, launch: Option<
         // Answers to questions for the human likewise (src/questions.rs).
         let (answers_first, answers) = questions::started_first(questions::unfinished(&hub));
         // Pull request cards likewise: a merge a restart cut off, results on their way (src/prs.rs).
-        let cards = prs::unfinished(&hub);
+        let (cards_first, cards) = prs::started_first(prs::unfinished(&hub));
         tokio::spawn(async move {
             // What waited for a plain session's run that ended while no backend ran is dropped
             // before any new run or late reply (src/quiet.rs).
@@ -2088,9 +2088,11 @@ async fn daemon_main(openrouter_key: Option<openrouter::ApiKey>, launch: Option<
             // the overlay does, instead of recording it delivered.
             quiet::expire(&hub, model::now_ms());
             agents::autostart(&hub).await;
-            // An answer that had started its agent in a new conversation is that conversation's
-            // first message; the other answers come after late replies (src/questions.rs).
+            // An answer or a card's result that had started its agent in a new conversation is that
+            // conversation's first message; the other answers come after late replies
+            // (src/questions.rs, src/prs.rs).
             questions::resume(&hub, answers_first).await;
+            prs::resume(&hub, cards_first).await;
             agent_reply::resume(&hub, unfinished).await;
             agent_reply::resume_finals(&hub, finals).await;
             // The tabs count what still waits for a later turn.

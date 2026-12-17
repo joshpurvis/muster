@@ -235,6 +235,17 @@ try {
   const rev = await a.eval(`${M}.agents.value.find((x) => x.name === 'reviewer')`);
   await R("session.kill", { id: rev.session_id });
   await a.wait(`(document.querySelector(${js(sel("reviewer"))})?.getAttribute('aria-label') ?? '').includes(', stopped')`, 4000);
+  const dragRow = async (who: string, target: string, fraction = 0.5) => {
+    const from = (await a.rect(sel(who)))!, to = (await a.rect(target))!;
+    await a.drag([from.x + 35, from.y + from.h / 2], [to.x + 35, to.y + to.h * fraction]);
+  };
+  const first = (who: string) => a.wait(`document.querySelector('.channel-row')?.dataset.agent === '${who}'`, 3000);
+  await dragRow("reviewer", sel("orchestrator"), 0.2);
+  await first("reviewer");
+  await a.sleep(500);
+  check(await a.eval(`${M}.sessions.value.get(${rev.session_id})?.state === 'exited'`), "a drag keeps the agent stopped");
+  await dragRow("reviewer", sel("orchestrator"), 0.8);
+  await first("orchestrator");
   const rr = (await a.rect(sel("reviewer")))!;
   await a.clickAt(rr.x + 40, rr.y + rr.h / 2, { count: 2 });
   await a.wait(`!!document.querySelector(${js(`${row("reviewer")} .channel-rename input`)})`, 2000);
@@ -288,7 +299,7 @@ try {
   ok("Approve took the proposal out of Needs you; Hide took the blocked run out; the box went away");
 
   // ---- a wider sidebar shows state, time and the schedules' chip
-  check(await a.eval(`getComputedStyle(document.querySelector(${js(`${row("reviewer")} .row-state`)})).display`) === "none", "narrow: no state text");
+  check(await a.eval(`getComputedStyle(document.querySelector(${js(`${row("reviewer")} .row-state`)})).display`) !== "none", "narrow: the state shows");
   await a.eval(`document.querySelector('.sidebar-edge').focus()`);
   for (let i = 0; i < 5; i++) await a.key("Right");
   await a.wait(`document.querySelector('.sidebar').classList.contains('wide')`, 2000);
@@ -296,6 +307,78 @@ try {
   check((await a.eval(`document.querySelector('.sidebar').getBoundingClientRect().width`)) >= 330, "the edge widened it");
   await shot("sidebar-wide");
   ok("the sidebar's edge widens it from the keyboard; wide rows show each agent's state");
+
+  // The owner's tab is idle. Activity comes from two other harnesses in its channel.
+  const child = (kind: string) => R("session.spawn", { channel_id: orch.channel_id, window_id: w, kind });
+  const codex = await child("codex");
+  const agy = await child("antigravity");
+  const set = (id: number, state: string) => R("mock.session_state", { id, state });
+  const status = (label: string) => a.wait(
+    `document.querySelector(${js(row("orchestrator") + " .row-state")})?.textContent.startsWith(${js(label)})`, 2500);
+  await a.wait(`${M}.sessions.value.get(${agy.id})?.state === "idle"`, 6000);
+  await set(orch.session_id, "idle");
+  await set(codex.id, "working");
+  await status("Working");
+  await set(agy.id, "working");
+  await status("2 working");
+  await set(agy.id, "needs_approval");
+  await status("Needs approval");
+  await set(codex.id, "asking_question");
+  await status("2 need you");
+  await set(agy.id, "idle");
+  await status("Question");
+  await set(codex.id, "idle");
+  await status("Idle");
+  check(await a.eval(`!document.querySelector('.channel-select > .dot[class*="cache-"]')`), "idle is independent of cache");
+  await set(agy.id, "working");
+  await status("Working");
+  await a.eval(`document.querySelector(${js(sel("orchestrator"))}).focus()`);
+  await a.key("Right");
+  await a.wait(`document.querySelector('.agent-card')?.textContent.includes('Antigravity · working')`, 2000);
+  await a.key("Escape");
+  ok("non-owner Codex and Antigravity sessions drive channel labels and the card shows which is working");
+
+  const active = await a.eval(`${M}.activeChannelId.value`);
+  await a.click('[aria-label="New folder"]');
+  const input = 'input[aria-label="Folder name"]';
+  await a.wait(`document.activeElement.matches(${js(input)})`);
+  await a.type("Projects");
+  await a.key("Enter");
+  await a.wait("!!document.querySelector('.folder-toggle')");
+  await dragRow("orchestrator", ".folder-toggle");
+  await a.wait(`!!document.querySelector(${js(".channel-folder " + row("orchestrator"))})`);
+  await dragRow("reviewer", sel("orchestrator"), 0.2);
+  await a.wait("document.querySelectorAll('.channel-folder .channel-row').length === 2");
+  await first("reviewer");
+  check(await a.eval(`${M}.activeChannelId.value === ${active}`), "dragging leaves the active channel alone");
+  await a.click(".folder-toggle");
+  await a.wait("!document.querySelector('.channel-folder .channel-row') && document.querySelector('.folder-toggle').textContent.includes('Working')");
+  await a.sleep(700);
+  await a.goto(url);
+  await a.wait(`${M}?.windowId.value === ${w} && document.querySelector('.folder-toggle[aria-expanded=false]')?.textContent.includes('Projects')`, 6000);
+  await a.eval("document.querySelector('.folder-toggle').focus()");
+  await a.key("Right");
+  await first("reviewer");
+  await dragRow("reviewer", ".unfiled-head");
+  await a.wait("document.querySelectorAll('.channel-folder .channel-row').length === 1");
+  await a.click(".folder-toggle");
+  await R("mock.hold", { agent: "orchestrator", prompts: 1, senders: ["reviewer"] });
+  await a.wait("!!document.querySelector('.ny-held .ny-name')");
+  await a.click(".ny-held .ny-name");
+  await a.wait(`${M}.activeChannelId.value === ${orch.channel_id} && !!document.querySelector('.folder-toggle[aria-expanded=true]')`);
+  await R("mock.hold", { agent: "orchestrator", clear: true });
+  await a.wait("!document.querySelector('.ny-held')");
+  ok("Needs you reveals a channel inside a collapsed folder");
+  await a.click(".folder-head .channel-more");
+  check(await menuItem("Rename folder"), "rename");
+  await a.wait(`document.activeElement.matches(${js(input)})`);
+  await a.type("Builds");
+  await a.key("Enter");
+  await a.wait("document.querySelector('.folder-toggle').textContent.includes('Builds')");
+  await a.click(".folder-head .channel-more");
+  check(await menuItem("Remove folder"), "remove folder");
+  await a.wait("!document.querySelector('.channel-folder') && document.querySelectorAll('.channel-row[data-channel-id]').length === 2");
+  ok("drag up/down, into a folder and out, collapse with activity, reload, rename and remove while keeping both channels");
 
   const errors = a.console.filter((l) => /^(error|exception)/.test(l));
   if (errors.length) throw new Error("console errors:\n  " + errors.join("\n  "));

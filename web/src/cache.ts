@@ -39,15 +39,6 @@ export function cacheDot(s: SessionInfo, now: number, warn = true): CacheDot | n
   return now >= s.cache_cold_at - COOLING_MS ? "cooling" : "warm";
 }
 
-/** A channel's dot when it is idle: green if any agent in it is warm, else dim green if one is
- * cooling, else grey ("cold", or "off" when caching is off for all of them). Null (plain grey)
- * when no idle agent is in it, only shells. */
-export function channelCacheDot(list: SessionInfo[], now: number, warn = true): CacheDot | null {
-  const dots = list.filter((s) => s.kind !== "shell").map((s) => cacheDot(s, now, warn));
-  for (const d of ["warm", "cooling", "cold", "off"] as const) if (dots.includes(d)) return d;
-  return null;
-}
-
 /** Words for the dot's tooltip and accessible name. */
 export const CACHE_DOT_LABEL: Record<CacheDot, string> = {
   warm: "cache warm",

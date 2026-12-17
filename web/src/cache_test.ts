@@ -1,5 +1,5 @@
 import {
-  addDismissal, cacheDot, channelCacheDot, coldKey, coldText, idleText, isCold, parseTtl, ttlFor, ttlText, wakeCold,
+  addDismissal, cacheDot, coldKey, coldText, idleText, isCold, parseTtl, ttlFor, ttlText, wakeCold,
 } from "./cache.ts";
 import { DEFAULT_CACHE_TTL } from "./cache.ts";
 import type { SessionInfo } from "./types.ts";
@@ -26,7 +26,6 @@ Deno.test("Antigravity uses its own estimate, including with preferences from an
   assertEquals(ttlFor(s, { antigravity: 90 }), 90);
   assertEquals(cacheDot(s, 54 * MIN), "warm");
   assertEquals(cacheDot(s, 55 * MIN), "cooling");
-  assertEquals(channelCacheDot([s], 60 * MIN), "cold");
   assertEquals(isCold(s, 60 * MIN), true);
   assertEquals(wakeCold({ ...s, state: "exited" }, 60 * MIN), true);
 });
@@ -89,15 +88,8 @@ Deno.test("an idle dot follows the cache: warm, cooling in its last 5 minutes, t
   // Lifetime 0 never goes cold; no lifetime at all means the launch switched caching off.
   assertEquals(cacheDot(idle({ kind: "codex", cache_cold_at: null, cache_ttl_min: 0 }), cold * 99), "warm");
   assertEquals(cacheDot(idle({ cache_cold_at: null, cache_ttl_min: null }), 0), "off");
-  assertEquals(channelCacheDot([idle({ cache_cold_at: null, cache_ttl_min: null })], 0), "off");
   // Only idle sessions get one.
   assertEquals(cacheDot(idle({ state: "working" }), cold), null);
-  // A channel: green if any agent is warm, else faded if one is cooling, else grey.
-  const shell = idle({ kind: "shell", cache_cold_at: null });
-  assertEquals(channelCacheDot([shell, idle({ cache_cold_at: 0 }), idle()], 0), "warm");
-  assertEquals(channelCacheDot([shell, idle({ cache_cold_at: 3 * MIN })], 0), "cooling");
-  assertEquals(channelCacheDot([shell, idle({ cache_cold_at: 0 })], 0), "cold");
-  assertEquals(channelCacheDot([shell], 0), null);
 });
 
 Deno.test("a dismissal lasts one idle period", () => {

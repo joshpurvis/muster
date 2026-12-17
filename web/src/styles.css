@@ -3114,9 +3114,8 @@ legend {
 .channel-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .channel-row.active .channel-select, .channel-row.unread .channel-select { color: var(--text); }
 .channel-row.unread .channel-name { font-weight: 650; }
-.channel-count, .channel-attention { margin-left: auto; font-size: 10.5px; font-variant-numeric: tabular-nums; }
+.channel-count { margin-left: auto; font-size: 10.5px; font-variant-numeric: tabular-nums; }
 .channel-count { color: var(--text-faint); }
-.channel-attention { color: var(--warn-text); background: var(--attn-bg); border-radius: 8px; min-width: 18px; text-align: center; padding: 1px 4px; }
 .channel-more { flex: none; margin: 0 3px 0 0; }
 .channel-rename { flex: 1; min-width: 0; padding: 2px 4px; }
 .channel-rename input { width: 100%; }
@@ -3134,21 +3133,59 @@ legend {
 .sidebar-edge:hover, .sidebar-edge:focus-visible { background: var(--accent); opacity: 0.6; }
 @media (max-width: 760px) { .sidebar-edge { display: none; } }
 
-/* An agent's row (docs/UI.md "Agents in the sidebar"): its channel's name, the agent's faint
-   beside it when they differ; wide, its state and time, cold and its schedules' chip. */
+/* Channel activity stays visible at every width. Wide rows have room for extra counts. */
 .channel-agent { font-weight: 400; color: var(--text-faint); font-size: 11px; }
 .channel-row.unread .channel-agent { font-weight: 400; }
 .channel-select .row-wide { display: none; }
 .sidebar.wide .channel-select .row-wide { display: inline-flex; }
 @media (max-width: 760px) { .sidebar.wide .channel-select .row-wide { display: none; } }
+/* Channel folders and insertion markers share the list's existing row rhythm. */
+.channels-panel > .ap-head { gap: 3px; container-type: inline-size; }
+.channel-row > .channel-select { container-type: inline-size; flex-wrap: wrap; row-gap: 1px; }
+@container (max-width: 205px) {
+  .sidebar-heading svg:nth-child(2) { display: none; }
+  .sidebar-heading { gap: 4px; }
+}
+@container (max-width: 155px) {
+  .channel-select > .row-state.attention {
+    flex-basis: 100%; order: 1; padding-left: 15px; margin: 0;
+  }
+}
+.folder-head { display: flex; align-items: center; border-radius: var(--r); }
+.folder-head:hover { background: var(--hover); }
+.folder-head.active { background: var(--accent-soft); }
+.folder-toggle {
+  display: flex; align-items: center; flex: 1; min-width: 0; gap: 5px; min-height: 30px;
+  padding: 4px; text-align: left; font-size: 12px; font-weight: 600; color: var(--text);
+}
+.folder-toggle svg { flex: none; color: var(--text-muted); }
+.folder-toggle .open { transform: rotate(90deg); }
+.folder-toggle:has(.row-state) { flex-wrap: wrap; row-gap: 1px; }
+.folder-toggle:has(.row-state) .channel-name { min-width: 62px; }
+.folder-head.unread .channel-name { color: var(--accent-strong); }
+.channel-folder .channel-row { margin-left: 13px; }
+.folder-empty, .unfiled-head { color: var(--text-muted); font-size: 11px; padding: 6px 10px; }
+.folder-empty { margin-left: 13px; }
+.unfiled-head { margin-top: 4px; border-top: 1px solid var(--border); font-weight: 600; }
+.channel-row[data-channel-id] > .channel-select { cursor: grab; touch-action: none; }
+.channel-row.moving-channel { opacity: .45; }
+.channel-row[data-drop="before"] { box-shadow: 0 -2px var(--accent); }
+.channel-row[data-drop="after"] { box-shadow: 0 2px var(--accent); }
+.channels-scroll [data-drop="inside"] {
+  background: var(--accent-soft); outline: 1px solid var(--accent); outline-offset: -1px; border-radius: var(--r);
+}
+.row-state.busy { color: var(--accent-strong); }
+.row-state.attention { color: var(--warn-text); font-weight: 600; }
+.row-state.failed { color: var(--error-text); }
+.ac-session { overflow-wrap: anywhere; }
+.ac-session .dot { margin-right: 4px; }
 .row-state {
-  flex: none; margin-left: auto; margin-right: 2px; font-size: 10.5px; color: var(--text-faint); white-space: nowrap;
+  flex: none; margin-left: auto; margin-right: 2px; font-size: 11px; color: var(--text-muted); white-space: pre;
   font-variant-numeric: tabular-nums;
 }
 .row-state + .row-cold { margin-left: 0; }
 .channel-select > .row-state ~ .row-chip,
-.channel-select > .row-state ~ .channel-count,
-.channel-select > .row-state ~ .channel-attention { margin-left: 0; }
+.channel-select > .row-state ~ .channel-count { margin-left: 0; }
 .row-chip {
   flex: none; margin-left: auto; display: inline-flex; align-items: center; gap: 3px;
   height: 16px; padding: 0 5px; border-radius: 8px; font-size: 10px; font-weight: 600;
@@ -3160,7 +3197,7 @@ legend {
   color: var(--error-text); background: var(--del-bg);
   border-color: color-mix(in srgb, var(--st-error) 40%, transparent);
 }
-.row-chip + .channel-count, .row-chip + .channel-attention { margin-left: 0; }
+.row-chip + .channel-count { margin-left: 0; }
 .agent-row .channel-select { gap: 7px; }
 .channel-row.card-open:not(.active) { background: var(--hover); }
 

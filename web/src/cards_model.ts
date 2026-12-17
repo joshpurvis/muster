@@ -5,6 +5,7 @@ export interface Item {
   tab: number;
   kind: CardKind;
   type: string;
+  number: string;
   title: string;
   summary: string;
   project: string;
@@ -23,6 +24,7 @@ export function item(data: Item["data"]): Item {
       tab: cardTab("question", data.id),
       kind: "question",
       type: "Question",
+      number: data.number,
       title: data.question,
       summary: data.context,
       project: data.project || data.product || "General",
@@ -36,6 +38,7 @@ export function item(data: Item["data"]): Item {
       tab: cardTab("pr", data.id),
       kind: "pr",
       type: "PR to merge",
+      number: "#" + data.number,
       title: data.github?.title || data.subject || data.repo + " #" + data.number,
       summary: data.summary,
       project: data.project || data.repo.split("/").pop()!,
@@ -48,6 +51,7 @@ export function item(data: Item["data"]): Item {
     tab: cardTab("card", data.id),
     kind: "card",
     type: "Action",
+    number: "A" + data.id,
     title: data.title,
     summary: data.summary,
     project: data.project,
@@ -70,7 +74,7 @@ export function channelFor(
 export function discussion(c: Item) {
   const p = c.pr, q = c.question;
   const facts = [
-    c.type + " · " + c.project + " · " + c.title,
+    c.type + " " + c.number + " · " + c.project + " · " + c.title,
     c.summary,
     q?.example,
     q?.options.map((o) => o.letter + ") " + o.text + " " + (o.why ?? "")).join("\n"),

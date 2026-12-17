@@ -56,6 +56,7 @@ mod self_handoff;
 mod server;
 mod store;
 mod terminal;
+mod terminal_links;
 mod updates;
 mod usage;
 mod usage_history;

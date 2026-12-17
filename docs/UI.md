@@ -454,8 +454,8 @@ See [merge checks and results](PROTOCOL.md#pull-requests-to-merge).
 
 ### Links
 
-When you open a web link, the native Linux window passes the desktop's activation token so the
-browser can come forward if your desktop allows it (`misc:focus_on_activate` on Hyprland).
+When you open an external link, the native Linux window passes a fresh desktop activation token
+so the browser or application can come forward if your desktop allows it (`misc:focus_on_activate` on Hyprland).
 
 Agents mention a note, panel, tab or agent to the human by its title, as a link that shows it
 when clicked, instead of a bare number ("your three pairs are in note 91"). The address names a
@@ -480,19 +480,34 @@ transcripts and pasted elsewhere (src/links.rs, web/src/links.ts):
 - **On a question or PR card**: click an underlined label to see the live panel, note text or
   recent terminal output over the card. Back or Esc returns to the card. The question's own
   links work the same way. Web links open in the browser. See [Links on a card](#questions).
-- **Click in a terminal**: a left click without a modifier follows a Muster link. Muster takes the press and
-  release itself, so a program with mouse reporting on gets no click, no selection starts, and a
-  middle-click (paste) or a click with a modifier does what it always did. A web address
-  written out opens on Ctrl+click (⌘-click). A hyperlink to a web address (OSC 8, what
-  Antigravity prints for a Markdown link) opens in the browser on a click, without a question;
-  hovering it shows its address as a tooltip, since its text may say something else. Other
-  hyperlinks (`file://`, `javascript:`, …) do nothing.
-- **In a note**: the same addresses in a note's text, and web addresses, open on Ctrl+click or
-  Ctrl+Enter ("Notes", "Links").
+- **In a terminal**, click a link to open it. Ctrl-click and ⌘-click also work. Muster takes
+  the first press and release before the program can receive mouse reports. The second click
+  in a double-click goes to the terminal for word selection. Shift-drag still selects text
+  and middle-click still pastes. Hover to see the destination. Right-click for Open and Copy
+  at the top of the terminal menu.
+- **Web and app links** work in OSC 8 hyperlinks from Antigravity, Codex and Claude Code.
+  Written-out HTTP(S) and Muster addresses also work across soft wraps. Muster addresses stay
+  inside Muster. Web links go to the browser. Editor links must name an absolute local path
+  using `vscode://file/`, `vscode-insiders://file/`, `cursor://file/`, `windsurf://file/` or
+  `zed://file/`, optionally with a line and column. For example, `vscode://file/tmp/main.rs:8:2`
+  goes unchanged to VS Code. Extension actions and remote editor commands are blocked.
+  A `mailto:` link can name one simple address without headers.
+  Only open external links you trust. New Codex sessions run with `features.tui_workspace=false`
+  so Codex's workspace panel doesn't take over link clicks.
+- **Files and folders** open in the desktop's default application. A local `file://` hyperlink
+  can include escaped spaces, a query and a line range. A missing target shows a message.
+  Plain paths like `/tmp/report.txt`, `~/src/` and `web/src/links.ts:42:7` become links only
+  after Muster verifies them on hover. Until then the terminal receives clicks as usual.
+  Relative paths use the tab's live directory, then its
+  starting directory, the channel folder and its repository root. Hover shows the full path
+  with any `:line`, `:line:column` or `#L10-L20` suffix. Open and Copy full path use the
+  filesystem path alone. Muster refuses to open executable files, launchers, installer images
+  and application bundles directly. You can still right-click and choose Copy full path.
+- **In a note**, Muster and web addresses open on Ctrl+click or Ctrl+Enter ("Notes", "Links").
 - **Gone**: a link to a deleted note, a closed panel or tab, or an agent that doesn't exist (or
   has never started) shows a short message saying so.
-- **Only shows**: following a link shows its target over the card or in a tab. It never sends a prompt,
-  approves, starts or stops a session or agent, or changes a note's text, so a link in untrusted text (a web page an agent printed) is safe to click.
+- **Muster links** only show their target over the card or in a tab. They never send a prompt,
+  approve an action, start or stop a session or agent, or change a note's text.
 - Agents get the link ready-made: tool and command results that return a note, panel, session or
   agent carry `link` and `mention` (docs/MCP.md "Links"), and `muster link` prints one
   (docs/CLI.md). Every agent's instructions say to mention things this way: the MCP server's

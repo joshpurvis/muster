@@ -26,6 +26,11 @@ export function tellNativeWindow(id: number) {
   if ((g.__musterNative?.ipc ?? 0) >= 3) post({ window: id });
 }
 
+/** Only the top-level UI has the secret. Earlier windows need the daemon fallback. */
+export function openNativeLink(target: string): boolean {
+  return (g.__musterNative?.ipc ?? 0) >= 4 && !!g.__musterNative?.secret && post({ open: target });
+}
+
 /** Show or hide the native window's system title bar. */
 export function setNativeDecorations(on: boolean) {
   post({ decorations: on });

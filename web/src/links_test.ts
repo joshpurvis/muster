@@ -1,4 +1,4 @@
-import { findMusterLinks, findTextLinks, linkAt, followLink, type LinkDeps, linkColumns, linkLabels, linkRanges, markdownLinks, type MusterLink, parseMusterLink } from "./links.ts";
+import { terminalText, terminalUri, findMusterLinks, findTextLinks, linkAt, followLink, type LinkDeps, linkColumns, linkLabels, linkRanges, markdownLinks, type MusterLink, parseMusterLink } from "./links.ts";
 
 function assertEquals<T>(actual: T, expected: T, msg?: string) {
   const a = JSON.stringify(actual), e = JSON.stringify(expected);
@@ -68,6 +68,9 @@ Deno.test("linkColumns: wide characters before a link shift its columns", () => 
   // An emoji is two UTF-16 units in one wide cell.
   const emoji = [{ chars: "🙂", width: 2 }, { chars: "", width: 0 }, ...cells(" muster://tab/2")];
   assertEquals(linkColumns(emoji), [{ start: 4, end: 17, uri: "muster://tab/2" }]);
+  // Both cells of a wide character at the end of a file path belong to it.
+  assertEquals(linkColumns([...cells("src/"), { chars: "界", width: 2 }, { chars: "", width: 0 }]),
+    [{ start: 1, end: 6, uri: "src/界" }]);
   // Empty cells read as spaces.
   assertEquals(linkColumns([{ chars: "", width: 1 }, ...cells("muster://panel/1")]).map((l) => l.start), [2]);
 });
@@ -96,6 +99,88 @@ Deno.test("linkColumns: a link the next row would turn into another is none, nev
   // Glued to the row before.
   assertEquals(linkColumns(cells("muster://note/9 "), { before: "x" }), []);
   assertEquals(linkColumns(cells("muster://note/9 "), { before: "(" }).map((l) => l.start), [1]);
+});
+
+Deno.test("terminal OSC targets keep applications intact, decode file paths and preserve locations", () => {
+  for (const uri of [
+    "vscode://file/home/me/links.ts:1", "vscode-insiders://file/a", "cursor://file/a",
+    "windsurf://file/a", "zed://file/tmp/a:2:3", "mailto:a+news@example.org",
+  ]) assertEquals(terminalUri(uri), { kind: "app", uri });
+  for (const prefix of ["file://", "file://localhost", "file://my-host", "cci:42://file://"]) {
+    const uri = prefix + "/my%20project/a%23b.ts?query#L10-L20";
+    assertEquals(terminalUri(uri), { kind: "file", uri, path: "/my project/a#b.ts", suffix: "#L10-L20" });
+  }
+  assertEquals(terminalUri("file:///a#L1"), { kind: "file", uri: "file:///a#L1", path: "/a", suffix: "#L1" });
+  assertEquals(terminalUri("muster://note/3")?.kind, "muster");
+  assertEquals(terminalUri("https://example.org/?to=a@b")?.kind, "web");
+});
+
+Deno.test("only editor file links and simple mail addresses reach application handlers", () => {
+  for (const uri of [
+    "obsidian://open?vault=work", "subl://file/a", "idea://open", "zed://ssh/server",
+    "vscode://publisher.extension/action", "vscode://file@ext/foo", "cursor://command/open",
+    "vscode://file/", "vscode://file//remote/path", "vscode://file/a?command=open", "zed://file/a#foo",
+    "vscode-insiders://file/tmp/a%20b", "windsurf://file/%0a", "cursor://file/a%5cb", "zed://file/a:x",
+    "vscode://file/tmp/a.desktop:1:2", "cursor://file/a%2EAPP/", "zed://file/a.jar",
+    "mailto:-name@example.org", "mailto:me", "mailto:a@b.org?body=text", "mailto:a@b.org,c@d.org",
+    "mailto:a@-b.org", "mailto:a..b@example.org", "mailto:a@b.org%0A",
+  ]) assertEquals(terminalUri(uri), null, uri);
+});
+
+Deno.test("terminal URIs reject bidi controls, including percent-encoded ones", () => {
+  for (const c of "\u200e\u200f\u061c\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069") {
+    for (const prefix of ["https://example.org/", "file:///tmp/", "vscode://file/tmp/"]) {
+      assertEquals(terminalUri(prefix + c + "link"), null);
+      assertEquals(terminalUri(prefix + encodeURIComponent(c) + "link"), null);
+    }
+    assertEquals(linkColumns([..."src/gui.rs" + c + ".exe"].map((chars) => ({ chars, width: 1 }))), []);
+  }
+});
+
+Deno.test("replay-cut web and file destinations cannot open a shorter target", () => {
+  const cells = (s: string) => [...s].map((chars) => ({ chars, width: 1 }));
+  for (const [prefix, next] of [
+    ["web/src/", "links.ts"], ["/tmp/repo", "/src"], ["src/main.rs:4", "2:7"],
+    ["https://example.org", "@other.example/"], ["https://example.org", ".invalid/login"], ["https://example.org/a", "b?q=1"],
+  ]) {
+    assertEquals(linkColumns(cells("see " + prefix), { next }), [], prefix);
+    assertEquals(linkColumns(cells(prefix), { next: " other" }).map((l) => l.uri), [prefix]);
+  }
+});
+
+Deno.test("terminal OSC rejects unsafe and malformed targets", () => {
+  for (const uri of [
+    "javascript://x", "data://x", "vbscript://x", "blob://x", "about://x", "chrome://x",
+    "chrome-extension://x", "devtools://x", "view-source://x", "unknown://x", "-a", "-x://z",
+    "http:///x", "https://a@b/", "HTTP://a:b@c", "https://a\\@b", "https://a/\u0001",
+    "vscode://file/a b", "cursor://file/a\n", "file:///bad%ff", "file:///bad%0a",
+    "file://user@host/x", "cci:x://file:///x", "muster://note/0", "mailto:-o", "src/gui.rs",
+  ]) assertEquals(terminalUri(uri), null, uri);
+});
+
+Deno.test("plain terminal candidates exclude versions, schemes and paths inside URLs", () => {
+  const tokens = (text: string) => linkColumns([...text].map((chars) => ({ chars, width: 1 }))).map((l) => l.uri);
+  assertEquals(tokens("v1.2.3 0.177.4 a/b (src/gui.rs) ~/bin/tool /tmp/file. [web/src/links.ts:42]"), [
+    "a/b", "src/gui.rs", "~/bin/tool", "/tmp/file", "web/src/links.ts:42",
+  ]);
+  assertEquals(tokens("file:///abs/path vscode://file/a https://docs.example@elsewhere/src/gui.rs"), []);
+  assertEquals(tokens("https://example.org/a/b?q=(src/gui.rs) muster://tab/5 ./foo/ ../x.rs README.md"), [
+    "https://example.org/a/b?q=(src/gui.rs)", "muster://tab/5", "./foo/", "../x.rs", "README.md",
+  ]);
+  for (const suffix of [":42", ":42:7", "#L10", "#L10-L20"]) {
+    const uri = "src/gui.rs" + suffix;
+    assertEquals(tokens(uri + ","), [uri]);
+    assertEquals(terminalText(uri), { kind: "path", uri, path: "src/gui.rs", suffix });
+  }
+});
+
+Deno.test("wrapped web links and paths use xterm cell coordinates", () => {
+  for (const uri of ["https://example.org/docs", "web/src/links.ts:10:2"]) {
+    const cells = [...("see " + uri)].map((chars) => ({ chars, width: 1 }));
+    assertEquals(linkRanges(cells, 10, 2), [{
+      start: { x: 5, y: 3 }, end: { x: (cells.length - 1) % 10 + 1, y: 3 + Math.floor((cells.length - 1) / 10) }, uri,
+    }]);
+  }
 });
 
 /** A fake world that records every call: following a link may only look things up, show one of

@@ -1,3 +1,4 @@
+import { launcherPath, terminalUri } from "../src/links.ts";
 import { type Addon } from "../src/addons.ts";
 import { iconNames } from "../src/panels/kit/icons.ts";
 // Dev-only mock daemon: serves web/dist and speaks the client protocol with in-memory state.
@@ -160,6 +161,7 @@ interface Session {
   provider?: "subscription" | "openrouter";
   name: string;
   cwd: string;
+  live_cwd?: string;
   state: string;
   state_detail: string | null;
   state_since: number;
@@ -2378,6 +2380,36 @@ async function handle(method: string, p: any, ws?: WebSocket): Promise<unknown> 
       } catch {
         return { diff: "" };
       }
+    }
+    case "link.open":
+      // The mock never launches applications on the test machine.
+      return {};
+    case "link.resolve": {
+      const s = sessions.get(p.id);
+      if (!s) throw new Error("no such session");
+      if (p.paths.length > 64) throw new Error("too many paths");
+      const channel = channels.find((c) => c.id === s.channel_id);
+      const root = workspaces.find((w) => w.id === channel?.workspace_id)?.path;
+      const dirs = [...new Set([s.live_cwd, s.cwd, channel?.cwd, root].filter(Boolean))];
+      return await Promise.all(p.paths.map(async (path: string) => {
+        const file = terminalUri(path);
+        if (file?.kind === "file") {
+          if (!/^(?:cci:\d+:\/\/)?file:\/\/(?:localhost)?\//i.test(path)) return null;
+          path = file.path;
+        }
+        if (path.startsWith("~/")) path = HOME + path.slice(1);
+        for (const resolved of path.startsWith("/") ? [path] : dirs.map((d) => d + "/" + path.replace(/^\.\//, ""))) {
+          try {
+            const stat = await Deno.stat(resolved);
+            if (stat.isDirectory || stat.isFile) {
+              const blocked = launcherPath(resolved) || stat.isFile && ((stat.mode ?? 0) & 0o111) !== 0;
+              const refusal = blocked ? `Refused to open executable or app bundle directly: ${resolved} (use Copy full path)` : undefined;
+              return { resolved, is_dir: stat.isDirectory, refusal };
+            }
+          } catch { /* try the next directory */ }
+        }
+        return null;
+      }));
     }
     case "session.spawn":
       return spawn(p);

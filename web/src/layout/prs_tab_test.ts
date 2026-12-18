@@ -16,7 +16,8 @@ import {
   sig,
   splitPane,
 } from "./tree.ts";
-import { duration, hour, type Item, morning, sections } from "../cards_model.ts";
+import type { Channel } from "../types.ts";
+import { channelFor, discussion, duration, hour, item, type Item, morning, sections } from "../cards_model.ts";
 function equal(a: unknown, b: unknown) {
   if (JSON.stringify(a) !== JSON.stringify(b)) {
     throw Error("Expected " + JSON.stringify(b) + ", got " + JSON.stringify(a));
@@ -54,6 +55,18 @@ Deno.test("legacy pins and empty splits disappear while card and add-on tabs sur
   equal(railSettings(), { side: "right", hidden: false, width: 310 });
   equal(railSettings({ width: 0 }).width, 260);
   equal(railSettings({ width: 900 }).width, 440);
+});
+
+Deno.test("Discuss uses the question channel and includes the reminder without an agent poster", () => {
+  const reminder = item({
+    id: 12, status: "open", source: "muster:follow_through", kind: "action", project: "Shop",
+    title: "Stalled after approval · Q538 (Shop)", summary: "The agent has exited.", channel_id: 7,
+    copy_blocks: [{ label: "Message for the agent", text: "Please check Q538." }], created_at: 1, updated_at: 1,
+  });
+  equal(reminder.who, "Muster");
+  equal(channelFor(reminder, [{ id: 7 } as Channel], new Map(), 2), 7);
+  equal(channelFor(reminder, [], new Map(), 2), 2);
+  equal(discussion(reminder).includes("Please check Q538."), true);
 });
 
 Deno.test("card ids round-trip in disjoint numeric bands", () => {

@@ -1524,6 +1524,52 @@ impl Store {
         Ok((after, out))
     }
 
+    /// Scan the whole history, independent of the Questions tab's display limit.
+    pub fn follow_through_candidates(&self) -> anyhow::Result<Vec<crate::questions::Question>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare("SELECT id, record FROM questions WHERE status = 'answered'
+            AND json_valid(record)
+            AND json_extract(record, '$.follow_through.stage') IN ('pending','merged')
+            AND json_extract(record, '$.follow_through.stalled_card_id') IS NULL
+            AND coalesce(json_extract(record, '$.follow_through.dismissed'), 0) = 0 ORDER BY id")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (id, raw) = row?;
+            match Self::row_question(id, &raw) {
+                Ok(q) => out.push(q),
+                Err(e) => tracing::warn!(question = id, "reading follow-through: {e:#}"),
+            }
+        }
+        Ok(out)
+    }
+
+    /// The reminder and its question change together, including on undo and human dismissal.
+    /// Returning None leaves the card alone. Only an open reminder gets a link from the question.
+    pub fn update_follow_through(&self, id: i64, edit: impl FnOnce(&mut crate::questions::Question,
+        Option<crate::cards::Card>) -> anyhow::Result<Option<crate::cards::Card>>)
+        -> anyhow::Result<(crate::questions::Question, Option<crate::cards::Card>)> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        let out = Self::edit_question(&tx, id, |q| {
+            let raw: Option<String> = tx.query_row("SELECT record FROM cards WHERE source=?1 AND external_id=?2",
+                params![crate::cards::FOLLOW_THROUGH, crate::cards::stall_key(id)], |r| r.get(0)).optional()?;
+            let old: Option<crate::cards::Card> = raw.as_deref().map(serde_json::from_str).transpose()?;
+            let previous = old.as_ref().map(|c| (c.id, c.updated_at));
+            let Some(mut card) = edit(q, old)? else { return Ok(None) };
+            if let Some((id, _)) = previous {
+                card.id = id;
+            }
+            Self::write_card(&tx, &mut card, previous.map(|(_, at)| at), |_| Ok(()))?;
+            if let Some(f) = &mut q.follow_through {
+                f.stalled_card_id = (card.status == "open").then_some(card.id);
+            }
+            Ok(Some(card))
+        })?;
+        tx.commit()?;
+        Ok(out)
+    }
+
     /// Questions whose answer a previous backend stored but didn't finish delivering.
     pub fn unfinished_question_deliveries(&self) -> anyhow::Result<Vec<i64>> {
         let conn = self.conn.lock();
@@ -5147,6 +5193,13 @@ impl Store {
         media: impl FnOnce(&mut crate::cards::Card) -> anyhow::Result<()>) -> anyhow::Result<()> {
         let mut conn = self.conn.lock();
         let tx = conn.transaction()?;
+        Self::write_card(&tx, c, expected, media)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn write_card(tx: &rusqlite::Transaction, c: &mut crate::cards::Card, expected: Option<i64>,
+        media: impl FnOnce(&mut crate::cards::Card) -> anyhow::Result<()>) -> anyhow::Result<()> {
         if let Some(at) = expected {
             c.updated_at = now_ms().max(at + 1);
             anyhow::ensure!(tx.execute("UPDATE cards SET updated_at=?1 WHERE id=?2 AND updated_at=?3",
@@ -5161,7 +5214,6 @@ impl Store {
         tx.execute("UPDATE cards SET status=?1,kind=?2,project=?3,title=?4,due_at=?5,snoozed_until=?6,record=?7 WHERE id=?8",
             params![c.status,c.fields.kind,c.fields.extra.project,c.fields.title,c.fields.extra.due_at,
                 c.fields.extra.snoozed_until,serde_json::to_string(c)?,c.id])?;
-        tx.commit()?;
         Ok(())
     }
 }

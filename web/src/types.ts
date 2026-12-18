@@ -977,7 +977,19 @@ export interface QuestionAnswer {
 }
 
 /** A question as `question.list {full: true}`, `question.get` and `question_upserted` give it. */
+export interface FollowThrough {
+  stage: "pending" | "merged" | "staging_verified" | "done" | "blocked" | "not_applicable";
+  updated_at: number;
+  note?: string;
+  url?: string;
+  blocked_by?: number;
+  stalled_card_id?: number;
+  dismissed?: boolean;
+}
+
 export interface Question extends CardRewrite, CardExtra {
+  track_follow_through?: boolean;
+  follow_through?: FollowThrough | null;
   changes?: { what: string; today: ComparisonCell; after: Record<string, ComparisonCell> }[];
   subject?: string;
   worked_example?: { case: string; today: string; after: Record<string, string> };

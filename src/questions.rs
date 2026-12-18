@@ -292,6 +292,34 @@ pub struct Answer {
     pub delivery: Delivery,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FollowThroughStage {
+    Pending,
+    Merged,
+    StagingVerified,
+    Done,
+    Blocked,
+    NotApplicable,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FollowThrough {
+    pub stage: FollowThroughStage,
+    pub updated_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked_by: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stalled_card_id: Option<i64>,
+    // Belongs to this update only. Each new report starts a new clock.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dismissed: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Question {
     #[serde(flatten, default)]
@@ -352,6 +380,10 @@ pub struct Question {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answer: Option<Answer>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub track_follow_through: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub follow_through: Option<FollowThrough>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub withdrawn: Option<Withdrawn>,
 }
 
@@ -399,6 +431,7 @@ pub struct OptionIn {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NewQuestion {
+    pub track_follow_through: Option<bool>,
     pub changes: Option<Vec<QuestionRow>>,
     pub subject: Option<String>,
     pub worked_example: Option<QuestionExample>,
@@ -701,6 +734,7 @@ pub fn post(hub: &Hub, caller: SessionId, args: Value) -> anyhow::Result<Value> 
     anyhow::ensure!(asker.kind != SessionKind::Shell, "only agent sessions post questions");
     let (extra, args) = crate::cards::enrichment(hub, caller, args)?;
     let new: NewQuestion = serde_json::from_value(args.clone()).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let track_follow_through = new.track_follow_through.filter(|on| !on);
     let c = check(new).map_err(|problems| anyhow::anyhow!(
         "Muster refused the question. Fix all of these and post it again:\n- {}", problems.join("\n- ")))?;
     let rewrite = crate::card_writer::prepare(hub, args)?;
@@ -712,7 +746,7 @@ pub fn post(hub: &Hub, caller: SessionId, args: Value) -> anyhow::Result<Value> 
         kind: c.kind, options: c.options, pick: c.pick, if_no_answer: c.if_no_answer, holding_up: c.holding_up,
         area: c.area, pictures: c.pictures, links: c.links, details: c.details, note_to_self: c.note_to_self,
         changes: c.changes, subject: c.subject, worked_example: c.worked_example, background: c.background, technical: c.technical,
-        default: None, answer: None, withdrawn: None,
+        default: None, answer: None, withdrawn: None, track_follow_through, follow_through: None,
     };
     let id = match hub.store().insert_question(&q, MAX_OPEN_PER_ASKER, MAX_OPEN)? {
         Ok(id) => id,
@@ -794,6 +828,15 @@ fn may_record(q: &Question, me: &Who) -> bool {
     same(&q.asker, me) || me.agent_id.is_some() || q.asker.parent_id == Some(me.session_id)
 }
 
+fn set_answer(q: &mut Question, answer: Answer) {
+    q.status = Status::Answered;
+    q.follow_through = (q.track_follow_through != Some(false)).then_some(FollowThrough {
+        stage: FollowThroughStage::Pending, updated_at: answer.at,
+        note: None, url: None, blocked_by: None, stalled_card_id: None, dismissed: false,
+    });
+    q.answer = Some(answer);
+}
+
 /// Letters `pick` checked against `q`'s options and kind.
 fn answer_letters(q: &Question, pick: Option<Letters>) -> anyhow::Result<Vec<String>> {
     let mut picked: Vec<String> = pick.map(Letters::into_vec).unwrap_or_default()
@@ -873,8 +916,7 @@ pub async fn record(hub: &Arc<Hub>, caller: SessionId, args: Record) -> anyhow::
             }
             Status::Withdrawn => anyhow::bail!("Q{} was withdrawn by its asker", q.id),
         }
-        q.status = Status::Answered;
-        q.answer = Some(answer.clone());
+        set_answer(q, answer);
         Ok(())
     })?;
     publish(hub, &stored);
@@ -936,8 +978,7 @@ pub async fn answer_in_tab(hub: &Arc<Hub>, number: i64, pick: Vec<String>, words
             Status::Withdrawn => anyhow::bail!("Q{} was withdrawn by {}{}", q.id, q.asker.label,
                 q.withdrawn.as_ref().map(|w| format!(": {}", w.reason)).unwrap_or_default()),
         }
-        q.status = Status::Answered;
-        q.answer = Some(answer.clone());
+        set_answer(q, answer);
         Ok(())
     })?;
     publish(hub, &q);
@@ -1010,7 +1051,7 @@ pub fn undo(hub: &Arc<Hub>, number: i64, answered_at: Option<i64>) -> anyhow::Re
             _ => anyhow::bail!(read()),
         },
     };
-    let (q, ()) = hub.store().update_question(number, |q| {
+    let (q, card) = hub.store().update_follow_through(number, |q, old| {
         let unchanged = q.answer.as_ref().is_some_and(|a| {
             // Taking the prompt out above may already have recorded its refusal.
             let taken_back = status == DeliveryStatus::Delivered && a.delivery.status == DeliveryStatus::Refused;
@@ -1019,8 +1060,10 @@ pub fn undo(hub: &Arc<Hub>, number: i64, answered_at: Option<i64>) -> anyhow::Re
         anyhow::ensure!(q.status == Status::Answered && unchanged, "your answer to Q{number} changed meanwhile (it is on its way now)");
         q.status = Status::Open;
         q.answer = None;
-        Ok(())
+        q.follow_through = None;
+        Ok(crate::cards::withdraw_stall(old))
     })?;
+    if let Some(c) = card { c.publish(hub); }
     if let Some(m) = taken {
         match hub.store().set_agent_message_refused(m, "taken back: the human undid this answer in the Questions tab before it was read") {
             Ok(_) => agents::publish_message(hub, m),
@@ -1248,6 +1291,9 @@ pub fn delivered_text(q: &Question, a: &Answer, note: Option<&str>) -> String {
         t.push_str(&format!("\nThe note {} wrote to itself when it asked (not yours, and not the human's):\n{}\n", q.asker.label, q.note_to_self));
     } else {
         t.push_str(&format!("\nYour note to yourself when you asked:\n{}\n", q.note_to_self));
+    }
+    if q.follow_through.is_some() {
+        t.push_str(&format!("\nAs you act on this answer, call update_question_follow_through with number={} and stage merged, staging_verified, done, blocked or not_applicable.\n", q.id));
     }
     // Plain text only, wherever it is typed: no control character, such as the end of a
     // bracketed paste, reaches a terminal (the agent path cleans again; this keeps the stored
@@ -1491,7 +1537,7 @@ pub fn view(hub: &Hub, q: &Question, full: bool) -> Value {
                 "picked": a.picked, "words": a.words, "how": a.how,
                 "recorded_by": a.recorded_by.as_ref().map(|w| &w.label), "at": a.at, "delivery": a.delivery,
             })),
-            "withdrawn": q.withdrawn,
+            "withdrawn": q.withdrawn, "follow_through": q.follow_through,
         })
     };
     if let Some(o) = v.as_object_mut() { o.remove("writing"); }
@@ -1595,6 +1641,85 @@ pub fn get(hub: &Hub, number: i64, viewer: Option<SessionId>) -> anyhow::Result<
     Ok(view(hub, &q, true))
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Progress {
+    number: i64,
+    stage: FollowThroughStage,
+    note: Option<String>,
+    url: Option<String>,
+    blocked_by: Option<i64>,
+}
+
+fn update_follow_through(hub: &Hub, caller: SessionId, args: Progress) -> anyhow::Result<Value> {
+    let me = who(hub, caller).context("Calling session ended.")?;
+    let Progress { number, stage, note, url, blocked_by } = args;
+    anyhow::ensure!(stage != FollowThroughStage::Pending, "Only an answer starts pending work.");
+    let note = note.map(|s| clean(&s));
+    anyhow::ensure!(note.as_ref().is_none_or(|s| (1..=500).contains(&s.chars().count())),
+        "Use 1 to 500 characters for the note.");
+    anyhow::ensure!(url.as_ref().is_none_or(|u| web_address(u) || crate::links::is_link(u)),
+        "Use a web address or a Muster link.");
+    if let Some(id) = blocked_by {
+        anyhow::ensure!(id != number, "Choose a different question as the blocker.");
+        get(hub, id, Some(caller))?;
+    }
+    let (q, card) = hub.store().update_follow_through(number, |q, old| {
+        anyhow::ensure!(me.kind != SessionKind::Shell && may_record(q, &me),
+            "Only the asker, a named agent or the session that started the asker can update Q{number}.");
+        anyhow::ensure!(q.status == Status::Answered, "Wait for an answer to Q{number}.");
+        let updated_at = now_ms().max(q.updated_at + 1);
+        q.follow_through = Some(FollowThrough {
+            stage, updated_at, note, url, blocked_by, stalled_card_id: None, dismissed: false,
+        });
+        Ok(crate::cards::withdraw_stall(old))
+    })?;
+    if let Some(c) = card { c.publish(hub); }
+    publish(hub, &q);
+    Ok(json!({"number": number, "follow_through": q.follow_through}))
+}
+
+fn threshold_ms(name: &str, hours: i64) -> i64 {
+    std::env::var(name).ok().and_then(|s| s.parse::<i64>().ok())
+        .filter(|secs| *secs >= 0).unwrap_or(hours * 3600).saturating_mul(1000)
+}
+
+pub fn check_stalled_follow_through(hub: &Hub, now: i64) -> anyhow::Result<()> {
+    let pending = threshold_ms("MUSTER_FOLLOW_THROUGH_PENDING_SECS", 4);
+    let merged = threshold_ms("MUSTER_FOLLOW_THROUGH_MERGED_SECS", 24);
+    for q in hub.store().follow_through_candidates()? {
+        let Some(f) = &q.follow_through else { continue };
+        let threshold = match f.stage {
+            FollowThroughStage::Pending => pending,
+            FollowThroughStage::Merged => merged,
+            _ => continue,
+        };
+        let elapsed = now.saturating_sub(f.updated_at);
+        if elapsed < threshold { continue }
+        if let Err(e) = post_stall(hub, &q, f, elapsed, now) {
+            tracing::warn!(question = q.id, "posting a stalled question reminder: {e:#}");
+        }
+    }
+    Ok(())
+}
+
+fn post_stall(hub: &Hub, q: &Question, f: &FollowThrough, elapsed: i64, now: i64) -> anyhow::Result<()> {
+    // Read the agent state outside the store lock. Recheck the scan snapshot under that lock.
+    let reminder = crate::cards::stall_card(hub, q, f.stage, elapsed, now)?;
+    let (saved, card) = hub.store().update_follow_through(q.id, |current, old| {
+        if current.status != Status::Answered || current.follow_through.as_ref() != Some(f) {
+            return Ok(None);
+        }
+        Ok(Some(old.filter(|c| c.status == "open").unwrap_or(reminder)))
+    })?;
+    if let Some(c) = card {
+        tracing::info!(question = q.id, card = c.id, stage = ?f.stage, "posted stalled question reminder");
+        c.publish(hub);
+        publish(hub, &saved);
+    }
+    Ok(())
+}
+
 /// The MCP question tools, run as session `caller` (src/mcp/tools.rs checks the rate limit).
 pub async fn tool(hub: &Arc<Hub>, caller: SessionId, name: &str, args: Value) -> anyhow::Result<Value> {
     match name {
@@ -1629,6 +1754,7 @@ pub async fn tool(hub: &Arc<Hub>, caller: SessionId, name: &str, args: Value) ->
             let p: P = serde_json::from_value(args)?;
             withdraw(hub, caller, p.number, &p.reason)
         }
+        "update_question_follow_through" => update_follow_through(hub, caller, serde_json::from_value(args)?),
         "record_answer" => record(hub, caller, serde_json::from_value(args)?).await,
         _ => anyhow::bail!("unknown question tool {name}"),
     }
@@ -1722,6 +1848,208 @@ mod tests {
             "holding_up": "the build that puts the new cards on the site",
             "product": "Shop",
         })
+    }
+
+    const HOUR: i64 = 3_600_000;
+    const UPDATE: &str = "update_question_follow_through";
+
+    fn progress(hub: &Hub, id: i64) -> FollowThrough {
+        hub.store().question(id).unwrap().unwrap().follow_through.unwrap()
+    }
+
+    fn reminders(hub: &Hub) -> Vec<crate::cards::Card> {
+        hub.store().cards(Some(crate::cards::FOLLOW_THROUGH), None, None, None, 100).unwrap()
+    }
+
+    async fn tab_answer(hub: &Arc<Hub>, id: i64) -> Value {
+        answer_in_tab(hub, id, vec!["a".into()], "", std::time::Duration::from_secs(600)).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn follow_through_starts_with_both_answers_and_undo_retires_the_reminder() {
+        let hub = fixture();
+        post(&hub, 3, good()).unwrap();
+        let tab = tab_answer(&hub, 1).await;
+        assert_eq!(tab["follow_through"]["stage"], "pending");
+        assert_eq!(tab["follow_through"]["updated_at"], tab["answer"]["at"]);
+        let q = hub.store().question(1).unwrap().unwrap();
+        let text = delivered_text(&q, q.answer.as_ref().unwrap(), None);
+        assert!(text.contains(UPDATE) && text.contains("number=1") && text.contains("not_applicable"));
+        let at = progress(&hub, 1).updated_at;
+        check_stalled_follow_through(&hub, at + 4 * HOUR).unwrap();
+        assert_eq!(reminders(&hub)[0].status, "open");
+        let open = undo(&hub, 1, Some(at)).unwrap();
+        assert!(open.get("follow_through").is_none());
+        assert_eq!(reminders(&hub)[0].status, "withdrawn");
+        check_stalled_follow_through(&hub, at + 48 * HOUR).unwrap();
+        assert_eq!(reminders(&hub)[0].status, "withdrawn");
+
+        tool(&hub, 3, "record_answer", json!({"number":1,"words":"Q1 a","pick":"a"})).await.unwrap();
+        let list = tool(&hub, 3, "list_questions", json!({"status":"answered"})).await.unwrap();
+        let row = &list["questions"][0];
+        assert_eq!(row["follow_through"]["stage"], "pending");
+        assert_eq!(row["follow_through"]["updated_at"], row["answer"]["at"]);
+        assert!(progress(&hub, 1).stalled_card_id.is_none());
+    }
+
+    #[tokio::test]
+    async fn follow_through_skips_opt_out_and_historical_answers() {
+        let hub = fixture();
+        let mut input = good();
+        input["track_follow_through"] = json!(false);
+        post(&hub, 3, input).unwrap();
+        tab_answer(&hub, 1).await;
+        let q = hub.store().question(1).unwrap().unwrap();
+        assert_eq!(q.track_follow_through, Some(false));
+        assert!(q.follow_through.is_none());
+        assert!(!delivered_text(&q, q.answer.as_ref().unwrap(), None).contains(UPDATE));
+        undo(&hub, 1, None).unwrap();
+        tool(&hub, 3, "record_answer", json!({"number":1,"words":"Q1 a","pick":"a"})).await.unwrap();
+        assert!(get(&hub, 1, None).unwrap().get("follow_through").is_none());
+
+        post(&hub, 3, good()).unwrap();
+        tab_answer(&hub, 2).await;
+        hub.store().update_question(2, |q| { q.follow_through = None; Ok(()) }).unwrap();
+        let old = get(&hub, 2, None).unwrap();
+        assert!(old.get("track_follow_through").is_none() && old.get("follow_through").is_none());
+        check_stalled_follow_through(&hub, now_ms() + 100 * HOUR).unwrap();
+        assert!(reminders(&hub).is_empty());
+    }
+
+    #[tokio::test]
+    async fn follow_through_validates_reports_and_uses_question_authority() {
+        let hub = fixture();
+        post(&hub, 5, good()).unwrap();
+        let done = json!({"number":1,"stage":"done"});
+        assert!(tool(&hub, 5, UPDATE, done.clone()).await.is_err());
+        tab_answer(&hub, 1).await;
+        post(&hub, 5, good()).unwrap();
+        for caller in [1, 4, 7, 999] {
+            assert!(tool(&hub, caller, UPDATE, done.clone()).await.is_err());
+        }
+        for invalid in [
+            json!({"stage":"pending"}), json!({"stage":"oops"}), json!({"note":"   "}),
+            json!({"note":"é".repeat(501)}), json!({"url":"javascript:alert(1)"}),
+            json!({"url":"https://good.test@bad.test"}), json!({"url":"muster://note/0"}),
+            json!({"blocked_by":1}), json!({"blocked_by":99}), json!({"unexpected":true}),
+        ] {
+            let mut args = done.clone();
+            args.as_object_mut().unwrap().extend(invalid.as_object().unwrap().clone());
+            assert!(tool(&hub, 5, UPDATE, args).await.is_err(), "{invalid}");
+        }
+        assert_eq!(progress(&hub, 1).stage, FollowThroughStage::Pending);
+        let mut events = hub.subscribe();
+        let st = Arc::new(crate::mcp::McpState::new(crate::mcp::backend::HubBackend(hub.clone())));
+        hub.set_mcp(Arc::downgrade(&st));
+        let text = crate::mcp::call_as(&hub, 2, UPDATE, json!({"number":1,"stage":"blocked","note":"é".repeat(500),
+            "url":"muster://panel/12","blocked_by":2})).await.unwrap();
+        let reply: Value = serde_json::from_str(&text).unwrap();
+        let f = &reply["follow_through"];
+        assert_eq!(f["blocked_by"], 2);
+        check_stalled_follow_through(&hub, now_ms() + 100 * HOUR).unwrap();
+        assert!(reminders(&hub).is_empty());
+        assert_eq!(f["url"], "muster://panel/12");
+        assert_eq!(f["note"], "é".repeat(500));
+        assert!(std::iter::from_fn(|| events.try_recv().ok()).any(|event|
+            matches!(event, crate::hub::ServerEvent::QuestionUpserted(q) if &q["follow_through"] == f)));
+        agent(&hub, "manager", SessionKind::Codex, 3);
+        for (caller, stage) in [(3,"staging_verified"), (5,"done"), (2,"not_applicable")] {
+            tool(&hub, caller, UPDATE, json!({"number":1,"stage":stage})).await.unwrap();
+            let f = progress(&hub, 1);
+            assert!(f.note.is_none() && f.url.is_none() && f.blocked_by.is_none());
+            assert_eq!(json!(f.stage), stage);
+            check_stalled_follow_through(&hub, f.updated_at + 100 * HOUR).unwrap();
+            assert!(reminders(&hub).is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn follow_through_watchdog_fires_at_each_deadline_and_progress_closes_the_card() {
+        let hub = fixture();
+        post(&hub, 3, good()).unwrap();
+        tab_answer(&hub, 1).await;
+        let pending = hub.store().question(1).unwrap().unwrap();
+        let f = pending.follow_through.as_ref().unwrap();
+        let due = f.updated_at + 4 * HOUR;
+        check_stalled_follow_through(&hub, due - 1).unwrap();
+        assert!(reminders(&hub).is_empty());
+        let mut events = hub.subscribe();
+        check_stalled_follow_through(&hub, due).unwrap();
+        let id = progress(&hub, 1).stalled_card_id.unwrap();
+        let card = json!(hub.store().card(id).unwrap());
+        assert_eq!(card["external_id"], "stalled-q-1");
+        assert_eq!(card["project"], "Shop");
+        assert_eq!(card["channel_id"], 1);
+        assert_eq!(card["status"], "open");
+        assert!(card["poster"].is_null());
+        assert!(card["copy_blocks"][0]["text"].as_str().unwrap().contains("Q1"));
+        for word in ["Q1", "4 hours", "first update", "exited", &pending.question] {
+            assert!(card["summary"].as_str().unwrap().contains(word), "{word}: {card}");
+        }
+        assert!(matches!(events.try_recv().unwrap(), crate::hub::ServerEvent::CardUpserted(v) if v == card));
+        assert!(matches!(events.try_recv().unwrap(), crate::hub::ServerEvent::QuestionUpserted(v)
+            if v["follow_through"]["stalled_card_id"] == id));
+        check_stalled_follow_through(&hub, due + HOUR).unwrap();
+        assert!(events.try_recv().is_err());
+        assert_eq!(reminders(&hub).len(), 1);
+        let wake = due + 2 * HOUR;
+        crate::cards::human(&hub, "card.snooze", json!({"id":id,"snoozed_until":wake})).unwrap();
+        check_stalled_follow_through(&hub, due + HOUR).unwrap();
+        assert_eq!(hub.store().card(id).unwrap().fields.extra.snoozed_until, Some(wake));
+
+        tool(&hub, 3, UPDATE, json!({"number":1,"stage":"merged","url":"https://example.test/pr/1"})).await.unwrap();
+        let merged = progress(&hub, 1);
+        assert!(merged.stalled_card_id.is_none());
+        // A scan that started before the merge cannot put the old reminder back.
+        post_stall(&hub, &pending, f, 4 * HOUR, due).unwrap();
+        let next = merged.updated_at + 24 * HOUR;
+        check_stalled_follow_through(&hub, next - 1).unwrap();
+        assert_eq!(hub.store().card(id).unwrap().status, "withdrawn");
+        check_stalled_follow_through(&hub, next).unwrap();
+        assert_eq!(progress(&hub, 1).stalled_card_id, Some(id));
+        assert_eq!(reminders(&hub).len(), 1);
+        let reopened = json!(hub.store().card(id).unwrap());
+        assert_eq!(reopened["status"], "open");
+        assert!(reopened["snoozed_until"].is_null());
+        assert!(reopened["summary"].as_str().unwrap().contains("merge 24 hours"));
+        assert!(crate::cards::human(&hub, "card.complete", card).is_err());
+        tool(&hub, 3, UPDATE, json!({"number":1,"stage":"staging_verified"})).await.unwrap();
+        assert_eq!(hub.store().card(id).unwrap().status, "withdrawn");
+        assert!(progress(&hub, 1).stalled_card_id.is_none());
+    }
+
+    #[tokio::test]
+    async fn follow_through_done_and_reject_suppress_only_the_current_report_across_restart() {
+        let store = crate::store::Store::open_memory().unwrap();
+        let hub = fixture_on(store.clone());
+        for (id, action, status) in [(1,"card.complete","done"), (2,"card.reject","rejected")] {
+            let mut input = good();
+            input.as_object_mut().unwrap().remove("product");
+            post(&hub, 3, input).unwrap();
+            tab_answer(&hub, id).await;
+            tool(&hub, 3, UPDATE, json!({"number":id,"stage":"merged"})).await.unwrap();
+            let f = progress(&hub, id);
+            check_stalled_follow_through(&hub, f.updated_at + 24 * HOUR).unwrap();
+            let card = progress(&hub, id).stalled_card_id.unwrap();
+            let closed = crate::cards::human(&hub, action, json!({"id":card,"reason":"Handled"})).unwrap();
+            assert_eq!(closed["project"], "General");
+            assert_eq!(closed["status"], status);
+            let after = progress(&hub, id);
+            assert!(after.dismissed && after.stalled_card_id.is_none());
+            assert_eq!(after.updated_at, f.updated_at);
+            assert_eq!(after.stage, FollowThroughStage::Merged);
+        }
+        let restarted = fixture_on(store);
+        check_stalled_follow_through(&restarted, now_ms() + 100 * HOUR).unwrap();
+        assert!(reminders(&restarted).iter().all(|c| c.status != "open"));
+        tool(&restarted, 3, UPDATE, json!({"number":2,"stage":"merged","note":"Another change landed."})).await.unwrap();
+        let fresh = progress(&restarted, 2);
+        assert!(!fresh.dismissed);
+        check_stalled_follow_through(&restarted, fresh.updated_at + 24 * HOUR).unwrap();
+        let card = restarted.store().card(progress(&restarted, 2).stalled_card_id.unwrap()).unwrap();
+        assert_eq!(card.status, "open");
+        assert!(card.fields.extra.rejected.is_none());
+        assert_eq!(reminders(&restarted).len(), 2);
     }
 
     #[tokio::test]

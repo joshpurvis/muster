@@ -220,6 +220,13 @@ export function questionMock(d: QuestionDeps) {
           publish(q);
           return view(q);
         }
+        case "mock.question_follow_through": {
+          const q = get(p.id);
+          q.follow_through = p.follow_through;
+          q.updated_at = Math.max(q.updated_at + 1, d.now());
+          publish(q);
+          return view(q);
+        }
         case "mock.question_record": {
           // A lead records what the human said in chat.
           const q = get(p.id);

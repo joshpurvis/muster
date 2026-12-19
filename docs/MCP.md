@@ -1330,6 +1330,14 @@ HTTPS or loopback HTTP URL. The link opens separately from completion. Use `chan
 and `worked_example` as on a PR, `pictures` and `links` as on a question, and `details` for
 technical context. See [local callbacks](PROTOCOL.md#action-cards) for `callback_url`.
 
+On `post_card` or `update_card`, a named agent can set `resume_schedule_id` to the id of
+an existing schedule it runs or created. A lead can link any schedule. Set the field to
+`null` on update to clear it. For example, after pausing an empty queue, link its schedule
+on the refill card. The window adds **& resume schedule** to the primary action
+(**Mark done** by default) and offers **Mark done only** to leave the schedule paused.
+Only the human can resume it. Other schedule states leave the usual completion button.
+Editing unrelated fields preserves the link even if the schedule has since been deleted.
+
 #### Shared fields for all three card types
 
 `post_card`, `post_question` and `post_pr` accept `due_at` (Unix milliseconds), `due_label`

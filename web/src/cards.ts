@@ -69,11 +69,15 @@ export async function fetchItem(kind: CardKind, id: number) {
 }
 export async function changeItem(c: Item, action: string, args: Record<string, unknown> = {}) {
   if (!rpc.isOpen) throw new Error("Reconnect to update this card.");
-  const row = await rpc.call<Item["data"]>(c.kind + "." + action, {
-    id: c.data.id,
-    post: c.pr?.post,
-    updated_at: c.data.updated_at,
-    ...args,
-  });
+  const { resumed_schedule, ...row } = await rpc.call<Item["data"] & { resumed_schedule?: string }>(
+    c.kind + "." + action,
+    {
+      id: c.data.id,
+      post: c.pr?.post,
+      updated_at: c.data.updated_at,
+      ...args,
+    },
+  );
   apply(c.kind, row);
+  return resumed_schedule;
 }

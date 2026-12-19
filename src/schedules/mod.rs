@@ -469,6 +469,11 @@ impl Default for Schedule {
 }
 
 impl Schedule {
+    /// A schedule the agent runs or created.
+    pub(crate) fn belongs_to(&self, agent_id: i64) -> bool {
+        self.agent_id == agent_id || self.made_by.as_ref().is_some_and(|m| m.agent_id == agent_id)
+    }
+
     /// The origin of its runs: `schedule` for timed ones, `webhook` ("Triggered") for triggers.
     pub fn origin(&self) -> Origin {
         if self.when.is_trigger() { Origin::Webhook } else { Origin::Schedule }
@@ -780,8 +785,17 @@ impl Schedules {
 
     /// Edit schedule `id` under the lock; saved only when `f` succeeds.
     fn edit(&self, id: i64, f: impl FnOnce(&mut Schedule) -> anyhow::Result<()>) -> anyhow::Result<Schedule> {
+        self.edit_if(id, |_| true, f)?
+            .with_context(|| format!("no schedule {id} (see `muster schedule ls`)"))
+    }
+
+    /// Check and edit under one lock. A removed or ineligible schedule stays untouched.
+    fn edit_if(&self, id: i64, eligible: impl FnOnce(&Schedule) -> bool,
+        f: impl FnOnce(&mut Schedule) -> anyhow::Result<()>) -> anyhow::Result<Option<Schedule>> {
         let mut g = self.inner.lock();
-        let mut s = g.list.get(&id).cloned().with_context(|| format!("no schedule {id} (see `muster schedule ls`)"))?;
+        let Some(mut s) = g.list.get(&id).filter(|s| eligible(s)).cloned() else {
+            return Ok(None);
+        };
         f(&mut s)?;
         // A proposal waiting for approval keeps no time to run and no event, whatever changed.
         if s.waiting_approval() {
@@ -794,7 +808,7 @@ impl Schedules {
         g.list.insert(id, s.clone());
         drop(g);
         self.wake.notify_one();
-        Ok(s)
+        Ok(Some(s))
     }
 
     /// `edit` of schedule `id` that also pauses the schedule `r` names, under the same lock and
@@ -927,6 +941,22 @@ fn quiet_of(settings: &Settings) -> Quiet {
 
 // ----- JSON -----
 
+fn schedule_status(s: &Schedule, expired: bool) -> &'static str {
+    if s.made_by.as_ref().is_some_and(MadeBy::waiting) {
+        "proposed"
+    } else if s.held.is_some() {
+        "held"
+    } else if expired {
+        "expired"
+    } else if s.next_run.is_none() && !s.when.is_trigger() {
+        "done"
+    } else if s.paused {
+        "paused"
+    } else {
+        "active"
+    }
+}
+
 /// A schedule as `schedule.list` and `schedule_upserted` carry it.
 pub fn schedule_json(hub: &Hub, s: &Schedule) -> Value {
     let agent = hub.agents().by_id(s.agent_id);
@@ -935,19 +965,7 @@ pub fn schedule_json(hub: &Hub, s: &Schedule) -> Value {
     let expires_at = plan::expires_at(s, &f);
     let expired = expires_at.is_some_and(|e| now >= e);
     let trigger = s.when.is_trigger();
-    let status = if s.made_by.as_ref().is_some_and(MadeBy::waiting) {
-        "proposed"
-    } else if s.held.is_some() {
-        "held"
-    } else if expired {
-        "expired"
-    } else if s.next_run.is_none() && !trigger {
-        "done"
-    } else if s.paused {
-        "paused"
-    } else {
-        "active"
-    };
+    let status = schedule_status(s, expired);
     let tz = cron::zone(&s.tz).ok();
     let reading = match (&s.when, &tz) {
         (When::Cron { cron }, _) => cron::Cron::parse(cron).map(|c| c.describe()).unwrap_or_else(|e| e),
@@ -1801,22 +1819,41 @@ pub fn agent_changed(hub: &Hub, agent_id: i64) {
 /// Pause or resume a schedule. Pausing always applies; resuming from outside Muster's window
 /// (`outside`: why) holds it for the owner's click instead (`Held`).
 pub fn set_paused(hub: &Hub, id: i64, paused: bool, outside: Option<&str>) -> anyhow::Result<Value> {
+    let s = set_paused_if(hub, id, paused, outside, |_| true)?
+        .with_context(|| format!("no schedule {id} (see `muster schedule ls`)"))?;
+    Ok(schedule_json(hub, &s))
+}
+
+/// A card offers only the same "paused" schedules the window shows. Read agent facts
+/// outside the schedule lock, then check the snapshot and expiry inside the edit.
+pub(crate) fn resume_from_card(hub: &Hub, id: i64) -> anyhow::Result<Option<String>> {
+    let Some(before) = hub.schedules.get(id).filter(|s| s.paused) else { return Ok(None) };
+    let Some(agent) = hub.agents().by_id(before.agent_id) else { return Ok(None) };
+    let expiry = plan::expires_at(&before, &facts_for(hub, &agent, &before));
+    let resumed = set_paused_if(hub, id, false, None, |s| {
+        s == &before && schedule_status(s, expiry.is_some_and(|at| hub.schedules.now() >= at)) == "paused"
+    })?;
+    Ok(resumed.map(|s| s.name))
+}
+
+fn set_paused_if(hub: &Hub, id: i64, paused: bool, outside: Option<&str>,
+    eligible: impl FnOnce(&Schedule) -> bool) -> anyhow::Result<Option<Schedule>> {
     let now = hub.schedules.now();
-    let s = hub.schedules.edit(id, |s| {
+    let Some(s) = hub.schedules.edit_if(id, eligible, |s| {
         let resumed = s.paused && !paused;
         s.paused = paused;
         if resumed && let Some(why) = outside {
             hold_change(s, HeldWhat::Resumed, why, now);
         }
         Ok(())
-    })?;
+    })? else { return Ok(None) };
     if paused {
         run::cancel_unsent(hub, Some(id), plan::PAUSED, false);
     } else if outside.is_some() && s.held.is_some() {
         run::cancel_unsent(hub, Some(id), HELD_CANCEL, true);
     }
     publish(hub, &s);
-    Ok(schedule_json(hub, &s))
+    Ok(Some(s))
 }
 
 /// "Skip next" (skip the coming slot) or undo it. Undoing it from outside Muster's window

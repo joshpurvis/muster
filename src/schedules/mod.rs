@@ -393,6 +393,15 @@ pub struct Schedule {
     /// At most this many timed runs reach the agent per calendar day in `tz`, each counted
     /// toward the day of its slot (`plan::cap_day`).
     pub daily_cap: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub starts_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ends_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_runs: Option<u32>,
+    /// Delivered automatic runs, kept independently of the bounded run history.
+    #[serde(default)]
+    pub runs_completed: u32,
     pub paused: bool,
     /// "Skip next": this slot is skipped when it comes.
     pub skip_slot: Option<i64>,
@@ -447,6 +456,10 @@ impl Default for Schedule {
             note_id: None,
             quiet_hours: false,
             daily_cap: None,
+            starts_at: None,
+            ends_at: None,
+            max_runs: None,
+            runs_completed: 0,
             paused: false,
             skip_slot: None,
             next_run: None,
@@ -469,6 +482,47 @@ impl Default for Schedule {
 }
 
 impl Schedule {
+    fn remaining(&self) -> u32 {
+        self.max_runs.map_or(u32::MAX, |max| max.saturating_sub(self.runs_completed))
+    }
+
+    fn finished(&self, now: i64) -> bool {
+        self.remaining() == 0 || self.ends_at.is_some_and(|end| now >= end)
+    }
+
+    fn allows(&self, slot: i64) -> bool {
+        self.starts_at.is_none_or(|start| slot >= start) && !self.finished(slot)
+    }
+
+    /// No event, time or skip can remain queued outside the approved window.
+    fn enforce_window(&mut self, now: i64) {
+        if self.waiting_approval() || self.finished(now) || self.next_run.is_some_and(|t| !self.allows(t)) {
+            self.next_run = None;
+            self.skip_slot = None;
+            self.event = None;
+        }
+    }
+
+    fn validate_window(&self) -> anyhow::Result<()> {
+        ensure!(self.max_runs.is_none_or(|n| (1..=10_000).contains(&n)), "max_runs must be between 1 and 10000");
+        ensure!(self.starts_at.zip(self.ends_at).is_none_or(|(a, b)| a < b), "starts_at must be before ends_at");
+        Ok(())
+    }
+
+    fn first_run(&self, now: i64) -> anyhow::Result<Option<i64>> {
+        // Cron searches strictly after its argument. Include a slot exactly at the start.
+        let after = match (&self.when, self.starts_at) {
+            (When::Cron { .. }, Some(start)) if start > now => start - 1,
+            _ => now,
+        };
+        Ok(first_slot(&self.when, &self.tz, after)?.filter(|&t| self.allows(t)))
+    }
+
+    // A follow-up belongs to its parent even when that parent used the last run.
+    fn permits_run(&self, run: &Run, now: i64) -> bool {
+        matches!(run.kind, RunKind::Manual | RunKind::Chain) || (self.allows(run.slot) && self.allows(now))
+    }
+
     /// The origin of its runs: `schedule` for timed ones, `webhook` ("Triggered") for triggers.
     pub fn origin(&self) -> Origin {
         if self.when.is_trigger() { Origin::Webhook } else { Origin::Schedule }
@@ -477,6 +531,12 @@ impl Schedule {
     pub fn sender(&self) -> String {
         run::sender_of(self.id, self.when.is_trigger())
     }
+    /// Approving a new schedule or a renewal starts seven days. Other changes keep the original expiry.
+    fn approval_renews(&self) -> bool {
+        self.made_by.as_ref().is_some_and(MadeBy::waiting)
+            || self.held.as_ref().is_some_and(|h| h.what.iter().any(|w| matches!(w, HeldWhat::Made | HeldWhat::Renewed)))
+    }
+
     /// An agent's proposal the human hasn't approved, or a schedule made or widened outside
     /// Muster's window (`held`): it never runs (no next run is kept) until the owner's click.
     pub fn waiting_approval(&self) -> bool {
@@ -783,12 +843,7 @@ impl Schedules {
         let mut g = self.inner.lock();
         let mut s = g.list.get(&id).cloned().with_context(|| format!("no schedule {id} (see `muster schedule ls`)"))?;
         f(&mut s)?;
-        // A proposal waiting for approval keeps no time to run and no event, whatever changed.
-        if s.waiting_approval() {
-            s.next_run = None;
-            s.skip_slot = None;
-            s.event = None;
-        }
+        s.enforce_window(self.now());
         s.updated_at = self.now();
         self.store.save_schedule(&s)?;
         g.list.insert(id, s.clone());
@@ -805,11 +860,7 @@ impl Schedules {
         let mut g = self.inner.lock();
         let mut s = g.list.get(&id).cloned().with_context(|| format!("no schedule {id} (see `muster schedule ls`)"))?;
         f(&mut s)?;
-        if s.waiting_approval() {
-            s.next_run = None;
-            s.skip_slot = None;
-            s.event = None;
-        }
+        s.enforce_window(self.now());
         let now = self.now();
         s.updated_at = now;
         let other = g.list.get(&r.id).filter(|o| o.id != id && o.created_at == r.created_at).cloned();
@@ -939,6 +990,8 @@ pub fn schedule_json(hub: &Hub, s: &Schedule) -> Value {
         "proposed"
     } else if s.held.is_some() {
         "held"
+    } else if s.finished(now) || (s.ends_at.is_some() && !trigger && s.next_run.is_none()) {
+        "done"
     } else if expired {
         "expired"
     } else if s.next_run.is_none() && !trigger {
@@ -1018,9 +1071,13 @@ pub fn schedule_json(hub: &Hub, s: &Schedule) -> Value {
         "note_title": note_title,
         "quiet_hours": s.quiet_hours,
         "daily_cap": s.daily_cap,
+        "starts_at": s.starts_at,
+        "ends_at": s.ends_at,
+        "max_runs": s.max_runs,
+        "runs_completed": s.runs_completed,
         "paused": s.paused,
-        "skip_next": s.skip_slot.is_some() && s.skip_slot == s.next_run,
-        "next_run": s.next_run,
+        "skip_next": !s.finished(now) && s.skip_slot.is_some() && s.skip_slot == s.next_run,
+        "next_run": s.next_run.filter(|_| !s.finished(now)),
         "last_slot": s.last_slot,
         "status": status,
         "expires_at": expires_at,
@@ -1256,12 +1313,7 @@ impl WhenInput {
             WhenInput::Cron { cron } => Ok(When::Cron { cron: cron.clone() }),
             WhenInput::Once { at: Some(at), local: None } => Ok(When::Once { at: *at }),
             WhenInput::Once { at: None, local: Some(l) } => {
-                let zone = cron::zone(tz).map_err(anyhow::Error::msg)?;
-                let dt: jiff::civil::DateTime = l.trim().replacen(' ', "T", 1).parse()
-                    .map_err(|_| anyhow::anyhow!("`{l}` isn't a date and time: use YYYY-MM-DDTHH:MM"))?;
-                let at = zone.to_ambiguous_timestamp(dt).compatible()
-                    .map_err(|e| anyhow::anyhow!("`{l}` in {tz}: {e}"))?;
-                Ok(When::Once { at: at.as_millisecond() })
+                Ok(When::Once { at: At::Local(l.clone()).resolve(tz)? })
             }
             WhenInput::Once { .. } => anyhow::bail!("a one-off needs exactly one of `at` (unix ms) or `local` (YYYY-MM-DDTHH:MM)"),
             _ => anyhow::bail!("a trigger isn't a time"),
@@ -1285,6 +1337,33 @@ fn same_timing(a: &When, b: &When) -> bool {
 pub enum NoteChoice {
     Id { id: NoteId },
     Title { title: String },
+}
+
+/// Unix milliseconds or a wall time in the schedule's zone.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub enum At {
+    Ms(i64),
+    Local(String),
+}
+
+impl At {
+    fn resolve(self, tz: &str) -> anyhow::Result<i64> {
+        match self {
+            Self::Ms(ms) => {
+                jiff::Timestamp::from_millisecond(ms).context("time outside the supported range")?;
+                Ok(ms)
+            }
+            Self::Local(l) => {
+                let zone = cron::zone(tz).map_err(anyhow::Error::msg)?;
+                let dt: jiff::civil::DateTime = l.trim().replacen(' ', "T", 1).parse()
+                    .map_err(|_| anyhow::anyhow!("`{l}` isn't a date and time: use YYYY-MM-DDTHH:MM"))?;
+                let at = zone.to_ambiguous_timestamp(dt).compatible()
+                    .map_err(|e| anyhow::anyhow!("`{l}` in {tz}: {e}"))?;
+                Ok(at.as_millisecond())
+            }
+        }
+    }
 }
 
 /// `schedule.create`, and `schedule.update` (every field optional there).
@@ -1317,6 +1396,12 @@ pub struct ScheduleInput {
     /// A number, or `null` (or 0) for no cap.
     #[serde(default, deserialize_with = "some")]
     pub daily_cap: Option<Option<u32>>,
+    #[serde(default, deserialize_with = "some")]
+    pub starts_at: Option<Option<At>>,
+    #[serde(default, deserialize_with = "some")]
+    pub ends_at: Option<Option<At>>,
+    #[serde(default, deserialize_with = "some")]
+    pub max_runs: Option<Option<u32>>,
     #[serde(default)]
     pub paused: Option<bool>,
     /// The "Then…" steps, or `null` for none.
@@ -1522,7 +1607,6 @@ pub(crate) fn create_as(hub: &Hub, req: ScheduleInput, made_by: Option<MadeBy>, 
     cron::zone(&tz).map_err(anyhow::Error::msg)?;
     let when = when.resolve_in(hub, &tz, None)?;
     let now = hub.schedules.now();
-    let next = first_slot(&when, &tz, now)?;
     ensure!(hub.schedules.inner.lock().list.len() < MAX_SCHEDULES, "Muster already has {MAX_SCHEDULES} schedules; remove some first");
     // A trigger has a daily cap unless one is given (a busy repo or note can't run it all day).
     let daily_cap = match req.daily_cap {
@@ -1535,48 +1619,44 @@ pub(crate) fn create_as(hub: &Hub, req: ScheduleInput, made_by: Option<MadeBy>, 
         Some(t) => resolve_then(hub, &t, origin, 1)?,
         None => None,
     };
-    // Last: it may make the note.
-    let note_id = match req.note.flatten() {
-        Some(c) => Some(resolve_note(hub, &c)?),
-        None => None,
-    };
-    let probe = Schedule { then: then.clone(), ..Default::default() };
-    let f = facts_for(hub, &agent, &probe);
     let secret = matches!(when, When::Url { .. }).then(crate::paths::random_token);
     let mut s = Schedule {
-        id: 0,
         agent_id: agent.id,
         name,
         prompt,
         when,
+        starts_at: req.starts_at.flatten().map(|t| t.resolve(&tz)).transpose()?,
+        ends_at: req.ends_at.flatten().map(|t| t.resolve(&tz)).transpose()?,
+        max_runs: req.max_runs.flatten(),
         tz,
         missed: req.missed.unwrap_or_default(),
         conversation: req.conversation.unwrap_or_default(),
         notify: req.notify.unwrap_or_default(),
-        note_id,
-        // Default on for Claude subscription agents, off for Codex and OpenRouter.
-        quiet_hours: req.quiet_hours.unwrap_or(f.subscription_claude),
         daily_cap,
         paused: req.paused.unwrap_or(false),
-        skip_slot: None,
-        next_run: next,
-        last_slot: None,
-        last_fired: None,
-        last_sent: None,
         renewed_at: now,
-        expiry_warned: false,
-        expired_told: false,
         created_at: now,
         updated_at: now,
         then,
-        event: None,
-        watch: WatchState::default(),
         secret,
         made_by,
         held,
+        ..Default::default()
     };
-    if s.waiting_approval() {
-        s.next_run = None;
+    s.validate_window()?;
+    s.next_run = s.first_run(now)?;
+    if !s.when.is_trigger() && (s.starts_at.is_some() || s.ends_at.is_some() || s.max_runs.is_some()) {
+        ensure!(s.next_run.is_some(), "no run falls inside these dates or run limit");
+    }
+    let f = facts_for(hub, &agent, &s);
+    if let Some(warning) = plan::expiry_warning(&s, &f, s.next_run, now) {
+        anyhow::bail!(warning);
+    }
+    s.enforce_window(now);
+    s.quiet_hours = req.quiet_hours.unwrap_or(f.subscription_claude);
+    // Last: it may make the note.
+    if let Some(c) = req.note.flatten() {
+        s.note_id = Some(resolve_note(hub, &c)?);
     }
     {
         // The limits again, counted with the insert under one lock: calls at once can't
@@ -1618,6 +1698,9 @@ fn widened(before: &Schedule, after: &Schedule) -> Option<HeldWhat> {
         || before.note_id != after.note_id
         || before.missed != after.missed
         || before.conversation != after.conversation
+        || before.starts_at.is_some_and(|b| after.starts_at.is_none_or(|a| a < b))
+        || before.ends_at.is_some_and(|b| after.ends_at.is_none_or(|a| a > b))
+        || before.max_runs.is_some_and(|b| after.max_runs.is_none_or(|a| a > b))
         || (before.quiet_hours && !after.quiet_hours)
         || match (before.daily_cap, after.daily_cap) {
             (Some(b), Some(a)) => a > b,
@@ -1680,11 +1763,22 @@ fn update_as(hub: &Hub, req: ScheduleInput, outside: Option<&str>) -> anyhow::Re
         // Compared by what it does: re-sending the same timing (or `@daily` for `0 0 * * *`)
         // keeps the next run and Skip next as they are.
         let when_changed = !same_timing(&when, &s.when) || tz != s.tz;
+        if let Some(start) = req.starts_at {
+            s.starts_at = start.map(|t| t.resolve(&tz)).transpose()?;
+        }
+        if let Some(end) = req.ends_at {
+            s.ends_at = end.map(|t| t.resolve(&tz)).transpose()?;
+        }
+        if let Some(max) = req.max_runs {
+            s.max_runs = max;
+        }
+        s.validate_window()?;
+        let window_changed = (s.starts_at, s.ends_at, s.max_runs) != (was.starts_at, was.ends_at, was.max_runs);
         if when_changed {
             let was_trigger = s.when.is_trigger();
             s.when = when;
             s.tz = tz;
-            s.next_run = first_slot(&s.when, &s.tz, now)?;
+            s.next_run = s.first_run(now)?;
             s.skip_slot = None;
             // A trigger that watches something else starts afresh: no held event, no memory.
             if s.when.is_trigger() || was_trigger {
@@ -1695,6 +1789,16 @@ fn update_as(hub: &Hub, req: ScheduleInput, outside: Option<&str>) -> anyhow::Re
                 s.secret.get_or_insert_with(crate::paths::random_token);
             } else {
                 s.secret = None;
+            }
+        } else if window_changed && !s.when.is_trigger() {
+            // Keep a due catch-up and Skip next if that slot still qualifies. A wider start
+            // can introduce a new earlier slot. Never revive a one-off already claimed.
+            if s.next_run.is_none_or(|t| !s.allows(t) || (t > now && s.starts_at != was.starts_at)) {
+                s.next_run = match s.when {
+                    When::Once { at } if at <= now || s.last_slot == Some(at) => None,
+                    _ => s.first_run(now)?,
+                };
+                s.skip_slot = s.skip_slot.filter(|&t| Some(t) == s.next_run);
             }
         }
         if let Some(t) = &new_then {
@@ -1858,11 +1962,14 @@ pub fn approve(hub: &Hub, id: i64, seen: Option<i64>) -> anyhow::Result<Value> {
         check_agent(hub, &a, before.origin())?;
     }
     let now = hub.schedules.now();
-    let next = first_slot(&before.when, &before.tz, now)
+    let next = before.first_run(now)
         .map_err(|e| anyhow::anyhow!("can't approve it as it is: {e:#}. Edit its time, or dismiss it"))?;
-    // A new schedule's or a renewal's 7 days start now; a change keeps them.
-    let fresh = before.made_by.as_ref().is_some_and(MadeBy::waiting)
-        || before.held.as_ref().is_some_and(|h| h.what.iter().any(|w| matches!(w, HeldWhat::Made | HeldWhat::Renewed)));
+    // In particular don't pause a replaced schedule for a proposal that cannot run.
+    ensure!(!before.finished(now) && (before.when.is_trigger() || next.is_some()), "no runs left in this window: edit the dates or run limit before approving");
+    if let Some(warning) = plan::expiry_warning(&before, &facts_for(hub, &agent, &before), next, now) {
+        anyhow::bail!(warning);
+    }
+    let fresh = before.approval_renews();
     let apply = |s: &mut Schedule| {
         ensure!(s.waiting_approval(), "schedule {id} isn't waiting for approval");
         ensure!(s.updated_at == before.updated_at, "it was changed meanwhile: look at it again");
@@ -1944,7 +2051,7 @@ pub fn renew(hub: &Hub, id: i64, outside: Option<&str>) -> anyhow::Result<Value>
         s.expiry_warned = false;
         s.expired_told = false;
         if let When::Cron { .. } = s.when {
-            s.next_run = first_slot(&s.when, &s.tz, now)?;
+            s.next_run = s.first_run(now)?;
             s.skip_slot = None;
         }
         Ok(())
@@ -1988,16 +2095,44 @@ fn preview_facts(hub: &Hub, agent: Option<&Agent>, then_agents: &[String]) -> Fa
     f
 }
 
+#[derive(Deserialize)]
+pub struct PreviewInput {
+    when: WhenInput,
+    starts_at: Option<At>,
+    ends_at: Option<At>,
+    max_runs: Option<u32>,
+    tz: Option<String>,
+    quiet_hours: Option<bool>,
+    agent: Option<String>,
+    /// A trigger keeps its own name, and a limited schedule keeps its completed runs.
+    id: Option<i64>,
+    #[serde(default)]
+    then_agents: Vec<String>,
+}
+
 /// `schedule.preview`: the reading and the next runs of `when`, without saving anything.
-pub fn preview(hub: &Hub, when: &WhenInput, tz: Option<&str>, quiet_hours: Option<bool>, agent: Option<&str>, own: Option<i64>, then_agents: &[String]) -> anyhow::Result<Value> {
-    let tz = tz.map(str::trim).filter(|t| !t.is_empty()).map(str::to_string).unwrap_or_else(cron::local_zone_name);
-    let when = &when.resolve_in(hub, &tz, own)?;
+pub fn preview(hub: &Hub, p: PreviewInput) -> anyhow::Result<Value> {
+    let tz = p.tz.map(|t| t.trim().to_string()).filter(|t| !t.is_empty()).unwrap_or_else(cron::local_zone_name);
+    let now = hub.schedules.now();
+    let existing = p.id.and_then(|id| hub.schedules.get(id));
+    let agent = match p.agent.as_deref() {
+        Some(n) => Some(hub.agents().get(n).ok_or_else(|| crate::agents::no_agent(hub, n))?),
+        None => existing.as_ref().and_then(|s| hub.agents().by_id(s.agent_id)),
+    };
+    let f = preview_facts(hub, agent.as_ref(), &p.then_agents);
+    let probe = Schedule {
+        when: p.when.resolve_in(hub, &tz, p.id)?,
+        tz: tz.clone(),
+        starts_at: p.starts_at.map(|t| t.resolve(&tz)).transpose()?,
+        ends_at: p.ends_at.map(|t| t.resolve(&tz)).transpose()?,
+        max_runs: p.max_runs,
+        runs_completed: existing.as_ref().map_or(0, |s| s.runs_completed),
+        renewed_at: existing.as_ref().filter(|s| !s.approval_renews()).map_or(now, |s| s.renewed_at),
+        ..Default::default()
+    };
+    probe.validate_window()?;
+    let when = &probe.when;
     if when.is_trigger() {
-        let agent = match agent {
-            Some(n) => Some(hub.agents().get(n).ok_or_else(|| crate::agents::no_agent(hub, n))?),
-            None => None,
-        };
-        let f = preview_facts(hub, agent.as_ref(), then_agents);
         let note_off = match when {
             When::Note { note_id, .. } => hub.store().load_note(*note_id).ok().flatten().is_some_and(|n| !n.triggers),
             _ => false,
@@ -2011,35 +2146,29 @@ pub fn preview(hub: &Hub, when: &WhenInput, tz: Option<&str>, quiet_hours: Optio
             "quiet_hours_default": f.subscription_claude,
             "missed_default": "run_once",
             "expires": f.subscription_claude,
+            "expiry_warning": plan::expiry_warning(&probe, &f, None, now),
             "trigger": true,
             "note_triggers_off": note_off,
             "daily_cap_default": triggers::DAILY_CAP_DEFAULT,
         }));
     }
-    let now = hub.schedules.now();
-    let first = first_slot(when, &tz, now)?;
+    let first = probe.first_run(now)?;
     let zone = cron::zone(&tz).map_err(anyhow::Error::msg)?;
     let mut next = Vec::new();
     if let Some(t) = first {
         next.push(t);
         if let When::Cron { cron } = when {
             let c = cron::Cron::parse(cron).map_err(anyhow::Error::msg)?;
-            while next.len() < 3 {
+            while next.len() < probe.remaining().min(3) as usize {
                 match c.next_after(&zone, *next.last().unwrap()) {
-                    Some(n) => next.push(n),
-                    None => break,
+                    Some(n) if probe.allows(n) => next.push(n),
+                    _ => break,
                 }
             }
         }
     }
-    let agent = match agent {
-        Some(n) => Some(hub.agents().get(n).ok_or_else(|| crate::agents::no_agent(hub, n))?),
-        None => None,
-    };
-    let f = preview_facts(hub, agent.as_ref(), then_agents);
-    let quiet_on = quiet_hours.unwrap_or(f.subscription_claude);
+    let quiet_on = p.quiet_hours.unwrap_or(f.subscription_claude);
     let quiet = quiet_of(&hub.schedules.settings());
-    let probe = Schedule { when: when.clone(), tz: tz.clone(), ..Default::default() };
     let reading = match when {
         When::Cron { cron } => cron::Cron::parse(cron).map_err(anyhow::Error::msg)?.describe(),
         When::Once { at } => format!("Once, {}", cron::format(&zone, *at, "%a %-d %b %Y at %H:%M")),
@@ -2054,6 +2183,7 @@ pub fn preview(hub: &Hub, when: &WhenInput, tz: Option<&str>, quiet_hours: Optio
         "quiet_hours_default": f.subscription_claude,
         "missed_default": plan::effective_missed(&probe, now),
         "expires": f.subscription_claude && matches!(when, When::Cron { .. }),
+        "expiry_warning": plan::expiry_warning(&probe, &f, first, now),
     }))
 }
 
@@ -2238,6 +2368,9 @@ pub fn submit_gate(hub: &Hub, source: &crate::agents::Source, commit: bool) -> O
     // Held: no prompt of it goes, Run now's and steps' included.
     if s.waiting_approval() {
         return deny(plan::WAITING);
+    }
+    if !s.permits_run(&r, hub.schedules.now()) {
+        return deny(plan::OUTSIDE_WINDOW);
     }
     if r.kind != RunKind::Manual {
         let settings = hub.schedules.settings();

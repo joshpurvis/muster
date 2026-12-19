@@ -36,6 +36,8 @@ import {
   isSubscriptionClaude,
   longWhen,
   missedAutoText,
+  localInput,
+  windowLabel,
   nextLabel,
   nextWhen,
   noteChoice,
@@ -215,6 +217,7 @@ function NeedsProposal({ s, now, openAgent }: { s: Schedule; now: number; openAg
   const by = m ? `Proposed by ${m.agent}` : heldHeadline(s);
   const on = s.agent && s.agent !== m?.agent ? ` for ${s.agent}` : "";
   const replaces = replacesLine(s, schedules.value);
+  const limits = windowLabel(s, true);
   return (
     <div
       role="listitem"
@@ -228,7 +231,7 @@ function NeedsProposal({ s, now, openAgent }: { s: Schedule; now: number; openAg
           proposalMenu(s, r.left + 24, r.bottom - 4, true);
         }
       }}
-      aria-label={`${s.name}. ${by}${on}, ${nextWhenPast(since, now)}.${replaces ? ` ${replaces}` : ""} Waits for your approval.`}
+      aria-label={`${s.name}. ${by}${on}, ${nextWhenPast(since, now)}.${replaces ? ` ${replaces}` : ""} Waits for your approval.${limits ? ` ${limits}` : ""}`}
       onContextMenu={(e) => {
         e.preventDefault();
         e.stopPropagation();
@@ -249,6 +252,7 @@ function NeedsProposal({ s, now, openAgent }: { s: Schedule; now: number; openAg
         <span class="ny-sub">
           {by}{on} <span class="ny-when" data-tip={new Date(since).toLocaleString()}>· {nextWhenPast(since, now)}</span>
         </span>
+        {windowLabel(s) && <span class="sch-window" data-tip={windowLabel(s, true)}>{windowLabel(s)}</span>}
         {replaces && <span class="ny-sub ny-replaces">{replaces}</span>}
         <span class="ny-actions">
           <button type="button" class="btn btn-sm btn-primary sch-approve"
@@ -688,6 +692,7 @@ function TimedRow({ s, now }: { s: Schedule; now: number }) {
     s.name,
     reading,
     made?.tip,
+    windowLabel(s, true),
     next.text,
     watch && `${watch.text}: ${watch.tip}`,
     exp,
@@ -742,6 +747,7 @@ function TimedRow({ s, now }: { s: Schedule; now: number }) {
               </span>
             )}
           </span>
+          {windowLabel(s) && <span class="sch-window" data-tip={windowLabel(s, true)}>{windowLabel(s)}</span>}
           {watch && watch.tip && <span class="sch-watch-detail">{watch.tip}</span>}
           {exp && (
             <span class="sch-expires">
@@ -924,6 +930,9 @@ interface Draft {
   /** null: the agent's default (on for Claude subscription agents), until changed. */
   quiet: boolean | null;
   cap: string;
+  start: string;
+  end: string;
+  maxRuns: string;
 }
 
 const browserZone = () => {
@@ -953,6 +962,9 @@ function draftOf(s: Schedule | undefined, agent: string, now: number): Draft {
       noteTitle: "",
       quiet: null,
       cap: "",
+      start: "",
+      end: "",
+      maxRuns: "",
     };
   }
   return {
@@ -972,6 +984,9 @@ function draftOf(s: Schedule | undefined, agent: string, now: number): Draft {
     noteTitle: s.note_title ?? "",
     quiet: s.quiet_hours,
     cap: s.daily_cap ? String(s.daily_cap) : "",
+    start: s.starts_at == null ? "" : localInput(s.starts_at, s.tz),
+    end: s.ends_at == null ? "" : localInput(s.ends_at, s.tz),
+    maxRuns: s.max_runs == null ? "" : String(s.max_runs),
   };
 }
 
@@ -1011,7 +1026,7 @@ export function ScheduleDialog(
   const [more, setMore] = useState(() =>
     kept?.more ??
       (!!sched &&
-        (sched.daily_cap !== null || sched.tz !== browserZone() || !!d.then.okAgent || d.then.failMode !== "none"))
+        (!!d.start || !!d.end || !!d.maxRuns || sched.daily_cap !== null || sched.tz !== browserZone() || !!d.then.okAgent || d.then.failMode !== "none"))
   );
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
@@ -1047,6 +1062,19 @@ export function ScheduleDialog(
   const stepAgentNames = [d.then.okAgent, d.then.failMode === "ask" ? d.then.failAgent : ""].filter(Boolean);
   const quietOn = d.quiet ?? preview?.quiet_hours_default ?? subClaude;
   const cap = parseCap(d.cap);
+  // Keep the original milliseconds (including a repeated DST hour) on unrelated edits.
+  const bound = (value: string, was: string, ms?: number | null) =>
+    value === was && d.tz === initial.tz ? ms ?? null : value || null;
+  const limits = {
+    starts_at: bound(d.start, initial.start, sched?.starts_at),
+    ends_at: bound(d.end, initial.end, sched?.ends_at),
+    max_runs: d.maxRuns ? Number(d.maxRuns) : null,
+  };
+  const limitError = d.maxRuns && (!/^\d+$/.test(d.maxRuns) || Number(d.maxRuns) < 1 || Number(d.maxRuns) > 10000)
+    ? "Max runs must be a whole number from 1 to 10,000."
+    : d.start && d.end && d.start >= d.end && (d.start !== initial.start || d.end !== initial.end)
+    ? "Start must be before end."
+    : "";
   const settings = scheduleSettings.value;
   /** The zone the times are read in (a one-off's date and time too). */
   const zone = d.tz.trim() || browserZone() || "this computer's time zone";
@@ -1072,7 +1100,8 @@ export function ScheduleDialog(
         tz: d.tz.trim() || undefined,
         quiet_hours: d.quiet ?? undefined,
         agent: d.agent || undefined,
-        id: sched && isTrigger(w.when) ? sched.id : undefined,
+        id: sched?.id,
+        ...limits,
         then_agents: stepAgentNames,
       }).then((p) => {
         if (seq.current !== mine) return;
@@ -1087,14 +1116,12 @@ export function ScheduleDialog(
       });
     }, 250);
     return () => clearTimeout(t);
-  }, [whenKey, d.tz, d.quiet, d.agent, pAgain, stepAgentNames.join("\n")]);
+  }, [whenKey, d.tz, d.start, d.end, d.maxRuns, d.quiet, d.agent, pAgain, stepAgentNames.join("\n")]);
 
   if (editing && !sched) return null;
 
   const note = noteChoice(d.noteOn, d.noteTitle, noteList);
   const noteBad = d.noteOn && !d.noteTitle.trim();
-  const canSave = !busy && !!d.prompt.trim() && "when" in w && !("error" in cap) && !noteBad && "then" in steps &&
-    !noWatched && (editing || (!!choice && choice.group !== "off"));
   /** What Save sends as `when`: a changed trigger, a switch between time and event, or the
    * timing controls' own rule. */
   const whenForSave = (): WhenInput | null => {
@@ -1106,6 +1133,17 @@ export function ScheduleDialog(
     }
     return whenToSend(initial.when, d.when, d.tz.trim() !== initial.tz.trim());
   };
+
+  // Finished schedules still allow unrelated edits without moving the window.
+  const keepFinished = sched && nextLabel(sched, Date.now()).tone === "done" && whenForSave() === null &&
+    d.tz === initial.tz && d.start === initial.start && d.end === initial.end && d.maxRuns === initial.maxRuns;
+  const needsSlot = !event && !keepFinished && !!(d.start || d.end || d.maxRuns);
+  const emptyWindow = needsSlot && !pBusy && preview?.next.length === 0;
+  const limitHint = limitError || (emptyWindow ? "No run falls inside these dates or run limit." : "");
+  const showCompleted = sched && (sched.max_runs != null || d.maxRuns || (sched.runs_completed ?? 0) > 0);
+  const canSave = !busy && !limitHint && (!needsSlot || (!pBusy && !!preview)) &&
+    (editing || !preview?.expiry_warning) && !!d.prompt.trim() && "when" in w && !("error" in cap) && !noteBad && "then" in steps &&
+    !noWatched && (editing || (!!choice && choice.group !== "off"));
 
   const save = async () => {
     if (!canSave || !("when" in w) || "error" in cap || !("then" in steps)) return;
@@ -1124,6 +1162,7 @@ export function ScheduleDialog(
       note,
       quiet_hours: quietOn,
       daily_cap: cap.cap,
+      ...limits,
     };
     try {
       if (!sched) {
@@ -1141,6 +1180,9 @@ export function ScheduleDialog(
           quiet_hours: d.quiet ?? undefined,
           // Left empty for a trigger: the backend's default cap (10 a day).
           daily_cap: cap.cap ?? undefined,
+          starts_at: limits.starts_at ?? undefined,
+          ends_at: limits.ends_at ?? undefined,
+          max_runs: limits.max_runs ?? undefined,
           then: steps.then ?? undefined,
         });
         knowSchedule(s);
@@ -1499,6 +1541,8 @@ export function ScheduleDialog(
     ? "A notice and a desktop notification after every run."
     : "No notices; the history still shows every run.";
   const moreSummary = [
+    (d.start || d.end) && "Date limits",
+    d.maxRuns && `${d.maxRuns} runs`,
     phase2 && (d.then.okAgent
       ? `Then ask ${d.then.okAgent}`
       : d.then.failMode === "ask"
@@ -1668,7 +1712,7 @@ export function ScheduleDialog(
                         </button>
                       </span>
                     )}
-                    {preview.expires && <span class="sch-expiry-note">Stops after 7 days unless you renew it.</span>}
+                    {preview.expires && !preview.expiry_warning && <span class="sch-expiry-note">Stops after 7 days unless you renew it.</span>}
                   </>
                 )
                 : preview
@@ -1676,8 +1720,8 @@ export function ScheduleDialog(
                   <>
                     <span class="sch-reading">{preview.reading}</span>
                     {/* A one-off's reading already says when; only quiet hours are worth a line. */}
-                    <span class="sch-next-runs" hidden={w.when.kind === "once" && !preview.quiet[0]}>
-                      {preview.next.length === 0 ? "No run coming up." : "Next: "}
+                    <span class="sch-next-runs" hidden={w.when.kind === "once" && preview.next.length > 0 && !preview.quiet[0]}>
+                      {preview.next.length === 0 ? "No run coming up." : zone === browserZone() ? "Next: " : "Next here: "}
                       {preview.next.map((t, i) => (
                         <span key={t} class={cx("sch-next-run", preview.quiet[i] && "quiet")}>
                           {longWhen(t)}
@@ -1686,12 +1730,13 @@ export function ScheduleDialog(
                         </span>
                       ))}
                     </span>
-                    {preview.expires && (
+                    {preview.expires && !preview.expiry_warning && (
                       <span class="sch-expiry-note">Stops after 7 days unless you renew it.</span>
                     )}
                   </>
                 )
                 : <span class="muted">{pBusy ? <Spinner size={10} /> : null} Reading it…</span>}
+              {preview?.expiry_warning && <span class="field-bad sch-expiry-warning">{preview.expiry_warning}</span>}
             </div>
           </div>
           {noWatched
@@ -1796,6 +1841,29 @@ export function ScheduleDialog(
             </div>
           )}
           <MoreOptions open={more} onToggle={setMore} summary={moreSummary}>
+            <div class="field">
+              <div class="field-row sch-limits">
+                <label class="field">
+                  <span class="field-label">Start ({zone})</span>
+                  <input class="sch-start" type="datetime-local" value={d.start}
+                    onInput={(e) => set({ start: e.currentTarget.value })} />
+                </label>
+                <label class="field">
+                  <span class="field-label">End ({zone})</span>
+                  <input class="sch-end" type="datetime-local" value={d.end}
+                    onInput={(e) => set({ end: e.currentTarget.value })} />
+                </label>
+                <label class="field">
+                  <span class="field-label">Max runs</span>
+                  <input class="sch-max-runs" inputMode="numeric" placeholder="No limit" value={d.maxRuns}
+                    onInput={(e) => set({ maxRuns: e.currentTarget.value })} />
+                </label>
+              </div>
+              <span class={cx("field-hint sch-limit-hint", limitHint && "field-bad")} aria-live="polite">
+                {showCompleted && `${sched.runs_completed ?? 0} completed · `}
+                {limitHint || "Optional · Runs must start before the end. Only delivered automatic runs count."}
+              </span>
+            </div>
             {phase2 && (
               <fieldset class="field sch-then">
                 <legend class="field-label">Then…</legend>

@@ -2979,14 +2979,19 @@ impl Store {
 
     /// Record how run `run` ended and the "Then…" step it starts, together (a restart in between
     /// can't lose the step: a pending step is picked up like any pending run). A run's step is
-    /// recorded once, however often its end is. Returns the step's id.
-    pub fn finish_run_with_child(&self, run: &crate::schedules::Run, child: Option<&crate::schedules::Run>) -> anyhow::Result<Option<i64>> {
+    /// recorded once, together with its schedule's completed count. None if already finished.
+    pub fn finish_run_with_child(&self, run: &crate::schedules::Run, child: Option<&crate::schedules::Run>,
+        counted: Option<&crate::schedules::Schedule>) -> anyhow::Result<Option<Option<i64>>> {
         let mut conn = self.conn.lock();
         let tx = conn.transaction()?;
-        tx.execute(
-            "UPDATE schedule_runs SET msg_id = ?2, outcome = ?3, reason = ?4, finished_at = ?5, agent_id = ?6 WHERE id = ?1",
+        let n = tx.execute(
+            "UPDATE schedule_runs SET msg_id = ?2, outcome = ?3, reason = ?4, finished_at = ?5, agent_id = ?6 WHERE id = ?1 AND outcome = 'pending'",
             params![run.id, run.msg_id, run.outcome.as_str(), run.reason, run.finished_at, run.agent_id],
         )?;
+        if n == 0 { return Ok(None); }
+        if let Some(s) = counted {
+            Self::save_schedule_on(&tx, s)?;
+        }
         let mut child_id = None;
         if let Some(c) = child {
             let had: i64 = tx.query_row("SELECT COUNT(*) FROM schedule_runs WHERE parent_run = ?1", [run.id], |r| r.get(0))?;
@@ -2997,7 +3002,7 @@ impl Store {
             }
         }
         tx.commit()?;
-        Ok(child_id)
+        Ok(Some(child_id))
     }
 
     /// Runs of the triggers `schedules` taken up since `since` (scheduler clock) that are going

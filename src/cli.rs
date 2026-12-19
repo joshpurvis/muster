@@ -859,6 +859,12 @@ pub enum ScheduleCmd {
         /// At most N runs a day, each counted toward the day it was scheduled for (in the
         /// schedule's time zone).
         #[arg(long)] max_per_day: Option<u32>,
+        /// Inclusive start (YYYY-MM-DDTHH:MM in --tz or unix milliseconds).
+        #[arg(long)] starts_at: Option<String>,
+        /// Exclusive end (YYYY-MM-DDTHH:MM in --tz or unix milliseconds).
+        #[arg(long)] ends_at: Option<String>,
+        /// Stop after this many delivered automatic runs.
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..=10000))] max_runs: Option<u32>,
         /// Create it paused.
         #[arg(long)] paused: bool,
         /// A trigger instead of a time (runs are origin webhook, "Triggered"): `note:<note>`,
@@ -931,6 +937,12 @@ pub enum ScheduleCmd {
         #[arg(long)] fresh: bool,
         #[arg(long, value_parser = ["on", "off"])] quiet_hours: Option<String>,
         #[arg(long)] max_per_day: Option<u32>,
+        /// Inclusive start (YYYY-MM-DDTHH:MM in --tz or unix milliseconds).
+        #[arg(long)] starts_at: Option<String>,
+        /// Exclusive end (YYYY-MM-DDTHH:MM in --tz or unix milliseconds).
+        #[arg(long)] ends_at: Option<String>,
+        /// Stop after this many delivered automatic runs.
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..=10000))] max_runs: Option<u32>,
         /// Also add each reply to this note (its id).
         #[arg(long)] note: Option<i64>,
         /// A schedule this one replaces (its id): the human's click on Approve pauses it too.
@@ -1124,6 +1136,10 @@ fn local_time(ms: i64) -> String {
     crate::schedules::cron::format(&jiff::tz::TimeZone::system(), ms, "%a %-d %b %H:%M")
 }
 
+fn schedule_bound(time: String) -> Value {
+    time.parse::<i64>().map(Value::from).unwrap_or_else(|_| Value::String(time))
+}
+
 fn schedule_line(s: &Value) -> String {
     let next = match (s["status"].as_str(), s["next_run"].as_i64()) {
         (Some("expired"), _) => "expired (renew)".to_string(),
@@ -1135,7 +1151,11 @@ fn schedule_line(s: &Value) -> String {
             r.get("slot").and_then(|v| v.as_i64()).map(local_time).unwrap_or_default()),
         None => "-".into(),
     };
-    format!("{:<4} {:<14} {:<8} {:<18} {:<26} {}  ({})", s["id"], s["agent"].as_str().unwrap_or("?"),
+    let mut limits = String::new();
+    if let Some(t) = s["starts_at"].as_i64() { limits.push_str(&format!(", starts {}", local_time(t))); }
+    if let Some(t) = s["ends_at"].as_i64() { limits.push_str(&format!(", ends {}", local_time(t))); }
+    if let Some(n) = s["max_runs"].as_u64() { limits.push_str(&format!(", {} / {n} runs", s["runs_completed"])); }
+    format!("{:<4} {:<14} {:<8} {:<18} {:<26} {}  ({}{limits})", s["id"], s["agent"].as_str().unwrap_or("?"),
         s["status"].as_str().unwrap_or("?"), next, last, s["name"].as_str().unwrap_or(""), s["reading"].as_str().unwrap_or(""))
 }
 
@@ -1173,7 +1193,7 @@ pub fn schedule(d: &Discovery, cmd: ScheduleCmd) -> anyhow::Result<()> {
     };
     match cmd {
         ScheduleCmd::Add { agent, prompt, every, hourly, daily, weekdays, weekly, cron, at, name, tz, if_missed, fresh,
-            notify, note, quiet_hours, max_per_day, paused, on, quiet_min, poll_min, subfolders, then, on_failure } => {
+            notify, note, quiet_hours, max_per_day, starts_at, ends_at, max_runs, paused, on, quiet_min, poll_min, subfolders, then, on_failure } => {
             let when = match &on {
                 Some(on) => {
                     if [&every, &hourly, &daily, &weekdays, &weekly, &cron, &at].iter().any(|o| o.is_some()) {
@@ -1201,6 +1221,7 @@ pub fn schedule(d: &Discovery, cmd: ScheduleCmd) -> anyhow::Result<()> {
                 "conversation": if fresh { Some("fresh") } else { None },
                 "notify": notify.map(|n| if n == "failure" { "on_failure".to_string() } else { n }),
                 "note": note, "quiet_hours": quiet_hours.map(|q| q == "on"), "daily_cap": max_per_day,
+                "starts_at": starts_at.map(schedule_bound), "ends_at": ends_at.map(schedule_bound), "max_runs": max_runs,
                 "paused": paused.then_some(true),
                 "then": (!steps.is_empty()).then(|| Value::Object(steps)),
             });
@@ -1291,14 +1312,15 @@ pub fn schedule(d: &Discovery, cmd: ScheduleCmd) -> anyhow::Result<()> {
             ),
         )),
         ScheduleCmd::Propose { prompt, reason, agent, every, hourly, daily, weekdays, weekly, cron, at, name, tz, fresh,
-            quiet_hours, max_per_day, note, replaces } => {
+            quiet_hours, max_per_day, starts_at, ends_at, max_runs, note, replaces } => {
             let when = schedule_when(every, hourly, daily, weekdays, weekly, cron, at, tz.as_deref())?;
             let text = send_text(&prompt, || note_text(&[]).map_err(std::io::Error::other))?;
             let mut p = json!({
                 "prompt": text, "reason": reason, "agent": agent, "name": name, "tz": tz,
                 "cron": when.get("cron"), "at": when.get("at"),
                 "conversation": fresh.then_some("fresh"), "quiet_hours": quiet_hours.map(|q| q == "on"),
-                "daily_cap": max_per_day, "note_id": note, "replaces": replaces,
+                "daily_cap": max_per_day,
+                "starts_at": starts_at.map(schedule_bound), "ends_at": ends_at.map(schedule_bound), "max_runs": max_runs, "note_id": note, "replaces": replaces,
             });
             p.as_object_mut().unwrap().retain(|_, v| !v.is_null());
             let r = one("schedule.propose", p)?;

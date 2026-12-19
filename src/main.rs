@@ -2282,6 +2282,14 @@ mod tests {
     }
 
     #[test]
+    fn schedule_window_flags() {
+        assert!(parse(&["schedule", "add", "worker", "--daily", "09:00", "--starts-at", "2027-01-01T09:00",
+            "--ends-at", "2027-01-08T09:00", "--max-runs", "7", "Check"]).is_ok());
+        assert!(parse(&["schedule", "propose", "--daily", "09:00", "--reason", "weekly", "--max-runs", "7"]).is_ok());
+        assert!(parse(&["schedule", "add", "worker", "--daily", "09:00", "--max-runs", "0"]).is_err());
+    }
+
+    #[test]
     fn schedule_settings_flags() {
         assert!(parse(&["schedule", "settings"]).is_ok());
         assert!(parse(&["schedule", "settings", "--cap", "50", "--quiet", "22:00-07:00"]).is_ok());

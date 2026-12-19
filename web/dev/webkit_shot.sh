@@ -3,18 +3,27 @@
 # the UI"). Starts the mock on its own port, runs web/dev/webkit_shot.py, stops the mock.
 #
 #   bash scripts/isolated.sh deno task web          # build web/dist first (after every UI change)
-#   bash web/dev/webkit_shot.sh <steps.json> <out-dir> [--size WxH] [--theme dark|light]
+#   bash web/dev/webkit_shot.sh <steps.json> <out-dir> [--size WxH] [--theme dark|light] [--xvfb]
 #
+# For headless capture including video, pass --xvfb (requires xvfb-run, Xvfb and xauth).
 # MOCK_PORT picks the port (default 17840; give each parallel run its own). MOCK_ADDONS=1 starts
 # the mock with the counter add-on registered; MOCK_DEFAULT_PROFILE=1 with a profile at ~/.claude. Steps format: web/dev/webkit_shot.py.
 set -euo pipefail
 if [[ $# -lt 2 ]]; then
-  echo 'usage: web/dev/webkit_shot.sh <steps.json> <out-dir> [--size WxH] [--theme dark|light]' >&2
+  echo 'usage: web/dev/webkit_shot.sh <steps.json> <out-dir> [--size WxH] [--theme dark|light] [--xvfb]' >&2
   exit 2
 fi
 steps="$(realpath "$1")"
 out="$(realpath -m "$2")"
 shift 2
+runner=()
+for arg in "$@"; do
+  if [[ "$arg" == --xvfb ]]; then
+    unset DISPLAY WAYLAND_DISPLAY WAYLAND_SOCKET XAUTHORITY
+    export GDK_BACKEND=x11
+    runner=(xvfb-run -a -s "-screen 0 1920x1080x24 -nolisten tcp")
+  fi
+done
 cd "$(dirname "$0")/../.."
 if [[ ! -f web/dist/app.js ]]; then
   echo 'web/dist is missing: run `bash scripts/isolated.sh deno task web` first' >&2
@@ -57,4 +66,4 @@ if [[ -z "$ready" ]]; then
   echo "the mock did not answer within 15 s; its log: $log" >&2
   exit 1
 fi
-python3 -I web/dev/webkit_shot.py "http://127.0.0.1:$port/#token=dev" "$steps" "$out" "$@"
+"${runner[@]}" python3 -I web/dev/webkit_shot.py "http://127.0.0.1:$port/#token=dev" "$steps" "$out" "$@"

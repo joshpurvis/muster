@@ -870,7 +870,7 @@ export interface CardExtra {
   snoozed_until?: number;
   rejected?: { reason?: string; at: number };
   copy_blocks?: { label: string; text: string; hint?: string; mono?: boolean }[];
-  videos?: { path: string; caption: string; duration_s?: number }[];
+  videos?: { path?: string; caption: string; duration_s?: number }[];
 }
 export interface ActionCard extends CardExtra {
   opened_at?: number;
@@ -954,6 +954,8 @@ export interface QuestionWho {
 }
 
 export interface QuestionChoice {
+  pictures?: Question["pictures"];
+  video?: NonNullable<CardExtra["videos"]>[number];
   costs?: CardCosts;
   needs_you?: string;
   letter: string;
@@ -964,7 +966,8 @@ export interface QuestionChoice {
 export type QuestionDeliveryStatus = "pending" | "delivering" | "delivered" | "not_needed" | "refused" | "undelivered";
 
 export interface QuestionAnswer {
-  /** The letters picked (none: own words only). */
+  option_notes?: Record<string, string>;
+  /** An answer may consist entirely of words or option notes. */
   picked: string[];
   /** The human's words, verbatim (empty: a click on an option in the tab). */
   words: string;
@@ -1026,7 +1029,7 @@ export interface Question extends CardRewrite, CardExtra {
   if_no_answer: string;
   holding_up?: string;
   area: "merge" | "money" | "public" | "customer_dns" | "other";
-  pictures?: { path: string; caption: string; side?: "before" | "after"; focus?: PictureFocus }[];
+  pictures?: { path?: string; caption: string; side?: "before" | "after"; focus?: PictureFocus }[];
   links?: { label: string; url: string }[];
   details?: string;
   note_to_self: string;

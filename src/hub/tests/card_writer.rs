@@ -78,6 +78,44 @@ fn facts() -> Value {
 const CARD: &str = "CARD\n{\"question\":\"Which bread should the bakery pack?\",\"pick\":[\"a\"]}\nCHECK: ok";
 
 #[tokio::test]
+async fn question_rewrite_preserves_media_and_copies_after_sources_disappear() {
+    let f = Fx::new();
+    let dir = tempfile::tempdir().unwrap();
+    let image = dir.path().join("cover.svg");
+    let clip = dir.path().join("clip.webm");
+    std::fs::write(&image, "<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>").unwrap();
+    std::fs::copy("web/dev/checkout.webm", &clip).unwrap();
+    let mut post = facts();
+    post["options"][0]["pictures"] = json!([{"path": image, "caption":"Rye cover", "focus":{"x":30,"y":40}}]);
+    post["options"][1]["video"] = json!({"path":clip,"caption":"White loaf","duration_s":4});
+    post["videos"] = json!([{"path":clip,"caption":"Both loaves"}]);
+    questions::post(&f.hub, 2, post).unwrap();
+    let before = f.q();
+    drop(dir);
+    f.write(r#"CARD
+{"videos":[],"options":[{"pictures":[]},{"video":{"path":"/other.webm"}}]}"#).await;
+    let retry = f.q();
+    assert_eq!(retry.status, questions::Status::Writing);
+    assert_eq!(retry.options, before.options);
+    assert_eq!(retry.extra.videos, before.extra.videos);
+    f.write(r#"CARD
+{"options":[{"text":"Pack rye"},{"text":"Keep white bread"}]}"#).await;
+    let after = f.q();
+    assert_eq!(after.status, questions::Status::Open);
+    assert_eq!(after.options[0].text, "Pack rye");
+    assert_eq!(after.options[0].pictures, before.options[0].pictures);
+    assert_eq!(after.options[1].video, before.options[1].video);
+    assert_eq!(after.extra.videos, before.extra.videos);
+    assert_eq!(questions::picture(&f.hub, 1, 0).unwrap()["caption"], "Rye cover");
+    for i in 0..2 {
+        let ticket = crate::cards::read(&f.hub, "card.video", json!({"kind":"question","id":1,"index":i})).unwrap();
+        let key = ticket["url"].as_str().unwrap().rsplit('/').next().unwrap();
+        assert_eq!(crate::cards::video(&f.hub, key, None).unwrap().status(), 200);
+    }
+    assert!(!questions::view(&f.hub, &after, true).to_string().contains(image.to_str().unwrap()));
+}
+
+#[tokio::test]
 async fn written_question_keeps_original_and_answer_goes_to_asker() {
     let f = Fx::new();
     assert_eq!(f.post()["status"], "writing");
@@ -95,7 +133,7 @@ async fn written_question_keeps_original_and_answer_goes_to_asker() {
     assert_eq!(q.rewrite.asked_as.unwrap()["question"], facts()["question"]);
     assert_eq!(q.asker.agent_id, Some(f.asker));
     assert!(!f.rows(f.writer)[0].text.as_ref().unwrap().contains("9987"));
-    questions::answer_in_tab(&f.hub, 1, vec!["a".into()], "", Duration::ZERO)
+    questions::answer_in_tab(&f.hub, 1, vec!["a".into()], "", Default::default(), Duration::ZERO)
         .await
         .unwrap();
     questions::finish(&f.hub, 1).await.unwrap();
@@ -114,7 +152,7 @@ async fn answer_quotes_each_selected_original_in_the_pick_and_the_repeated_quest
     questions::post(&f.hub, 2, q).unwrap();
     f.write(r#"CARD
 {"options":[{"text":"Stick with white bread"},{"text":"Switch to rye"}]}"#).await;
-    questions::answer_in_tab(&f.hub, 1, vec!["a".into(), "b".into()], "", Duration::ZERO).await.unwrap();
+    questions::answer_in_tab(&f.hub, 1, vec!["a".into(), "b".into()], "", Default::default(), Duration::ZERO).await.unwrap();
     questions::finish(&f.hub, 1).await.unwrap();
     let rows = f.rows(f.asker);
     let text = rows[0].text.as_deref().unwrap();

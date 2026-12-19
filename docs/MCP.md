@@ -1392,7 +1392,7 @@ disables both opening alerts and repeats.
 `label`, `text`, optional `hint` and optional `mono`. Each video has an absolute local
 `path`, `caption` and optional `duration_s`. Muster checks the extension and file signature
 and keeps a private copy. Supply up to eight regular, non-symlink MP4 or WebM files,
-at most 32 MiB each and 64 MiB combined.
+at most 32 MiB each. Questions allow 128 MiB combined. Other cards allow 64 MiB combined.
 
 ### Questions for the human
 
@@ -1406,11 +1406,35 @@ an answer the human typed in chat with `record_answer`. Code: `src/questions.rs`
 
 | Tool | Arguments | Result |
 |---|---|---|
-| `post_question` | `question`, `track_follow_through?` (defaults to true), `context`, `example`, `kind?` (`pick_one` default, `yes_no`, `pick_several`, `own_words`), `options?: [{text, why?, costs?, needs_you?}]`, `pick?` (a letter, or a list for `pick_several`), `if_no_answer`, `note_to_self`, `holding_up?`, `product?`, `area?` (`merge`, `money`, `public`, `customer_dns`, `other` default), `details?`, `pictures?: [{path, caption, side?, focus?}]`, `links?: [{label, url}]`, `changes?`, `subject?`, `worked_example?`, `background?`, `technical?` | `{number, question: "Q<n>", status: "open", answer_goes_to, note}`, at once. Refused, with every problem listed: no `context` (20 to 1000 characters), no concrete `example` (20 to 800, not the context again), no `if_no_answer` (15 to 500), no `note_to_self` (30 to 4000: what the asker will do with each answer and which files to reopen), a `question` that isn't one line of 10 to 300 characters; for every kind but `own_words`, fewer than 2 or more than 6 options (`yes_no`: exactly 2), no `pick`, a pick that isn't an option, a `pick_one` or `yes_no` pick that isn't option a (the pick goes first), or a picked option without a `why`. For `own_words` (a paste, a value), omit options and the pick. Options are lettered a to f in the order given. Pictures: up to 6, absolute paths (no control characters) of existing png, jpg, gif, webp or svg files, each with a caption; links: up to 4, each an http(s) address (opened in the browser) or a Muster link (`muster://panel/<id>`, `note/<id>`, `tab/<id>`, `agent/<name>`: shown over the card). In `context`, `example`, options and details, a `[label](url)` with either kind of address shows on the card as a link; other Markdown shows as written. The same question still open from the same asker is refused with its number; at most 20 open per asker and 200 in all. The optional comparison fields are described below. Old cards render as before. |
-| `list_questions` | `number?`, `status?` (`open` default, `answered`, `withdrawn`, `all`), `mine?`, `limit?` (newest 200 at most) | `{questions: [{number, id, status, asker, passed_on_by, product, question, kind, options, pick, holding_up, if_no_answer, area, answer, follow_through, withdrawn, asker_now}], shown, total}`, oldest first: the newest `limit` that match (`total`: how many match in all), of those the caller may read (`shown`; see "Who reads" below). `asker_now` (open ones): the asker's `state`, `running`, `asleep`, `cold` (its next message would re-read its whole conversation uncached), `idle_ms`, `new_conversation` (`{why, size_k, asleep, to}` when an answer now would start its recipient in a new conversation, its old one being cold and large, see "A cold, large conversation starts fresh" below; `to`: the lead's name when the answer goes to the lead of an asker that ended; else null). `answer`: `{picked, words, how, recorded_by, at, delivery}`. With `number`: that question whole (the asker's `note_to_self` and its ids included). `mine`: only the caller's (a named agent's across its restarts and fresh starts). |
+| `post_question` | `question`, `track_follow_through?` (defaults to true), `context`, `example`, `kind?` (`pick_one` default, `yes_no`, `pick_several`, `own_words`), `options?: [{text, why?, costs?, needs_you?, pictures?, video?}]`, `pick?` (a letter, or a list for `pick_several`), `if_no_answer`, `note_to_self`, `holding_up?`, `product?`, `area?` (`merge`, `money`, `public`, `customer_dns`, `other` default), `details?`, `pictures?: [{path, caption, side?, focus?}]`, `videos?: [{path, caption, duration_s?}]`, `links?: [{label, url}]`, `changes?`, `subject?`, `worked_example?`, `background?`, `technical?` | `{number, question: "Q<n>", status: "open", answer_goes_to, note}`, at once. Refused, with every problem listed: no `context` (20 to 1000 characters), no concrete `example` (20 to 800, not the context again), no `if_no_answer` (15 to 500), no `note_to_self` (30 to 4000: what the asker will do with each answer and which files to reopen), a `question` that isn't one line of 10 to 300 characters; for every kind but `own_words`, fewer than 2 or more than 6 options (`yes_no`: exactly 2), no `pick`, a pick that isn't an option, a `pick_one` or `yes_no` pick that isn't option a (the pick goes first), or a picked option without a `why`. For `own_words` (a paste, a value), omit options and the pick. Options are lettered a to f in the order given. Pictures: up to 24 across the question, absolute paths (no control characters) of existing png, jpg, gif, webp or svg files, each with a caption; links: up to 4, each an http(s) address (opened in the browser) or a Muster link (`muster://panel/<id>`, `note/<id>`, `tab/<id>`, `agent/<name>`: shown over the card). In `context`, `example`, options and details, a `[label](url)` with either kind of address shows on the card as a link; other Markdown shows as written. The same question still open from the same asker is refused with its number; at most 20 open per asker and 200 in all. The optional comparison fields are described below. Old cards render as before. |
+| `list_questions` | `number?`, `status?` (`open` default, `answered`, `withdrawn`, `all`), `mine?`, `limit?` (newest 200 at most) | `{questions: [{number, id, status, asker, passed_on_by, product, question, kind, options, pick, holding_up, if_no_answer, area, answer, follow_through, withdrawn, asker_now}], shown, total}`, oldest first: the newest `limit` that match (`total`: how many match in all), of those the caller may read (`shown`; see "Who reads" below). `asker_now` (open ones): the asker's `state`, `running`, `asleep`, `cold` (its next message would re-read its whole conversation uncached), `idle_ms`, `new_conversation` (`{why, size_k, asleep, to}` when an answer now would start its recipient in a new conversation, its old one being cold and large, see "A cold, large conversation starts fresh" below; `to`: the lead's name when the answer goes to the lead of an asker that ended; else null). `answer`: `{picked, words, option_notes?, how, recorded_by, at, delivery}`. With `number`: that question whole (the asker's `note_to_self` and its ids included). `mine`: only the caller's (a named agent's across its restarts and fresh starts). |
 | `withdraw_question` | `number`, `reason` | `{number, question, status: "withdrawn"}`. Only the asker, only while open. |
-| `record_answer` | `number`, `words` (the human's answer, verbatim, at most 4000 characters), `pick?` | `{number, question, status: "answered", picked, delivery: {status, note, to, msg_id, session_id, at, fresh?, retry_at?}, delivered}` (`fresh: {why, replaces, run}`: the asker was started in a new conversation for it). See below. |
+| `record_answer` | `number`, `words?` (the human's answer, verbatim, at most 4000 characters), `pick?`, `option_notes?` | `{number, question, status: "answered", picked, option_notes, delivery: {status, note, to, msg_id, session_id, at, fresh?, retry_at?}, delivered}` (`fresh: {why, replaces, run}`: the asker was started in a new conversation for it). See below. |
 | `update_question_follow_through` | `number`, `stage`, `note?` (1–500 characters), `url?` (web address or Muster link), `blocked_by?` (another question number you can read) | `{number, follow_through}`. The asker, a named agent or the session that started the asker can report progress on an answered question. |
+
+**Reviewing a batch.** Use `pick_several` for a set of candidates, or `pick_one` or `yes_no`
+for a single choice. Each option can have up to eight ordered `pictures` and one `video`.
+Use the same fields as for a top-level picture or clip. Put shared material in the question’s
+`pictures` and `videos`. Muster checks and copies the files when you post. Rewriting the
+question preserves each attachment and its option letter.
+
+The delivered answer repeats captions and source paths under each option, including skipped
+options, and lists shared media. To recover the exact files after a restart, call
+`list_questions` with the question’s `number`. Authorized callers get the original `path`
+and the reviewed copy’s `stored_path` on each attachment. Treat copies as read-only.
+Older pictures that were never copied have only `path`. Summary lists and desktop clients
+omit these paths.
+
+- The entire question can contain up to 24 pictures, 8 MiB each and 48 MiB combined. A picture
+  more than three times as tall as it is wide is refused. Use a shorter crop.
+- The entire question can contain up to eight MP4 or WebM clips, 32 MiB each and 128 MiB combined.
+
+A reviewer can leave a note on any option, including one they skip. Supply at least one
+nonempty `pick`, `words` or `option_notes`. For example, a reviewer can decline both options
+with `{"number":3,"option_notes":{"a":"Too fast","b":"Start with the ferry"}}`. Use only
+the question’s lowercase letters. Muster trims each note, drops blank notes and refuses
+notes over 500 characters. Both forms of `list_questions` return saved notes under
+`answer.option_notes`. The message to the asker lists them by letter.
 
 **After the human answers.** Muster starts tracking work at `pending` when the human answers
 in the window or an agent records their answer in chat. The answer message reminds the agent
@@ -1460,7 +1484,7 @@ for a withdrawn one. `muster questions start-at N`, before the first question is
 first one QN, so the numbers can carry on from a list kept elsewhere.
 
 **Recording an answer.** A lead that the human answered in chat ("Q3 a") calls `record_answer`
-with the human's words verbatim and the letters they chose. Allowed for any named agent, for the
+with the human's own words, chosen letters or per-option comments, as given. Allowed for any named agent, for the
 session that started the asker, and for the asker itself (then nothing is sent: it has the
 answer); and only while the caller handles what the human typed to it (no provenance: not
 another agent's message, nor scheduled or triggered work), unless it started the asker. Refused,
@@ -1472,7 +1496,7 @@ a tab with more permissions than the caller's channel); for a session
 rule, never a channel with more permissions). Once the question was answered or withdrawn it is
 refused. The daily message cap is checked at delivery. If a temporary limit is reached, Muster
 keeps the answer and retries every ten minutes for up to 24 hours. `delivery.retry_at` gives the
-next try in Unix milliseconds. After a final failure, the recorder can send it again by calling `record_answer` with the same words and pick. Muster can't check that the
+next try in Unix milliseconds. After a final failure, the recorder can send it again by calling `record_answer` with the same words, pick and option notes. Muster can't check that the
 human said it: the message says who recorded it and that Muster can't check it, and arrives as
 that recorder's message, never as the human's own input.
 

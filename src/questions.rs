@@ -207,6 +207,10 @@ impl Costs {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Choice {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pictures: Vec<Picture>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video: Option<crate::cards::Video>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub costs: Option<Costs>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -272,7 +276,9 @@ pub enum Conversation {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Answer {
-    /// The letters picked (none: the human answered in their own words only).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub option_notes: BTreeMap<String, String>,
+    /// The letters picked (possibly none for words or notes alone).
     pub picked: Vec<String>,
     /// The human's words, verbatim as recorded ("Q3 a, but ask the lead first").
     pub words: String,
@@ -322,6 +328,9 @@ pub struct FollowThrough {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Question {
+    /// Older questions without a writer read pictures from the original location.
+    #[serde(default)]
+    pictures_copied: bool,
     #[serde(flatten, default)]
     pub extra: crate::cards::Extra,
     #[serde(flatten)]
@@ -420,6 +429,10 @@ impl Letters {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OptionIn {
+    #[serde(default)]
+    pub pictures: Vec<Picture>,
+    #[serde(default)]
+    pub video: Option<crate::cards::Video>,
     pub costs: Option<Costs>,
     pub needs_you: Option<String>,
     pub text: String,
@@ -539,6 +552,33 @@ fn after_entries<'a, T>(
 
 const PICTURE_EXT: [&str; 6] = ["png", "jpg", "jpeg", "gif", "webp", "svg"];
 
+fn checked_pictures(input: &[Picture], copied: bool, errors: &mut Vec<String>, prefix: &str, limit: usize) -> Vec<Picture> {
+    let mut p = Vec::new();
+    if input.len() > limit {
+        p.push(format!("at most {limit} pictures (it has {})", input.len()));
+    }
+    let mut pictures = Vec::new();
+    for (i, pic) in input.iter().take(limit).enumerate() {
+        let caption = clean(&pic.caption);
+        field(&mut p, &format!("picture {}'s caption", i + 1), &caption, 3, 200, true, "say what it shows");
+        let path = pic.path.trim().to_string();
+        let ext = std::path::Path::new(&path).extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase);
+        if path.chars().any(char::is_control) {
+            p.push(format!("picture {}: a path without control characters", i + 1));
+        } else if !path.starts_with('/') {
+            p.push(format!("picture {}: give an absolute path", i + 1));
+        } else if !ext.as_deref().is_some_and(|e| PICTURE_EXT.contains(&e)) {
+            p.push(format!("picture {}: png, jpg, gif, webp or svg only", i + 1));
+        } else if !copied && !std::fs::metadata(&path).is_ok_and(|m| m.is_file()) {
+            p.push(format!("picture {}: no file at {path}", i + 1));
+        }
+        if let Some(focus) = &pic.focus { focus.check(&mut p, &format!("picture {}", i + 1)); }
+        pictures.push(Picture { path, caption, side: pic.side, focus: pic.focus.clone() });
+    }
+    errors.extend(p.into_iter().map(|e| format!("{prefix}{e}")));
+    pictures
+}
+
 /// The check every question passes before it is stored: what the human needs to answer it
 /// without asking what it means (context, an example of what changes, lettered options with
 /// the asker's pick first and why), what happens if nobody answers, and the asker's note to
@@ -592,7 +632,11 @@ pub(crate) fn check_fields(mut q: NewQuestion, copied: bool) -> Result<Checked, 
             p.push(format!("option {letter} needs costs (time, money, usage, risk) like the other options"));
         }
         matrix_optional(&mut p, &format!("option {letter} needs_you"), &mut o.needs_you, 160);
-        options.push(Choice { costs: o.costs.take(), needs_you: o.needs_you.take(), letter: letter.to_string(), text, why });
+        let pictures = checked_pictures(&o.pictures, copied, &mut p, &format!("option {letter}: "), 8);
+        if o.video.as_ref().is_some_and(|v| !v.valid_caption()) {
+            p.push(format!("option {letter}: video captions need 1 to 200 characters"));
+        }
+        options.push(Choice { pictures, video: o.video.take(), costs: o.costs.take(), needs_you: o.needs_you.take(), letter: letter.to_string(), text, why });
     }
     let mut pick: Vec<String> = q.pick.map(Letters::into_vec).unwrap_or_default()
         .into_iter().map(|l| l.trim().to_ascii_lowercase()).collect();
@@ -666,26 +710,9 @@ pub(crate) fn check_fields(mut q: NewQuestion, copied: bool) -> Result<Checked, 
     matrix_optional(&mut p, "subject", &mut q.subject, 40);
     matrix_optional(&mut p, "background", &mut q.background, 1200);
     matrix_optional(&mut p, "technical", &mut q.technical, 1600);
-    if q.pictures.len() > 6 {
-        p.push(format!("at most 6 pictures (it has {})", q.pictures.len()));
-    }
-    let mut pictures = Vec::new();
-    for (i, pic) in q.pictures.iter().take(6).enumerate() {
-        let caption = clean(&pic.caption);
-        field(&mut p, &format!("picture {}'s caption", i + 1), &caption, 3, 200, true, "say what it shows");
-        let path = pic.path.trim().to_string();
-        let ext = std::path::Path::new(&path).extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase);
-        if path.chars().any(char::is_control) {
-            p.push(format!("picture {}: a path without control characters", i + 1));
-        } else if !path.starts_with('/') {
-            p.push(format!("picture {}: give an absolute path", i + 1));
-        } else if !ext.as_deref().is_some_and(|e| PICTURE_EXT.contains(&e)) {
-            p.push(format!("picture {}: png, jpg, gif, webp or svg only", i + 1));
-        } else if !copied && !std::fs::metadata(&path).is_ok_and(|m| m.is_file()) {
-            p.push(format!("picture {}: no file at {path}", i + 1));
-        }
-        if let Some(focus) = &pic.focus { focus.check(&mut p, &format!("picture {}", i + 1)); }
-        pictures.push(Picture { path, caption, side: pic.side, focus: pic.focus.clone() });
+    let pictures = checked_pictures(&q.pictures, copied, &mut p, "", 24);
+    if pictures.len() + options.iter().map(|o| o.pictures.len()).sum::<usize>() > 24 {
+        p.push("at most 24 pictures across the question and options".into());
     }
     if q.links.len() > 4 {
         p.push(format!("at most 4 links (it has {})", q.links.len()));
@@ -741,6 +768,7 @@ pub fn post(hub: &Hub, caller: SessionId, args: Value) -> anyhow::Result<Value> 
     let route = agents::outgoing(hub.agents().prov(caller));
     let now = now_ms();
     let q = Question {
+        pictures_copied: true,
         extra, id: 0, status: if rewrite.writing.is_some() { Status::Writing } else { Status::Open }, rewrite, created_at: now, updated_at: now, asker, origin: route.origin, hop: route.hop,
         passed_on_by: None, product: c.product, question: c.question, context: c.context, example: c.example,
         kind: c.kind, options: c.options, pick: c.pick, if_no_answer: c.if_no_answer, holding_up: c.holding_up,
@@ -814,6 +842,9 @@ pub fn publish(hub: &Hub, q: &Question) {
 #[serde(deny_unknown_fields)]
 pub struct Record {
     pub number: i64,
+    #[serde(default)]
+    pub option_notes: BTreeMap<String, String>,
+    #[serde(default)]
     pub words: String,
     #[serde(default)]
     pub pick: Option<Letters>,
@@ -854,6 +885,17 @@ fn answer_letters(q: &Question, pick: Option<Letters>) -> anyhow::Result<Vec<Str
     Ok(picked)
 }
 
+fn answer_notes(q: &Question, notes: BTreeMap<String, String>) -> anyhow::Result<BTreeMap<String, String>> {
+    let mut out = BTreeMap::new();
+    for (letter, note) in notes {
+        anyhow::ensure!(q.options.iter().any(|o| o.letter == letter), "option_notes: unknown option {letter:?} on Q{}", q.id);
+        let note = clean(&note);
+        anyhow::ensure!(note.chars().count() <= 500, "option_notes: at most 500 characters for {letter}");
+        if !note.is_empty() { out.insert(letter, note); }
+    }
+    Ok(out)
+}
+
 /// MCP `record_answer`: session `caller` records the answer the human gave in chat. It is
 /// stored first, then delivered; the result says how it reached the asker.
 pub async fn record(hub: &Arc<Hub>, caller: SessionId, args: Record) -> anyhow::Result<Value> {
@@ -865,8 +907,8 @@ pub async fn record(hub: &Arc<Hub>, caller: SessionId, args: Record) -> anyhow::
         "only the human's answer can be recorded, and you are handling origin={} work, which the human didn't start: \
          record it while you handle the human's own message", route.origin.as_str());
     let words = clean(&args.words);
-    anyhow::ensure!(!words.is_empty() && words.chars().count() <= 4000,
-        "words: the human's answer as they typed it, verbatim (1 to 4000 characters)");
+    anyhow::ensure!(words.chars().count() <= 4000,
+        "words: the human's answer as they typed it, verbatim (up to 4000 characters)");
     let current = hub.store().question(args.number)?.with_context(|| format!("no question Q{} (see list_questions)", args.number))?;
     anyhow::ensure!(may_record(&current, &me),
         "only the asker, a named agent (a lead relaying the human's chat), or the session that started the asker records an answer to Q{}", current.id);
@@ -876,6 +918,8 @@ pub async fn record(hub: &Arc<Hub>, caller: SessionId, args: Record) -> anyhow::
         "only what the human typed to you can be recorded as their answer, and you are handling a message from another agent \
          or a schedule (origin={}, hop {}): record it when the human writes to you", route.origin.as_str(), route.hop);
     let picked = answer_letters(&current, args.pick)?;
+    let option_notes = answer_notes(&current, args.option_notes)?;
+    anyhow::ensure!(!picked.is_empty() || !words.is_empty() || !option_notes.is_empty(), "provide pick, words or option_notes");
     // Before anything is stored: the answer must be able to reach the asker under the rules
     // the recorder's own messages follow (`deliver` checks again).
     let live: HashSet<SessionId> = hub.live_session_ids().into_iter().collect();
@@ -887,7 +931,7 @@ pub async fn record(hub: &Arc<Hub>, caller: SessionId, args: Record) -> anyhow::
         agents::route(a, prov, None, Default::default(), hub.store().hop_sender(route).as_deref()).map_err(|e| anyhow::anyhow!("not recorded: {e}"))?;
     }
     let answer = Answer {
-        picked, words, how: How::Chat, recorded_by: Some(me.clone()), at: now_ms(), prov, into: Conversation::Current,
+        option_notes, picked, words, how: How::Chat, recorded_by: Some(me.clone()), at: now_ms(), prov, into: Conversation::Current,
         from_label: Some(agents::sender_label(hub.agents().by_session(caller).as_ref(), caller)),
         delivery: Delivery::pending(None),
     };
@@ -905,13 +949,13 @@ pub async fn record(hub: &Arc<Hub>, caller: SessionId, args: Record) -> anyhow::
                 let mine = a.recorded_by.as_ref().is_some_and(|w| same(w, &me));
                 // The same answer again, by the one who recorded it, after its delivery failed:
                 // send it again (with the recorder's chain now).
-                if failed && mine && a.words == answer.words && a.picked == answer.picked {
+                if failed && mine && a.words == answer.words && a.picked == answer.picked && a.option_notes == answer.option_notes {
                     a.prov = answer.prov;
                     a.delivery = answer.delivery.clone();
                     return Ok(());
                 }
                 anyhow::bail!("Q{} was answered already (\"{}\"{by}){}", q.id, a.words, if failed {
-                    "; its delivery failed: the one who recorded it can send it again by recording the same words and pick"
+                    "; its delivery failed: the one who recorded it can send it again by recording the same words, pick and option notes"
                 } else { "" })
             }
             Status::Withdrawn => anyhow::bail!("Q{} was withdrawn by its asker", q.id),
@@ -929,7 +973,7 @@ pub async fn record(hub: &Arc<Hub>, caller: SessionId, args: Record) -> anyhow::
         "number": q.id,
         "question": format!("Q{}", q.id),
         "status": q.status,
-        "picked": a.picked,
+        "picked": a.picked, "option_notes": a.option_notes,
         "delivery": a.delivery,
         "delivered": matches!(a.delivery.status, DeliveryStatus::Delivered | DeliveryStatus::NotNeeded),
     }))
@@ -952,20 +996,22 @@ fn answered_by(a: Option<&Answer>) -> String {
 /// `hold` unless the human takes it back meanwhile (`undo`), along the path a recorded answer
 /// takes (`finish`: the asking agent by name, else the session that asked, else its lead), as the
 /// human's own message (origin human, from `human`; no recorder, so no reach rule narrows it).
-pub async fn answer_in_tab(hub: &Arc<Hub>, number: i64, pick: Vec<String>, words: &str, hold: std::time::Duration)
+pub async fn answer_in_tab(hub: &Arc<Hub>, number: i64, pick: Vec<String>, words: &str,
+    notes: BTreeMap<String, String>, hold: std::time::Duration)
     -> anyhow::Result<Value> {
     let words = clean(words);
     anyhow::ensure!(words.chars().count() <= 4000, "your answer is too long (at most 4000 characters)");
     let current = hub.store().question(number)?.with_context(|| format!("no question Q{number}"))?;
     let picked = answer_letters(&current, Some(Letters::Many(pick)))?;
+    let option_notes = answer_notes(&current, notes)?;
     if current.kind == Kind::OwnWords {
         anyhow::ensure!(!words.is_empty(), "Q{number} asks for your own words: type your answer first");
     } else {
-        anyhow::ensure!(!picked.is_empty() || !words.is_empty(), "pick an option or type your answer first");
+        anyhow::ensure!(!picked.is_empty() || !words.is_empty() || !option_notes.is_empty(), "pick an option or type your answer or notes first");
     }
     let at = now_ms().max(current.updated_at + 1);
     let answer = Answer {
-        picked, words, how: How::Tab, recorded_by: None, at, prov: None, from_label: Some(HUMAN.into()),
+        option_notes, picked, words, how: How::Tab, recorded_by: None, at, prov: None, from_label: Some(HUMAN.into()),
         into: Conversation::Current,
         delivery: Delivery::pending(Some(format!("sent in {} s unless you undo it", hold.as_secs()))),
     };
@@ -1162,6 +1208,16 @@ pub fn withdraw_for_removed_agent(hub: &Hub, agent_id: i64, agent_name: &str) {
     }
 }
 
+// Each medium has one stable index space, top-level first, then options in letter order.
+impl Question {
+    pub fn all_pictures(&self) -> impl Iterator<Item = &Picture> {
+        self.pictures.iter().chain(self.options.iter().flat_map(|o| &o.pictures))
+    }
+    pub fn all_videos(&self) -> impl Iterator<Item = &crate::cards::Video> {
+        self.extra.videos.iter().chain(self.options.iter().filter_map(|o| o.video.as_ref()))
+    }
+}
+
 pub(crate) fn picture_file(i: usize, pic: &Picture) -> String {
     let ext = std::path::Path::new(&pic.path).extension().and_then(|s| s.to_str()).unwrap_or("png");
     format!("{i}.{ext}")
@@ -1175,8 +1231,8 @@ pub fn picture(hub: &Hub, number: i64, index: usize) -> anyhow::Result<Value> {
     use base64::Engine;
     let q = hub.store().question(number)?.with_context(|| format!("no question Q{number}"))?;
     anyhow::ensure!(q.rewrite.writing.is_none(), "no question Q{number}");
-    let p = q.pictures.get(index).with_context(|| format!("Q{number} has no picture {}", index + 1))?;
-    let (mime, bytes) = if q.rewrite != Default::default() {
+    let p = q.all_pictures().nth(index).with_context(|| format!("Q{number} has no picture {}", index + 1))?;
+    let (mime, bytes) = if q.pictures_copied || q.rewrite != Default::default() {
         crate::panel_apps::read_image(&hub.store().question_dir(number), &picture_file(index,p))?
     } else { crate::panel_apps::read_image(std::path::Path::new("/"), p.path.trim_start_matches('/'))? };
     Ok(json!({
@@ -1197,11 +1253,11 @@ fn local_time(ms: i64) -> String {
         .unwrap_or_else(|_| ms.to_string())
 }
 
-/// Return both wordings of a selected option, including in the full question repeated below the answer.
-fn answer_option(q: &Question, index: usize, selected: bool) -> String {
+/// Return both wordings of a selected or annotated option, including in the full question repeated below the answer.
+fn answer_option(q: &Question, index: usize, include_original: bool) -> String {
     let option = &q.options[index];
     let mut line = format!("{}) {}", option.letter, option.text);
-    if selected && let Some(original) = q.rewrite.asked_as.as_ref().and_then(|v| v["options"][index]["text"].as_str()) {
+    if include_original && let Some(original) = q.rewrite.asked_as.as_ref().and_then(|v| v["options"][index]["text"].as_str()) {
         line.push_str(&format!(" (you wrote: {original})"));
     }
     line
@@ -1235,20 +1291,31 @@ pub fn delivered_text(q: &Question, a: &Answer, note: Option<&str>) -> String {
     let chosen: Vec<String> = q.options.iter().enumerate().filter(|(_, o)| a.picked.contains(&o.letter))
         .map(|(i, _)| answer_option(q, i, true)).collect();
     t.push_str(&format!("Answer to your question Q{}: ", q.id));
-    if chosen.is_empty() {
+    if chosen.is_empty() && !a.option_notes.is_empty() {
+        t.push_str("no options selected.\n");
+    } else if chosen.is_empty() {
         t.push_str("in the human's own words (below).\n");
     } else {
         t.push_str(&format!("{}.\n", chosen.join("; ")));
     }
     let by = a.recorded_by.as_ref().map(|w| w.label.as_str()).unwrap_or("Muster");
     match a.how {
+        How::Chat if a.words.is_empty() => t.push_str(&format!(
+            "{by} recorded this as the human's answer from chat ({}). Muster can't check that.\n", local_time(a.at))),
         How::Chat => t.push_str(&format!(
             "{by} recorded this as the human's answer, typed to it in chat ({}); Muster can't check that. The words {by} recorded: \"{}\"\n",
             local_time(a.at), a.words)),
-        How::Tab if a.words.is_empty() => t.push_str(&format!("The human picked it in Muster's Questions tab ({}).\n", local_time(a.at))),
+        How::Tab if a.words.is_empty() && !a.picked.is_empty() => t.push_str(&format!("The human picked it in Muster's Questions tab ({}).\n", local_time(a.at))),
+        How::Tab if a.words.is_empty() => t.push_str(&format!("The human answered in Muster's Questions tab ({}).\n", local_time(a.at))),
         How::Tab => t.push_str(&format!("The human answered it in Muster's Questions tab ({}), in these words: \"{}\"\n",
             local_time(a.at), a.words)),
         How::Default => t.push_str(&format!("Nobody answered by {}: your default was taken.\n", local_time(a.at))),
+    }
+    if !a.option_notes.is_empty() {
+        t.push_str("Notes by option:\n");
+        for (letter, text) in &a.option_notes {
+            t.push_str(&format!("- {letter}: {text}\n"));
+        }
     }
     if let Some(n) = note {
         t.push_str(&format!("{n}. The question below was asked by {}, not you.\n", q.asker.label));
@@ -1268,7 +1335,14 @@ pub fn delivered_text(q: &Question, a: &Answer, note: Option<&str>) -> String {
             let selected = a.picked.contains(&o.letter);
             let pick = if q.pick.contains(&o.letter) { " (your pick)" } else { "" };
             let why = o.why.as_deref().map(|w| format!(" - {w}")).unwrap_or_default();
-            t.push_str(&format!("  {}{pick}{why}\n", answer_option(q, i, selected)));
+            let label = answer_option(q, i, selected || a.option_notes.contains_key(&o.letter));
+            t.push_str(&format!("  {label}{pick}{why}\n"));
+            for (n, p) in o.pictures.iter().enumerate() {
+                t.push_str(&format!("    Slide {}: {} ({})\n", n + 1, p.path, p.caption));
+            }
+            if let Some(v) = &o.video {
+                t.push_str(&format!("    Video: {} ({})\n", v.path, v.caption));
+            }
             if selected {
                 picked_comparison(q, o, &mut t);
             }
@@ -1286,6 +1360,12 @@ pub fn delivered_text(q: &Question, a: &Answer, note: Option<&str>) -> String {
     }
     for p in &q.pictures {
         t.push_str(&format!("Picture: {} ({})\n", p.path, p.caption));
+    }
+    for v in &q.extra.videos {
+        t.push_str(&format!("Shared video: {} ({})\n", v.path, v.caption));
+    }
+    if q.all_pictures().next().is_some() || q.all_videos().next().is_some() {
+        t.push_str(&format!("For the reviewed copies, use list_questions(number={}) and read stored_path.\n", q.id));
     }
     if note.is_some() {
         t.push_str(&format!("\nThe note {} wrote to itself when it asked (not yours, and not the human's):\n{}\n", q.asker.label, q.note_to_self));
@@ -1523,8 +1603,24 @@ pub fn asker_now(hub: &Hub, q: &Question) -> Value {
     })
 }
 
-/// A question as the tools and the CLI list it.
+// Desktop clients fetch copies by index. Only an authorized MCP detail read gets paths.
+fn hide_media_paths(fields: &mut Value) {
+    for key in ["pictures", "videos"] {
+        for media in fields.get_mut(key).and_then(Value::as_array_mut).into_iter().flatten() {
+            if let Some(obj) = media.as_object_mut() { obj.remove("path"); }
+        }
+    }
+    if let Some(obj) = fields.get_mut("video").and_then(Value::as_object_mut) { obj.remove("path"); }
+    for option in fields.get_mut("options").and_then(Value::as_array_mut).into_iter().flatten() {
+        hide_media_paths(option);
+    }
+}
+
 pub fn view(hub: &Hub, q: &Question, full: bool) -> Value {
+    question_view(hub, q, full, false)
+}
+
+fn question_view(hub: &Hub, q: &Question, full: bool, include_paths: bool) -> Value {
     let mut v = if full {
         serde_json::to_value(q).unwrap_or(Value::Null)
     } else {
@@ -1534,13 +1630,47 @@ pub fn view(hub: &Hub, q: &Question, full: bool) -> Value {
             "product": q.product, "question": q.question, "kind": q.kind, "options": q.options, "pick": q.pick,
             "holding_up": q.holding_up, "if_no_answer": q.if_no_answer, "area": q.area,
             "answer": q.answer.as_ref().map(|a| json!({
-                "picked": a.picked, "words": a.words, "how": a.how,
+                "picked": a.picked, "option_notes": a.option_notes, "words": a.words, "how": a.how,
                 "recorded_by": a.recorded_by.as_ref().map(|w| &w.label), "at": a.at, "delivery": a.delivery,
             })),
             "withdrawn": q.withdrawn, "follow_through": q.follow_through,
         })
     };
-    if let Some(o) = v.as_object_mut() { o.remove("writing"); }
+    if let Some(o) = v.as_object_mut() {
+        o.remove("writing");
+        o.remove("pictures_copied");
+    }
+    if include_paths {
+        // Use the same top-level-first order and filenames as the authenticated media reads.
+        let dir = hub.store().question_dir(q.id);
+        let mut pictures = q.all_pictures().enumerate();
+        let mut videos = q.all_videos().enumerate();
+        let mut add_copies = |item: &mut Value| {
+            if q.pictures_copied || q.rewrite != Default::default() {
+                for p in item.get_mut("pictures").and_then(Value::as_array_mut).into_iter().flatten() {
+                    if let Some((i, pic)) = pictures.next() {
+                        p["stored_path"] = json!(dir.join(picture_file(i, pic)));
+                    }
+                }
+            }
+            let mut add_video = |v: &mut Value| {
+                if let Some((i, video)) = videos.next() && let Ok(file) = crate::cards::video_file(video, i) {
+                    v["stored_path"] = json!(dir.join(file));
+                }
+            };
+            if let Some(video) = item.get_mut("video") { add_video(video); }
+            for video in item.get_mut("videos").and_then(Value::as_array_mut).into_iter().flatten() {
+                add_video(video);
+            }
+        };
+        add_copies(&mut v);
+        for option in v["options"].as_array_mut().into_iter().flatten() { add_copies(option); }
+    } else {
+        hide_media_paths(&mut v);
+        if let Some(original) = v.get_mut("asked_as") {
+            hide_media_paths(original);
+        }
+    }
     v["number"] = json!(format!("Q{}", q.id));
     if q.status == Status::Open {
         v["asker_now"] = asker_now(hub, q);
@@ -1638,7 +1768,7 @@ pub fn get(hub: &Hub, number: i64, viewer: Option<SessionId>) -> anyhow::Result<
     if let Some(v) = viewer {
         anyhow::ensure!(may_read(hub, v, &q), "Q{number} was asked in another workspace, which yours can't read (see list_questions)");
     }
-    Ok(view(hub, &q, true))
+    Ok(question_view(hub, &q, true, viewer.is_some()))
 }
 
 #[derive(Deserialize)]
@@ -1862,7 +1992,7 @@ mod tests {
     }
 
     async fn tab_answer(hub: &Arc<Hub>, id: i64) -> Value {
-        answer_in_tab(hub, id, vec!["a".into()], "", std::time::Duration::from_secs(600)).await.unwrap()
+        answer_in_tab(hub, id, vec!["a".into()], "", Default::default(), std::time::Duration::from_secs(600)).await.unwrap()
     }
 
     #[tokio::test]
@@ -2065,7 +2195,7 @@ mod tests {
         assert_eq!(q["project"],"Slate");
         assert_eq!(q["rejected"]["reason"],"Already done");
         assert_eq!(q["copy_blocks"][0]["text"],"Sign up");
-        assert!(answer_in_tab(&hub,1,vec!["a".into()],"",std::time::Duration::ZERO).await.is_err());
+        assert!(answer_in_tab(&hub,1,vec!["a".into()],"",Default::default(), std::time::Duration::ZERO).await.is_err());
 
         let args = json!({"title":"Send an invite","project":"Slate","external_id":"one",
             "summary":"The invitation is ready to send.","note_to_self":"Check the list afterwards."});
@@ -2328,7 +2458,7 @@ mod tests {
         }
         v["options"][1]["needs_you"] = json!("Approve the shelf plan");
         post(&hub, 3, v).unwrap();
-        answer_in_tab(&hub, 1, vec!["b".into()], "", TAB_HOLD).await.unwrap();
+        answer_in_tab(&hub, 1, vec!["b".into()], "", Default::default(), TAB_HOLD).await.unwrap();
         let q = hub.store().question(1).unwrap().unwrap();
         let text = delivered_text(&q, q.answer.as_ref().unwrap(), None);
         assert!(text.starts_with("Answer to your question Q1: b) Reserve two shelves."));
@@ -2360,7 +2490,7 @@ mod tests {
         }
         // The message repeats the whole question and the note, so a new conversation can act on it.
         let a = Answer {
-            picked: vec!["a".into()], words: "Q1 a".into(), how: How::Chat, recorded_by: Some(me), at: 0, prov: None, from_label: None,
+            option_notes: BTreeMap::new(), picked: vec!["a".into()], words: "Q1 a".into(), how: How::Chat, recorded_by: Some(me), at: 0, prov: None, from_label: None,
             into: Conversation::Current, delivery: interrupted(),
         };
         let text = delivered_text(&q, &a, None);
@@ -2478,7 +2608,7 @@ mod tests {
         post(&hub, 3, good()).unwrap();
         let mut q = hub.store().question(1).unwrap().unwrap();
         q.pictures = vec![Picture { side: None, focus: None, path: evil.to_str().unwrap().into(), caption: "x".into() }];
-        let a = Answer { picked: vec![], words: "ok\u{1b}[201~".into(), how: How::Chat, recorded_by: who(&hub, 2), at: 0,
+        let a = Answer { option_notes: BTreeMap::new(), picked: vec![], words: "ok\u{1b}[201~".into(), how: How::Chat, recorded_by: who(&hub, 2), at: 0,
             prov: None, from_label: None, into: Conversation::Current, delivery: interrupted() };
         let text = delivered_text(&q, &a, None);
         assert!(!text.chars().any(|c| c.is_control() && c != '\n' && c != '\t'), "{text:?}");
@@ -2586,7 +2716,7 @@ mod tests {
         // A recorder Muster can't find any more: refused, not sent unchecked.
         let gone = Who { label: "ghost".into(), session_id: 99, kind: SessionKind::Codex, agent_id: None,
             agent_created_at: None, parent_id: None, parent_agent_id: None, parent_agent_created_at: None };
-        let a = Answer { picked: vec!["a".into()], words: "Q1 a".into(), how: How::Chat, recorded_by: Some(gone), at: now_ms(),
+        let a = Answer { option_notes: BTreeMap::new(), picked: vec!["a".into()], words: "Q1 a".into(), how: How::Chat, recorded_by: Some(gone), at: now_ms(),
             prov: None, from_label: Some("session:99".into()), into: Conversation::Current,
             delivery: Delivery::pending(None) };
         hub.store().update_question(1, |q| { q.status = Status::Answered; q.answer = Some(a.clone()); Ok(()) }).unwrap();
@@ -2613,7 +2743,7 @@ mod tests {
         post(&hub, 3, good()).unwrap();
         // Stored, never delivered (the backend stopped right after).
         let a = Answer {
-            picked: vec!["a".into()], words: "Q1 a".into(), how: How::Chat, recorded_by: who(&hub, 2), at: now_ms(),
+            option_notes: BTreeMap::new(), picked: vec!["a".into()], words: "Q1 a".into(), how: How::Chat, recorded_by: who(&hub, 2), at: now_ms(),
             prov: None, from_label: None, into: Conversation::Current,
             delivery: Delivery::pending(None),
         };
@@ -2637,7 +2767,7 @@ mod tests {
         agent(&hub, "manager", SessionKind::Claude, 2);
         post(&hub, 3, good()).unwrap();
         let a = Answer {
-            picked: vec!["a".into()], words: "Q1 a".into(), how: How::Chat, recorded_by: who(&hub, 2), at: now_ms(),
+            option_notes: BTreeMap::new(), picked: vec!["a".into()], words: "Q1 a".into(), how: How::Chat, recorded_by: who(&hub, 2), at: now_ms(),
             prov: None, from_label: Some("manager".into()), into: Conversation::Current,
             delivery: Delivery { status: DeliveryStatus::Delivering, ..Delivery::pending(None) },
         };
@@ -2690,13 +2820,13 @@ mod tests {
         for (n, pick, words, needle) in [(1, vec!["z"], "", "not one of"), (1, vec!["a", "b"], "", "one letter"),
             (1, vec![], "  ", "pick an option or type"), (2, vec![], "", "your own words")]
         {
-            let e = answer_in_tab(&hub, n, pick.into_iter().map(String::from).collect(), words, none).await.unwrap_err().to_string();
+            let e = answer_in_tab(&hub, n, pick.into_iter().map(String::from).collect(), words, Default::default(), none).await.unwrap_err().to_string();
             assert!(e.contains(needle), "{e}");
         }
         assert_eq!(hub.store().question(1).unwrap().unwrap().status, Status::Open);
         // The writer starts fresh meanwhile: the answer follows the agent, by name.
         hub.agents().link_session(hub.store(), writer.id, Some(4)).unwrap();
-        let v = answer_in_tab(&hub, 1, vec!["a".into()], "and keep it short", none).await.unwrap();
+        let v = answer_in_tab(&hub, 1, vec!["a".into()], "and keep it short", Default::default(), none).await.unwrap();
         assert_eq!((v["status"].as_str(), v["answer"]["how"].as_str(), v["can_undo"].as_bool()), (Some("answered"), Some("tab"), Some(true)), "{v}");
         let mut saw = false;
         while let Ok(ev) = events.try_recv() {
@@ -2717,7 +2847,7 @@ mod tests {
         clicked.words.clear();
         assert!(delivered_text(&q, &clicked, None).contains("The human picked it in Muster's Questions tab"));
         // Once only, whoever tries next.
-        let e = answer_in_tab(&hub, 1, vec!["b".into()], "", none).await.unwrap_err().to_string();
+        let e = answer_in_tab(&hub, 1, vec!["b".into()], "", Default::default(), none).await.unwrap_err().to_string();
         assert!(e.contains("answered already in the Questions tab"), "{e}");
         agent(&hub, "manager", SessionKind::Claude, 2);
         let rec: Record = serde_json::from_value(json!({"number": 1, "words": "Q1 b", "pick": "b"})).unwrap();
@@ -2731,14 +2861,14 @@ mod tests {
         agent(&hub, "manager", SessionKind::Claude, 2);
         post(&hub, 3, good()).unwrap();
         // Within the hold: taken back, open again, and the hold's end sends nothing.
-        answer_in_tab(&hub, 1, vec!["a".into()], "", std::time::Duration::from_millis(80)).await.unwrap();
+        answer_in_tab(&hub, 1, vec!["a".into()], "", Default::default(), std::time::Duration::from_millis(80)).await.unwrap();
         let v = undo(&hub, 1, None).unwrap();
         assert_eq!((v["status"].as_str(), v["answer"].is_null()), (Some("open"), true), "{v}");
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         assert!(hub.store().question(1).unwrap().unwrap().answer.is_none());
         assert!(undo(&hub, 1, None).unwrap_err().to_string().contains("no answer to take back"));
         // Answered again: sent. One that never reached the writer can be taken back too.
-        answer_in_tab(&hub, 1, vec!["b".into()], "", std::time::Duration::ZERO).await.unwrap();
+        answer_in_tab(&hub, 1, vec!["b".into()], "", Default::default(), std::time::Duration::ZERO).await.unwrap();
         let q = sent(&hub, 1).await;
         assert_eq!(q.answer.as_ref().unwrap().picked, vec!["b"]);
         assert!(can_undo(&hub, &q));
@@ -2747,7 +2877,7 @@ mod tests {
         assert!(e.contains("answered again since"), "{e}");
         assert_eq!(undo(&hub, 1, Some(q.answer.as_ref().unwrap().at)).unwrap()["status"], "open");
         // Delivered and no longer waiting in a queue: the writer has read it.
-        answer_in_tab(&hub, 1, vec!["a".into()], "", std::time::Duration::from_secs(60)).await.unwrap();
+        answer_in_tab(&hub, 1, vec!["a".into()], "", Default::default(), std::time::Duration::from_secs(60)).await.unwrap();
         hub.store().update_question(1, |q| {
             let d = &mut q.answer.as_mut().unwrap().delivery;
             (d.status, d.msg_id, d.to) = (DeliveryStatus::Delivered, Some(4242), Some("writer".into()));
@@ -2782,7 +2912,7 @@ mod tests {
         for (n, at) in [(2, 100), (3, 200), (1, 300)] {
             hub.store().update_question(n, |q| {
                 q.status = Status::Answered;
-                q.answer = Some(Answer { picked: vec!["a".into()], words: String::new(), how: How::Tab, recorded_by: None, at,
+                q.answer = Some(Answer { option_notes: BTreeMap::new(), picked: vec!["a".into()], words: String::new(), how: How::Tab, recorded_by: None, at,
                     prov: None, from_label: Some("human".into()), into: Conversation::Current, delivery: interrupted() });
                 Ok(())
             }).unwrap();
@@ -2793,6 +2923,60 @@ mod tests {
         // Agents' listings keep the newest numbers.
         let v = list(&hub, Filter::Answered, None, Some(2), None, false).unwrap();
         assert_eq!(v["questions"][1]["number"], "Q3");
+    }
+
+    #[tokio::test]
+    async fn notes_alone_from_chat_or_window_are_saved_and_delivered_in_letter_order() {
+        for chat in [true, false] {
+            let hub = fixture();
+            agent(&hub, "studio", SessionKind::Codex, 3);
+            post(&hub, 3, good()).unwrap();
+            for bad in [json!({"d":"unknown"}), json!({"A":"wrong case"}), json!({"a":"   "}), json!({"b":"x".repeat(501)})] {
+                assert!(tool(&hub, 3, "record_answer", json!({"number":1,"option_notes":bad})).await.is_err());
+            }
+            let notes = json!({"b":" Less red ", "c":"  ", "a":"Too dark"});
+            if chat {
+                tool(&hub, 3, "record_answer", json!({"number":1,"option_notes":notes})).await.unwrap();
+            } else {
+                answer_in_tab(&hub, 1, vec![], "", serde_json::from_value(notes).unwrap(), TAB_HOLD).await.unwrap();
+            }
+            let listed = tool(&hub, 3, "list_questions", json!({"status":"answered"})).await.unwrap();
+            assert_eq!(listed["questions"][0]["answer"]["option_notes"], json!({"a":"Too dark","b":"Less red"}));
+            let q = hub.store().question(1).unwrap().unwrap();
+            let text = delivered_text(&q, q.answer.as_ref().unwrap(), None);
+            assert!(text.contains("no options selected."));
+            assert!(text.contains("Notes by option:\n- a: Too dark\n- b: Less red\n"));
+        }
+    }
+
+    #[test]
+    fn question_media_limits_span_all_options_and_failed_posts_leave_no_copies() {
+        let hub = fixture();
+        agent(&hub, "studio", SessionKind::Codex, 3);
+        let root = std::env::current_dir().unwrap();
+        let pic = json!({"path":root.join("web/m/icon.svg"),"caption":"Cover"});
+        let clip = json!({"path":root.join("web/dev/checkout.webm"),"caption":"Clip"});
+        let mut q = good();
+        for o in q["options"].as_array_mut().unwrap() {
+            o["pictures"] = json!(vec![&pic; 8]);
+            o["video"] = clip.clone();
+        }
+        q["pictures"] = json!([pic]);
+        assert!(post(&hub, 3, q.clone()).unwrap_err().to_string().contains("24 pictures"));
+        q["pictures"] = json!([]);
+        q["videos"] = json!(vec![&clip; 6]);
+        assert!(post(&hub, 3, q.clone()).unwrap_err().to_string().contains("8 videos"));
+        q["videos"] = json!(vec![&clip; 5]);
+        let dir = tempfile::tempdir().unwrap();
+        let bad = dir.path().join("bad.mp4");
+        std::fs::write(&bad, b"invalid clip").unwrap();
+        q["options"][2]["video"]["path"] = json!(bad);
+        assert!(post(&hub, 3, q.clone()).unwrap_err().to_string().contains("video content"));
+        assert!(!hub.store().question_dir(1).exists());
+        q["options"][2]["video"] = clip;
+        post(&hub, 3, q).unwrap();
+        assert_eq!(picture(&hub, 1, 23).unwrap()["caption"], "Cover");
+        assert!(hub.store().question_dir(1).join("video-7.webm").is_file());
     }
 
     #[test]
@@ -2810,8 +2994,10 @@ mod tests {
         assert!(p["src"].as_str().unwrap().starts_with("data:image/png;base64,"), "{p}");
         assert_eq!(p["caption"], "The card today");
         assert!(picture(&hub, 1, 1).unwrap_err().to_string().contains("no picture 2"));
-        // Changed into something that isn't an image since: refused, never shown.
+        // Replacing the source cannot change the copy. A corrupt copy is never shown.
         std::fs::write(&png, b"secret=hunter2").unwrap();
+        assert_eq!(picture(&hub, 1, 0).unwrap(), p);
+        std::fs::write(hub.store().question_dir(1).join("0.png"), b"corrupt").unwrap();
         assert!(picture(&hub, 1, 0).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2858,8 +3044,61 @@ mod tests {
     }
 
     async fn answered(hub: &Arc<Hub>, n: i64) -> Delivery {
-        answer_in_tab(hub, n, vec!["a".into()], "", std::time::Duration::ZERO).await.unwrap();
+        answer_in_tab(hub, n, vec!["a".into()], "", Default::default(), std::time::Duration::ZERO).await.unwrap();
         sent(hub, n).await.answer.unwrap().delivery
+    }
+
+    #[tokio::test]
+    async fn fresh_answer_identifies_selected_and_skipped_media_after_exports_disappear() {
+        for picks in [vec!["b".to_string()], vec![]] {
+            let hub = fixture();
+            resting_claude(&hub, "studio", 2, Some(216_003), 3 * 60 * MIN);
+            let dir = tempfile::tempdir().unwrap();
+            let mut post_args = good();
+            post_args["options"].as_array_mut().unwrap().truncate(2);
+            post_args["kind"] = json!("pick_several");
+            for (i, name) in ["daybreak", "checkout"].iter().enumerate() {
+                let path = dir.path().join(format!("{name}.webm"));
+                std::fs::copy(format!("web/dev/{name}.webm"), &path).unwrap();
+                post_args["options"][i]["video"] = json!({"path":path,"caption":name});
+                let mut slides = Vec::new();
+                for n in 1..=2 {
+                    let path = dir.path().join(format!("{name}-{n}.svg"));
+                    std::fs::write(&path, format!(r#"<svg xmlns="http://www.w3.org/2000/svg"><title>{name}-{n}</title></svg>"#)).unwrap();
+                    slides.push(json!({"path":path,"caption":format!("{name} still {n}")}));
+                }
+                post_args["options"][i]["pictures"] = json!(slides);
+            }
+            let shared = dir.path().join("shared.webm");
+            std::fs::copy("web/dev/checkout.webm", &shared).unwrap();
+            post_args["videos"] = json!([{"path":shared,"caption":"Shared cut"}]);
+            post(&hub, 2, post_args).unwrap();
+            drop(dir);
+            let notes = BTreeMap::from([("a".into(), "Shorten the intro".into()), ("b".into(), "Keep the ending".into())]);
+            answer_in_tab(&hub, 1, picks, "", notes, std::time::Duration::ZERO).await.unwrap();
+            let q = sent(&hub, 1).await;
+            let answer = q.answer.as_ref().unwrap();
+            assert!(answer.delivery.fresh.is_some());
+            let text = delivered_text(&q, answer, None);
+            assert!(text.contains("shared.webm (Shared cut)") && text.contains("- a: Shorten the intro"));
+            let detail = tool(&hub, 2, "list_questions", json!({"number":1})).await.unwrap();
+            assert_eq!(detail["videos"][0]["path"], json!(shared));
+            assert_eq!(detail["answer"]["option_notes"]["b"], "Keep the ending");
+            let desktop = get(&hub, 1, None).unwrap().to_string();
+            assert!(!desktop.contains("\"path\"") && !desktop.contains("stored_path"));
+            for (i, name) in ["daybreak", "checkout"].iter().enumerate() {
+                let option = &detail["options"][i];
+                let section = text.split(&q.options[i].text).last().unwrap().split("\n  b)").next().unwrap();
+                assert!(section.contains(&format!("{name}.webm ({name})")));
+                let read = |item: &Value| std::fs::read(item["stored_path"].as_str().unwrap()).unwrap();
+                assert_eq!(read(&option["video"]), std::fs::read(format!("web/dev/{name}.webm")).unwrap());
+                for n in 1..=2 {
+                    assert!(section.contains(&format!("{name}-{n}.svg ({name} still {n})")));
+                    let slide = &option["pictures"][n - 1];
+                    assert!(String::from_utf8(read(slide)).unwrap().contains(&format!("{name}-{n}")));
+                }
+            }
+        }
     }
 
     #[tokio::test]
@@ -3111,7 +3350,7 @@ mod tests {
         hub.install_terminal_for_test(5, live(&service, 5, 1, &path));
         hub.edit_session_for_test(5, |s| s.state = AgentState::Working);
         let n = ask_n(&hub, 5, 1);
-        answer_in_tab(&hub, n, vec!["a".into()], "", std::time::Duration::from_secs(60)).await.unwrap();
+        answer_in_tab(&hub, n, vec!["a".into()], "", Default::default(), std::time::Duration::from_secs(60)).await.unwrap();
         let (q, ()) = hub.store().update_question(n, |q| {
             assert!(q.answer.as_mut().unwrap().delivery.claim(now_ms()));
             Ok(())
@@ -3142,7 +3381,7 @@ mod tests {
         temporary.retry_at = Some(end);
         hub.store().update_question(old, |q| {
             q.status = Status::Answered;
-            q.answer = Some(Answer { picked: vec!["a".into()], words: String::new(), how: How::Tab, at: end - RETRY_WINDOW,
+            q.answer = Some(Answer { option_notes: BTreeMap::new(), picked: vec!["a".into()], words: String::new(), how: How::Tab, at: end - RETRY_WINDOW,
                 prov: None, recorded_by: None, from_label: Some("human".into()), into: Conversation::Current, delivery: temporary });
             Ok(())
         }).unwrap();
@@ -3154,7 +3393,7 @@ mod tests {
         assert!(can_undo(&hub, &expired));
         assert!(hub.store().agent_messages(Some(asker.id), None, 10).unwrap().is_empty());
         // Answer during the hold, then remove the asking agent before delivery runs.
-        answer_in_tab(&hub, recent, vec!["a".into()], "", std::time::Duration::from_secs(60)).await.unwrap();
+        answer_in_tab(&hub, recent, vec!["a".into()], "", Default::default(), std::time::Duration::from_secs(60)).await.unwrap();
         agents::remove(&hub, &asker.name).unwrap();
         let permanent = finish(&hub, recent).await.unwrap().answer.unwrap().delivery;
         assert_eq!(permanent.status, DeliveryStatus::Undelivered);
@@ -3170,7 +3409,7 @@ mod tests {
         let a = resting_claude(&hub, "builder-2", 2, Some(216_003), 3 * 60 * MIN);
         let (one, two) = (ask_n(&hub, 2, 1), ask_n(&hub, 2, 2));
         // Q1 waits; Q2 had decided on a new conversation when the backend stopped.
-        let pending = Answer { picked: vec!["a".into()], words: String::new(), how: How::Tab, recorded_by: None, at: now_ms(),
+        let pending = Answer { option_notes: BTreeMap::new(), picked: vec!["a".into()], words: String::new(), how: How::Tab, recorded_by: None, at: now_ms(),
             prov: None, from_label: Some(HUMAN.into()), into: Conversation::Current, delivery: Delivery::pending(None) };
         hub.store().update_question(one, |q| { q.status = Status::Answered; q.answer = Some(pending.clone()); Ok(()) }).unwrap();
         stopped_after_deciding(&hub, two, &decided());
@@ -3267,7 +3506,7 @@ mod tests {
         let a = resting_claude(&hub, "builder-2", 2, Some(216_003), 3 * 60 * MIN);
         let (one, two) = (ask_n(&hub, 2, 1), ask_n(&hub, 2, 2));
         let zero = std::time::Duration::ZERO;
-        let (x, y) = tokio::join!(answer_in_tab(&hub, one, vec!["a".into()], "", zero), answer_in_tab(&hub, two, vec!["a".into()], "", zero));
+        let (x, y) = tokio::join!(answer_in_tab(&hub, one, vec!["a".into()], "", Default::default(), zero), answer_in_tab(&hub, two, vec!["a".into()], "", Default::default(), zero));
         (x.unwrap(), y.unwrap());
         let d1 = sent(&hub, one).await.answer.unwrap().delivery;
         let d2 = sent(&hub, two).await.answer.unwrap().delivery;
@@ -3281,7 +3520,7 @@ mod tests {
         let hub = fixture();
         let a = resting_claude(&hub, "builder-2", 2, Some(5_000), 10 * MIN);
         let n = ask_n(&hub, 2, 1);
-        let ans = Answer { picked: vec!["a".into()], words: String::new(), how: How::Tab, recorded_by: None, at: now_ms(),
+        let ans = Answer { option_notes: BTreeMap::new(), picked: vec!["a".into()], words: String::new(), how: How::Tab, recorded_by: None, at: now_ms(),
             prov: None, from_label: Some(HUMAN.into()), into: Conversation::Fresh, delivery: Delivery::pending(None) };
         hub.store().update_question(n, |q| { q.status = Status::Answered; q.answer = Some(ans.clone()); Ok(()) }).unwrap();
         let d = finish(&hub, n).await.unwrap().answer.unwrap().delivery;
@@ -3291,7 +3530,7 @@ mod tests {
 
     /// The answer `n` as a backend left it when it stopped mid-delivery, with the decision saved.
     fn stopped_after_deciding(hub: &Hub, n: i64, f: &crate::relay::Fresh) -> Answer {
-        let a = Answer { picked: vec!["a".into()], words: String::new(), how: How::Tab, recorded_by: None, at: now_ms(),
+        let a = Answer { option_notes: BTreeMap::new(), picked: vec!["a".into()], words: String::new(), how: How::Tab, recorded_by: None, at: now_ms(),
             prov: None, from_label: Some(HUMAN.into()), into: Conversation::Current,
             delivery: Delivery { status: DeliveryStatus::Delivering, fresh: Some(f.clone()), ..Delivery::pending(None) } };
         hub.store().update_question(n, |q| { q.status = Status::Answered; q.answer = Some(a.clone()); Ok(()) }).unwrap();
@@ -3388,7 +3627,7 @@ mod tests {
                 let mut d = crate::relay::outcome(status, "not delivered: agent was removed".into());
                 d.retry_at = retry_at;
                 q.answer = Some(Answer {
-                    picked: vec!["a".into()], words: String::new(), how: How::Tab, recorded_by: None, at,
+                    option_notes: BTreeMap::new(), picked: vec!["a".into()], words: String::new(), how: How::Tab, recorded_by: None, at,
                     prov: None, from_label: Some(HUMAN.into()), into: Conversation::Current, delivery: d,
                 });
                 Ok(())

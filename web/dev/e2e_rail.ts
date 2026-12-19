@@ -251,6 +251,141 @@ try {
     throw new Error("Mark done only must leave the schedule paused");
   }
   console.log("Narrow dock, custom and default labels, and Mark done only passed");
+
+  await b.size(1600, 1000);
+  const batch = await rpc("mock.question_batch", {});
+  await b.click(".a-types button:first-child");
+  await b.wait("Array.from(document.querySelectorAll('.a-view option')).some(o=>o.value==='Drift')");
+  await b.eval(`(() => {
+    const select = document.querySelector('.a-view select');
+    select.value = 'Drift';
+    select.dispatchEvent(new Event('change', { bubbles: true }));
+  })()`);
+  await count(1);
+  await dismiss();
+  await b.click("[data-kind=question] .a-start");
+  await wait(".qv-slide img");
+  await b.wait("document.querySelector('.qv-preview > video')?.videoHeight === 640");
+  await b.eval("const inline = document.querySelector('.qv-preview > video'); inline.currentTime=1.2");
+  await b.wait("!inline.seeking && Math.abs(inline.currentTime-1.2)<0.05");
+  await b.click(".qv-preview .qv-slide-nav > button");
+  await wait("dialog.qv-clip-dialog[open]");
+  const expire = async (selector: string) => {
+    const url = await b.eval(`document.querySelector('${selector}').getAttribute('src')`);
+    if (!await rpc("mock.expire_video", { url })) throw Error("No matching video ticket");
+    // Force a new HTTP request even if Chromium has the entire clip buffered.
+    await b.eval(`document.querySelector('${selector}').src += '?expired'`);
+    await b.wait(`!document.querySelector('${selector}')?.src.includes('${url}')`);
+  };
+  const expanded = "dialog[open] video";
+  await b.wait("Math.abs(document.querySelector('dialog[open] video')?.currentTime-1.2)<0.05");
+  await expire(expanded);
+  await b.wait("Math.abs(document.querySelector('dialog[open] video')?.currentTime-1.2)<0.05");
+  await b.eval("const story=document.querySelector('dialog[open] video');story.muted=true;story.play()");
+  await b.wait("story.currentTime>1.35");
+  await b.eval("story.pause();story.currentTime=2.1");
+  await b.wait("!story.seeking && Math.abs(story.currentTime-2.1)<0.05");
+  await b.key("Escape");
+  await b.wait("!document.querySelector('dialog.qv-clip-dialog[open]')");
+  const atSeek = "Math.abs(document.querySelector('.qv-preview > video')?.currentTime-2.1)<0.05";
+  await b.wait(atSeek);
+  // A second failure stops automatic requests. Manual retry re-arms recovery.
+  await expire(".qv-preview > video");
+  await wait(".qv-missing button");
+  await b.click(".qv-missing button");
+  await b.wait(atSeek);
+  await expire(".qv-preview > video");
+  await b.wait(atSeek);
+  await b.eval("const fresh = document.querySelector('.qv-preview > video');fresh.muted=true;fresh.play()");
+  await b.wait("fresh.currentTime>2.2");
+  await b.click(".qv-preview .qv-slide-nav > button");
+  await b.wait("document.querySelector('dialog[open] video')?.currentTime>2.3");
+  await b.wait("document.querySelector('dialog[open] video')?.muted && !document.querySelector('dialog[open] video').paused");
+  await b.key("Escape");
+  await b.wait("document.querySelector('.qv-preview > video')?.currentTime>2.3");
+  await b.eval("document.querySelector('.qv-preview > video').pause()");
+  await b.eval("document.querySelector('.qv-slide img').src='data:image/png;base64,AAAA'");
+  await wait(".qv-missing button");
+  await b.click(".qv-missing button");
+  await b.wait("document.querySelector('.qv-slide img')?.naturalWidth>0");
+  await b.click('[aria-label="Next slide"]');
+  await wait('.qv-slide img[alt="Tidal pools"]');
+  await b.key("Right");
+  await wait('.qv-slide img[alt="The old light"]');
+  await b.click('[aria-label="Previous slide"]');
+  await wait('.qv-slide img[alt="Tidal pools"]');
+  await b.click(".qv-slide");
+  await wait("dialog:modal .qv-lightbox");
+  await b.wait("document.querySelector('.qv-lightbox img')?.clientWidth>100");
+  await b.key("Escape");
+  await b.wait("!document.querySelector('.qv-lightbox')");
+  await b.click(".qv-candidate:first-child .qv-opt");
+  await wait(".answer .qv-btn.primary:disabled");
+  await b.click('[aria-label="Note on a"]');
+  await b.type("  Cut the opening  ");
+  await wait(".answer .qv-btn.primary:enabled");
+  await b.click(".qv-candidate:last-child .qv-opt");
+  await b.click('[aria-label="Note on b"]');
+  await b.type("Keep the ferry");
+  await b.wait("document.querySelector('.qv-sends')?.textContent.includes('notes on a, b')");
+  // Open a single-choice review alongside the batch. Notes must stay with their own question.
+  const single = await rpc("mock.question_post", {
+    asker_session: 1, asker: "studio", project: "Drift", kind: "pick_one", pick: ["a"],
+    question: "Choose a cover for Sunday", context: "Pick a still for the print edition.",
+    options: [{ text: "Lookout", pictures: batch.options[1].pictures }, { text: "No cover" }],
+  });
+  await count(2);
+  await b.click(".a-card:not(.open) .a-start");
+  await wait('.qv-candidate .qv-opt[aria-pressed="true"]');
+  await b.wait("document.querySelector('.qv-candidate input').value === ''");
+  await b.click(".qv-candidate:first-child .qv-opt");
+  await b.click('[aria-label="Note on a"]');
+  await b.type("Try a different crop");
+  await b.click(".answer .qv-btn.primary");
+  await wait(".qv-saved-note");
+  await b.wait("document.querySelector('.qv-answered').textContent.includes('No options selected')");
+  const declined = (await rpc("question.get", { id: single.id })).answer;
+  if (declined.picked.length || declined.words || declined.option_notes.a !== "Try a different crop") {
+    throw Error("Expected a notes-only answer");
+  }
+  await count(1);
+  await dismiss();
+  await b.click("[data-kind=question] .a-start");
+  await b.wait("document.querySelector('.qv-candidate input')?.value.trim() === 'Cut the opening'");
+  await b.wait("document.querySelector('.qv-candidate:last-child .qv-opt')?.ariaChecked === 'true'");
+  await b.size(1100, 800);
+  await b.wait("document.querySelector('.qv-candidates').clientWidth < 410");
+  if (!await b.eval(`Array.from(document.querySelectorAll('.qv-candidate,.qv-slide-nav'))
+    .every(e => e.scrollWidth <= e.clientWidth)`)) throw Error("Narrow candidate overflow");
+  await b.click(".answer .qv-btn.primary");
+  await wait(".qv-answered .qv-saved-note");
+  const { answer } = await rpc("question.get", { id: batch.id });
+  const displayed = await b.eval("document.querySelector('.qv-answered').textContent");
+  if (answer.picked.join() !== "b" || answer.option_notes.a !== "Cut the opening" ||
+    answer.option_notes.b !== "Keep the ferry" || !displayed.includes("Cut the opening") ||
+    !displayed.includes("Keep the ferry")) throw Error("Wrong batch answer: " + displayed);
+  console.log("Portrait video, ticket refresh, slide retry, keyboard, zoom, narrow view, subset and notes passed");
+
+  await b.size(1600, 1000);
+  await dismiss();
+  const mixed = await rpc("mock.question_post", {
+    asker_session: 1, asker: "studio", project: "Drift", kind: "yes_no", pick: ["a"],
+    question: "Replace the trailer?", context: "Compare the original with the vertical edit.",
+    videos: [{ path: "/sample/checkout.webm", caption: "Original" }],
+    options: [{ text: "Replace", video: batch.options[0].video },
+      { text: "Keep", pictures: batch.options[1].pictures }],
+  });
+  await count(1);
+  await b.click("[data-kind=question] .a-start");
+  await b.wait("document.querySelector('.a-pair video')?.videoWidth > document.querySelector('.a-pair video')?.videoHeight");
+  await b.wait("document.querySelector('.qv-candidate video')?.videoHeight===640");
+  await wait(".qv-candidate input");
+  await rpc("question.reject", { id: mixed.id, reason: "No trailer this week" });
+  await wait(".qv-candidate .qv-opt:disabled");
+  await b.wait("!document.querySelector('.qv-candidate input,.qv-hint,.answer,.qv-candidate .qv-opt:enabled')");
+  await wait(".qv-candidate video");
+  await wait(".qv-slide img");
+  console.log("Shared and candidate clip indices and read-only rejected previews passed");
 } catch (e) {
   console.error(b.console.slice(-5), await b.eval("document.body.innerText.slice(-1600)"));
   throw e;

@@ -1385,15 +1385,22 @@ impl Store {
 
     pub fn question_dir(&self, id: i64) -> std::path::PathBuf { self.directory.join("questions").join(id.to_string()) }
 
-    fn copy_question_pictures(&self, id: i64, pictures: &[crate::questions::Picture]) -> anyhow::Result<()> {
-        if pictures.is_empty() { return Ok(()) }
+    fn copy_question_media(&self, id: i64, q: &crate::questions::Question) -> anyhow::Result<()> {
+        anyhow::ensure!(q.all_videos().count() <= 8, "at most 8 videos across the question and options");
+        if q.all_pictures().next().is_none() && q.all_videos().next().is_none() { return Ok(()) }
         let dir = self.question_dir(id);
         std::fs::create_dir_all(dir.parent().unwrap())?;
         let staging = tempfile::tempdir_in(dir.parent().unwrap())?;
-        for (i, pic) in pictures.iter().enumerate() {
-            let (_, bytes) = crate::panel_apps::read_image(std::path::Path::new("/"), pic.path.trim_start_matches('/'))?;
+        let mut total = 0;
+        for (i, pic) in q.all_pictures().enumerate() {
+            anyhow::ensure!(!std::fs::symlink_metadata(&pic.path)?.is_symlink(), "use a regular picture file");
+            let (mime, bytes) = crate::panel_apps::read_image(std::path::Path::new("/"), pic.path.trim_start_matches('/'))?;
+            total += bytes.len();
+            anyhow::ensure!(total <= 48 << 20, "use up to 48 MiB of pictures per question");
+            anyhow::ensure!(crate::prs::too_tall(mime, &bytes).is_none(), "picture {} is more than three times as tall as wide", i + 1);
             std::fs::write(staging.path().join(crate::questions::picture_file(i,pic)), bytes)?;
         }
+        crate::cards::copy_question_videos(staging.path(), q)?;
         // The transaction owns this newly allocated ID. Only an interrupted, uncommitted
         // insertion can have left files in its directory.
         if dir.exists() { std::fs::remove_dir_all(&dir)?; }
@@ -1436,8 +1443,7 @@ impl Store {
             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![q.status.as_str(), q.asker.agent_id, q.asker.session_id, q.created_at, q.updated_at, serde_json::to_string(q)?])?;
         let id = tx.last_insert_rowid();
-        if q.rewrite.writing.is_some() { self.copy_question_pictures(id, &q.pictures)?; }
-        crate::cards::copy_videos(&self.question_dir(id), &q.extra.videos)?;
+        self.copy_question_media(id, q)?;
         tx.commit()?;
         Ok(Ok(id))
     }

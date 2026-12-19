@@ -48,6 +48,37 @@ const orderPictures = [
   { path: "/sample/friday-sheet.svg", side: "after", caption: "The full order sheet" },
 ];
 
+function coastSlide(i: number, title: string) {
+  const sky = ["#f8d398", "#92d6d5", "#ec9a7b", "#ada9d9"][i];
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="600" height="640" viewBox="0 0 600 640">
+    <rect width="600" height="640" fill="${sky}"/>
+    <circle cx="${430-i*75}" cy="262" r="78" fill="#fff3ca"/>
+    <path fill="#348891" d="M0 292H600V640H0Z"/>
+    <path fill="#70bdb0" d="M0 328Q270 285 600 318Q260 310 0 360ZM0 410Q380 340 600 390Q290 373 0 456Z"/>
+    <path fill="#186079" d="M0 225L128 266L216 336H0ZM600 221L489 281L416 305H600Z"/>
+    <path fill="#103d47" d="M600 333L445 373L342 449L167 505L0 540V640H600Z"/>
+    <path fill="none" stroke="#edbd76" stroke-width="18" d="M608 384Q305 466 457 496T227 655"/>
+    <g fill="#103d47" text-anchor="middle"><text x="300" y="68" font-family="sans-serif" font-size="19" font-weight="bold" letter-spacing="6">DRIFT / 0${i+1}</text>
+    <text x="300" y="156" font-family="serif" font-size="76" font-style="italic">${title}</text></g></svg>`;
+}
+
+const batch = {
+  asker_session: 1, asker: "studio", product: "Drift", project: "Drift",
+  question: "Which stories should we publish this weekend?",
+  context: "Choose the cuts that fit our coastal travel series. Leave a note on anything that needs another pass.",
+  example: "Each pick goes into the weekend edition in its original format.",
+  kind: "pick_several", pick: ["a"],
+  options: [
+    { text: "Daybreak", why: "A short loop opens on the sunrise.",
+      video: { path: "/sample/daybreak.webm", caption: "Sunrise over the headland", duration_s: 4 } },
+    { text: "The coast road", why: "Four stops along the shoreline.",
+      pictures: ["The lookout", "Tidal pools", "The old light", "Last ferry"].map((caption, i) =>
+        ({ path: `/sample/coast-${i}.svg`, caption })) },
+  ],
+  if_no_answer: "Hold both stories for next weekend.",
+  note_to_self: "Schedule only the selected stories and revise the rest using the notes.",
+};
+
 export function questionMock(d: QuestionDeps) {
   const all = new Map<number, Question>();
   let next = 1;
@@ -85,7 +116,7 @@ export function questionMock(d: QuestionDeps) {
         ...(p.named ? { agent_id: 1000 + p.asker_session } : {}) },
       project:p.project, due_at:p.due_at, due_label:p.due_label, est_minutes:p.est_minutes, copy_blocks:p.copy_blocks, videos:p.videos, snoozed_until:p.snoozed_until,
       product: p.product, question: p.question, context: p.context, example: p.example, kind: p.kind ?? "pick_one",
-      options: (p.options ?? []).map((o: any, i: number) => ({ letter: "abcdef"[i], text: o.text, costs: o.costs, needs_you: o.needs_you, ...(o.why ? { why: o.why } : {}) })),
+      options: (p.options ?? []).map((o: any, i: number) => ({ letter: "abcdef"[i], text: o.text, pictures: o.pictures, video: o.video, costs: o.costs, needs_you: o.needs_you, ...(o.why ? { why: o.why } : {}) })),
       asked_as: p.asked_as, rewritten: p.rewritten, changes: p.changes, worked_example: p.worked_example, subject: p.subject, background: p.background, technical: p.technical,
       pick: p.pick ?? [], if_no_answer: p.if_no_answer, holding_up: p.holding_up, area: p.area ?? "other",
       pictures: p.pictures ?? (p.picture ? [{ path: "/home/user/shots/card.svg", caption: p.picture }] : undefined),
@@ -114,9 +145,11 @@ export function questionMock(d: QuestionDeps) {
   }
 
   return {
+    get,
     post,
     handle(method: string, p: any): unknown {
       switch (method) {
+        case "mock.question_batch": return post(batch);
         case "question.list": {
           const want = p.status ?? "open";
           const qs = [...all.values()].filter((q) => want === "all" || q.status === want).sort((a, b) => a.id - b.id);
@@ -139,11 +172,13 @@ export function questionMock(d: QuestionDeps) {
           return view(get(p.id));
         case "question.picture": {
           const q = get(p.id);
-          if (!q.pictures?.[p.index]) throw new Error(`Q${q.id} has no picture ${Number(p.index) + 1}`);
-          const sample = orderPictures.find((pic) => pic.path === q.pictures![p.index].path);
-          const body = sample ? orderSheet(sample.side === "after")
-            : q.pictures[p.index].side === "after" ? CARD_SVG.replace("Order a box", "Choose loaves") : CARD_SVG;
-          return { src: `data:image/svg+xml;charset=utf-8,${encodeURIComponent(body)}`, caption: q.pictures[p.index].caption };
+          const pic = [...(q.pictures ?? []), ...q.options.flatMap(o => o.pictures ?? [])][p.index];
+          if (!pic) throw new Error(`Q${q.id} has no picture ${Number(p.index) + 1}`);
+          const sample = orderPictures.find((item) => item.path === pic.path);
+          const coast = pic.path?.match(/coast-(\d)/);
+          const body = coast ? coastSlide(Number(coast[1]), pic.caption) : sample ? orderSheet(sample.side === "after")
+            : pic.side === "after" ? CARD_SVG.replace("Order a box", "Choose loaves") : CARD_SVG;
+          return { src: `data:image/svg+xml;charset=utf-8,${encodeURIComponent(body)}`, caption: pic.caption };
         }
         case "question.answer": {
           const q = get(p.id);
@@ -151,9 +186,10 @@ export function questionMock(d: QuestionDeps) {
           const pick: string[] = p.pick ?? [];
           const words = String(p.words ?? "").trim();
           if (q.kind === "own_words" && !words) throw new Error(`Q${q.id} asks for your own words: type your answer first`);
-          if (!pick.length && !words) throw new Error("pick an option or type your answer first");
+          const option_notes = p.option_notes;
+          if (!pick.length && !words && !Object.keys(option_notes ?? {}).length) throw new Error("pick an option or type your answer first");
           q.status = "answered";
-          q.answer = { picked: [...pick].sort(), words, how: "tab", at: d.now(),
+          q.answer = { picked: [...pick].sort(), words, option_notes, how: "tab", at: d.now(),
             delivery: { status: "pending", note: `sent in ${holdMs / 1000} s unless you undo it` } };
           q.can_undo = true;
           q.updated_at = d.now();
@@ -231,7 +267,7 @@ export function questionMock(d: QuestionDeps) {
           // A lead records what the human said in chat.
           const q = get(p.id);
           q.status = "answered";
-          q.answer = { picked: p.pick ?? [], words: p.words, how: "chat", at: d.now() - (p.ago_min ?? 0) * 60_000,
+          q.answer = { picked: p.pick ?? [], words: p.words ?? "", option_notes: p.option_notes, how: "chat", at: d.now() - (p.ago_min ?? 0) * 60_000,
             recorded_by: { label: p.by ?? "lead", session_id: 0, kind: "claude" },
             delivery: { status: "delivered", to: q.asker.label, msg_id: 9000 + q.id, note: `typed into ${q.asker.label}` } };
           q.read_at = q.answer.at + 60_000;

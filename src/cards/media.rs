@@ -26,7 +26,7 @@ fn file(path: &Path) -> Result<File> {
     );
     Ok(f)
 }
-fn name(v: &Video, i: usize) -> Result<String> {
+pub(crate) fn name(v: &Video, i: usize) -> Result<String> {
     let path = Path::new(&v.path);
     let ext = path
         .extension()
@@ -40,12 +40,21 @@ fn name(v: &Video, i: usize) -> Result<String> {
     Ok(format!("video-{i}.{ext}"))
 }
 pub fn copy_videos(dir: &Path, videos: &[Video]) -> Result<()> {
-    if videos.is_empty() {
+    copy_clips(dir, videos.iter(), 64)
+}
+
+pub fn copy_question_videos(dir: &Path, q: &questions::Question) -> Result<()> {
+    copy_clips(dir, q.all_videos(), 128)
+}
+
+fn copy_clips<'a>(dir: &Path, videos: impl Iterator<Item = &'a Video>, limit_mib: u64) -> Result<()> {
+    let mut videos = videos.peekable();
+    if videos.peek().is_none() {
         return Ok(());
     }
     crate::paths::ensure_private_dir(dir)?;
     let mut total = 0;
-    for (i, v) in videos.iter().enumerate() {
+    for (i, v) in videos.enumerate() {
         let dest = name(v, i)?;
         let mut bytes = Vec::new();
         file(Path::new(&v.path))?
@@ -53,8 +62,8 @@ pub fn copy_videos(dir: &Path, videos: &[Video]) -> Result<()> {
             .read_to_end(&mut bytes)?;
         total += bytes.len() as u64;
         ensure!(
-            bytes.len() as u64 <= MAX && total <= 2 * MAX,
-            "use up to 32 MiB per clip and 64 MiB per card"
+            bytes.len() as u64 <= MAX && total <= limit_mib << 20,
+            "use up to 32 MiB per clip and {limit_mib} MiB per card"
         );
         ensure!(
             if dest.ends_with(".mp4") {
@@ -134,10 +143,10 @@ pub(super) fn picture(hub: &Hub, c: &Card, i: usize) -> Result<Value> {
 pub(super) fn ticket(hub: &Hub, args: &Value) -> Result<Value> {
     let id = id(args)?;
     let i = index(args)?;
-    let (dir, extra) = match args["kind"].as_str() {
+    let (dir, file_name) = match args["kind"].as_str() {
         Some("card") => {
             let c = hub.store().card(id)?;
-            (c.dir(hub), c.fields.extra)
+            (c.dir(hub), name(c.fields.extra.videos.get(i).context("missing clip")?, i)?)
         }
         Some("pr") => {
             let p = hub.store().pr(id)?.context("unknown PR")?;
@@ -145,16 +154,16 @@ pub(super) fn ticket(hub: &Hub, args: &Value) -> Result<Value> {
                 p.rewrite.writing.is_none() && args["post"] == p.post,
                 "check the current post"
             );
-            (hub.store().pr_dir(id).join(p.post.to_string()), p.extra)
+            (hub.store().pr_dir(id).join(p.post.to_string()), name(p.extra.videos.get(i).context("missing clip")?, i)?)
         }
         Some("question") => {
             let q = hub.store().question(id)?.context("unknown question")?;
             ensure!(q.rewrite.writing.is_none(), "question not ready");
-            (hub.store().question_dir(id), q.extra)
+            (hub.store().question_dir(id), name(q.all_videos().nth(i).context("missing clip")?, i)?)
         }
         _ => bail!("unknown kind"),
     };
-    let path = dir.join(name(extra.videos.get(i).context("missing clip")?, i)?);
+    let path = dir.join(file_name);
     let key = crate::paths::random_token();
     let mut tickets = hub.video_tickets.lock();
     tickets.retain(|_, (end, _)| *end > now_ms());

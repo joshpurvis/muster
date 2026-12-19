@@ -1940,7 +1940,21 @@ async function handle(method: string, p: any, ws?: WebSocket): Promise<unknown> 
   if (method.startsWith("schedule.") || method.startsWith("trigger.")) return sched.handle(method, p);
   if (method === "mock.rail_seed") return seedRail(p.resume_schedule_id);
   if (method === "card.list") return { cards: [...actions.values()].filter(c=>!p.status||p.status===c.status) };
-  if (method === "card.video") return {url:"/api/cards/video/"+clipKey};
+  if (method === "mock.expire_video") return videoTickets.delete(p.url);
+  if (method === "card.video") {
+    let file = "checkout.webm";
+    if (p.kind === "question") {
+      const q = questionsMock.get(p.id);
+      const clips = [...(q.videos ?? []), ...q.options.flatMap(o => o.video ? [o.video] : [])];
+      const clip = clips[p.index];
+      if (!clip) throw Error("missing clip");
+      if (clip.path === "/sample/daybreak.webm") file = "daybreak.webm";
+    }
+    const url = "/api/cards/video/" + crypto.randomUUID();
+    if (videoTickets.size >= 256) videoTickets.delete(videoTickets.keys().next().value!);
+    videoTickets.set(url, file);
+    return { url };
+  }
   if (method === "card.picture") return {src:checkout(p.index>0)};
   if (/^pr\.(snooze|unsnooze|reject)$/.test(method)) {
     const c=prsMock.handle("pr.get",p) as Pr;
@@ -2687,8 +2701,10 @@ const TYPES: Record<string, string> = {
 
 Deno.serve({ port: PORT, hostname: "127.0.0.1" }, async (req) => {
   const url = new URL(req.url);
-  if(url.pathname==="/api/cards/video/"+clipKey){
-    const bytes=await Deno.readFile(new URL("./checkout.webm",import.meta.url));
+  const file = videoTickets.get(url.pathname);
+  if (!file && url.pathname.startsWith("/api/cards/video/")) return new Response(null, { status: 401 });
+  if (file) {
+    const bytes=await Deno.readFile(new URL(file,import.meta.url));
     const headers=new Headers({"accept-ranges":"bytes","content-type":"video/webm","cache-control":"no-store"});
     const range=req.headers.get("range");
     if(!range)return new Response(bytes,{headers});
@@ -2780,7 +2796,7 @@ console.log(`mock daemon: http://127.0.0.1:${PORT}/#token=${TOKEN}`);
 
 // The rail fixture is opt-in so empty-window and arrival tests start with an empty inbox.
 const actions=new Map<number,ActionCard>();
-const clipKey = crypto.randomUUID();
+const videoTickets = new Map<string, string>();
 function checkout(after: boolean) {
   const svg =
     `<svg xmlns="http://www.w3.org/2000/svg" width="480" height="300" font-family="sans-serif" fill="#222334">

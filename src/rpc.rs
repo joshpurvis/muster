@@ -1938,7 +1938,7 @@ async fn addon_window_call(hub: &Arc<Hub>, method: &str, params: Value) -> RpcRe
 pub const ANSWER_BY_CLICK: &str = "only a click in Muster's window answers a question as you (or takes an answer back): \
     open the Questions tab there. An agent records an answer you gave it in chat with record_answer";
 
-/// `question.answer` (`{id, pick?: [letters], words?}`), `question.undo` (`{id}`) and
+/// `question.answer` (`{id, pick?: [letters], words?, option_notes?}`), `question.undo` (`{id}`) and
 /// `question.dismiss` (`{id}` or `{ids}`): the human answers a question in the Questions tab,
 /// takes that answer back, or dismisses failed delivery warnings, only with a click in their
 /// own window (`from_window`).
@@ -1953,6 +1953,8 @@ pub async fn question_from_window(hub: &Arc<Hub>, who: &Principal, conn: u64, li
         id: i64,
         #[serde(default)]
         pick: Vec<String>,
+        #[serde(default)]
+        option_notes: std::collections::BTreeMap<String, String>,
         #[serde(default)]
         words: String,
     }
@@ -1975,7 +1977,7 @@ pub async fn question_from_window(hub: &Arc<Hub>, who: &Principal, conn: u64, li
     Ok(match method {
         "question.answer" => {
             let p: P = parse(params)?;
-            crate::questions::answer_in_tab(hub, p.id, p.pick, &p.words, crate::questions::TAB_HOLD).await?
+            crate::questions::answer_in_tab(hub, p.id, p.pick, &p.words, p.option_notes, crate::questions::TAB_HOLD).await?
         }
         "question.dismiss" => {
             let d: D = parse(params)?;

@@ -2,6 +2,7 @@ import {
   afterAnswer, ageText, choose, draftFor, howText, matrixLetters, pickedText, readyToSend, sendsText, sortAnswered, sortOpen, typeWords,
   notDelivered, progressLabel, questionBadgeCount, whatHappened, whoText,
 } from "./questions_model.ts";
+import { QuestionPictureCache } from "./question_pictures.ts";
 import type { Question, SessionInfo } from "./types.ts";
 
 function equal(a: unknown, b: unknown) {
@@ -21,6 +22,50 @@ function q(id: number, over: Partial<Question> = {}): Question {
     ...over,
   };
 }
+
+Deno.test("picture cache evicts least recently viewed slides by payload and coalesces requests", async () => {
+  const calls: string[] = [];
+  const cache = new QuestionPictureCache((id, index) => {
+    calls.push(`${id}:${index}`);
+    return Promise.resolve(String(id).repeat(1024));
+  }, 2048);
+  await Promise.all([cache.load(1, 0), cache.load(1, 0)]);
+  await cache.load(2, 1);
+  await cache.load(1, 0);
+  await cache.load(3, 0);
+  await cache.load(1, 0);
+  await cache.load(2, 1);
+  equal(calls, ["1:0", "2:1", "3:0", "2:1"]);
+  for (let id = 4; id <= 30; id++) await cache.load(id, 0);
+  await cache.load(1, 0);
+  equal(calls.at(-1), "1:0");
+});
+
+Deno.test("transient RPC and image decode failures can be retried", async () => {
+  let calls = 0;
+  const cache = new QuestionPictureCache(() => {
+    if (++calls === 1) return Promise.reject(Error("Disconnected"));
+    return Promise.resolve("data:" + calls);
+  });
+  equal(await cache.load(8, 1).catch(e => e.message), "Disconnected");
+  equal(await cache.load(8, 1), "data:2");
+  cache.invalidate(8, 1, "data:2");
+  equal(await cache.load(8, 1), "data:3");
+  cache.invalidate(8, 1, "data:2");
+  equal(await cache.load(8, 1), "data:3");
+});
+
+Deno.test("notes alone enable Send and survive changing picks and words", () => {
+  const question = q(1);
+  const empty = { pick: [], words: "", option_notes: { a: " " } };
+  equal(readyToSend(question, empty), false);
+  const draft = { ...empty, option_notes: { b: "Keep", a: "Too long" } };
+  equal(readyToSend(question, draft), true);
+  equal(sendsText(question, draft), "Sends no picks and notes on a, b.");
+  const withWords = typeWords(choose(question, draft, "a"), "Revise");
+  equal(withWords.option_notes, draft.option_notes);
+  equal(sendsText(question, choose(question, withWords, "b")), "Sends b) Heading two, your words and notes on a, b.");
+});
 
 const session = (state: SessionInfo["state"]) => ({ id: 3, state } as SessionInfo);
 

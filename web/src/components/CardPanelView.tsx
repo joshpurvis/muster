@@ -4,7 +4,7 @@ import { deadline, type Item, projectColor, span } from "../cards_model.ts";
 import { parseCardTab } from "../layout/tree.ts";
 import { rpc } from "../rpc.ts";
 import { REFRESH_EVERY_MS, refreshPrs, resultIssues, stillWaits } from "../prs.ts";
-import { draftFor } from "../questions.ts";
+import { draftFor, notDelivered } from "../questions.ts";
 import { toast } from "../state.ts";
 import { startCard } from "../actions.ts";
 import { copyText } from "../util.ts";
@@ -13,6 +13,7 @@ import { CardCtx, CardPeek } from "./CardPeek.tsx";
 import { closePeek } from "../card_peek.ts";
 import { QuickActions, SymbolIcon, update } from "./ActionRail.tsx";
 import {
+  AnswerActions,
   Answered,
   Answering,
   LinkedText,
@@ -193,6 +194,8 @@ function CardBody({ c }: { c: Item }) {
   const age = now - (read ?? d.updated_at);
   const context = { tab, card: c.number };
   const open = p ? stillWaits(p) : d.status === "open";
+  const delivery = q?.answer?.delivery;
+  const failed = notDelivered(delivery);
   const action = a?.primary_action;
   const details = [
     ["Who notices", p?.who_notices],
@@ -335,11 +338,27 @@ function CardBody({ c }: { c: Item }) {
               </button>
             ))}
           </details>
-          {q?.answer && <Answered q={q} now={now} />}
+          {q?.answer && <Answered q={q} now={now} docked />}
         </div>
       </div>
       <footer class="a-dock">
-        {!open ? <span>{d.status.replaceAll("_", " ")} {d.rejected?.reason}</span> : p
+        {!open && q?.answer
+          ? (
+            <div class="bt">
+              <span class={failed ? "qv-warn" : undefined} role="status">
+                {failed
+                  ? "Answered · not delivered"
+                  : delivery?.dismissed_at != null
+                  ? "Answered · dismissed"
+                  : "Answered"}
+              </span>
+              <span class="sp" />
+              <AnswerActions q={q} />
+            </div>
+          )
+          : !open
+          ? <span>{d.status.replaceAll("_", " ")} {d.rejected?.reason}</span>
+          : p
           ? (
             <Dock
               p={p}

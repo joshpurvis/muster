@@ -111,6 +111,66 @@ try {
   await count(6);
   console.log("Window layout and step progress survived reload");
   console.log("Answer undo, docking, copying, checklist, fresh discussion, completion and rejection passed");
+
+  await b.click(".a-types button:nth-child(3)");
+  const rpc = (method: string, params: unknown) =>
+    b.eval(`globalThis.__muster.rpc.call('${method}', ${JSON.stringify(params)})`);
+  for (const fromDock of [true, false]) {
+    const { id } = await rpc("mock.question_post", {
+      asker_session: 9999,
+      asker: "editor",
+      product: "Northstar",
+      question: fromDock ? "Which date should the notice show?" : "When should the reminder go out?",
+      kind: "own_words",
+    });
+    await rpc("question.answer", { id, words: "Friday" });
+    await rpc("mock.question_delivery", {
+      id,
+      delivery: { status: fromDock ? "undelivered" : "refused", note: "the asking session ended" },
+    });
+    const row = ".a-card:has(.qv-dismiss)";
+    await b.wait(`document.querySelector('${row} .a-due')?.textContent === 'Not delivered'`);
+    await b.wait("document.querySelector('.a-head em').textContent === '7'");
+    await dismiss();
+    if (fromDock) {
+      await b.click(row + " .a-start");
+      await wait(".a-dock .qv-dismiss");
+      await b.wait("document.querySelector('.a-dock').textContent.includes('Answered · not delivered')");
+      await b.wait("!document.querySelector('.pscroll .qv-dismiss')");
+      // Hold one failed request so we can check both surfaces before retrying.
+      await b.eval(`(() => {
+        const rpc = globalThis.__muster.rpc, call = rpc.call.bind(rpc);
+        rpc.call = (method, params) => {
+          if (method !== "question.dismiss") return call(method, params);
+          rpc.call = call;
+          return new Promise((_, reject) => {
+            globalThis.failDismiss = () => reject(new Error("mock dismissal failed"));
+          });
+        };
+      })()`);
+      await b.click(row + " .qv-dismiss");
+      await wait(".a-card .qv-dismiss:disabled");
+      await wait(".a-dock .qv-dismiss:disabled");
+      await b.eval("globalThis.failDismiss()");
+      await b.wait("document.querySelector('.toast-error')?.textContent.includes('mock dismissal failed')");
+      await wait(".a-card .qv-dismiss:enabled");
+      await wait(".a-dock .qv-dismiss:enabled");
+      await dismiss();
+      await b.click(".a-dock .qv-dismiss");
+      await b.wait("document.querySelector('.a-dock').textContent.includes('Answered · dismissed')");
+      await b.wait("!document.querySelector('.a-dock .qv-dismiss')");
+    } else {
+      await b.click(row + " .qv-dismiss");
+    }
+    await b.wait("!document.querySelector('.a-card .qv-dismiss')");
+    await b.wait("document.querySelector('.a-head em').textContent === '6'");
+    await b.wait(`document.querySelector('.toast-list').textContent.includes('Dismissed Q${id}')`);
+    const saved = await rpc("question.get", { id });
+    if (!saved.answer.delivery.dismissed_at || saved.answer.words !== "Friday") {
+      throw new Error("Dismiss must clear the warning and preserve the answer");
+    }
+    console.log("Failed delivery dismissed from " + (fromDock ? "the sticky dock" : "the rail"));
+  }
 } catch (e) {
   console.error(b.console.slice(-5), await b.eval("document.body.innerText.slice(-1600)"));
   throw e;

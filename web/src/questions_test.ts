@@ -95,6 +95,18 @@ Deno.test("after you answer: how the answer will reach the asker as it is now", 
     "which reads its notes first.");
 });
 
+Deno.test("only permanent, undismissed failures keep an answered question in Needs you", () => {
+  for (const status of ["undelivered", "refused"] as const) {
+    const answer = { picked: ["a"], words: "", how: "tab" as const, at: 100, delivery: { status } };
+    const failed = q(1, { status: "answered", answer });
+    equal(questionBadgeCount([failed]), 1);
+    for (const delivery of [{ status, retry_at: 200 }, { status, dismissed_at: 300 }]) {
+      equal(notDelivered(delivery), false);
+      equal(questionBadgeCount([{ ...failed, answer: { ...answer, delivery } }]), 0);
+    }
+  }
+});
+
 Deno.test("an answer's how and what happened, in plain words", () => {
   const now = new Date(2026, 10, 16, 14, 30).getTime();
   const at = new Date(2026, 10, 16, 14, 2).getTime();

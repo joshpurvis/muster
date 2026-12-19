@@ -935,7 +935,7 @@ fn then_json(hub: &Hub, t: &Then) -> Value {
     })
 }
 
-fn quiet_of(settings: &Settings) -> Quiet {
+pub(crate) fn quiet_of(settings: &Settings) -> Quiet {
     Quiet::new(settings, jiff::tz::TimeZone::system())
 }
 

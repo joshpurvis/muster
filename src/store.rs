@@ -5188,6 +5188,44 @@ impl Store {
         rows.map(|r| Ok(serde_json::from_str(&r?)?)).collect()
     }
 
+    /// Use the open-card index and only deserialize cards due on this tick.
+    pub fn due_card_nags(&self, now: i64) -> anyhow::Result<Vec<crate::cards::Card>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare("SELECT record FROM cards
+            WHERE status='open' AND (snoozed_until IS NULL OR snoozed_until <= ?1)
+            AND (json_extract(record, '$.pending_alert') = 1 OR
+                coalesce(json_extract(record, '$.last_nagged_at'), json_extract(record, '$.opened_at'), created_at)
+                    + json_extract(record, '$.nag_every_min') * 60000 <= ?1)
+            ORDER BY id")?;
+        let rows = stmt.query_map([now], |r| r.get::<_, String>(0))?;
+        rows.map(|r| Ok(serde_json::from_str(&r?)?)).collect()
+    }
+
+    /// Delivery metadata is independent of the revision a human sees. Compare
+    /// both clocks so a racing edit, closure or second tick wins at most once.
+    pub fn claim_card_nags(&self, due: Vec<crate::cards::Card>, now: i64)
+        -> anyhow::Result<Vec<crate::cards::Card>>
+    {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        let mut claimed = Vec::new();
+        {
+            let mut claim = tx.prepare("UPDATE cards SET record =
+                json_remove(json_set(record, '$.last_nagged_at', ?1), '$.pending_alert')
+                WHERE id=?2 AND updated_at=?3 AND status='open'
+                  AND (snoozed_until IS NULL OR snoozed_until <= ?1)
+                  AND json_extract(record, '$.last_nagged_at') IS ?4
+                  AND coalesce(json_extract(record, '$.pending_alert'), 0) = ?5")?;
+            for c in due {
+                if claim.execute(params![now, c.id, c.updated_at, c.last_nagged_at, c.pending_alert])? == 1 {
+                    claimed.push(c);
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(claimed)
+    }
+
     /// Compare the revision inside the transaction. A delayed app sync must never undo a click.
     pub fn save_card(&self, c: &mut crate::cards::Card, expected: Option<i64>,
         media: impl FnOnce(&mut crate::cards::Card) -> anyhow::Result<()>) -> anyhow::Result<()> {
@@ -5202,8 +5240,18 @@ impl Store {
         media: impl FnOnce(&mut crate::cards::Card) -> anyhow::Result<()>) -> anyhow::Result<()> {
         if let Some(at) = expected {
             c.updated_at = now_ms().max(at + 1);
-            anyhow::ensure!(tx.execute("UPDATE cards SET updated_at=?1 WHERE id=?2 AND updated_at=?3",
-                params![c.updated_at,c.id,at])? == 1, "This card changed. Check it again.");
+            // A reminder can land between reading this revision and saving an edit.
+            // Preserve its timestamp and never resurrect a delivered pending alert.
+            let (was_open, last, pending): (bool, Option<i64>, bool) = tx.query_row(
+                "UPDATE cards SET updated_at=?1 WHERE id=?2 AND updated_at=?3
+                 RETURNING status='open', json_extract(record, '$.last_nagged_at'),
+                    coalesce(json_extract(record, '$.pending_alert'), 0)",
+                params![c.updated_at, c.id, at], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            ).optional()?.context("This card changed. Check it again.")?;
+            if was_open {
+                c.last_nagged_at = c.last_nagged_at.max(last);
+                c.pending_alert &= pending;
+            }
         } else {
             tx.execute("INSERT INTO cards(source,external_id,status,kind,project,title,created_at,updated_at,record)
                 VALUES (?1,?2,'open',?3,?4,?5,?6,?6,'{}')",

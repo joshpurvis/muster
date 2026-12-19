@@ -2106,6 +2106,12 @@ browser (FCM for Chrome on Android), with the message encrypted to the phone (RF
 daemon identified by its VAPID key (RFC 8292). `MUSTER_NO_NOTIFY=1` turns off desktop
 notifications only. Schedule alerts stay on the desktop.
 
+[Action cards](MCP.md#action-cards) can request an opening alert and repeating reminders.
+Quiet hours defer opening alerts with `pending_alert`. Each check records `last_nagged_at`
+and clears pending alerts before dispatch, preserving the interval across restarts without
+changing `updated_at` or emitting `card_upserted`. More than two cards due on one check
+produce one summary. The current wait starts at `opened_at` or, for older records, `created_at`.
+
 Methods, for a device cookie only (the client token gets an error: the desktop has no phone of
 its own); any scope may call them. The result of each, `PushStatus`, is
 `{public_key, subscription}`: `public_key` is the daemon's VAPID key (base64url, an uncompressed
@@ -2135,7 +2141,7 @@ something a device can set. `p256dh` must be a valid uncompressed P-256 point, `
 (base64url or base64, padding optional).
 
 **Delivery.** `POST` to the endpoint with `TTL: 300`, `Urgency: high`, `Topic: muster-s<session
-id>` (a newer alert for a session replaces one still waiting at the push service),
+id>`, `Topic: muster-c<card id>` or `Topic: muster-cards` for a summary,
 `Content-Encoding: aes128gcm` and `Authorization: vapid t=<JWT>, k=<public_key>`; the JWT is
 ES256 with `aud` = the endpoint's origin, `exp` = now + 12 h, and `sub` = `MUSTER_PUSH_SUBJECT`
 (an `https:` or `mailto:` URI), default `https://muster.invalid/web-push`, a neutral value that
@@ -2155,14 +2161,21 @@ the delivery ends however it ends; a start deletes such files older than 60 s th
 backend left.
 
 **Payload** (the plaintext, padded with the RFC 8291 delimiter and zeros to exactly 1024 bytes, so
-every alert is 1126 bytes on the wire): `{v: 1, kind: "session" | "test", session_id,
-channel_id, state, state_since, state_seq, at, title, body}`; `title` is `#channel · session`
-(at most 120 characters), `body` the state detail (at most 400; both are shortened until the
-JSON fits). The service worker (web/m/sw.js) shows it with `tag = "s<session_id>"`, so a newer
-alert replaces an older one. The worker keeps the newest `(state_since, at)` it has shown per tag
-(Cache Storage `muster-push`) and drops an arriving alert that is not newer, whether or not the
+every alert is 1126 bytes on the wire): `{v: 1, kind: "session" | "card" | "cards" | "test", session_id,
+card_id?, channel_id, state, state_since, state_seq, at, title, body}`. For sessions, `title` is
+`#channel · session` and `body` is the state detail. Card alerts have a `card_id`, null
+`session_id` and `state`, the alert time in `state_since`, the card number and title in
+`title`, and the summary in `body`. A `cards` alert carries a count and a short list of card
+ids without a `card_id`. Both kinds include a reminder to act on the computer. The title
+and body are shortened until the JSON fits (at most 120 and 400 characters respectively).
+The service worker (web/m/sw.js) uses tags
+`s<session_id>`, `c<card_id>`, `cards` and `test` so each replaces only its own earlier alerts.
+The worker keeps the newest `(state_since, at)` it has shown per tag (Cache Storage
+`muster-push`) and drops an arriving alert that is not newer, whether or not the
 newer one is still on screen (one check at a time per tag, so two pushes handled at once can't
-swap); a dropped one re-shows what is on screen silently, or shows and closes a silent one. Tapping it opens `/m/#s=<session_id>`. The worker answers the page's
+swap); a dropped one re-shows what is on screen silently, or shows and closes a silent one.
+Tapping a session alert opens `/m/#s=<session_id>`. Card and test alerts open `/m/`.
+The worker answers the page's
 `{type: "muster-sw-hello"}` (on a `MessageChannel` port) with `{alerts: 1}`; the page turns
 alerts on, or shows them as on, only when the active worker answers that, and otherwise lets a
 waiting newer worker take over (`muster-skip-waiting`) or asks for a reload. When the browser
@@ -2176,8 +2189,9 @@ unsubscribes and makes a fresh one.
 
 **ntfy fallback.** With `MUSTER_NTFY_URL` set (an `http(s)` ntfy topic URL), every phone alert is
 also posted there as plain text: `Title` (RFC 2047 encoded), `Priority: high`, `Click:
-<phone origin>/m/#s=<id>` once a phone was paired. The text is not encrypted, so this is for a
-self-hosted ntfy.
+<phone origin>/m/#s=<id>` for sessions or `<phone origin>/m/` for cards once a phone was paired.
+When card alerts are enabled, ntfy also receives card titles and summaries in plain text.
+Use a self-hosted ntfy server you trust with this content.
 
 The VAPID private key is generated on first use into `<data>/push_vapid_key` (0600) and kept:
 replacing it makes every phone's subscription fail (403) until alerts are turned on again there.

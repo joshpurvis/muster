@@ -2222,6 +2222,9 @@ fn card_definitions() -> Vec<Value> {
     let question = &question_definitions()[0]["inputSchema"]["properties"];
     let mut fields = json!({
         "title":card_text(200),"summary":card_text(1200),"external_id":card_text(200),
+        "reopen":{"type":"boolean","description":"Reopen your done or withdrawn card with this external_id. Rejected cards stay closed. Supplied steps start unchecked."},
+        "alert":{"type":"boolean","description":"Alert on creation or reopening, deferred during quiet hours. Defaults to false."},
+        "nag_every_min":{"type":["integer","null"],"minimum":15,"maximum":1440,"description":"Implies an alert. Repeat outside quiet hours while open and awake. Use null to stop repeating."},
         "kind":{"type":"string","enum":["action","outreach","review","approval"]},
         "changes":comparison_rows(false),"worked_example":worked_example(false),
         "steps":{"type":"array","items":{"type":"object","properties":{"text":card_text(500),"done":{"type":"boolean"}},"required":["text"]}},
@@ -2234,6 +2237,7 @@ fn card_definitions() -> Vec<Value> {
         "Ask the human to do something in Needs you. Give a 4–200 character title and 10–1200 character summary. Reuse your external_id to replace an open card.",
         json!({"type":"object","properties":fields,"required":["title","summary","project"],"additionalProperties":false}),false);
     fields.as_object_mut().unwrap().remove("external_id");
+    fields.as_object_mut().unwrap().remove("reopen");
     fields["id"] = id.clone();
     vec![post,
         tool("update_card","Update an action card","Change the supplied fields on your open card.",

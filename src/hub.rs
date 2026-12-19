@@ -555,8 +555,10 @@ pub struct Hub {
     devices: crate::devices::Registry,
     /// Agents (PLAN.md §10): records, and every session's provenance and active agent message.
     agents: crate::agents::Registry,
-    /// Wake the card worker on a new post or a writer reply.
+    /// Shared by session and action card alerts.
+    pub(crate) notification_sinks: std::sync::OnceLock<Vec<Box<dyn crate::notify::Sink>>>,
     pub(crate) video_tickets: crate::cards::Tickets,
+    /// Wake the card worker on a new post or a writer reply.
     pub(crate) card_work: tokio::sync::Notify,
     /// The agent messages an ask is waiting for (a late `reply` goes to it; src/agent_reply.rs).
     pub(crate) replies: crate::agent_reply::Waiters,
@@ -1041,6 +1043,7 @@ impl Hub {
             cfg,
             devices,
             agents,
+            notification_sinks: Default::default(),
             video_tickets: Default::default(),
             card_work: Default::default(),
             replies: Default::default(),

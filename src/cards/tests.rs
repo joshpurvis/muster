@@ -98,3 +98,402 @@ async fn upsert_reuses_unchanged_media_and_removes_the_last_files() {
     assert_ne!(after["media_version"], old.media_version);
     assert!(!old.dir(&hub).exists());
 }
+
+use crate::notify::{Note, Sink};
+use crate::schedules::{SettingsChange, set_settings};
+use std::sync::mpsc::{Receiver, Sender, channel};
+
+struct Recorder(Sender<Note>);
+impl Sink for Recorder {
+    fn send(&self, note: &Note) {
+        self.0.send(note.clone()).unwrap();
+    }
+}
+
+fn agent_hub_without_sinks(path: &Path) -> Arc<Hub> {
+    use crate::mcp::guard::{test_channel, test_session};
+    use crate::store::{Store, StoredSession};
+    let store = Store::open(path).unwrap();
+    if store.load_sessions().unwrap().is_empty() {
+        let mut ch = test_channel(0);
+        ch.workspace_id = store.insert_workspace("Shop", "/demo", false, 0).unwrap();
+        store.insert_channel(&ch).unwrap();
+        let mut info = test_session(0, None);
+        info.kind = crate::model::SessionKind::Codex;
+        store.insert_session(&StoredSession { info, extra_args: vec![] }).unwrap();
+    }
+    let hub = Hub::new(
+        crate::hub::HubConfig {
+            port: 0,
+            client_token: "demo".into(),
+            muster_bin: "/bin/true".into(),
+            terminal_host: None,
+            openrouter_key: None,
+        },
+        store,
+    ).unwrap();
+    quiet(&hub, "00:00", "00:00");
+    hub
+}
+
+fn agent_hub(path: &Path) -> (Arc<Hub>, Receiver<Note>) {
+    let hub = agent_hub_without_sinks(path);
+    let (tx, rx) = channel();
+    assert!(hub.notification_sinks.set(vec![Box::new(Recorder(tx))]).is_ok());
+    (hub, rx)
+}
+
+fn order() -> Value {
+    json!({
+        "project":"Shop", "title":"Review the order", "summary":"Check the weekly order.",
+        "external_id":"weekly-order", "steps":[{"text":"Check the total"}]
+    })
+}
+
+fn quiet(hub: &Hub, start: &str, end: &str) {
+    set_settings(hub, SettingsChange {
+        quiet_start: Some(start.into()),
+        quiet_end: Some(end.into()),
+        ..Default::default()
+    }, true).unwrap();
+}
+
+#[tokio::test]
+async fn closed_keys_need_explicit_reopening_and_alert_once_per_occurrence() {
+    let dir = tempfile::tempdir().unwrap();
+    let (hub, notes) = agent_hub(&dir.path().join("cards.db"));
+    let mut args = order();
+    args["alert"] = json!(true);
+    let post = |v: &Value| tool(&hub, 1, "post_card", v.clone());
+    let first = post(&args).unwrap();
+    let note = notes.try_recv().unwrap();
+    assert_eq!(first["opened_at"], first["created_at"]);
+    assert_eq!((note.card, note.session_id), (Some(CardTarget::One(1)), None));
+    assert!(note.summary.contains("Review the order"));
+    assert_eq!(note.body, first["summary"]);
+    assert_eq!(post(&args).unwrap(), first);
+    assert!(notes.try_recv().is_err());
+    for action in ["complete", "withdraw"] {
+        human(&hub, "card.toggle_step", json!({"id":1,"index":0})).unwrap();
+        let closed = if action == "withdraw" {
+            human(&hub, "card.snooze", json!({"id":1,"snoozed_until":now_ms()+60000})).unwrap();
+            tool(&hub, 1, "withdraw_card", json!({"id":1,"reason":"Outdated"})).unwrap()
+        } else {
+            human(&hub, &format!("card.{action}"), json!({"id":1,"reason":"Outdated"})).unwrap()
+        };
+        assert_eq!(post(&args).unwrap_err().to_string(), "card is already closed");
+        let mut next = args.clone();
+        next["reopen"] = json!(false);
+        assert!(post(&next).is_err());
+        assert!(notes.try_recv().is_err());
+        next["reopen"] = json!(true);
+        if action == "withdraw" {
+            next["steps"][0]["done"] = json!(true);
+            next["title"] = json!("Review the revised order");
+        }
+        let mut events = hub.subscribe();
+        let opened = post(&next).unwrap();
+        assert_eq!(opened["id"], first["id"]);
+        assert_eq!(opened["created_at"], first["created_at"]);
+        assert!(opened["updated_at"].as_i64().unwrap() > closed["updated_at"].as_i64().unwrap());
+        assert_eq!(opened["title"], next["title"]);
+        assert_eq!(opened["status"], "open");
+        assert_eq!(opened["steps"][0]["done"], false);
+        for field in ["snoozed_until", "withdraw_reason", "rejected"] {
+            assert!(opened[field].is_null());
+        }
+        assert!(matches!(events.try_recv(), Ok(ServerEvent::CardUpserted(v)) if v == opened));
+        assert_eq!(notes.try_recv().unwrap().card, Some(CardTarget::One(1)));
+        post(&args).unwrap();
+        assert!(notes.try_recv().is_err());
+    }
+}
+
+#[test]
+fn nag_bounds_and_post_only_options_are_enforced() {
+    let dir = tempfile::tempdir().unwrap();
+    let (hub, notes) = agent_hub(&dir.path().join("cards.db"));
+    let mut args = order();
+    args["reopen"] = json!(true);
+    args.as_object_mut().unwrap().remove("external_id");
+    assert!(tool(&hub, 1, "post_card", args).is_err());
+    let mut args = order();
+    args["nag_every_min"] = json!(14);
+    assert!(tool(&hub, 1, "post_card", args).is_err());
+    tool(&hub, 1, "post_card", order()).unwrap();
+    let update = |v| tool(&hub, 1, "update_card", v);
+    for bad in [json!(0), json!(-1), json!(14), json!(1441), json!(15.5)] {
+        assert!(update(json!({"id":1,"nag_every_min":bad})).is_err());
+    }
+    assert!(update(json!({"id":1,"reopen":true})).is_err());
+    for key in ["last_nagged_at", "pending_alert", "opened_at"] {
+        assert!(update(json!({"id":1,key:0})).is_err());
+    }
+    for min in [15, 1440] {
+        assert_eq!(update(json!({"id":1,"nag_every_min":min})).unwrap()["nag_every_min"], min);
+    }
+    update(json!({"id":1,"nag_every_min":null,"alert":true})).unwrap();
+    quiet(&hub, "00:00", "00:00");
+    nag_tick(&hub, now_ms()+2*86400000).unwrap();
+    assert!(notes.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn nags_wait_out_quiet_hours_and_snooze_and_survive_reload() {
+    const GAP: i64 = 15 * 60_000;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("cards.db");
+    let (hub, notes) = agent_hub(&path);
+    let mut args = order();
+    args["nag_every_min"] = json!(15);
+    let first = tool(&hub, 1, "post_card", args.clone()).unwrap();
+    let start = first["created_at"].as_i64().unwrap();
+    assert_eq!(notes.try_recv().unwrap().state_since, start);
+    quiet(&hub, "00:00", "00:00");
+    nag_tick(&hub, start + GAP - 1).unwrap();
+    let due = start + GAP;
+    let minute = crate::schedules::cron::minute_of_day(&jiff::tz::TimeZone::system(), due).unwrap();
+    let (from, to) = if minute < 720 { ("00:00", "12:00") } else { ("12:00", "00:00") };
+    quiet(&hub, from, to);
+    nag_tick(&hub, due).unwrap();
+    assert!(notes.try_recv().is_err());
+    quiet(&hub, "00:00", "00:00");
+    nag_tick(&hub, due).unwrap();
+    assert_eq!(notes.try_recv().unwrap().state_since, due);
+    drop(hub);
+
+    let (hub, notes) = agent_hub(&path);
+    assert_eq!(hub.store().card(1).unwrap().last_nagged_at, Some(due));
+    tool(&hub, 1, "post_card", args).unwrap();
+    nag_tick(&hub, due + 1).unwrap();
+    let wake = due + 2 * GAP;
+    human(&hub, "card.snooze", json!({"id":1,"snoozed_until":wake})).unwrap();
+    nag_tick(&hub, wake - 1).unwrap();
+    assert!(notes.try_recv().is_err());
+    nag_tick(&hub, wake).unwrap();
+    assert_eq!(notes.try_recv().unwrap().state_since, wake);
+    nag_tick(&hub, wake + GAP - 1).unwrap();
+    assert!(notes.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn all_closures_stop_nags_even_when_already_due() {
+    let dir = tempfile::tempdir().unwrap();
+    let (hub, notes) = agent_hub(&dir.path().join("cards.db"));
+    quiet(&hub, "00:00", "00:00");
+    let mut args = order();
+    args["nag_every_min"] = json!(15);
+    args["reopen"] = json!(true);
+    for action in ["complete", "withdraw", "reject"] {
+        let c = tool(&hub, 1, "post_card", args.clone()).unwrap();
+        let due = c["last_nagged_at"].as_i64().unwrap() + 900000;
+        assert_eq!(notes.try_recv().unwrap().card, Some(CardTarget::One(1)));
+        assert_eq!(hub.store().due_card_nags(due).unwrap().len(), 1);
+        if action == "withdraw" {
+            tool(&hub, 1, "withdraw_card", json!({"id":1,"reason":"Outdated"})).unwrap();
+        } else {
+            human(&hub, &format!("card.{action}"), json!({"id":1})).unwrap();
+        }
+        nag_tick(&hub, due).unwrap();
+        assert!(notes.try_recv().is_err());
+    }
+}
+
+fn quiet_now(hub: &Hub) {
+    let minute = crate::schedules::cron::minute_of_day(&jiff::tz::TimeZone::system(), now_ms()).unwrap();
+    let hour = |offset| format!("{:02}:00", (minute / 60 + offset) % 24);
+    quiet(hub, &hour(23), &hour(2));
+}
+
+#[tokio::test]
+async fn rejection_is_final_and_false_reopen_is_inert() {
+    let dir = tempfile::tempdir().unwrap();
+    let (hub, notes) = agent_hub(&dir.path().join("cards.db"));
+    let mut args = order();
+    args["reopen"] = json!(false);
+    args["source"] = json!("app:demo");
+    app(&hub, "upsert", args.clone()).unwrap();
+    args.as_object_mut().unwrap().remove("external_id");
+    tool(&hub, 1, "post_card", args).unwrap();
+    tool(&hub, 1, "post_card", order()).unwrap();
+    tool(&hub, 1, "update_card", json!({"id":3,"reopen":false})).unwrap();
+    let closed = human(&hub, "card.reject", json!({"id":3,"reason":"No longer needed"})).unwrap();
+    let mut retry = order();
+    retry["alert"] = json!(true);
+    retry["reopen"] = json!(true);
+    let err = tool(&hub, 1, "post_card", retry).unwrap_err();
+    assert!(err.to_string().contains("the human rejected this card"));
+    assert_eq!(json!(hub.store().card(3).unwrap()), closed);
+    assert!(notes.try_recv().is_err());
+}
+
+#[test]
+fn reminders_do_not_change_revisions_or_lose_claims_to_concurrent_edits() {
+    let dir = tempfile::tempdir().unwrap();
+    let (hub, notes) = agent_hub(&dir.path().join("cards.db"));
+    let mut args = order();
+    args["nag_every_min"] = json!(15);
+    let first = tool(&hub, 1, "post_card", args).unwrap();
+    notes.try_recv().unwrap();
+    let mut events = hub.subscribe();
+    let due = first["created_at"].as_i64().unwrap() + 900_000;
+    let stale = hub.store().due_card_nags(due).unwrap();
+    nag_tick(&hub, due).unwrap();
+    assert!(notes.try_recv().is_ok());
+    assert!(matches!(events.try_recv(), Err(TryRecvError::Empty)));
+    assert!(hub.store().claim_card_nags(stale, due + 1).unwrap().is_empty());
+    let checked = human(&hub, "card.toggle_step",
+        json!({"id":1,"index":0,"updated_at":first["updated_at"]})).unwrap();
+    assert_eq!(checked["steps"][0]["done"], true);
+    assert_eq!(checked["last_nagged_at"], due);
+
+    let mut edit = hub.store().card(1).unwrap();
+    nag_tick(&hub, due + 900_000).unwrap();
+    edit.fields.title = "Review the invoice".into();
+    edit.save(&hub).unwrap();
+    assert_eq!(hub.store().card(1).unwrap().last_nagged_at, Some(due + 900_000));
+    let stale = hub.store().due_card_nags(due + 1_800_000).unwrap();
+    human(&hub, "card.snooze", json!({"id":1,"snoozed_until":due+3_000_000})).unwrap();
+    assert!(hub.store().claim_card_nags(stale, due + 1_800_000).unwrap().is_empty());
+}
+
+#[test]
+fn adding_or_shortening_an_interval_starts_a_fresh_wait() {
+    for prior in [None, Some(120)] {
+        let dir = tempfile::tempdir().unwrap();
+        let (hub, notes) = agent_hub(&dir.path().join("cards.db"));
+        let mut args = order();
+        args["external_id"] = json!(format!("demo-{prior:?}"));
+        args["nag_every_min"] = json!(prior);
+        let mut c = Card {
+            id: 0, source: "session:1".into(), status: "open".into(),
+            created_at: 1, opened_at: None, updated_at: 1, poster: None,
+            withdraw_reason: None, last_nagged_at: prior.map(|_| 1), pending_alert: false,
+            media_version: 0, fields: serde_json::from_value(args).unwrap(),
+        };
+        hub.store().save_card(&mut c, None, |_| Ok(())).unwrap();
+        let now = now_ms();
+        let changed = tool(&hub, 1, "update_card", json!({"id":c.id,"nag_every_min":15})).unwrap();
+        assert_eq!(changed["opened_at"], 1);
+        assert!(changed["last_nagged_at"].as_i64().unwrap() >= now);
+        let due = changed["last_nagged_at"].as_i64().unwrap() + 900_000;
+        nag_tick(&hub, due - 1).unwrap();
+        assert!(notes.try_recv().is_err());
+        nag_tick(&hub, due).unwrap();
+        assert_eq!(notes.try_recv().unwrap().card, Some(CardTarget::One(c.id)));
+    }
+}
+
+#[tokio::test]
+async fn quiet_openings_defer_once_across_reload_and_cancel_on_close_or_snooze() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("cards.db");
+    let (hub, notes) = agent_hub(&path);
+    quiet_now(&hub);
+    for id in 1..=4 {
+        let mut args = order();
+        args["external_id"] = json!(format!("demo-{id}"));
+        args["alert"] = json!(true);
+        if id == 2 {
+            let mut old: Card = serde_json::from_value(json!({
+                "id":0,"source":"session:1","status":"done","created_at":1,"updated_at":1,
+                "media_version":0,"external_id":"demo-2","project":"Shop","title":"Past order",
+                "summary":"Review the past order."
+            })).unwrap();
+            hub.store().save_card(&mut old, None, |_| Ok(())).unwrap();
+            args["reopen"] = json!(true);
+            args["nag_every_min"] = json!(1440);
+        }
+        let posted = tool(&hub, 1, "post_card", args).unwrap();
+        assert_eq!(posted["pending_alert"], true);
+        if id == 2 {
+            assert_eq!(posted["created_at"], 1);
+            assert!(posted["opened_at"].as_i64().unwrap() > 1);
+        }
+    }
+    nag_tick(&hub, now_ms()).unwrap();
+    assert!(notes.try_recv().is_err());
+    human(&hub, "card.snooze", json!({"id":3,"snoozed_until":now_ms()+60000})).unwrap();
+    human(&hub, "card.complete", json!({"id":4})).unwrap();
+    for id in [3, 4] {
+        assert!(!hub.store().card(id).unwrap().pending_alert);
+    }
+    drop(hub);
+    let (hub, notes) = agent_hub(&path);
+    let mut edit = hub.store().card(1).unwrap();
+    let now = now_ms();
+    nag_tick(&hub, now).unwrap();
+    for id in [1, 2] {
+        assert_eq!(notes.try_recv().unwrap().card, Some(CardTarget::One(id)));
+        assert!(!hub.store().card(id).unwrap().pending_alert);
+    }
+    edit.fields.title = "Revised order".into();
+    edit.save(&hub).unwrap();
+    nag_tick(&hub, now + 120_000).unwrap();
+    assert!(notes.try_recv().is_err());
+}
+
+#[test]
+fn a_burst_claims_every_card_but_dispatches_one_summary() {
+    let dir = tempfile::tempdir().unwrap();
+    let (hub, notes) = agent_hub(&dir.path().join("cards.db"));
+    quiet_now(&hub);
+    for id in 1..=30 {
+        let mut args = order();
+        args["external_id"] = json!(format!("demo-{id}"));
+        args["nag_every_min"] = json!(15);
+        tool(&hub, 1, "post_card", args).unwrap();
+    }
+    quiet(&hub, "00:00", "00:00");
+    let now = now_ms();
+    for tick in [now, now + 900_000] {
+        nag_tick(&hub, tick).unwrap();
+        let note = notes.try_recv().unwrap();
+        assert_eq!(note.card, Some(CardTarget::Summary));
+        assert_eq!(note.summary, "30 action cards need you");
+        assert!(note.body.starts_with("A1, A2, A3"));
+        for id in 1..=30 {
+            let c = hub.store().card(id).unwrap();
+            assert_eq!(c.last_nagged_at, Some(tick));
+            assert!(!c.pending_alert);
+        }
+        nag_tick(&hub, tick + 1).unwrap();
+        assert!(notes.try_recv().is_err());
+    }
+}
+
+#[test]
+fn no_sink_leaves_due_cards_unclaimed() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = agent_hub_without_sinks(&dir.path().join("cards.db"));
+    quiet_now(&hub);
+    let mut args = order();
+    args["alert"] = json!(true);
+    tool(&hub, 1, "post_card", args).unwrap();
+    quiet(&hub, "00:00", "00:00");
+    let now = now_ms();
+    assert_eq!(hub.store().due_card_nags(now).unwrap().len(), 1);
+    nag_tick(&hub, now).unwrap();
+    assert!(hub.store().card(1).unwrap().pending_alert);
+}
+
+#[test]
+fn reminder_switch_disables_both_opening_and_repeat_alerts() {
+    // Give this test its own environment without changing other tests' settings.
+    if std::env::var_os("MUSTER_CARD_REMINDERS").as_deref() != Some(std::ffi::OsStr::new("0")) {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", std::thread::current().name().unwrap()])
+            .env("MUSTER_CARD_REMINDERS", "0")
+            .output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (hub, notes) = agent_hub(&dir.path().join("cards.db"));
+    let mut args = order();
+    args["nag_every_min"] = json!(15);
+    tool(&hub, 1, "post_card", args).unwrap();
+    nag_tick(&hub, now_ms() + 1_000_000).unwrap();
+    assert!(notes.try_recv().is_err());
+    assert!(hub.store().card(1).unwrap().last_nagged_at.is_none());
+}

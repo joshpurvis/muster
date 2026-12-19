@@ -23,10 +23,12 @@ import {
   type Item,
   morning,
   projectColor,
+  reminderLabel,
   sections,
   type Sort,
   span,
   time,
+  waitingSince,
 } from "../cards_model.ts";
 import { notDelivered } from "../questions.ts";
 import { AnswerActions } from "./QuestionsView.tsx";
@@ -201,6 +203,12 @@ function CardPopover(
     document.body,
   );
 }
+export function CardReminder({ c }: { c: Item }) {
+  const label = reminderLabel(c.action, clock.value);
+  if (!label) return null;
+  return <span class="chip info card-alert" title="Reminders pause during quiet hours.">{label}</span>;
+}
+
 export function QuickActions({ c, dock = false }: { c: Item; dock?: boolean }) {
   const [popover, set] = useState<{ button: HTMLElement; reject: boolean } | null>(null);
   if (!c.pr && c.data.status !== "open" || c.pr && !["waiting", "stale", "merging"].includes(c.pr.status)) {
@@ -259,6 +267,7 @@ function Row({ c, first }: { c: Item; first: boolean }) {
           <i />
           {c.project}
         </span>
+        <CardReminder c={c} />
         <span class="ty">
           <SymbolIcon name={c.kind} />
           {c.type}
@@ -283,7 +292,7 @@ function Row({ c, first }: { c: Item; first: boolean }) {
               {due > now && due - now < 24 * hour && <b>· {time(due)}</b>}
             </span>
           )
-          : <span class="a-due">Waiting {span(now - c.data.created_at)}</span>}
+          : <span class="a-due">Waiting {span(now - waitingSince(c))}</span>}
         {failed ? <AnswerActions q={q} rail /> : <QuickActions c={c} />}
         <button type="button" class="a-start" onClick={() => startCard(c)}>
           {open || failed ? "Open" : "Start"}

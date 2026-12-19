@@ -866,6 +866,10 @@ export interface CardExtra {
   videos?: { path: string; caption: string; duration_s?: number }[];
 }
 export interface ActionCard extends CardExtra {
+  opened_at?: number;
+  alert?: boolean;
+  nag_every_min?: number;
+  last_nagged_at?: number;
   id: number;
   title: string;
   summary: string;

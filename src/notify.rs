@@ -1,4 +1,4 @@
-//! Alerts when a session needs the human: desktop notifications, phone alerts (src/push.rs),
+//! Alerts when a session or action card needs the human: desktop notifications, phone alerts (src/push.rs),
 //! and schedule alerts (`alert`). OWNER: agents implementer.
 //!
 //! Listens to `SessionUpserted` events; when a session enters a `needs_human()` state (or the
@@ -29,12 +29,18 @@ struct Seen {
     last_alert: Option<(AgentState, Option<String>, i64)>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CardTarget {
+    One(i64),
+    Summary,
+}
+
 /// One alert, for every sink.
 #[derive(Debug, Clone)]
 pub struct Note {
     pub summary: String,
     pub body: String,
-    /// None for alerts that aren't about a session (`alert`).
+    pub card: Option<CardTarget>,
     pub session_id: Option<SessionId>,
     pub channel_id: Option<ChannelId>,
     pub state: Option<AgentState>,
@@ -45,6 +51,7 @@ pub struct Note {
 impl Note {
     fn to_alert(&self) -> crate::push::Alert {
         crate::push::Alert {
+            card: self.card,
             session_id: self.session_id,
             channel_id: self.channel_id,
             state: self.state,
@@ -58,6 +65,10 @@ impl Note {
 
 /// Somewhere alerts go. `send` must return at once.
 pub trait Sink: Send + Sync {
+    fn active(&self) -> bool {
+        true
+    }
+
     fn send(&self, note: &Note);
 }
 
@@ -71,6 +82,10 @@ impl Sink for Desktop {
 }
 
 impl Sink for crate::push::Sink {
+    fn active(&self) -> bool {
+        self.has_targets()
+    }
+
     fn send(&self, note: &Note) {
         crate::push::Sink::send(self, note.to_alert());
     }
@@ -81,12 +96,13 @@ static WORKER: std::sync::OnceLock<SyncSender<Note>> = std::sync::OnceLock::new(
 
 /// A desktop notification from elsewhere in the daemon (a schedule run's outcome). Dropped when
 /// desktop notifications are off (MUSTER_NO_NOTIFY) or the worker is busy. Not sent to phones:
-/// a phone alert opens a session, and these are about none.
+/// schedule outcomes are desktop-only.
 pub fn alert(summary: &str, body: &str) {
     if let Some(tx) = WORKER.get() {
         let _ = tx.try_send(Note {
             summary: summary.to_string(),
             body: body.to_string(),
+            card: None,
             session_id: None,
             channel_id: None,
             state: None,
@@ -110,6 +126,8 @@ pub fn spawn(hub: Arc<Hub>) {
         sinks.push(Box::new(Desktop(tx)));
     }
     sinks.push(Box::new(crate::push::Sink::new(hub.clone())));
+    let _ = hub.notification_sinks.set(sinks);
+    crate::cards::spawn_nags(hub.clone());
     let mut rx = hub.subscribe();
     tokio::spawn(async move {
         let mut seen: HashMap<SessionId, Seen> = HashMap::new();
@@ -118,7 +136,7 @@ pub fn spawn(hub: Arc<Hub>) {
             match rx.recv().await {
                 Ok(ServerEvent::SessionUpserted(info)) => {
                     if let Some(note) = decide(&channel, &mut seen, &info, now_ms()) {
-                        fan_out(&sinks, &note);
+                        dispatch(&hub, &note);
                     }
                 }
                 Ok(ServerEvent::SessionRemoved { id }) => {
@@ -129,6 +147,16 @@ pub fn spawn(hub: Arc<Hub>) {
             }
         }
     });
+}
+
+pub(crate) fn has_sink(hub: &Hub) -> bool {
+    hub.notification_sinks.get().is_some_and(|sinks| sinks.iter().any(|s| s.active()))
+}
+
+pub(crate) fn dispatch(hub: &Hub, note: &Note) {
+    if let Some(sinks) = hub.notification_sinks.get() {
+        fan_out(sinks, note);
+    }
 }
 
 fn fan_out(sinks: &[Box<dyn Sink>], note: &Note) {
@@ -176,6 +204,7 @@ fn decide(
             .state_detail
             .clone()
             .unwrap_or_else(|| describe(info.state).to_string()),
+        card: None,
         session_id: Some(info.id),
         channel_id: Some(info.channel_id),
         state: Some(info.state),
@@ -241,6 +270,26 @@ mod tests {
 
     fn chan(_: ChannelId) -> Option<String> {
         Some("web".into())
+    }
+
+    #[test]
+    fn card_push_is_distinct_from_session_and_test_alerts() {
+        let note = Note {
+            card: Some(CardTarget::One(7)),
+            session_id: None,
+            channel_id: Some(1),
+            state: None,
+            state_since: 100,
+            state_seq: 0,
+            summary: "Review the order".into(),
+            body: "Check the total.".into(),
+        };
+        let bytes = crate::push::payload(&note.to_alert(), 101);
+        let payload: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(payload["kind"], "card");
+        assert_eq!(payload["card_id"], 7);
+        assert!(payload["session_id"].is_null());
+        assert_eq!(payload["title"], note.summary);
     }
 
     #[test]

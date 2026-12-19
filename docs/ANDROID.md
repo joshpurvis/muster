@@ -304,20 +304,24 @@ contract is docs/PROTOCOL.md "Phone alerts"; in short:
   `<data>/push_vapid_key` (0600).
 - **Transport.** `curl`, as for the OpenRouter model list, so the daemon has no TLS stack of its
   own; endpoint and signed token go on curl's stdin, never its command line. `TTL: 300`,
-  `Urgency: high`, `Topic: muster-s<id>`.
+  `Urgency: high`, and topics `muster-s<id>` for sessions, `muster-c<id>` for individual
+  action cards and `muster-cards` for summaries.
 - **Sinks.** src/notify.rs `decide()` (unchanged 60 s / 5 s dedup) makes one `Note` (now with
   `session_id`, `channel_id`, `state`, `state_since`, `state_seq`) for every sink: the desktop
   worker, and the push sink (src/push.rs `Sink`, never blocking the loop). One admission control
   covers every alert request (deliveries, `push.test`, ntfy): 4 at once, 64 waiting; a waiting
   delivery is checked again when its turn comes and dropped if the phone was revoked or expired
   or its subscription changed meanwhile. `MUSTER_NO_NOTIFY` disables only the desktop sink. Schedule alerts (`notify::alert`) stay
-  desktop only: they open no session.
-- **Service worker** (web/m/sw.js): `tag = "s<session id>"`, so a newer alert replaces an older
-  one; an alert older (by `state_since`, then send time) than the one already shown re-shows
-  that one silently instead, because Chrome expects every push to show a notification. Tapping
-  focuses the open app and opens the session (a message to the page), or opens
-  `/m/#s=<id>`. The newest alert shown per tag is remembered (Cache Storage), so a late older
-  one is dropped even after the newer one was tapped or closed. `pushsubscriptionchange`
+  desktop only. [Action card alerts](MCP.md#action-cards) use both sinks. Tapping one
+  opens the phone app at `/m/`. The phone has no card panel yet, so the notification
+  asks you to open Muster on your computer to act on the card.
+- **Service worker** (web/m/sw.js) uses separate tags for sessions (`s<id>`), cards
+  (`c<id>`), summaries (`cards`) and test alerts (`test`). Each alert replaces only the
+  previous one with the same tag. If an older alert arrives late, the worker silently
+  re-shows the newer one because Chrome expects every push to show a notification.
+  Tapping a session alert focuses that session in the app or opens `/m/#s=<id>`.
+  Cache Storage remembers the newest alert shown per tag, so the worker drops older
+  alerts even after the newer one was tapped or closed. `pushsubscriptionchange`
   re-subscribes and keeps the new subscription until the daemon took it or refused it for good
   (`subscription refused: `; anything else is retried on later pushes and by the page on its
   next connection). A new worker takes over at once

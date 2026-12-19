@@ -17,7 +17,19 @@ import {
   splitPane,
 } from "./tree.ts";
 import type { Channel } from "../types.ts";
-import { channelFor, completionLabel, discussion, duration, hour, item, type Item, morning, sections } from "../cards_model.ts";
+import {
+  channelFor,
+  completionLabel,
+  discussion,
+  duration,
+  hour,
+  item,
+  type Item,
+  morning,
+  reminderLabel,
+  sections,
+  waitingSince,
+} from "../cards_model.ts";
 function equal(a: unknown, b: unknown) {
   if (JSON.stringify(a) !== JSON.stringify(b)) {
     throw Error("Expected " + JSON.stringify(b) + ", got " + JSON.stringify(a));
@@ -109,4 +121,35 @@ Deno.test("deadlines take priority and undated cards keep their place in line", 
   const monday = new Date(2026, 5, 1, 17).getTime();
   equal(morning(monday), new Date(2026, 5, 2, 9).getTime());
   equal(morning(monday, true), new Date(2026, 5, 8, 9).getTime());
+});
+
+Deno.test("action alerts show the exact interval only while open and awake", () => {
+  const card = {
+    id: 1, status: "open", source: "agent:1", kind: "action", project: "Shop",
+    title: "Review the order", summary: "Check the total.", created_at: 1, updated_at: 1,
+  } as const;
+  equal(reminderLabel(card, 1), null);
+  equal(reminderLabel({ ...card, alert: true }, 1), null);
+  const nag = { ...card, alert: true, nag_every_min: 60, snoozed_until: 2 };
+  equal(reminderLabel(nag, 1), null);
+  equal(reminderLabel(nag, 2), "Reminds every 1h");
+  equal(reminderLabel({ ...nag, alert: false, nag_every_min: 90 }, 2), "Reminds every 90m");
+  for (const status of ["done", "withdrawn", "rejected"] as const) {
+    equal(reminderLabel({ ...nag, status }, 3), null);
+  }
+});
+
+Deno.test("waiting time and rail order use the current occurrence with a legacy fallback", () => {
+  const card = {
+    id: 1, status: "open", source: "agent:1", kind: "action", project: "Shop",
+    title: "Review the order", summary: "Check the total.", created_at: 1, updated_at: 5,
+  } as const;
+  const reopened = item({ ...card, opened_at: 4 });
+  const older = item({ ...card, id: 2, created_at: 2 });
+  equal(waitingSince(reopened), 4);
+  equal(waitingSince(older), 2);
+  for (const sort of ["oldest", "deadline", "project", "newest"] as const) {
+    const rows = sections([reopened, older], sort).flatMap(([, group]) => group.map((c) => c.data.id));
+    equal(rows, sort === "newest" ? [1, 2] : [2, 1]);
+  }
 });

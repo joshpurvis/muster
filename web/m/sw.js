@@ -45,8 +45,8 @@ self.addEventListener("fetch", (event) => {
 });
 
 // ----- phone alerts (docs/ANDROID.md "Notifications") -----
-// The daemon sends {v: 1, kind: "session" | "test", session_id, state_since, at, title, body},
-// encrypted to this browser. One notification per session (tag), so a newer alert replaces an
+// The daemon sends {v: 1, kind: "session" | "card" | "cards" | "test", card_id?, session_id, state_since, at, title, body},
+// encrypted to this browser. One notification per session or card (tag), so a newer alert replaces an
 // older one. The newest alert seen per tag is kept (Cache Storage), so one arriving late that is
 // not newer is dropped, whether or not the newer one is still on screen (it may have been tapped
 // or closed by opening the session).
@@ -123,8 +123,10 @@ async function showAlert(data) {
     return reg.showNotification("Muster", { body: "Something needs you.", tag: "muster", data: { url: "/m/" } });
   }
   const test = alert.kind === "test";
-  const id = Number(alert.session_id);
-  const tag = test ? "test" : `s${id}`;
+  const card = alert.kind === "card";
+  const summary = alert.kind === "cards";
+  const id = test || card || summary ? null : Number(alert.session_id);
+  const tag = test ? "test" : summary ? "cards" : card ? `c${alert.card_id}` : `s${id}`;
   const fresh = await inLane(tag, async () => {
     const latest = await loadLatest(tag);
     if (latest && !newer(alert, latest)) {
@@ -151,8 +153,8 @@ async function showAlert(data) {
       icon: "/m/icon-192.png",
       timestamp: Number(alert.at) || Date.now(),
       data: {
-        session_id: test ? null : id,
-        url: test ? "/m/" : sessionUrl(id),
+        session_id: id,
+        url: sessionUrl(id),
         state_since: alert.state_since,
         at: alert.at,
       },

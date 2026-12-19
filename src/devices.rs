@@ -299,6 +299,12 @@ impl Registry {
         Ok(g.push.remove(&id).is_some())
     }
 
+    pub fn has_live_push(&self) -> bool {
+        let now = now_ms();
+        let g = self.inner.lock();
+        g.push.keys().any(|id| g.devices.get(id).is_some_and(|d| d.live(now)))
+    }
+
     /// Subscriptions to send an alert to: live devices only. A revoked or expired device's row
     /// is deleted here (revocation deletes it already; expiry is noticed on the next alert).
     pub fn push_targets(&self, store: &Store) -> Vec<(i64, crate::push::Subscription)> {
@@ -804,9 +810,11 @@ mod tests {
             r.redeem(&s, &p.code, None, "s", None).unwrap().0
         };
         let (a, b, c) = (pair(&r), pair(&r), pair(&r));
+        assert!(!r.has_live_push());
         for d in [&a, &b, &c] {
             r.set_push(&s, d.id, sub(&format!("https://fcm.googleapis.com/{}", d.id))).unwrap();
         }
+        assert!(r.has_live_push());
         assert_eq!(r.push_targets(&s).len(), 3);
         // Persisted.
         assert_eq!(Registry::load(&s).unwrap().push_targets(&s).len(), 3);

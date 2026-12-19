@@ -7,6 +7,8 @@ interface Picture {
   caption: string;
   src?: string;
   message?: string;
+  retry?: () => void;
+  onError?: () => void;
   side?: "before" | "after";
 }
 
@@ -28,7 +30,7 @@ export function PictureViewer({ pictures, index, segment, description, ariaLabel
   const [area, setArea] = useState({ w: 0, h: 0 });
   const [natural, setNatural] = useState({ src: "", w: 0, h: 0, upscale: false });
   const [full, setFull] = useState(false);
-  const { src, message, caption, side } = pictures[index];
+  const { src, message, caption, side, retry, onError } = pictures[index];
   useEffect(() => {
     const previous = document.activeElement as HTMLElement | null;
     box.current?.querySelector<HTMLElement>(".qv-lightbox-close")?.focus();
@@ -84,7 +86,7 @@ export function PictureViewer({ pictures, index, segment, description, ariaLabel
       <div class={expanded ? "pm-zoomed full-width" : "pm-zoomed"} ref={stage}
         tabIndex={expanded ? 0 : undefined} aria-label={expanded ? "Scroll picture" : undefined}>
         {src
-          ? <img key={src} src={src} alt={caption} class={canZoom && !expanded ? "can-zoom" : undefined}
+          ? <img key={src} src={src} alt={caption} onError={onError} class={canZoom && !expanded ? "can-zoom" : undefined}
             style={imageWidth === undefined ? undefined : { width: imageWidth }}
             onLoad={(e) => {
               const img = e.currentTarget;
@@ -93,7 +95,8 @@ export function PictureViewer({ pictures, index, segment, description, ariaLabel
             }}
             onMouseDown={widthControl ? (e) => e.preventDefault() : undefined}
             onClick={canZoom ? (e) => { stop(e); setFull(!expanded); } : stop} />
-          : <div class="qv-shot-missing" onClick={stop}>{message ?? "Loading the picture…"}</div>}
+          : <div class="qv-shot-missing" onClick={stop}>{message ?? "Loading the picture…"}
+            {message && retry && <button type="button" class="qv-btn" onClick={retry}>Retry</button>}</div>}
       </div>
       <div class="pm-box-bar" onClick={stop}>
         <span class="pm-box-text pm-cap">{caption}</span>

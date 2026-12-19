@@ -15,7 +15,8 @@ Normally run through web/dev/webkit_shot.sh, which starts an isolated mock and s
 its /api/health first and refuses anything that isn't the mock, so it can't open a real Muster.
 Needs PyGObject with the Cairo bindings (python-gobject, python-cairo), WebKitGTK 2.40 or newer
 with the 4.1 API (webkit2gtk-4.1) and a graphical session (Wayland or X11); nothing is shown on
-screen.
+screen. For video or headless runs, pass --xvfb to webkit_shot.sh. It starts a private Xvfb
+display so WebKit can decode frames that it skips in a Gtk.OffscreenWindow.
 
 steps.json is a list of steps, run in order. Each may have:
   "js":     an async function body run in the page (`await` works; `return` a value to print it
@@ -34,6 +35,7 @@ import os
 import sys
 import time
 import urllib.request
+from pathlib import Path
 from urllib.parse import urlparse
 
 # Software rendering: the GL paths abort in sandboxes and headless sessions, and they don't
@@ -62,9 +64,21 @@ def parse_args():
     p.add_argument("steps")
     p.add_argument("out")
     p.add_argument("--size", default="1600x1000", help="window size in CSS px, WxH (default 1600x1000)")
+    p.add_argument("--xvfb", action="store_true", help="use the private Xvfb started by webkit_shot.sh")
     p.add_argument("--theme", choices=["dark", "light"], default="dark",
                    help="the system colour scheme the page sees (Muster's theme setting 'system')")
     a = p.parse_args()
+    if a.xvfb:
+        # Never map a window on the desktop, even when this script is called directly.
+        display = os.environ.get("DISPLAY", "")
+        if os.environ.get("GDK_BACKEND") != "x11" or not display.startswith(":") or not display[1:].isdigit():
+            p.error("--xvfb requires a private X11 display from webkit_shot.sh")
+        try:
+            pid = int(Path(f"/tmp/.X{display[1:]}-lock").read_text())
+            if Path(f"/proc/{pid}/comm").read_text().strip() != "Xvfb":
+                p.error("refusing to open a window outside Xvfb")
+        except (OSError, ValueError) as e:
+            p.error(f"cannot verify the Xvfb display: {e}")
     u = urlparse(a.url)
     if u.hostname not in ("127.0.0.1", "localhost", "::1"):
         p.error("the URL must be the mock on a loopback address, never a real backend")
@@ -89,13 +103,13 @@ def parse_args():
 
 
 class Page:
-    def __init__(self, url, w, h, theme):
+    def __init__(self, url, w, h, theme, xvfb=False):
         # WebKitGTK answers prefers-color-scheme from the GTK theme, so pin both the theme and
         # its dark variant: the desktop's own theme (e.g. a "-dark" one) would win otherwise.
         settings = Gtk.Settings.get_default()
         settings.set_property("gtk-theme-name", "Adwaita")
         settings.set_property("gtk-application-prefer-dark-theme", theme == "dark")
-        self.win = Gtk.OffscreenWindow()
+        self.win = Gtk.Window() if xvfb else Gtk.OffscreenWindow()
         self.win.set_default_size(w, h)
         # Ephemeral: nothing (localStorage, cookies) is kept between runs or written to disk, so a
         # theme or layout from an earlier run can't leak into this one.
@@ -200,12 +214,12 @@ def main():
         steps = json.load(f)
     os.makedirs(a.out, exist_ok=True)
     try:
-        page = Page(a.url, a.w, a.h, a.theme)
+        page = Page(a.url, a.w, a.h, a.theme, a.xvfb)
     except RuntimeError as e:
         print(f"FAILED: {e}", file=sys.stderr)
         return 1
     print("WEBKIT", f"{WebKit2.get_major_version()}.{WebKit2.get_minor_version()}.{WebKit2.get_micro_version()}",
-          f"{a.w}x{a.h}", a.theme)
+          f"{a.w}x{a.h}", a.theme, "Xvfb" if a.xvfb else "offscreen")
     for i, s in enumerate(steps):
         try:
             if s.get("js"):

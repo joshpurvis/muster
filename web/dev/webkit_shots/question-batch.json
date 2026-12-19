@@ -1,0 +1,6 @@
+[
+  {"until":"globalThis.__muster?.windowId?.value != null"},
+  {"js":"const m=globalThis.__muster; const w=await m.rpc.call('workspace.add',{path:'/tmp',name:'Drift'}); await m.rpc.call('channel.create',{workspace_id:w.id,window_id:m.windowId.value,name:'Weekend edition',agent:'codex',prompt:'Plan the weekend edition.'}); await m.rpc.call('mock.question_batch',{});","until":"document.querySelector('[data-kind=question] .a-start')"},
+  {"js":"document.querySelectorAll('.toast-x').forEach(e=>e.click()); document.querySelector('[data-kind=question] .a-start').click()","until":"document.querySelector('.card-panel-view .answer')"},
+  {"js":"document.querySelectorAll('.qv-candidate input').forEach((el,i)=>{el.value=i?'Open with the ferry instead.':'Keep the slow fade.'; el.dispatchEvent(new Event('input',{bubbles:true}))})","until":"!document.querySelector('.qv-candidate') || (document.querySelector('.qv-preview > video')?.videoHeight === 640 && document.querySelector('.qv-slide img')?.naturalWidth > 0)","settle":1.5,"shot":"question-batch"}
+]

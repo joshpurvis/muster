@@ -17,6 +17,7 @@ import {
   AnswerActions,
   Answered,
   Answering,
+  Candidates,
   LinkedText,
   MatrixRow,
   MatrixTable,
@@ -25,6 +26,7 @@ import {
 } from "./QuestionsView.tsx";
 import { RewriteDetails, RewriteLine } from "./CardRewrite.tsx";
 import { Dock } from "./PrsView.tsx";
+import { type ImageState, QuestionClip, useQuestionPictures } from "./QuestionMedia.tsx";
 import { PictureViewer } from "./PictureViewer.tsx";
 import type { CardExtra } from "../types.ts";
 
@@ -70,7 +72,7 @@ function Comparison({ c }: { c: Item }) {
       <h2 class="h2">{subject}</h2>
       <div class="mk-card comparison">
         {q
-          ? <QuestionMatrix q={q} narrow={false} picked={q.answer?.picked ?? draftFor(q).pick} shown="a" />
+          ? <QuestionMatrix q={q} narrow={false} picked={q.answer?.picked ?? (q.status === "open" ? draftFor(q).pick : [])} shown="a" />
           : (
             <MatrixTable columns={columns} subject={subject}>
               {rows?.map((r, i) => (
@@ -85,15 +87,18 @@ function Comparison({ c }: { c: Item }) {
     </section>
   );
 }
-type ImageResult = { src?: string; message?: string; too_tall?: unknown };
+type ImageResult = ImageState & { too_tall?: unknown };
 function Media({ c }: { c: Item }) {
   const [zoom, setZoom] = useState<number | null>(null);
-  const [images, setImages] = useState<ImageResult[]>([]);
+  const [otherImages, setImages] = useState<ImageResult[]>([]);
   const [clips, setClips] = useState<string[]>([]);
   const [failed, setFailed] = useState<Set<number>>(new Set());
   const photos = c.data.pictures ?? [], videos = c.data.videos ?? [];
   const id = c.data.id, post = c.pr?.post;
+  const questionImages = useQuestionPictures(c.question?.id, 0, photos.length);
+  const images: ImageResult[] = c.question ? questionImages : otherImages;
   useEffect(() => {
+    if (c.kind === "question") return;
     let live = true;
     photos.forEach((_, index) => {
       rpc.call<ImageResult>(c.kind + ".picture", { id, post, index }).catch(() => ({
@@ -148,35 +153,42 @@ function Media({ c }: { c: Item }) {
                   aria-label={"Zoom " + p.caption}
                   onClick={() => setZoom(i)}
                 >
-                  <img src={p.src} alt={p.caption} />
+                  <img src={p.src} alt={p.caption} onError={p.onError} />
                   {p.side && <b class={p.side}>{p.side === "before" ? "Before" : "After"}</b>}
                   <b class="zoom">Zoom</b>
                 </button>
               )
-              : <div class="missing">{p.too_tall ? "Too tall to preview" : p.message ?? "Loading…"}</div>}
+              : (
+                <div class="missing">
+                  {p.too_tall ? "Too tall to preview" : p.message ?? "Loading…"}
+                  {p.retry && <button type="button" class="qv-btn" onClick={p.retry}>Retry</button>}
+                </div>
+              )}
             <figcaption>{p.caption}</figcaption>
           </figure>
         ))}
-        {videos.map((v, i) => (
-          <figure key={"v" + i} class="media">
-            {clips[i] && (
-              <video
-                controls
-                playsInline
-                preload="metadata"
-                src={clips[i]}
-                aria-label={v.caption}
-                onError={() => setFailed((old) => new Set(old).add(i))}
-              />
-            )}
-            {failed.has(i) && (
-              <div role="status">
-                This player couldn’t load the clip. Reopen the card or check your video codecs.
-              </div>
-            )}
-            <figcaption>{v.caption}{v.duration_s != null && " · " + v.duration_s + " s"}</figcaption>
-          </figure>
-        ))}
+        {videos.map((v, i) => c.question
+          ? <QuestionClip key={"v" + i} id={id} index={i} clip={v} />
+          : (
+            <figure key={"v" + i} class="media">
+              {clips[i] && (
+                <video
+                  controls
+                  playsInline
+                  preload="metadata"
+                  src={clips[i]}
+                  aria-label={v.caption}
+                  onError={() => setFailed((old) => new Set(old).add(i))}
+                />
+              )}
+              {failed.has(i) && (
+                <div role="status">
+                  This player couldn’t load the clip. Reopen the card or check your video codecs.
+                </div>
+              )}
+              <figcaption>{v.caption}{v.duration_s != null && " · " + v.duration_s + " s"}</figcaption>
+            </figure>
+          ))}
       </div>
       {zoom != null && pictures[zoom] && (
         <PictureViewer
@@ -297,7 +309,8 @@ function CardBody({ c }: { c: Item }) {
             </p>
           )}
           <Comparison c={c} />
-          <Media key={a?.media_version ?? p?.post ?? 0} c={c} />
+          <Media key={q?.id ?? a?.media_version ?? p?.post ?? 0} c={c} />
+          {q && <Candidates q={q} />}
           {!!d.copy_blocks?.length && (
             <section class="a-sect">
               <h2 class="h2">Ready to copy</h2>
@@ -398,7 +411,7 @@ function CardBody({ c }: { c: Item }) {
           )
           : (
             <>
-              {q && (
+              {q?.status === "open" && (
                 <div class="answer">
                   <Answering q={q} now={now} compact />
                 </div>

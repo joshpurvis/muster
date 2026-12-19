@@ -414,7 +414,10 @@ pub fn tool_definitions() -> Vec<Value> {
     tools.extend(card_definitions());
     for definition in &mut tools {
         if matches!(definition["name"].as_str(), Some("post_question" | "post_pr" | "post_card" | "update_card")) {
-            definition["inputSchema"]["properties"].as_object_mut().unwrap().extend(extra_fields());
+            let properties = definition["inputSchema"]["properties"].as_object_mut().unwrap();
+            for (name, schema) in extra_fields() {
+                properties.entry(name).or_insert(schema);
+            }
         }
     }
     tools
@@ -488,6 +491,8 @@ fn pr_definitions() -> Vec<Value> {
 fn question_definitions() -> Vec<Value> {
     let number = json!({"type":"integer","minimum":1,"description":"The question's number: 3 for Q3."});
     let line = |max: u32, d: &str| json!({"type":"string","maxLength":max,"description":d});
+    let picture = json!({"type":"object","properties":{"path":{"type":"string","description":"Absolute path of a png, jpg, gif, webp or svg."},"caption":line(200, "What it shows."),"focus":picture_focus(),"side":{"type":"string","enum":["before","after"]}},"required":["path","caption"],"additionalProperties":false});
+    let video = video_schema(128);
     let letters = json!({"description":"A letter (\"a\") or, for pick_several, a list of letters.","anyOf":[{"type":"string"},{"type":"array","items":{"type":"string"},"maxItems":6}]});
     vec![
         tool("post_question", "Post a question for the human",
@@ -500,7 +505,7 @@ fn question_definitions() -> Vec<Value> {
                 "context":line(1000, "One or two sentences in plain words: what this is about."),
                 "example":line(800, "A concrete example of what changes for a customer or for the human with each answer."),
                 "kind":{"type":"string","enum":["pick_one","yes_no","pick_several","own_words"],"default":"pick_one","description":"pick_one (default); yes_no (exactly two options); pick_several (any number, pick lists those you recommend); own_words (a paste or a value: no options, no pick)."},
-                "options":{"type":"array","maxItems":6,"items":{"type":"object","properties":{"text":line(200, "The option, one line."),"why":line(300, "One line of why; required for your pick."),"costs":card_costs(),"needs_you":card_text(160)},"required":["text"],"additionalProperties":false},"description":"Lettered a, b, c... in this order; your pick first."},
+                "options":{"type":"array","maxItems":6,"items":{"type":"object","properties":{"text":line(200, "The option, one line."),"why":line(300, "One line of why; required for your pick."),"pictures":{"type":"array","maxItems":8,"items":picture},"video":video,"costs":card_costs(),"needs_you":card_text(160)},"required":["text"],"additionalProperties":false},"description":"Lettered a, b, c... in this order; your pick first."},
                 "pick":letters,
                 "if_no_answer":line(500, "What you do if the human never answers, and when."),
                 "note_to_self":line(4000, "For you, sent back with the answer: what you will do with each answer and which files to reopen, so you can act on it after a restart."),
@@ -508,11 +513,12 @@ fn question_definitions() -> Vec<Value> {
                 "product":line(60, "The product or project it is about."),
                 "area":{"type":"string","enum":["merge","money","public","customer_dns","other"],"default":"other","description":"merge, money, public (anything published) or customer_dns questions never take a default answer."},
                 "details":line(2000, "File names, job and PR numbers: shown only when the human opens the details."),
-                "pictures":{"type":"array","maxItems":6,"items":{"type":"object","properties":{"path":{"type":"string","description":"Absolute path of a png, jpg, gif, webp or svg."},"caption":line(200, "What it shows."),"focus":picture_focus(),"side":{"type":"string","enum":["before","after"]}},"required":["path","caption"],"additionalProperties":false}},
+                "pictures":{"type":"array","maxItems":24,"items":picture,"description":"Up to 24 pictures and 48 MiB across the question and its options."},
+                "videos":{"type":"array","maxItems":8,"items":video,"description":"Up to 8 clips and 128 MiB across the question and its options."},
                 "links":{"type":"array","maxItems":4,"items":{"type":"object","properties":{"label":line(80, "What it opens, e.g. Open the pull request."),"url":{"type":"string","description":"An http(s) address (opens in the browser), or a Muster link to show in Muster's window: muster://panel/<id>, muster://note/<id>, muster://tab/<id> or muster://agent/<name> (the `link` that panel_open, note_write and the other tools return)."}},"required":["label","url"],"additionalProperties":false}}
             },"required":["question","context","example","if_no_answer","note_to_self"],"additionalProperties":false}), false),
         tool("list_questions", "List questions for the human",
-            "List the questions agents posted for the human: number (Q<n>), asker, product, question, options with the asker's pick, what it holds up, and for open ones the asker's state now (running, asleep, cold: whether its next message re-reads its whole conversation). Answered ones carry the answer, who recorded it, how it was delivered and any follow_through updates. Oldest first, the newest limit; shown are those you may read: your own, those of sessions you started, those asked in your workspace or one whose output a sharing rule lets you read (named agents read all). With number: that one question in full (its note_to_self included). With mine=true: only yours (as a named agent, also those you asked before a restart), e.g. to check an answer before asking again.",
+            "List the questions agents posted for the human: number (Q<n>), asker, product, question, options with the asker's pick, what it holds up, and for open ones the asker's state now (running, asleep, cold: whether its next message re-reads its whole conversation). Answered ones carry the answer, who recorded it, how it was delivered and any follow_through updates. Oldest first, the newest limit; shown are those you may read: your own, those of sessions you started, those asked in your workspace or one whose output a sharing rule lets you read (named agents read all). With number: that question in full, including note_to_self and each attachment's original path and stored_path for its reviewed copy. With mine=true: only yours (as a named agent, also those you asked before a restart), e.g. to check an answer before asking again.",
             json!({"type":"object","properties":{
                 "number":number,
                 "status":{"type":"string","enum":["open","writing","answered","withdrawn","rejected","all"],"default":"open"},
@@ -523,12 +529,13 @@ fn question_definitions() -> Vec<Value> {
             "Take back a question you posted that is still open (it no longer matters, or you found the answer). Only the asker can.",
             json!({"type":"object","properties":{"number":number,"reason":line(500, "Why, in a few words.")},"required":["number","reason"],"additionalProperties":false}), false),
         tool("record_answer", "Record the human's answer",
-            "Record the answer the human gave you in chat to an open question (\"Q3 a\"), for a lead relaying it. Only the human's own words, never your opinion: put them in words verbatim, and the letters they chose in pick. Muster stores it, then delivers it to the asker as a message from you (your envelope, origin and hop, the same guards and caps as ask_agent), repeating the whole question and the asker's note to itself; it never arrives as the human's own input. Allowed for the asker itself (then nothing is sent), any named agent, or the session that started the asker, and only while you handle what the human typed to you (not another agent's message or scheduled work, unless you started the asker). Refused, with nothing stored, when the answer couldn't reach the asker under the rules your own messages follow: a shell, another workspace without a sharing rule, a tab with wider permissions than your channel, the asker's origin rule, hop limit or daily cap. Once answered or withdrawn it is refused; if its delivery failed, the one who recorded it sends it again by recording the same words and pick. The result says how it was delivered.",
+            "Record the answer the human gave you in chat to an open question (\"Q3 a\"), for a lead relaying it. Only the human's own words, never your opinion: provide at least one of words (verbatim), pick (chosen letters), or option_notes (their comments on any option, even unpicked). Muster stores it, then delivers it to the asker as a message from you (your envelope, origin and hop, the same guards and caps as ask_agent), repeating the whole question and the asker's note to itself; it never arrives as the human's own input. Allowed for the asker itself (then nothing is sent), any named agent, or the session that started the asker, and only while you handle what the human typed to you (not another agent's message or scheduled work, unless you started the asker). Refused, with nothing stored, when the answer couldn't reach the asker under the rules your own messages follow: a shell, another workspace without a sharing rule, a tab with wider permissions than your channel, the asker's origin rule, hop limit or daily cap. Once answered or withdrawn it is refused; if its delivery failed, the one who recorded it sends it again by recording the same words, pick and option_notes. The result says how it was delivered.",
             json!({"type":"object","properties":{
                 "number":number,
                 "words":line(4000, "What the human typed, verbatim, e.g. \"Q3 a, but ask the lead first\"."),
-                "pick":letters
-            },"required":["number","words"],"additionalProperties":false}), false),
+                "pick":letters,
+                "option_notes":{"type":"object","propertyNames":{"pattern":"^[a-f]$"},"additionalProperties":{"type":"string","maxLength":500}}
+            },"required":["number"],"additionalProperties":false}), false),
         tool("update_question_follow_through", "Report progress after an answer",
             "Report what happened after the human answered a question. Each report replaces the previous update and clears any stalled reminder. Use blocked when waiting for help, or not_applicable when the answer is for information only. The asker, a named agent or the session that started the asker can report progress.",
             json!({"type":"object","properties":{
@@ -2211,15 +2218,19 @@ mod tests {
     }
 }
 
+fn video_schema(total: u32) -> Value {
+    json!({"type":"object","required":["path","caption"],
+        "properties":{"path":{"type":"string","description":format!("Absolute mp4 or webm path, 32 MiB each, {total} MiB total.")},
+        "caption":card_text(200),"duration_s":{"type":"integer","minimum":0}}})
+}
+
 fn extra_fields() -> Map<String, Value> {
     json!({
         "project":card_text(80), "due_at":{"type":"integer","description":"Unix milliseconds"},
         "due_label":card_text(120), "est_minutes":{"type":"integer","minimum":0},
         "copy_blocks":{"type":"array","maxItems":20,"items":{"type":"object","required":["label","text"],
             "properties":{"label":card_text(120),"text":card_text(65536),"hint":card_text(200),"mono":{"type":"boolean"}}}},
-        "videos":{"type":"array","maxItems":8,"items":{"type":"object","required":["path","caption"],
-            "properties":{"path":{"type":"string","description":"Absolute mp4 or webm path, 32 MiB each, 64 MiB total."},
-            "caption":card_text(200),"duration_s":{"type":"integer","minimum":0}}}}
+        "videos":{"type":"array","maxItems":8,"items":video_schema(64)}
     }).as_object().unwrap().clone()
 }
 
@@ -2234,7 +2245,7 @@ fn card_definitions() -> Vec<Value> {
         "kind":{"type":"string","enum":["action","outreach","review","approval"]},
         "changes":comparison_rows(false),"worked_example":worked_example(false),
         "steps":{"type":"array","items":{"type":"object","properties":{"text":card_text(500),"done":{"type":"boolean"}},"required":["text"]}},
-        "pictures":question["pictures"],"links":question["links"],"details":card_text(4000),"note_to_self":card_text(4000),
+        "pictures":{"type":"array","maxItems":6,"items":question["pictures"]["items"]},"links":question["links"],"details":card_text(4000),"note_to_self":card_text(4000),
         "callback_url":{"type":"string","description":"Optional loopback HTTP endpoint for human outcomes."},
         "resume_schedule_id":{"type":["integer","null"],"minimum":1,"description":"Offer to resume a paused schedule when the human marks this card done. Named agents may link schedules they run or made, leads may link any. Use null to clear."},
         "primary_action":{"type":"object","properties":{"label":card_text(60),"url":card_text(2048),"style":card_text(40)},"required":["label"]}

@@ -998,6 +998,45 @@ pub(crate) mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn question_option_media_requires_a_local_client_and_uses_the_posted_copies() {
+        let (hub, dir) = card_server().await;
+        let port = hub.port();
+        tokio::task::spawn_blocking(move || {
+            let clip = dir.path().join("story.webm");
+            let image = dir.path().join("cover.svg");
+            std::fs::write(&clip, include_bytes!("../web/dev/daybreak.webm")).unwrap();
+            std::fs::write(&image, "<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>").unwrap();
+            let q = serde_json::from_value(json!({
+                "pictures_copied":true, "status":"open", "created_at":1, "updated_at":1,
+                "asker":{"session_id":1,"label":"studio","kind":"codex"}, "origin":"human", "hop":0,
+                "question":"Which stories should run?", "context":"Weekend edition", "example":"Feature one story",
+                "if_no_answer":"Hold both stories", "note_to_self":"Prepare the weekend edition",
+                "pictures":[{"path":image,"caption":"Top"}],
+                "options":[{"letter":"a","text":"Daybreak","video":{"path":clip,"caption":"Dawn"}},
+                    {"letter":"b","text":"Coast","pictures":[{"path":image,"caption":"Slide"}]}]
+            })).unwrap();
+            let id = hub.store().insert_question(&q, 20, 200).unwrap().unwrap();
+            std::fs::remove_file(clip).unwrap();
+            std::fs::remove_file(image).unwrap();
+            let read = |method: &str, params: serde_json::Value| {
+                let req = json!({"id":1,"method":method,"params":params}).to_string();
+                assert_eq!(http(port, "POST", "/api/rpc", &[], &req).0, 403);
+                let (_, _, body) = http(port, "POST", "/api/rpc", &["Authorization: Bearer tok"], &req);
+                serde_json::from_str::<serde_json::Value>(&body).unwrap()["result"].clone()
+            };
+            let slide = read("question.picture", json!({"id":id,"index":1}));
+            assert_eq!(slide["caption"], "Slide");
+            assert!(slide["src"].as_str().unwrap().starts_with("data:image/svg+xml;base64,"));
+            let ticket = read("card.video", json!({"kind":"question","id":id,"index":0}));
+            let url = ticket["url"].as_str().unwrap();
+            assert_eq!(http(port, "GET", url, &["Origin: https://example.org"], "").0, 401);
+            let (status, headers, _) = http(port, "GET", url, &["Range: bytes=0-3"], "");
+            assert_eq!(status, 206);
+            assert!(headers.contains("video/webm"));
+        }).await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn local_card_feed_media_and_window_boundary() {
         let (hub, dir) = card_server().await;
         let port = hub.port();

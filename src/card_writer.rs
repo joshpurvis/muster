@@ -309,7 +309,13 @@ fn apply_question(q: &mut questions::Question, c: &questions::Checked) {
     q.question.clone_from(&c.question);
     q.context.clone_from(&c.context);
     q.example.clone_from(&c.example);
-    q.options.clone_from(&c.options);
+    // The writer owns wording. Keep each posted attachment with its original letter.
+    for (original, written) in q.options.iter_mut().zip(&c.options) {
+        original.text.clone_from(&written.text);
+        original.why.clone_from(&written.why);
+        original.costs.clone_from(&written.costs);
+        original.needs_you.clone_from(&written.needs_you);
+    }
     q.if_no_answer.clone_from(&c.if_no_answer);
     q.holding_up.clone_from(&c.holding_up);
     q.details.clone_from(&c.details);
@@ -318,7 +324,9 @@ fn apply_question(q: &mut questions::Question, c: &questions::Checked) {
     q.worked_example.clone_from(&c.worked_example);
     q.background.clone_from(&c.background);
     q.technical.clone_from(&c.technical);
-    q.pictures.clone_from(&c.pictures);
+    for (original, written) in q.pictures.iter_mut().zip(&c.pictures) {
+        original.caption.clone_from(&written.caption);
+    }
     q.links.clone_from(&c.links);
 }
 
@@ -568,6 +576,10 @@ fn checked(card: &Card, patch: Value, config: &agy_guard::Config) -> Result<Word
                     }
                 }
             }
+            "videos" if matches!(card, Card::Question(_)) => {
+                // Top-level enrichment lives outside the writer's facts.
+                errors.push("videos are fixed by the post".into());
+            }
             "options" | "pictures" => {
                 let len = fields[key].as_array().map_or(0, Vec::len);
                 let Some(items) = value.as_array().filter(|a| a.len() == len) else {
@@ -580,7 +592,11 @@ fn checked(card: &Card, patch: Value, config: &agy_guard::Config) -> Result<Word
                         continue;
                     };
                     for (k, v) in obj {
-                        if key == "pictures" && k != "caption" {
+                        if key == "options" && matches!(k.as_str(), "pictures" | "video") {
+                            if v != &fields[key][i][k] {
+                                errors.push(format!("option {i}: media is fixed by the post"));
+                            }
+                        } else if key == "pictures" && k != "caption" {
                             if v != &fields[key][i][k] {
                                 errors.push(format!("picture {i}: only its caption can change"));
                             }
@@ -837,13 +853,16 @@ async fn send(hub: &Arc<Hub>, card: &Card, now: i64) -> Result<()> {
         card.label(),
         card.pack()
     );
+    if let Card::Question(q) = card {
+        if q.options.iter().any(|o| !o.pictures.is_empty() || o.video.is_some()) {
+            text.push_str("\nLeave media out of the reply. Stored pictures are listed top-level first, then in option order.");
+        }
+    }
     if !job.retry.is_empty() {
         text.push_str(&format!("\nCorrect these problems:\n- {}", job.retry.join("\n- ")));
     }
     let images: Vec<_> = match card {
-        Card::Question(q) => q
-            .pictures
-            .iter()
+        Card::Question(q) => q.all_pictures()
             .enumerate()
             .map(|(i, p)| Some(hub.store().question_dir(q.id).join(questions::picture_file(i, p))))
             .collect(),

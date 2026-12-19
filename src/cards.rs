@@ -18,7 +18,8 @@ use std::{
 mod media;
 #[cfg(test)]
 mod tests;
-pub use media::{Tickets, copy_videos, video};
+pub(crate) use media::name as video_file;
+pub use media::{Tickets, copy_question_videos, copy_videos, video};
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Extra {
@@ -55,9 +56,15 @@ pub struct CopyBlock {
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Video {
-    path: String,
-    caption: String,
+    pub(crate) path: String,
+    pub(crate) caption: String,
     duration_s: Option<u32>,
+}
+
+impl Video {
+    pub fn valid_caption(&self) -> bool {
+        length(&self.caption, 1, 200)
+    }
 }
 
 fn length(s: &str, min: usize, max: usize) -> bool {
@@ -87,7 +94,7 @@ impl Extra {
             "check the copy block labels and text"
         );
         ensure!(
-            self.videos.len() <= 8 && self.videos.iter().all(|v| length(&v.caption, 1, 200)),
+            self.videos.len() <= 8 && self.videos.iter().all(Video::valid_caption),
             "use up to eight captioned videos"
         );
         Ok(())

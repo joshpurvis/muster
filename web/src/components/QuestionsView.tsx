@@ -1,3 +1,4 @@
+import { QuestionClip, SlideStack, useQuestionPictures } from "./QuestionMedia.tsx";
 import { PictureViewer } from "./PictureViewer.tsx";
 import { RewriteLine, RewriteDetails } from "./CardRewrite.tsx";
 // The Questions tab (docs/UI.md "Questions"): the open questions agents asked the human,
@@ -13,8 +14,8 @@ import { signal } from "@preact/signals";
 import { createContext, type ComponentChildren } from "preact";
 import { useContext, useId, useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import {
-  afterAnswer, ageText, answeredQuestions, choose, clockText, dismissQuestions, type Draft, draftFor, drafts, HOLD_SECONDS, howText,
-  loadPicture, matrixLetters, notDelivered, openQuestions, pickedText, pictures, questions, questionsFilter, readyToSend, refreshQuestion, selectedQuestion,
+  afterAnswer, ageText, answeredQuestions, choose, clockText, dismissQuestions, type Draft, draftFor, drafts, hasOptionMedia, HOLD_SECONDS, howText,
+  matrixLetters, notDelivered, openQuestions, pickedText, questions, questionsFilter, readyToSend, refreshQuestion, selectedQuestion,
   progressLabel, sendAnswer, sendsText, setDraft, typeWords, undoAnswer, whatHappened, whoText,
 } from "../questions.ts";
 import type { ComparisonCell, PictureFocus, Question, QuestionChoice } from "../types.ts";
@@ -104,13 +105,8 @@ export function QuestionsView() {
   useLayoutEffect(() => () => closePeek(QUESTIONS_TAB, false), [current?.id]);
 
   const pageKey = `${current?.id}/${current?.answer?.at ?? "open"}`;
-  const items = current?.pictures?.map((p, index) => {
-    const got = pictures.value.get(`${current.id}:${index}`);
-    return { ...p, src: got?.src, message: got?.error };
-  }) ?? [];
-  useEffect(() => {
-    current?.pictures?.forEach((_, i) => loadPicture(current.id, i));
-  }, [current?.id, items.length]);
+  const images = useQuestionPictures(current?.id, 0, current?.pictures?.length ?? 0);
+  const items = current?.pictures?.map((p, i) => ({ ...p, ...images[i] })) ?? [];
   const viewing = zoom && available && items[zoom.index] && focusedTabId.value === QUESTIONS_TAB &&
     (!shownAlone.value || shownAlone.value === focusedGroup.value?.id) ? zoom : null;
   const closePicture = () => {
@@ -255,8 +251,8 @@ function Pictures({ items, matrix, onOpen }: {
   return <>{items.map((p, i) => <figure key={i} class="qv-fig">
     {p.src
       ? <button type="button" class="qv-shot" aria-label={`Show full size: ${p.caption}`} data-tip="Full size"
-        onClick={(e) => onOpen(i, e.currentTarget)}><img src={p.src} alt={p.caption} /></button>
-      : <div class="qv-shot-missing">{p.message ? `Can't show this picture: ${p.message}` : "Loading the picture…"}</div>}
+        onClick={(e) => onOpen(i, e.currentTarget)}><img src={p.src} alt={p.caption} onError={p.onError} /></button>
+      : <div class="qv-shot-missing">{p.message ? <>{p.message} <button type="button" class="qv-btn" onClick={p.retry}>Retry</button></> : "Loading the picture…"}</div>}
     <figcaption>{p.caption}</figcaption>
   </figure>)}</>;
 }
@@ -356,7 +352,6 @@ function Details({ q }: { q: Question }) {
         <p key={o.letter}><b>{o.letter}) </b><LinkedText text={o.text} /><br /><LinkedText text={o.why!} /></p>)}</div>}
       <p class="qv-note-head">{q.asker.label}'s note to itself (it comes back with your answer):</p>
       <p><LinkedText text={q.note_to_self} /></p>
-      {(q.pictures ?? []).map((p, i) => <p key={i}>Picture {i + 1}: {p.path}</p>)}
       {q.area !== "other" && <p>About: {q.area.replace("_", " ")}</p>}
     </details>
   );
@@ -455,6 +450,8 @@ export function MatrixRow({ label, columns, values }: {
 }
 
 export interface MatrixPicture {
+  retry?: () => void;
+  onError?: () => void;
   src?: string; caption: string; side?: "before" | "after"; focus?: PictureFocus; message?: string; stale?: boolean;
   open?: (opener: HTMLButtonElement) => void;
 }
@@ -479,7 +476,7 @@ function Crop({ picture, large, openAllCrops, onPan }: {
     ro.observe(el);
     return () => ro.disconnect();
   }, [width, large, picture.focus?.x, picture.focus?.y]);
-  const image = <img src={picture.src} alt={picture.caption} style={width ? { width: width * (large ? 2 : 1) } : undefined}
+  const image = <img src={picture.src} onError={picture.onError} alt={picture.caption} style={width ? { width: width * (large ? 2 : 1) } : undefined}
     onLoad={(e) => setWidth(e.currentTarget.naturalWidth)} />;
   return <figure class="mx-figure">
     {picture.src ? <div ref={frame} class={cx("mx-crop", large && "large")} tabIndex={large ? 0 : undefined}
@@ -488,7 +485,8 @@ function Crop({ picture, large, openAllCrops, onPan }: {
       {picture.open && (openAllCrops || (!picture.focus && !large))
         ? <button type="button" aria-label={`Show full size: ${picture.caption}`} onClick={(e) => picture.open?.(e.currentTarget)}>{image}</button>
         : image}
-    </div> : <div class="qv-shot-missing">{picture.message ?? "Loading the picture…"}</div>}
+    </div> : <div class="qv-shot-missing">{picture.message ?? "Loading the picture…"}
+      {picture.message && picture.retry && <button type="button" class="qv-btn" onClick={picture.retry}>Retry</button>}</div>}
     <figcaption>{picture.side && <b>{picture.side} </b>}{picture.stale && <span class="pm-tag warn">older version </span>}
       {picture.caption}
     </figcaption>
@@ -558,7 +556,7 @@ function QuestionPage({ q, now, narrow, onBack, children }: {
   q: Question; now: number; narrow: boolean; onBack: () => void; children: ComponentChildren;
 }) {
   const matrix = !!q.changes?.length;
-  const picked = q.answer?.picked ?? draftFor(q, drafts.value).pick;
+  const picked = q.answer?.picked ?? (q.status === "open" ? draftFor(q, drafts.value).pick : []);
   const [preview, setPreview] = useState<string>();
   const shown = preview ?? picked[0] ?? q.pick[0] ?? "a";
   const ref = useRef<HTMLDivElement>(null);
@@ -578,14 +576,57 @@ function QuestionPage({ q, now, narrow, onBack, children }: {
       <Head q={q} now={now} narrow={narrow} onBack={onBack} />
       {matrix && <QuestionMatrix q={q} narrow={small} shown={shown} picked={picked} />}
       {children}
+      {q.videos?.map((clip, index) => <QuestionClip key={q.id + ":" + index} id={q.id} index={index} clip={clip} />)}
+      <Candidates q={q} />
       {q.status === "answered" ? <>
         {matrix && (small || q.options.length > 4) && <div class="mx-switch">{q.options.map((o) =>
           <button key={o.letter} type="button" aria-pressed={shown === o.letter} class="qv-btn" onClick={() => setPreview(o.letter)}>Show {o.letter}</button>)}</div>}
         <Answered q={q} now={now} />
-      </> : <Answering q={q} now={now} />}
+      </> : q.status === "open" && <Answering q={q} now={now} />}
       {(!matrix || q.status === "answered") && <Details q={q} />}
     </div>
   );
+}
+
+/** Keep previews in the scrolling page, outside either view's sticky answer controls. */
+export function Candidates({ q }: { q: Question }) {
+  if (!hasOptionMedia(q)) return null;
+  const open = q.status === "open";
+  const d = draftFor(q);
+  const many = q.kind === "pick_several";
+  let picture = q.pictures?.length ?? 0;
+  let video = q.videos?.length ?? 0;
+  return <>
+    {open && <p class="qv-hint">{many ? "Select any number. You can leave notes on any option." : "Choose one or leave notes only."}</p>}
+    <div class="qv-candidates" role="group" aria-label="Options">
+      {q.options.map((o) => {
+        const letter = o.letter;
+        const on = (q.answer?.picked ?? (open ? d.pick : [])).includes(letter);
+        const start = picture;
+        picture += o.pictures?.length ?? 0;
+        return <article key={q.id + letter} class={cx("qv-candidate", on && "selected")}>
+          <button type="button" class={cx("qv-opt", on && "on")} role={many ? "checkbox" : undefined}
+            aria-checked={many ? on : undefined} aria-pressed={many ? undefined : on} disabled={!open}
+            onClick={() => setDraft(q.id, choose(q, d, letter))}>
+            <span class={cx("qv-box", !many && "round")} aria-hidden="true">{on ? "✓" : ""}</span>
+            <span class="qv-letter">{letter}</span>
+            <span class="qv-lbl"><LinkedText text={o.text} inButton /></span>
+            {q.pick.includes(letter) && <span class="qv-pick">{q.asker.label}’s pick</span>}
+          </button>
+          {o.why && <div class="qv-why"><LinkedText text={o.why} /></div>}
+          {o.video && <QuestionClip id={q.id} index={video++} clip={o.video} />}
+          {!!o.pictures?.length && <SlideStack id={q.id} start={start} slides={o.pictures} />}
+          {open && <input type="text" maxLength={500} aria-label={`Note on ${letter}`}
+            placeholder={`Optional note on ${letter}…`} value={d.option_notes?.[letter] ?? ""}
+            onInput={(e) => {
+              const current = draftFor(q);
+              setDraft(q.id, { ...current, option_notes: { ...current.option_notes, [letter]: e.currentTarget.value } });
+            }} />}
+        </article>;
+      })}
+    </div>
+    {!q.changes?.length && <OptionLinks q={q} />}
+  </>;
 }
 
 export function Answering({ q, now, compact=false }: { q: Question; now: number; compact?:boolean }) {
@@ -637,7 +678,7 @@ export function Answering({ q, now, compact=false }: { q: Question; now: number;
   );
   const controls = (
     <>
-      {q.options.length > 0 && (
+      {q.options.length > 0 && !hasOptionMedia(q) && (
         <>
           {many && <p class="qv-hint">Tick any number.</p>}
           <div class={cx("qv-opts", many && "many")} role="group" aria-label="Options">
@@ -809,6 +850,9 @@ export function Answered({ q, now, docked = false }: { q: Question; now: number;
       <div class="qv-answered">
         <div class="qv-ah">{a.how === "tab" ? "Your answer" : "The answer"}</div>
         {chosen.map((c) => <div key={c} class="qv-a"><LinkedText text={c} /></div>)}
+        {!chosen.length && Object.keys(a.option_notes ?? {}).length > 0 && <div class="qv-a">No options selected</div>}
+        {Object.entries(a.option_notes ?? {}).map(([letter, note]) =>
+          <div class="qv-saved-note" key={letter}><b>{letter}) {q.options.find(o => o.letter === letter)?.text}</b> — {note}</div>)}
         {a.words && <div class={cx("qv-words", !chosen.length && "qv-a")}>{chosen.length ? `“${a.words}”` : a.words}</div>}
       </div>
       {rest.length > 0 && (

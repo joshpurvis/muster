@@ -9,9 +9,10 @@
 // nothing here touches the DOM or the layout.
 
 import { computed, signal } from "@preact/signals";
+import { QuestionPictureCache } from "./question_pictures.ts";
 import { rpc } from "./rpc.ts";
 import type { Question } from "./types.ts";
-import { type Draft, draftFor as draftIn, questionBadgeCount, sortAnswered, sortOpen } from "./questions_model.ts";
+import { cleanNotes, type Draft, draftFor as draftIn, questionBadgeCount, sortAnswered, sortOpen } from "./questions_model.ts";
 
 export * from "./questions_model.ts";
 
@@ -101,7 +102,10 @@ export function setDraft(id: number, d: Draft) {
 /** Send the human's answer (it goes after `HOLD_SECONDS`, unless taken back). */
 export async function sendAnswer(q: Question, d: Draft): Promise<Question> {
   const pick = q.kind === "own_words" ? [] : d.pick;
-  const sent = await rpc.call<Question>("question.answer", { id: q.id, pick, words: d.words.trim() });
+  const notes = cleanNotes(d);
+  const sent = await rpc.call<Question>("question.answer", {
+    id: q.id, pick, words: d.words.trim(), ...(Object.keys(notes).length && { option_notes: notes }),
+  });
   applyQuestion(sent);
   const rest = new Map(drafts.value);
   rest.delete(q.id);
@@ -115,7 +119,7 @@ export async function undoAnswer(q: Question): Promise<Question> {
   const was = q.answer;
   const back = await rpc.call<Question>("question.undo", { id: q.id, ...(was ? { at: was.at } : {}) });
   applyQuestion(back);
-  if (was) setDraft(q.id, { pick: [...was.picked], words: was.words });
+  if (was) setDraft(q.id, { pick: [...was.picked], words: was.words, option_notes: was.option_notes });
   return back;
 }
 
@@ -131,20 +135,7 @@ export async function dismissQuestions(ids: number[], single = false): Promise<{
 
 // ---------- pictures ----------
 
-/** A question's pictures, read through `question.picture` when first shown. Key `<id>:<index>`. */
-export const pictures = signal<Map<string, { src?: string; error?: string }>>(new Map());
-
-export function loadPicture(id: number, index: number) {
-  const key = `${id}:${index}`;
-  if (pictures.value.has(key)) return;
-  const set = (v: { src?: string; error?: string }) => {
-    const next = new Map(pictures.value);
-    next.set(key, v);
-    pictures.value = next;
-  };
-  set({});
-  rpc.call<{ src: string }>("question.picture", { id, index })
-    .then((r) => set({ src: r.src }))
-    .catch((e) => set({ error: e instanceof Error ? e.message : String(e) }));
-}
-
+export const pictures = new QuestionPictureCache(async (id, index) => {
+  const { src } = await rpc.call<{ src: string }>("question.picture", { id, index });
+  return src;
+});

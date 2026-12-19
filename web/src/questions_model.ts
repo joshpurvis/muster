@@ -32,7 +32,12 @@ export function progressLabel(q: Question) {
   }[f.stage];
 }
 
+export function hasOptionMedia(q: Question) {
+  return q.options.some((o) => o.video || o.pictures?.length);
+}
+
 export interface Draft {
+  option_notes?: Record<string, string>;
   /** Most recently ticked first, followed by any remaining picks from the asker or Undo. */
   pick: string[];
   words: string;
@@ -55,7 +60,12 @@ export function choose(q: Question, d: Draft, letter: string): Draft {
  * your own words"): typing "No, hold it" under a preselected "a) Yes, merge it" never sends a
  * as well. An option clicked after that is sent with the words. */
 export function typeWords(d: Draft, words: string): Draft {
-  return { pick: d.words.trim() === "" && words.trim() !== "" ? [] : d.pick, words };
+  return { ...d, pick: d.words.trim() === "" && words.trim() !== "" ? [] : d.pick, words };
+}
+
+export function cleanNotes(d: Draft) {
+  return Object.fromEntries(Object.entries(d.option_notes ?? {})
+    .map(([key, value]) => [key, value.trim()]).filter(([, value]) => value));
 }
 
 /** What Send would send, in words, under the box: options as the card shows them (a link as its
@@ -63,13 +73,18 @@ export function typeWords(d: Draft, words: string): Draft {
 export function sendsText(q: Question, d: Draft): string {
   const picked = pickedText(q, [...d.pick].sort()).map(linkLabels);
   const words = d.words.trim();
+  const notes = Object.keys(cleanNotes(d)).sort();
+  if (notes.length) {
+    const selection = picked.length ? picked.join(", ") : "no picks";
+    return `Sends ${selection}${words ? ", your words" : ""} and notes on ${notes.join(", ")}.`;
+  }
   if (!picked.length) return words ? "Sends your words only." : "";
   return words ? `Sends ${picked.join(", ")}, with your words.` : `Sends ${picked.join(", ")}.`;
 }
 
-/** Is there something to send? Own words need words; the rest a pick or words. */
+/** Is there something to send? Own words need words; the rest a pick, words or notes. */
 export function readyToSend(q: Question, d: Draft): boolean {
-  return q.kind === "own_words" ? d.words.trim() !== "" : d.pick.length > 0 || d.words.trim() !== "";
+  return q.kind === "own_words" ? d.words.trim() !== "" : d.pick.length > 0 || d.words.trim() !== "" || Object.keys(cleanNotes(d)).length > 0;
 }
 
 /** "just now", "25 min", "2 h 33 min", "3 d". */
@@ -161,6 +176,7 @@ export function howText(q: Question, now: number = Date.now()): string {
   if (a.how === "tab") return `You answered it here, ${when}.`;
   if (a.how === "default") return `Nobody answered by ${when}, so the asker's default was taken.`;
   const by = a.recorded_by?.label ?? "An agent";
+  if (!a.words) return `${by} recorded your answer from chat, ${when}.`;
   return `You told ${by} in chat ("${a.words}"); ${by} recorded it here, ${when}.`;
 }
 

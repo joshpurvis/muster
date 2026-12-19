@@ -396,8 +396,10 @@ export interface Agent {
   /** Its sessions get Muster's message tools in the prompt from the start, instead of through
    * Claude Code's tool search (src/mcp/tools.rs `UP_FRONT`). Older daemons: absent. */
   tools_up_front?: boolean;
-  /** A lead agent (Claude or Antigravity): what it sends from scheduled work goes as origin "lead", taken like the human's (docs/MCP.md "Lead agents"). Absent from an older backend. */
+  /** A lead agent (Claude, Codex or Antigravity): what it sends from scheduled work goes as origin "lead", taken like the human's (docs/MCP.md "Lead agents"). Absent from an older backend. */
   lead?: boolean;
+  /** Whether this backend supports the lead role for this kind. Older backends exclude Codex. */
+  can_lead?: boolean;
   /** Workspaces besides its own it may start sessions in (Edit agent, "May start sessions in";
    * docs/MCP.md "Starting sessions in another workspace"). Only the window adds one. Absent from
    * an older backend. */

@@ -404,7 +404,7 @@ pub fn tool_definitions() -> Vec<Value> {
             json!({"type":"object","properties":Value::Object(propose),"required":["prompt","reason"],"additionalProperties":false}), false),
         tool("set_reminder", "Set reminder", "Have Muster send you a prompt once, 5 minutes to 24 hours from now (\"check CI again in 20 minutes\"), without asking the human: a one-off for yourself only, delivered as scheduled work into your current conversation. You must take scheduled work (the human sets that). Refused while you handle scheduled or triggered work, so a reminder can't set the next one. At most 3 waiting, 15 minutes apart, 10 a day, within the 5 live schedules you made. Finished schedules do not count. For anything recurring, later or for another agent, use propose_schedule.",
             json!({"type":"object","properties":Value::Object(remind),"required":["prompt"],"additionalProperties":false}), false),
-        tool("pause_schedule", "Pause schedule", "Pause a schedule so it skips its runs. A lead agent (in any turn), or any session whose current work is the human's (the human typed it, or it came from an agent the human or a lead set going), may pause any schedule; in scheduled or triggered work, only one that runs on you or that you made. Muster tells the human who paused what. Only the human can resume it.",
+        tool("pause_schedule", "Pause schedule", "Pause a schedule so it skips its runs. Any session doing human or lead work, including a lead handling scheduled work, may pause any schedule. Otherwise, including webhook and add-on turns, you can only pause schedules that run on you or that you made. Muster tells the human who paused what. Only the human can resume it.",
             json!({"type":"object","properties":{"schedule_id":schedule_id},"required":["schedule_id"],"additionalProperties":false}), false),
         tool("delete_schedule", "Delete schedule", "Delete a schedule you made (a proposal, a reminder, or a proposal the human approved) and its history. Schedules the human made can only be paused (pause_schedule).",
             json!({"type":"object","properties":{"schedule_id":schedule_id},"required":["schedule_id"],"additionalProperties":false}), false),
@@ -2236,7 +2236,7 @@ fn card_definitions() -> Vec<Value> {
         "steps":{"type":"array","items":{"type":"object","properties":{"text":card_text(500),"done":{"type":"boolean"}},"required":["text"]}},
         "pictures":question["pictures"],"links":question["links"],"details":card_text(4000),"note_to_self":card_text(4000),
         "callback_url":{"type":"string","description":"Optional loopback HTTP endpoint for human outcomes."},
-        "resume_schedule_id":{"type":["integer","null"],"minimum":1,"description":"Offer to resume a paused schedule when the human marks this card done. Named agents may link schedules they run or made, leads may link any. Use null to clear."},
+        "resume_schedule_id":{"type":["integer","null"],"minimum":1,"description":"Offer to resume a paused schedule when the human marks this card done. Named agents may link schedules they run or made, leads may link any except during webhook or add-on work. Use null to clear."},
         "primary_action":{"type":"object","properties":{"label":card_text(60),"url":card_text(2048),"style":card_text(40)},"required":["label"]}
     });
     let post = tool("post_card","Post an action card",

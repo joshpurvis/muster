@@ -2250,8 +2250,8 @@ async fn ask_agent_origin_rule_hops_and_cap() {
 
 /// A lead agent (`Agent::lead`) passes its scheduled work on as `lead`, which Claude agents and
 /// sessions take like the human's; a non-lead's scheduled turn stays refused, a trigger's work is
-/// never lifted, a Codex agent gains nothing from the flag, the hop limit still holds (for plain
-/// sessions and spawns too), and no MCP tool can set it.
+/// never lifted, the hop limit still holds (for plain sessions and spawns too), and no MCP tool
+/// can set it.
 #[tokio::test]
 async fn a_lead_agents_scheduled_turn_counts_as_the_humans() {
     use crate::agents::{Origin, Prov, Source};
@@ -2352,13 +2352,6 @@ async fn a_lead_agents_scheduled_turn_counts_as_the_humans() {
     set_lead("ada", false);
     let (t, err) = call_as(&st, "tok3", "ask_agent", json!({"agent": "bea", "text": "x"})).await;
     assert!(err && t.contains("accepts only human"), "{t}");
-    // A Codex agent with the flag stored gains nothing (Muster refuses to set it; this is a hand edit).
-    set_lead("cody", true);
-    inbound(&m, 4, Origin::Schedule, 1);
-    let (t, err) = call_as(&st, "tok4", "ask_agent", json!({"agent": "bea", "text": "x"})).await;
-    assert!(err && t.contains("accepts only human"), "{t}");
-    let (t, err) = call_as(&st, "tok4", "spawn_session", json!({"kind": "claude"})).await;
-    assert!(err && t.contains("origin=schedule"), "{t}");
     // No MCP tool can make an agent a lead: none takes a `lead` argument or edits agents, and a
     // call to one that would is unknown.
     for tool in super::tools::tool_definitions() {
@@ -2371,6 +2364,106 @@ async fn a_lead_agents_scheduled_turn_counts_as_the_humans() {
         assert!(r.to_string().contains("Unknown tool"), "{name}: {r}");
     }
     assert!(!m.d.lock().agents.iter().find(|a| a.name == "ada").unwrap().lead);
+}
+
+#[tokio::test]
+async fn another_agents_scheduled_message_reaches_a_codex_lead_and_keeps_its_chain() {
+    use crate::agents::Origin;
+    let (m, st) = state();
+    with_agents(&m);
+    m.d.lock().agents.iter_mut().find(|a| a.name == "cody").unwrap().lead = true;
+    inbound(&m, 3, Origin::Schedule, 0);
+    let (t, err) = call_as(&st, "tok3", "tell_agent", json!({"agent": "cody", "text": "check", "wake": true})).await;
+    assert!(!err, "{t}");
+    let id = parse(&t)["msg_id"].as_i64().unwrap();
+    // The mock has no terminal. Start Cody's turn with the route that tell_agent delivered.
+    let incoming = m.d.lock().deliveries.last().unwrap().route.prov(Some(id));
+    assert_eq!((incoming.origin, incoming.hop), (Origin::Schedule, 1));
+    m.d.lock().prov.insert(4, incoming);
+    let (t, err) = call_as(&st, "tok4", "ask_agent", json!({"agent": "ada", "text": "review"})).await;
+    assert!(!err, "{t}");
+    let outgoing = m.d.lock().deliveries.last().unwrap().route;
+    assert_eq!((outgoing.origin, outgoing.hop, outgoing.reply_to), (Origin::Lead, 2, Some(id)));
+    assert_eq!(m.d.lock().prov[&4], incoming);
+}
+
+#[tokio::test]
+async fn codex_lead_still_needs_a_workspace_grant_for_scheduled_spawns() {
+    use crate::agents::Origin;
+    let (m, st) = state();
+    with_agents(&m);
+    let grant = |allowed| {
+        let mut d = m.d.lock();
+        let cody = d.agents.iter_mut().find(|a| a.name == "cody").unwrap();
+        cody.lead = true;
+        cody.spawn_workspaces = allowed;
+    };
+    inbound(&m, 4, Origin::Schedule, 1);
+    let spawn = json!({"kind": "claude", "new_channel": {"workspace": "repo", "name": "build"}});
+    grant(vec![]);
+    let (t, err) = call_as(&st, "tok4", "spawn_session", spawn.clone()).await;
+    assert!(err && t.contains("May start sessions in"), "{t}");
+    grant(vec![1]);
+    let (t, err) = call_as(&st, "tok4", "spawn_session", spawn).await;
+    assert!(!err, "{t}");
+    let child = parse(&t)["session"]["id"].as_u64().unwrap() as SessionId;
+    let d = m.d.lock();
+    assert_eq!(d.channels[&d.sessions[&child].channel_id].workspace_id, 1);
+    assert_eq!((d.prov[&child].origin, d.prov[&child].hop), (Origin::Lead, 2));
+}
+
+#[tokio::test]
+async fn codex_lead_lifts_only_scheduled_work_and_keeps_delivery_limits() {
+    use crate::agents::Origin;
+    let (m, st) = state();
+    with_antigravity(&m);
+    let ask = json!({"agent": "ada", "text": "status?"});
+    let tell = json!({"agent": "ada", "text": "go", "wake": true});
+    let spawn = json!({"kind": "claude", "prompt": "build"});
+    inbound(&m, 4, Origin::Schedule, 7);
+    let (t, err) = call_as(&st, "tok4", "ask_agent", ask.clone()).await;
+    assert!(err && t.contains("origin=schedule"), "{t}");
+    {
+        let mut d = m.d.lock();
+        d.agents.iter_mut().find(|a| a.name == "cody").unwrap().lead = true;
+        d.agy_off = true;
+    }
+    for (tool, args) in [("ask_agent", &ask), ("tell_agent", &tell)] {
+        let (t, err) = call_as(&st, "tok4", tool, args.clone()).await;
+        assert!(!err, "{t}");
+        let route = m.d.lock().deliveries.last().unwrap().route;
+        assert_eq!((route.origin, route.hop, route.reply_to), (Origin::Lead, 8, Some(77)));
+    }
+    let (t, err) = call_as(&st, "tok4", "spawn_session", spawn.clone()).await;
+    assert!(!err, "{t}");
+    let child = parse(&t)["session"]["id"].as_u64().unwrap() as SessionId;
+    let child_prov = m.d.lock().prov[&child];
+    assert_eq!((child_prov.origin, child_prov.hop), (Origin::Lead, 8));
+    assert_eq!(m.d.lock().prov[&4].origin, Origin::Schedule);
+    for (tool, args) in [
+        ("ask_agent", json!({"agent": "agy", "text": "status?"})),
+        ("spawn_session", json!({"kind": "antigravity"})),
+    ] {
+        let (t, err) = call_as(&st, "tok4", tool, args).await;
+        assert!(err && t.contains(crate::agy_switch::REFUSAL), "{t}");
+    }
+    for (origin, hop, reason) in [
+        (Origin::Schedule, 8, "hop 9"),
+        (Origin::Webhook, 1, "origin=webhook"),
+        (Origin::parse("addon:counter").unwrap(), 1, "origin=addon:counter"),
+    ] {
+        inbound(&m, 4, origin, hop);
+        for (tool, args) in [("ask_agent", &ask), ("tell_agent", &tell), ("spawn_session", &spawn)] {
+            let (t, err) = call_as(&st, "tok4", tool, args.clone()).await;
+            assert!(err && t.contains(reason), "{tool}: {t}");
+        }
+    }
+    inbound(&m, 4, Origin::Schedule, 1);
+    m.fill_daily_cap("ada");
+    for (tool, args) in [("ask_agent", ask), ("tell_agent", tell)] {
+        let (t, err) = call_as(&st, "tok4", tool, args).await;
+        assert!(err && t.contains("last 24 hours"), "{t}");
+    }
 }
 
 #[tokio::test]

@@ -682,14 +682,14 @@ enum AgentCmd {
         /// it off. Claude agents only.
         #[arg(long, value_name = "on|off", value_parser = ["on", "off"])]
         tools_up_front: Option<String>,
-        /// Make this Claude or Antigravity agent a lead agent: in a turn a reminder or a schedule
+        /// Make this Claude, Codex or Antigravity agent a lead agent. In a turn a reminder or schedule
         /// started, what it sends (ask_agent, tell_agent, reply, send_message) and the sessions it
         /// starts go as origin=lead, which agents and sessions take like the human's, so it can
         /// start builders and message other agents from those turns. Each message still counts
         /// one hop (8 at most). A trigger's work keeps the usual rules, and nothing scheduled
-        /// work reaches can set reminders or schedules. Off by default. Only the human turns it on
-        /// (refused inside a Muster tab); anyone may turn it off. Claude and Antigravity agents
-        /// only.
+        /// work reaches can set reminders or schedules. Off by default. Only the human turns it on.
+        /// If Schedule or Webhook is ticked, use Edit agent > More options > Lead agent in
+        /// Muster's window. Otherwise use a terminal outside Muster. Anyone may turn it off.
         #[arg(long, value_name = "on|off", value_parser = ["on", "off"])]
         lead: Option<String>,
         #[command(flatten)]
@@ -2259,6 +2259,16 @@ mod tests {
                 _ => panic!("not `new`"),
             }
         }
+    }
+
+    #[test]
+    fn agent_lead_is_an_explicit_edit_only() {
+        for value in ["on", "off"] {
+            let cmd = parse(&["agent", "edit", "worker", "--lead", value]).unwrap();
+            assert!(matches!(cmd, Cmd::Agent { action: AgentCmd::Edit { lead: Some(v), .. } } if v == value));
+        }
+        assert!(parse(&["agent", "new", "worker", "--kind", "codex", "--lead", "on"]).is_err());
+        assert!(parse(&["agent", "edit", "worker", "--lead", "yes"]).is_err());
     }
 
     /// A move asks for notes only with `--save-notes` (`--no-save-notes`, the old default's

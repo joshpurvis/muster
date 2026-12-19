@@ -580,9 +580,8 @@ fn unpause(f: &Fixture, id: i64) {
     set_paused(&f.hub, id, false, None).unwrap();
 }
 
-/// Owner, 27 Nov 2026: a lead agent (in any turn), and any session working for the human (its turn
-/// the human's, or a lead's), pauses any schedule, and Muster says who paused what. A non-lead's scheduled or
-/// triggered turn still pauses only its own; resuming stays the human's.
+/// A lead's scheduled turn and sessions working for the human or a lead can pause any
+/// schedule. Triggers and add-ons never gain that right. Resuming stays the human's.
 #[test]
 fn who_may_pause_any_schedule() {
     let f = Fixture::new(at(LONDON, "2026-10-19T10:00"));
@@ -597,8 +596,7 @@ fn who_may_pause_any_schedule() {
         f.hub.agents().set_prov(sid, origin.map(|origin| Prov { origin, hop: 1, msg_id: Some(1) })).unwrap();
     };
     let pause = |sid: SessionId| tool(&f, sid, "pause_schedule", json!({"schedule_id": orla.id}));
-    // The lead: in any turn, a trigger's included ("lead agents may pause any schedule").
-    for origin in [None, Some(Origin::Schedule), Some(Origin::Lead), Some(Origin::Webhook)] {
+    for origin in [None, Some(Origin::Human), Some(Origin::Schedule), Some(Origin::Lead)] {
         prov(45, origin);
         assert_eq!(pause(45).unwrap()["status"], "paused", "{origin:?}");
         assert_eq!(notices(&mut rx), vec![(format!("cleo paused schedule {} (Nightly scout)", orla.id), Some(orla.id))]);
@@ -619,6 +617,33 @@ fn who_may_pause_any_schedule() {
         assert!(!paused(&f, orla.id));
     }
     let _ = notices(&mut rx); // the unpauses' own events aren't notices; drain anything else
+    // The same Codex worker after promotion can pause another agent's schedule, but
+    // neither its own scheduled work nor work passed on by a lead can create schedules.
+    let mut edit: crate::agents::AgentUpdate = serde_json::from_value(json!({"name": "worker", "lead": true})).unwrap();
+    edit.by_owner = true;
+    crate::agents::update(&f.hub, edit, false).unwrap();
+    for origin in [Origin::Schedule, Origin::Lead] {
+        prov(41, Some(origin));
+        assert_eq!(pause(41).unwrap()["status"], "paused");
+        assert_eq!(notices(&mut rx), vec![(format!("worker paused schedule {} (Nightly scout)", orla.id), Some(orla.id))]);
+        unpause(&f, orla.id);
+        for (name, args) in [
+            ("set_reminder", json!({"prompt": "p", "in_minutes": 20})),
+            ("propose_schedule", json!({"prompt": "p", "cron": "0 9 * * *", "reason": "r"})),
+        ] {
+            let e = err(tool(&f, 41, name, args));
+            assert!(e.contains("nothing started by a schedule or trigger may make schedules"), "{e}");
+        }
+    }
+    // Neither lead can pause another agent's schedule from a webhook or add-on.
+    for sid in [41, 45] {
+        for origin in [Origin::Webhook, Origin::parse("addon:counter").unwrap()] {
+            prov(sid, Some(origin));
+            assert!(err(pause(sid)).contains("neither runs on you"));
+            assert!(!paused(&f, orla.id));
+        }
+    }
+    assert!(notices(&mut rx).is_empty());
     // A session that isn't a named agent: when the human typed its turn, yes; scheduled work, no.
     assert_eq!(pause(99).unwrap()["status"], "paused");
     assert_eq!(notices(&mut rx), vec![(format!("session:99 paused schedule {} (Nightly scout)", orla.id), Some(orla.id))]);

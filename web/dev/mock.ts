@@ -918,6 +918,7 @@ function agentJson(a: MockAgent) {
   const s = a.session_id !== null ? sessions.get(a.session_id) : undefined;
   return {
     ...a, state: s?.state ?? null, detail: s?.state_detail ?? null,
+    can_lead: true,
     switch_kinds: a.kind === "codex" ? [] : ["claude", "antigravity"],
   };
 }
@@ -1532,10 +1533,7 @@ async function agentMethod(method: string, p: any): Promise<unknown> {
         if (gone !== undefined) throw new Error(`no workspace with id ${gone}`);
         a.spawn_workspaces = list;
       }
-      if ("lead" in p) {
-        if (p.lead && a.kind === "codex") throw new Error(`only Claude and Antigravity agents can be lead agents: ${a.name} uses ${a.kind}`);
-        a.lead = !!p.lead;
-      }
+      if ("lead" in p) a.lead = !!p.lead;
       if ("permissions" in p) a.permissions = { ...a.permissions, ...p.permissions };
       if ("accepts" in p) {
         if (!Array.isArray(p.accepts) || !p.accepts.length || p.accepts.some((o: string) => !["human", "schedule", "webhook"].includes(o))) {

@@ -369,7 +369,7 @@ export function AgentCard(
       <div class="ac-status">
         <span class="ac-state">{status}</span>
         {dot && !cold && <span class="sr-only">, {CACHE_DOT_LABEL[dot]}</span>}
-        {a.lead && <span class="ap-auto" data-tip="Lead agent: what it sends from a reminder or a schedule counts as yours">lead</span>}
+        {a.lead && <span class="ap-auto" data-tip="Lead agent: what it sends during scheduled work counts as yours">lead</span>}
         {a.autostart && <span class="ap-auto" data-tip="Starts with the daemon">auto</span>}
         {a.sleep_after_min != null && !st.asleep && (
           <span class="ap-auto" data-tip={`Sleeps after ${idleText(a.sleep_after_min * 60_000)} idle; the next message sent with wake on wakes it`}>

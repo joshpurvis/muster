@@ -373,15 +373,18 @@ fn post(hub: &Hub, source: &str, poster: Option<Who>, args: Value, patch: bool) 
         && (!patch || args.get("resume_schedule_id").is_some()
             || old.as_ref().and_then(|c| c.fields.resume_schedule_id) != Some(id))
     {
-        let agent = poster
-            .as_ref()
-            .and_then(|p| relay::agent_then(hub, p.agent_id?, p.agent_created_at))
+        let who = poster.as_ref().context("only a named agent can set resume_schedule_id")?;
+        let (agent, prov) = hub.agents().session_agent_prov(who.session_id);
+        let agent = agent.filter(|a| Some(a.id) == who.agent_id && Some(a.created_at) == who.agent_created_at)
             .context("only a named agent can set resume_schedule_id")?;
         let schedule = hub.schedules.get(id)
             .with_context(|| format!("no schedule {id} (see list_schedules)"))?;
+        use crate::agents::Origin;
+        let lead = crate::agents::is_lead(&agent)
+            && !matches!(prov.map(|p| p.origin), Some(Origin::Webhook | Origin::Addon(_)));
         ensure!(
-            schedule.belongs_to(agent.id) || crate::agents::is_lead(&agent),
-            "only a lead agent can link schedule {id} because it neither runs on you nor was made by you"
+            schedule.belongs_to(agent.id) || lead,
+            "only a lead agent outside webhook or add-on work can link schedule {id} because it neither runs on you nor was made by you"
         );
     }
     if let Some(old) = &old

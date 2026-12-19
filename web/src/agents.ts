@@ -565,6 +565,14 @@ export function restartShownChanged(shown: RestartShown, now: RestartShown | nul
   return !now || now.pid !== shown.pid || now.move !== shown.move || now.to !== shown.to;
 }
 
+/** Older backends also sent lead and switch_kinds for Codex, but refused promotion. */
+export function agentEditOptions(agent: Agent | undefined) {
+  return {
+    canLead: agent?.lead !== undefined && (agent.can_lead ?? agent.kind !== "codex"),
+    canSwitchKind: !!agent && !!agent.switch_kinds?.includes(agent.kind),
+  };
+}
+
 /** Preview the destination mode from `agents::switch_permissions` when changing an agent's kind. */
 export function switchPermissions(p: Permissions, from: Agent["kind"], to: Agent["kind"]): Permissions {
   if (from === "claude" && to === "antigravity") {

@@ -758,6 +758,8 @@ const MIGRATIONS: &[&str] = &[
     CREATE INDEX cards_status ON cards(status, id);
     CREATE UNIQUE INDEX cards_external ON cards(source, external_id) WHERE external_id IS NOT NULL;
     "#,
+    // v42: older backends ignored this flag for Codex. Require a fresh owner grant.
+    "UPDATE agents SET lead = 0 WHERE kind = 'codex';",
 ];
 
 /// The first non-blank line of `head`, trimmed, at most 120 characters (a note's preview).
@@ -4210,6 +4212,30 @@ mod tests {
         let profile = store.account_profiles().unwrap().into_iter().find(|p| p.id == a).unwrap();
         assert_eq!(profile.config_dir, "/fixture/personal");
         assert!(!profile.enabled);
+    }
+
+    #[test]
+    fn migration_v42_clears_only_old_codex_lead_flags_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("muster.db");
+        let conn = Connection::open(&path).unwrap();
+        for sql in &MIGRATIONS[..41] { conn.execute_batch(sql).unwrap(); }
+        conn.pragma_update(None, "user_version", 41).unwrap();
+        conn.execute_batch("
+            INSERT INTO agents(name, kind, home_dir, created_at, lead) VALUES
+                ('worker', 'codex', '/worker', 0, 1),
+                ('writer', 'claude', '/writer', 0, 1),
+                ('reader', 'antigravity', '/reader', 0, 1);
+        ").unwrap();
+        drop(conn);
+
+        let store = Store::open(&path).unwrap();
+        assert_eq!(count(&store, "SELECT count(*) FROM agents WHERE lead = 1"), 2);
+        assert_eq!(count(&store, "SELECT lead FROM agents WHERE name = 'worker'"), 0);
+        store.conn.lock().execute("UPDATE agents SET lead = 1 WHERE name = 'worker'", []).unwrap();
+        drop(store);
+        let reopened = Store::open(&path).unwrap();
+        assert_eq!(count(&reopened, "SELECT lead FROM agents WHERE name = 'worker'"), 1);
     }
 
     #[test]

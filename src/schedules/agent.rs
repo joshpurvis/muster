@@ -12,8 +12,8 @@
 //!   and approving it (`schedules::approve`, the human's RPC only) checks it again as if made now.
 //!   No tool approves, resumes or edits a schedule: an agent can pause or delete its own, never
 //!   widen one (to change it, it proposes a new one, which may name the one it `replaces`: the
-//!   human's click on Approve pauses that one too). A lead agent, or any session working for the
-//!   human, may pause any schedule, with a notice naming who (owner, 27 Nov 2026; `pause`).
+//!   human's click on Approve pauses that one too). Any session working for the human or on
+//!   a lead's scheduled chain may pause any schedule, with a notice naming who (`pause`).
 //! - Only a named agent proposes, and only while it is working for the human: a session handling
 //!   scheduled or triggered work (any chain a schedule or trigger started) is refused, so a
 //!   reminder can't set the next reminder and a schedule can't breed more schedules.
@@ -497,20 +497,17 @@ fn for_the_human(hub: &Hub, caller: SessionId) -> bool {
 }
 
 /// `pause_schedule` (and `muster schedule pause` in a session): a schedule that runs on the
-/// calling agent or that it made, always; any schedule for a lead agent (in any turn) and when
-/// the caller works for the human (`for_the_human`). Muster says who paused what, so a pause
+/// calling agent or that it made, always. For any other schedule, check the caller's
+/// outgoing provenance, including a lead's scheduled work. Muster says who paused what, so a pause
 /// never goes unseen. Pausing only narrows: resuming, making and changing stay the human's.
 fn pause(hub: &Hub, caller: SessionId, id: i64) -> anyhow::Result<Value> {
     let s = hub.schedules.get(id).with_context(|| format!("no schedule {id} (see list_schedules)"))?;
     let agent = hub.agents().by_session(caller);
     let own = agent.as_ref().is_some_and(|a| s.belongs_to(a.id));
-    // A lead agent pauses any schedule in any turn (owner, 27 Nov 2026: "lead agents ... may
-    // pause ANY schedule"); pausing only narrows, and the notice says who did it.
-    let lead = agent.as_ref().is_some_and(crate::agents::is_lead);
     ensure!(
-        own || lead || for_the_human(hub, caller),
+        own || for_the_human(hub, caller),
         "schedule {id} neither runs on you nor was made by you, and you're handling scheduled or triggered work: \
-         only the human (or a lead agent, or a session working for the human) can pause it"
+         only the human or a session doing human or lead work can pause it"
     );
     let was_paused = s.paused;
     let j = super::set_paused(hub, s.id, true, None)?;

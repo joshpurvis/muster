@@ -430,6 +430,21 @@ fn downtime_follows_the_missed_rule_per_schedule() {
 }
 
 #[test]
+fn card_schedule_cannot_resume_a_finished_one_off() {
+    let now = at(LONDON, "2026-10-19T08:00");
+    let f = Fixture::new(now);
+    let s = f.create(json!({"agent": "worker", "prompt": "Review the queue", "paused": true,
+        "when": {"kind": "once", "at": now + 600_000}})).unwrap();
+    f.set(now + 600_000);
+    assert!(f.tick().is_empty());
+    let done = f.hub.schedules.get(s.id).unwrap();
+    assert!(done.paused);
+    assert_eq!(schedule_json(&f.hub, &done)["status"], "done");
+    assert_eq!(resume_from_card(&f.hub, s.id).unwrap(), None);
+    assert_eq!(f.hub.schedules.get(s.id).unwrap(), done);
+}
+
+#[test]
 fn pauses_are_recorded_once_and_skip_next_skips_one() {
     let f = Fixture::new(at(LONDON, "2026-10-19T08:00"));
     let s = f.create(json!({"agent": "worker", "prompt": "p", "tz": LONDON, "when": {"kind": "cron", "cron": "0 * * * *"}})).unwrap();

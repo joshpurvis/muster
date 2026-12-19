@@ -495,7 +495,7 @@ fn for_the_human(hub: &Hub, caller: SessionId) -> bool {
 fn pause(hub: &Hub, caller: SessionId, id: i64) -> anyhow::Result<Value> {
     let s = hub.schedules.get(id).with_context(|| format!("no schedule {id} (see list_schedules)"))?;
     let agent = hub.agents().by_session(caller);
-    let own = agent.as_ref().is_some_and(|a| s.agent_id == a.id || s.made_by.as_ref().is_some_and(|m| m.agent_id == a.id));
+    let own = agent.as_ref().is_some_and(|a| s.belongs_to(a.id));
     // A lead agent pauses any schedule in any turn (owner, 27 Nov 2026: "lead agents ... may
     // pause ANY schedule"); pausing only narrows, and the notice says who did it.
     let lead = agent.as_ref().is_some_and(crate::agents::is_lead);

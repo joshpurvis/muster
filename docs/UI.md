@@ -499,7 +499,12 @@ transcripts and pasted elsewhere (src/links.rs, web/src/links.ts):
   Plain paths like `/tmp/report.txt`, `~/src/` and `web/src/links.ts:42:7` become links only
   after Muster verifies them on hover. Until then the terminal receives clicks as usual.
   Relative paths use the tab's live directory, then its
-  starting directory, the channel folder and its repository root. Hover shows the full path
+  starting directory, the channel folder and its repository root. A path found in none of
+  them is then looked for in the worktrees below those folders (`.worktrees/` and
+  `.claude/worktrees/`, as an agent makes for a builder): it is a link when exactly one
+  worktree has it, so `src/main.rs` in two worktrees stays plain text. A plain click on a
+  path with a folder in it that Muster finds nowhere shows "No file or folder found at …";
+  the terminal still receives that click. Hover shows the full path
   with any `:line`, `:line:column` or `#L10-L20` suffix. Open and Copy full path use the
   filesystem path alone. Muster refuses to open executable files, launchers, installer images
   and application bundles directly. You can still right-click and choose Copy full path.

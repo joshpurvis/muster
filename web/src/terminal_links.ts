@@ -213,20 +213,40 @@ export function installLinks(
   // Decide at press time. An unverified path belongs to xterm, as do the
   // second and third clicks that select a word or line.
   let pressed: { link: TerminalLink; hit?: Found } | null = null;
+  // A press on a path that is no link (yet): the click stays xterm's and the program's. If it
+  // ends where it began, look once more, and say why nothing opened instead of staying silent.
+  let missed: { link: Extract<TerminalLink, { path: string }>; x: number; y: number } | null = null;
   const activates = (ev: MouseEvent) => ev.detail < 2 && !ev.shiftKey && !ev.altKey;
   el.addEventListener("mousedown", (ev) => {
     if (ev.button !== 0) return;
     pressed = null;
+    missed = null;
     if (!activates(ev)) return;
     const link = at(ev);
     if (!link) return;
     const hit = link.kind === "path" ? paths.get(link.path) : undefined;
-    if (link.kind === "path" && !hit) return;
+    if (link.kind === "path" && !hit) {
+      // Only what reads as a path with a folder: a bare `notes.md` or `v1.2` is often just text.
+      if (link.path.includes("/")) missed = { link, x: ev.clientX, y: ev.clientY };
+      return;
+    }
     ev.preventDefault();
     ev.stopPropagation();
     pressed = { link, hit: hit ?? undefined };
   }, true);
   el.addEventListener("mouseup", (ev) => {
+    if (missed && ev.button === 0) {
+      const { link, x, y } = missed;
+      missed = null;
+      const still = Math.abs(ev.clientX - x) < 4 && Math.abs(ev.clientY - y) < 4;
+      if (still && activates(ev) && !term.hasSelection()) {
+        void paths.lookup([link.path]).then(([hit]) => {
+          if (hit) return open(link, hit);
+          error("No file or folder found at " + link.path + " from this tab's folders or their worktrees.");
+        });
+      }
+      return;
+    }
     if (!pressed || ev.button !== 0) return;
     const { link, hit } = pressed;
     pressed = null;

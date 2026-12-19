@@ -331,7 +331,8 @@ export async function linkChecks(a: Browser, shots: string, ok: (m: string) => v
   await a.clickAt(mx, my);
   await a.wait("globalThis.__input >= 2");
   check((await a.eval("globalThis.__targets.length")) === 8, "missing path is ordinary text");
-  ok("a missing plain path is left to the terminal");
+  await a.wait(`[...document.querySelectorAll('.toast')].some(t => t.textContent.includes("No file or folder found at absent/fake.rs"))`);
+  ok("a missing plain path is left to the terminal, and a click on it says no file was found");
 
   // Disable mouse tracking so xterm's normal second press selects a word.
   await a.eval(`${M}.term(${sid}).write("\\x1b[?1000l\\x1b[?1006l")`);

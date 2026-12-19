@@ -170,7 +170,7 @@ impl Card {
             .card_dir(self.id)
             .join(self.media_version.to_string())
     }
-    fn publish(&self, hub: &Hub) -> Value {
+    pub(crate) fn publish(&self, hub: &Hub) -> Value {
         let v = json!(self);
         hub.emit(ServerEvent::CardUpserted(v.clone()));
         v
@@ -360,6 +360,69 @@ fn post(hub: &Hub, source: &str, poster: Option<Who>, args: Value, patch: bool) 
     }
     Ok(c.publish(hub))
 }
+pub(crate) const FOLLOW_THROUGH: &str = "muster:follow_through";
+
+pub(crate) fn stall_key(number: i64) -> String {
+    format!("stalled-q-{number}")
+}
+
+pub(crate) fn withdraw_stall(old: Option<Card>) -> Option<Card> {
+    let mut c = old.filter(|c| c.status == "open")?;
+    c.status = "withdrawn".into();
+    c.fields.extra.snoozed_until = None;
+    c.withdraw_reason = Some("The answer or the work has changed.".into());
+    Some(c)
+}
+
+pub(crate) fn stall_card(hub: &Hub, q: &questions::Question, stage: questions::FollowThroughStage,
+    elapsed_ms: i64, now: i64) -> Result<Card> {
+    let id = q.id;
+    let project = q.extra.project.as_ref().or(q.product.as_ref())
+        .map(|p| p.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|p| !p.is_empty()).unwrap_or_else(|| "General".into());
+    let (amount, unit) = match elapsed_ms / 1000 {
+        s if s >= 3600 => (s / 3600, "hour"),
+        s if s >= 60 => (s / 60, "minute"),
+        s => (s, "second"),
+    };
+    let age = format!("{amount} {unit}{}", if amount == 1 { "" } else { "s" });
+    let progress = match stage {
+        questions::FollowThroughStage::Pending =>
+            format!("You answered {age} ago. We’re still waiting for the first update."),
+        questions::FollowThroughStage::Merged =>
+            format!("The agent reported a merge {age} ago. We’re still waiting for a check on staging."),
+        _ => bail!("Only pending or merged work can stall."),
+    };
+    let asker = &q.asker;
+    let agent = asker.agent_id.and_then(|id| relay::agent_then(hub, id, asker.agent_created_at));
+    let sid = agent.as_ref().and_then(|a| a.session_id).unwrap_or(asker.session_id);
+    use crate::model::AgentState;
+    let state = if agent.is_some_and(|a| a.asleep_at.is_some()) {
+        "is asleep"
+    } else {
+        match hub.session(sid).map(|s| s.state) {
+            None | Some(AgentState::Exited) => "has exited",
+            Some(AgentState::Idle) => "is idle",
+            Some(AgentState::NeedsApproval | AgentState::AskingQuestion) => "is waiting for an answer",
+            Some(AgentState::Error | AgentState::Stuck) => "needs help",
+            Some(AgentState::Starting | AgentState::Working) => "is working",
+        }
+    };
+    let nudge = format!("Please check my answer to Q{id}, finish the work and report progress with update_question_follow_through. If you’re blocked, tell me what you need.");
+    let fields: Fields = serde_json::from_value(json!({
+        "external_id": stall_key(id), "project": project, "channel_id": q.extra.channel_id,
+        "title": format!("Stalled after approval · Q{id} ({project})"),
+        "summary": format!("Q{id} — {} {progress} {} {state}.", q.question, asker.label),
+        "details": format!("Ask {} to check Q{id}. Marking this reminder done or rejecting it clears it until the next update.\n\n{nudge}", asker.label),
+        "copy_blocks": [{"label": "Message for the agent", "text": nudge}]
+    }))?;
+    validate(hub, &fields)?;
+    Ok(Card {
+        id: 0, source: FOLLOW_THROUGH.into(), status: "open".into(), created_at: now,
+        updated_at: now, poster: None, withdraw_reason: None, media_version: 0, fields,
+    })
+}
+
 fn id(args: &Value) -> Result<i64> {
     args["id"].as_i64().context("card id required")
 }
@@ -630,6 +693,20 @@ pub fn human(hub: &Arc<Hub>, method: &str, args: Value) -> Result<Value> {
                         c.status = "rejected".into();
                     }
                 }
+            }
+            if c.source == FOLLOW_THROUGH && c.status != "open" {
+                let number = c.fields.external_id.as_deref().and_then(|s| s.strip_prefix("stalled-q-"))
+                    .context("Missing question number")?.parse()?;
+                let (q, saved) = hub.store().update_follow_through(number, |q, old| {
+                    ensure!(old.is_some_and(|old| old.id == id && old.updated_at == c.updated_at
+                        && old.status == "open"), "Check the latest reminder.");
+                    let f = q.follow_through.as_mut().filter(|f| f.stalled_card_id == Some(id))
+                        .context("This reminder has changed.")?;
+                    f.dismissed = true;
+                    Ok(Some(c))
+                })?;
+                questions::publish(hub, &q);
+                return Ok(saved.context("Missing reminder")?.publish(hub));
             }
             let v = c.save(hub)?;
             if matches!(action, "complete" | "snooze" | "reject") {

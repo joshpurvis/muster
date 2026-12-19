@@ -19,6 +19,19 @@ export function sortAnswered(qs: Iterable<Question>): Question[] {
     .sort((a, b) => (b.answer?.at ?? b.updated_at) - (a.answer?.at ?? a.updated_at) || b.id - a.id);
 }
 
+export function progressLabel(q: Question) {
+  const f = q.follow_through;
+  if (q.status !== "answered" || !f || f.stage === "not_applicable") return null;
+  if (f.stalled_card_id != null) return "Stalled";
+  return {
+    pending: "In progress",
+    merged: "Merged",
+    staging_verified: "Staging verified",
+    done: "Done",
+    blocked: "Blocked",
+  }[f.stage];
+}
+
 export interface Draft {
   /** Most recently ticked first, followed by any remaining picks from the asker or Undo. */
   pick: string[];

@@ -22,7 +22,7 @@ pub trait Backend: Send + Sync + 'static {
     fn schedule_tool(&self, _caller: SessionId, _name: &str, _args: serde_json::Value) -> anyhow::Result<serde_json::Value> {
         anyhow::bail!("schedules unavailable in this backend")
     }
-    /// Questions for the human (src/questions.rs).
+    /// Questions for the human, including update_question_follow_through (src/questions.rs).
     fn question_tool(&self, _caller: SessionId, _name: &str, _args: serde_json::Value) -> impl Future<Output = anyhow::Result<serde_json::Value>> + Send {
         async { anyhow::bail!("questions unavailable in this backend") }
     }

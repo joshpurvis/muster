@@ -55,7 +55,7 @@ export function item(data: Item["data"]): Item {
     title: data.title,
     summary: data.summary,
     project: data.project,
-    who: data.poster?.label || data.source,
+    who: data.source === "muster:follow_through" ? "Muster" : data.poster?.label || data.source,
   };
 }
 export function channelFor(

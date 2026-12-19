@@ -198,3 +198,30 @@ Deno.test("a renewal is dropped only once the daemon took it or refused it for g
   await w.dispatch("message", { data: { type: "muster-push-retry" } });
   equal(w.pending(), null, "refused for good: dropped");
 });
+
+Deno.test("card reminders replace only their own notification and open the phone home page", async () => {
+  const w = worker();
+  await w.push(alert(1, 1, "Session"));
+  const card = { ...alert(2, 2, "Review"), kind: "card", card_id: 7, session_id: null };
+  await w.push(card);
+  await w.push({ ...card, card_id: 8 });
+  await w.push({ ...card, title: "Reminder", state_since: 3 });
+  equal(w.shown().map((n) => n.tag), ["s7", "c8", "c7"]);
+  equal(w.shown()[2].title, "Reminder");
+  equal(w.shown()[2].data.session_id, null);
+  equal(w.shown()[2].data.url, "/m/");
+});
+
+Deno.test("burst summaries share a tag isolated from card, session and test alerts", async () => {
+  const w = worker();
+  await w.push(alert(1, 1, "Session"));
+  await w.push({ ...alert(2, 2, "Card"), kind: "card", card_id: 7, session_id: null });
+  await w.push({ ...alert(3, 3, "Test"), kind: "test", session_id: null });
+  const summary = { ...alert(4, 4, "Three cards"), kind: "cards", session_id: null };
+  await w.push(summary);
+  await w.push({ ...summary, state_since: 5, title: "Four cards" });
+  equal(w.shown().map((n) => n.tag), ["s7", "c7", "test", "cards"]);
+  equal(w.shown()[3].title, "Four cards");
+  equal(w.shown()[3].data.session_id, null);
+  equal(w.shown()[3].data.url, "/m/");
+});

@@ -24,6 +24,7 @@ use serde_json::json;
 
 use crate::hub::Hub;
 use crate::model::now_ms;
+use crate::notify::CardTarget;
 
 /// Push services' hosts a subscription may point at. `*.` matches any subdomain (not the bare
 /// domain). Chrome on Android uses FCM; Firefox Mozilla's autopush; Edge on Windows WNS.
@@ -378,7 +379,8 @@ fn subject() -> String {
 /// One alert for the phones (built by src/notify.rs).
 #[derive(Debug, Clone)]
 pub struct Alert {
-    /// None: a test alert (`push.test`).
+    /// Test alerts have neither a card nor a session.
+    pub card: Option<CardTarget>,
     pub session_id: Option<crate::model::SessionId>,
     pub channel_id: Option<crate::model::ChannelId>,
     pub state: Option<crate::model::AgentState>,
@@ -386,6 +388,30 @@ pub struct Alert {
     pub state_seq: u64,
     pub title: String,
     pub body: String,
+}
+
+impl Alert {
+    fn topic(&self) -> Option<String> {
+        match self.card {
+            Some(CardTarget::One(id)) => Some(format!("muster-c{id}")),
+            Some(CardTarget::Summary) => Some("muster-cards".into()),
+            None => self.session_id.map(|id| format!("muster-s{id}")),
+        }
+    }
+
+    // Keep the hint even when the body is shortened to fit the padded payload.
+    fn phone_body(&self, limit: usize) -> String {
+        let hint = match self.card {
+            Some(CardTarget::One(_)) => "Open Muster on your computer to act on it.",
+            Some(CardTarget::Summary) => "Open Muster on your computer to act on them.",
+            None => return clip_chars(&self.body, limit),
+        };
+        let n = limit.saturating_sub(hint.len() + 2);
+        if n == 0 {
+            return hint.into();
+        }
+        format!("{} {hint}", clip_chars(&self.body, n))
+    }
 }
 
 fn clip_chars(s: &str, n: usize) -> String {
@@ -401,9 +427,14 @@ fn clip_chars(s: &str, n: usize) -> String {
 pub fn payload(a: &Alert, at: i64) -> Vec<u8> {
     let (mut title_n, mut body_n) = (120usize, 400usize);
     loop {
-        let v = json!({
+        let mut v = json!({
             "v": 1,
-            "kind": if a.session_id.is_some() { "session" } else { "test" },
+            "kind": match a.card {
+                Some(CardTarget::One(_)) => "card",
+                Some(CardTarget::Summary) => "cards",
+                None if a.session_id.is_some() => "session",
+                None => "test",
+            },
             "session_id": a.session_id,
             "channel_id": a.channel_id,
             "state": a.state.map(|s| s.as_str()),
@@ -411,8 +442,11 @@ pub fn payload(a: &Alert, at: i64) -> Vec<u8> {
             "state_seq": a.state_seq,
             "at": at,
             "title": clip_chars(&a.title, title_n),
-            "body": clip_chars(&a.body, body_n),
+            "body": a.phone_body(body_n),
         });
+        if let Some(CardTarget::One(id)) = a.card {
+            v["card_id"] = json!(id);
+        }
         let bytes = v.to_string().into_bytes();
         // One byte for the RFC 8291 delimiter.
         if bytes.len() < PADDED_LEN || (title_n == 0 && body_n == 0) {
@@ -568,7 +602,7 @@ pub async fn deliver(vapid: &Vapid, sub: &Subscription, alert: &Alert, allow: &[
         Ok(f) => f,
         Err(e) => return Outcome::Failed(format!("writing the alert: {e}")),
     };
-    let topic = alert.session_id.map(|s| format!("muster-s{s}"));
+    let topic = alert.topic();
     let auth_header = vapid.authorization(&endpoint.origin, &subject(), now_ms() / 1000);
     let result = match push_config(&sub.endpoint, &auth_header, topic.as_deref(), &file.0.to_string_lossy()) {
         Ok(config) => curl_post(config, "=https").await,
@@ -651,7 +685,11 @@ pub fn ntfy_config(url: &str, alert: &Alert, click: Option<&str>) -> Result<Stri
     if let Some(click) = click {
         c.push_str(&format!("header = {}\n", curl_quote(&format!("Click: {click}"))?));
     }
-    let body = clip_chars(&alert.body.replace(['\n', '\r', '\t'], " "), 400);
+    let body = if alert.card.is_some() {
+        alert.phone_body(400)
+    } else {
+        clip_chars(&alert.body.replace(['\n', '\r', '\t'], " "), 400)
+    };
     // `data-raw`, never `data-binary`/`data`: those read a file when the text starts with `@`,
     // and the text is a session's state detail, which an agent's output shapes.
     c.push_str(&format!("data-raw = {}\n", curl_quote(&body)?));
@@ -758,7 +796,8 @@ fn ntfy_url() -> Option<String> {
 /// Phone alerts (one sink of src/notify.rs). Never blocks the notify loop: each request runs in
 /// its own task under [`ADMISSION`].
 pub struct Sink {
-    hub: Arc<Hub>,
+    // The hub owns the sinks. Only in-flight deliveries keep it alive.
+    hub: std::sync::Weak<Hub>,
     adm: &'static Admission,
 }
 
@@ -769,16 +808,21 @@ impl Sink {
         if n > 0 {
             tracing::info!("deleted {n} phone alert bodies a stopped backend left behind");
         }
-        Sink { hub, adm: &ADMISSION }
+        Sink { hub: Arc::downgrade(&hub), adm: &ADMISSION }
+    }
+
+    pub fn has_targets(&self) -> bool {
+        ntfy_url().is_some() || self.hub.upgrade().is_some_and(|hub| hub.devices().has_live_push())
     }
 
     /// Send `alert` to every live device that has alerts on (and to ntfy when configured).
     pub fn send(&self, alert: Alert) {
+        let Some(hub) = self.hub.upgrade() else { return };
         if let Some(url) = ntfy_url() {
             match self.adm.reserve() {
                 None => tracing::warn!("ntfy alert dropped ({QUEUE_MAX} alert requests already waiting)"),
                 Some(ticket) => {
-                    let (hub, alert) = (self.hub.clone(), alert.clone());
+                    let (hub, alert) = (hub.clone(), alert.clone());
                     tokio::spawn(async move {
                         let _permit = ticket.admit().await;
                         ntfy(&hub, &url, &alert).await;
@@ -786,7 +830,7 @@ impl Sink {
                 }
             }
         }
-        let targets = self.hub.devices().push_targets(self.hub.store());
+        let targets = hub.devices().push_targets(hub.store());
         if targets.is_empty() {
             return;
         }
@@ -800,7 +844,7 @@ impl Sink {
                 tracing::warn!("device {device}: phone alert dropped ({QUEUE_MAX} alert requests already waiting)");
                 continue;
             };
-            let (hub, alert, allow) = (self.hub.clone(), alert.clone(), allow.clone());
+            let (hub, alert, allow) = (hub.clone(), alert.clone(), allow.clone());
             tokio::spawn(async move {
                 deliver_admitted(&hub, ticket, device, &sub, || deliver(vapid, &sub, &alert, &allow)).await;
             });
@@ -855,6 +899,7 @@ where
         map.insert(device, now);
     }
     let alert = Alert {
+        card: None,
         session_id: None,
         channel_id: None,
         state: None,
@@ -959,6 +1004,7 @@ mod tests {
         let ua_public = public_bytes(&ua_secret);
         let auth: [u8; 16] = rand::random();
         let mk = |title: &str, body: &str| Alert {
+            card: None,
             session_id: Some(7),
             channel_id: Some(2),
             state: Some(crate::model::AgentState::NeedsApproval),
@@ -1114,7 +1160,7 @@ mod tests {
         ] {
             assert!(check_endpoint(bad, &a).is_err(), "{bad:?} should be refused");
         }
-        let n = Alert { session_id: None, channel_id: None, state: None, state_since: 0, state_seq: 0, title: "t".into(), body: "b".into() };
+        let n = Alert { card: None, session_id: None, channel_id: None, state: None, state_since: 0, state_seq: 0, title: "t".into(), body: "b".into() };
         assert!(ntfy_config("https://ntfy.example.org/m[1-3]", &n, None).unwrap().starts_with("globoff\n"));
     }
 
@@ -1319,8 +1365,35 @@ mod tests {
     }
 
     #[test]
+    fn card_topics_and_hints_survive_phone_payload_clipping() {
+        let mut a = Alert {
+            card: Some(CardTarget::One(7)), session_id: None, channel_id: None, state: None,
+            state_since: 1, state_seq: 0, title: "Review".into(), body: "📦".repeat(1000),
+        };
+        for (target, topic, kind) in [
+            (CardTarget::One(7), "muster-c7", "card"),
+            (CardTarget::Summary, "muster-cards", "cards"),
+        ] {
+            a.card = Some(target);
+            assert_eq!(a.topic().as_deref(), Some(topic));
+            let bytes = payload(&a, 2);
+            assert!(bytes.len() < PADDED_LEN);
+            let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(v["kind"], kind);
+            assert_eq!(v.get("card_id").is_some(), kind == "card");
+            assert!(v["body"].as_str().unwrap().contains("Open Muster on your computer"));
+            assert!(ntfy_config("https://example.org/demo", &a, None).unwrap().contains("on your computer"));
+        }
+        a.card = None;
+        a.session_id = Some(7);
+        assert_eq!(a.topic().as_deref(), Some("muster-s7"));
+        assert!(!a.phone_body(400).contains("computer"));
+    }
+
+    #[test]
     fn ntfy_config_encodes_the_title() {
         let a = Alert {
+            card: None,
             session_id: Some(4),
             channel_id: None,
             state: None,

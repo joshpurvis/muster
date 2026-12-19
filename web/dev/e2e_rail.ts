@@ -116,6 +116,15 @@ try {
   await b.wait(`!document.querySelector('${only}')`);
   await rpc("schedule.pause", { id: scheduleId, on: true });
   await b.wait(combined);
+  // Leave the card open past a paused trigger's end without a fresh status event.
+  const end = Date.now() + 1500;
+  await rpc("schedule.update", { id: scheduleId, when: { kind: "url", name: "launch" }, ends_at: end });
+  await b.wait(`globalThis.__muster.schedules.value.some(s => s.id === ${scheduleId} && s.ends_at === ${end})`);
+  await b.wait(combined);
+  await b.wait(`!document.querySelector('.a-resume') && !document.querySelector('${only}')`);
+  if (Date.now() < end) throw new Error("Resume disappeared before the schedule ended");
+  await rpc("schedule.update", { id: scheduleId, when: { kind: "cron", cron: "0 9 * * *" }, ends_at: null });
+  await b.wait(combined);
   await wait(".step input");
   await b.click(".cbtn");
   await wait(".cbtn.done");

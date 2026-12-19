@@ -5894,6 +5894,19 @@ body.dragging .panel-view { pointer-events: none; }
   margin-top: -4px;
 }
 
+.sch-limits {
+  grid-template-columns: repeat(2, minmax(0, 2fr)) minmax(84px, 1fr);
+}
+
+.sch-limits .field input {
+  min-width: 0;
+  width: 100%;
+}
+
+@media (max-width: 620px) {
+  .sch-limits { grid-template-columns: 1fr; }
+}
+
 .sch-settings-dlg {
   width: 480px;
 }
@@ -5989,6 +6002,15 @@ fieldset.sch-then > legend {
 
 .sch-chip.sch-watch {
   cursor: help;
+}
+
+.sch-window {
+  display: block;
+  color: var(--text-muted);
+  font-size: 11px;
+  line-height: 1.45;
+  font-variant-numeric: tabular-nums;
+  white-space: normal;
 }
 
 .sch-watch-detail {

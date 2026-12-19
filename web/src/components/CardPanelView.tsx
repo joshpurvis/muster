@@ -5,6 +5,7 @@ import { parseCardTab } from "../layout/tree.ts";
 import { rpc } from "../rpc.ts";
 import { REFRESH_EVERY_MS, refreshPrs, resultIssues, stillWaits } from "../prs.ts";
 import { draftFor, notDelivered } from "../questions.ts";
+import { canResumeFromCard } from "../schedules.ts";
 import { schedules, toast } from "../state.ts";
 import { startCard } from "../actions.ts";
 import { copyText } from "../util.ts";
@@ -197,9 +198,18 @@ function CardBody({ c }: { c: Item }) {
   const delivery = q?.answer?.delivery;
   const failed = notDelivered(delivery);
   const action = a?.primary_action;
-  const resume = open && a?.resume_schedule_id != null
-    ? schedules.value.find((s) => s.id === a.resume_schedule_id && s.status === "paused")
+  const resumable = () => open && a?.resume_schedule_id != null
+    ? schedules.value.find((s) => s.id === a.resume_schedule_id && canResumeFromCard(s, Date.now()))
     : undefined;
+  const resume = resumable();
+  // Refresh at the boundary even if no schedule event arrives between card clock ticks.
+  const until = Math.min(resume?.ends_at ?? Infinity, resume?.expires_at ?? Infinity);
+  useEffect(() => {
+    const delay = until - Date.now();
+    if (delay > 2_147_483_647) return;
+    const timer = setTimeout(() => clock.value = Date.now(), Math.max(0, delay));
+    return () => clearTimeout(timer);
+  }, [until, now]);
   const label = completionLabel(action?.label, !!resume);
   const actionLink = action?.url && (
     <button
@@ -411,7 +421,7 @@ function CardBody({ c }: { c: Item }) {
                     class="btn primary"
                     aria-label={label}
                     data-tip={resume ? `Resume “${resume.name}” when marking this card done` : undefined}
-                    onClick={() => void update(c, "complete", resume ? { resume_schedule: true } : {})}
+                    onClick={() => void update(c, "complete", resume && resumable() ? { resume_schedule: true } : {})}
                   >
                     <IconCheck size={14} />
                     <span>{label}</span>

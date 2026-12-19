@@ -671,6 +671,10 @@ export interface Schedule {
   note_title: string | null;
   quiet_hours: boolean;
   daily_cap: number | null;
+  starts_at?: number | null;
+  ends_at?: number | null;
+  max_runs?: number | null;
+  runs_completed?: number;
   paused: boolean;
   /** The next slot will be skipped. */
   skip_next: boolean;
@@ -788,6 +792,7 @@ export interface SchedulePreview {
   quiet_hours_default: boolean;
   missed_default: "run_once" | "skip";
   expires: boolean;
+  expiry_warning?: string | null;
   /** A trigger (no times to list). */
   trigger?: boolean;
   /** A note trigger whose note doesn't allow triggers yet. */

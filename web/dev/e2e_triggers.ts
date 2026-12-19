@@ -58,6 +58,9 @@ export async function triggerChecks(a: Browser, { shots, ok, check }: TriggerCtx
 
   // ---- A note, and its "Allow triggers" switch in the status line: off by default
   await palette("new note");
+  // Focus the new editor explicitly after returning from the schedule and agent dialogs.
+  await a.wait("!!document.querySelector('.note-tab.active') && !!document.querySelector('textarea.note-text')", 5000);
+  await a.click("textarea.note-text");
   await a.wait(`!!document.querySelector('.note-tab.active') && document.activeElement?.matches('textarea.note-text')`, 5000);
   const noteId: number = await a.eval(`Number(document.querySelector('textarea.note-text').dataset.noteId)`);
   await a.type("Ideas\n- a calmer cold-cache bar");

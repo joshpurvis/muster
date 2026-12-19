@@ -736,6 +736,7 @@ fn hold_on(s: &mut Schedule, text: &str, payload: Option<String>, at: i64, debou
     {
         let id = s.id;
         ensure!(s.when.is_trigger(), "schedule {id} isn't a trigger");
+        if !s.allows(now) { return Ok(()); }
         let floor = s.last_fired.map_or(i64::MIN, |t| t + plan::MIN_GAP_MS);
         let ev = s.event.get_or_insert_with(|| PendingEvent { at: now, ..Default::default() });
         ev.count += 1;
@@ -933,7 +934,7 @@ fn gh_bin() -> String {
 /// Is this trigger worth watching now (not paused, not expired)? A paused or expired trigger
 /// costs nothing: no reads, no `gh`.
 fn watching(hub: &Hub, s: &Schedule, settings: &super::Settings) -> bool {
-    if s.paused || settings.paused || s.waiting_approval() {
+    if s.paused || settings.paused || s.waiting_approval() || !s.allows(hub.schedules.now()) {
         return false;
     }
     let Some(agent) = hub.agents().by_id(s.agent_id) else { return false };

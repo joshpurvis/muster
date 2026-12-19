@@ -1,10 +1,12 @@
 import {
   blankWhen,
+  canResumeFromCard,
   defaultOnce,
   defaultScheduleAgent,
   draftOfWhen,
   expiresLabel,
   localInput,
+  windowLabel,
   nextLabel,
   nextWhen,
   noteChoice,
@@ -51,7 +53,8 @@ import {
   waitingProposals,
   thenSteps,
 } from "./schedules.ts";
-import type { Agent, Schedule, ScheduleRun, Then, WhenInput } from "./types.ts";
+import { scheduleMock } from "../dev/mock_schedules.ts";
+import type { Agent, Schedule, SchedulePreview, ScheduleRun, Then, WhenInput } from "./types.ts";
 
 function eq<T>(a: T, b: T, msg = "") {
   const x = JSON.stringify(a), y = JSON.stringify(b);
@@ -282,6 +285,81 @@ const sched = (p: Partial<Schedule>): Schedule => ({
   ...p,
 });
 
+Deno.test("window labels use the schedule zone and the remaining automatic runs", () => {
+  const s = sched({
+    starts_at: Date.UTC(2026, 11, 26, 1), ends_at: Date.UTC(2027, 0, 2, 1), tz: "America/New_York",
+    max_runs: 7, runs_completed: 3,
+  });
+  eq(windowLabel(s), "Starts 25 Dec · Ends 1 Jan · 3 / 7 runs");
+  eq(proposalFacts(s).find((x) => x.label === "Limits")?.value,
+    "Starts 25 Dec 2026 20:00 · Ends 1 Jan 2027 20:00 · America/New_York · 3 / 7 runs");
+  eq(nextLabel(s, s.ends_at!).text, "finished");
+  eq(nextLabel({ ...s, runs_completed: 7 }, NOW).text, "finished");
+  eq(windowLabel(sched({})), "");
+});
+
+Deno.test("a stale paused card cannot resume a finished schedule", () => {
+  const s = sched({ status: "paused", paused: true, ends_at: NOW + 1, max_runs: 2, runs_completed: 1 });
+  eq(canResumeFromCard(s, NOW), true);
+  eq(canResumeFromCard(s, NOW + 1), false);
+  eq(canResumeFromCard({ ...s, runs_completed: 2 }, NOW), false);
+  eq(canResumeFromCard({ ...s, runs_completed: 3 }, NOW), false);
+  eq(canResumeFromCard({ ...s, status: "done" }, NOW), false);
+  eq(canResumeFromCard({ ...s, expires_at: NOW }, NOW), false);
+  eq(canResumeFromCard({ ...s, next_run: null }, NOW), false);
+  eq(canResumeFromCard({ ...s, trigger: true, next_run: null }, NOW), true);
+});
+
+function windowMock() {
+  let id = 10;
+  return scheduleMock({
+    now: () => Date.UTC(2027, 0, 1, 9),
+    nextId: () => ++id,
+    broadcast: () => {},
+    agents: () => [
+      { id: 1, name: "worker", kind: "codex", provider: "subscription", accepts_origins: ["schedule"] },
+      { id: 2, name: "digest", kind: "claude", provider: "subscription", accepts_origins: ["schedule"] },
+    ],
+    sendMessage: () => ({ id: ++id }),
+    reply: () => {},
+    note: () => ({ id: 1, title: "Summary" }),
+    noteTitle: () => null,
+    noteTriggers: () => false,
+  });
+}
+
+Deno.test("mock counts failed and ended automatic turns only after delivery", () => {
+  const mock = windowMock();
+  const s = mock.seed({ agent: "worker", prompt: "Review", when: { kind: "cron", cron: "@daily" }, max_runs: 3 }, 10_000, [
+    { slot: 1, outcome: "failed", delivered: false },
+    { slot: 2, outcome: "failed", delivered: true },
+    { slot: 3, outcome: "ended", delivered: false },
+    { slot: 4, outcome: "ended", delivered: true },
+    { slot: 5, outcome: "replied", kind: "manual" },
+    { slot: 6, outcome: "replied", kind: "chain" },
+    { slot: 7, outcome: "skipped" },
+    { slot: 8, outcome: "refused" },
+  ]);
+  eq(s.runs_completed, 2);
+  mock.handle("schedule.mock_fail", { id: s.id, outcome: "failed" });
+  eq(s.runs_completed, 2);
+  mock.handle("schedule.mock_fail", { id: s.id, outcome: "ended", delivered: true });
+  eq(s.runs_completed, 3);
+  eq(s.next_run, null);
+});
+
+Deno.test("mock previews expiry at the first slot and estimates the later phase", () => {
+  const mock = windowMock();
+  const phase = { agent: "digest", prompt: "Review", when: { kind: "cron", cron: "0 9 * * *" }, starts_at: "2027-01-07T12:00" };
+  const preview = mock.handle("schedule.preview", phase) as SchedulePreview;
+  eq(preview.next[0], Date.UTC(2027, 0, 8, 9));
+  eq(preview.expiry_warning?.includes("expire before it starts"), true);
+  const later = { ...phase, agent: "worker", starts_at: "2027-01-08T12:00" };
+  mock.propose(later, "worker", "Next phase", 0);
+  const list = mock.handle("schedule.list", {}) as { schedules: Schedule[] };
+  eq(list.schedules[0].estimate?.text, "First run Sat 9 Jan 2027 at 09:00 UTC; none in the coming week.");
+});
+
 Deno.test("a row's next-run line", () => {
   eq(nextLabel(sched({}), NOW), { text: "next: tomorrow 09:00", tone: "next" });
   eq(nextLabel(sched({ next_run: at(2026, 10, 20, 14, 0) }), NOW).text, "next: today 14:00");
@@ -347,6 +425,11 @@ Deno.test("Save sends only what changed", () => {
     daily_cap: 4,
   };
   eq(schedulePatch(before, same), {});
+  const limits = { starts_at: 123456, ends_at: 654321, max_runs: 7 };
+  const clear = { starts_at: null, ends_at: null, max_runs: null };
+  eq(schedulePatch({ ...before, ...limits }, { ...same, ...limits }), {});
+  eq(schedulePatch({ ...before, ...limits }, { ...same, ...clear }), clear);
+  eq(schedulePatch(before, { ...same, ...limits }), limits);
   eq(schedulePatch(before, { ...same, when: { kind: "cron", cron: "0 10 * * 1-5" } }), {
     when: { kind: "cron", cron: "0 10 * * 1-5" },
   });

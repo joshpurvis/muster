@@ -40,7 +40,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::plan::{self, DAY_MS, MINUTE_MS};
-use super::{Conversation, MadeBy, MadeKind, NoteChoice, Schedule, ScheduleInput, When, WhenInput, cron};
+use super::{At, Conversation, MadeBy, MadeKind, NoteChoice, Schedule, ScheduleInput, When, WhenInput, cron};
 use crate::agents::{Agent, Origin};
 use crate::hub::Hub;
 use crate::model::*;
@@ -163,6 +163,7 @@ impl AgentSchedule {
 }
 
 fn is_live(hub: &Hub, s: &Schedule, runs_at: Option<i64>, now: i64) -> bool {
+    if s.finished(now) { return false; }
     if s.waiting_approval() { return true; }
     if runs_at.is_none() && !s.when.is_trigger() { return false; }
     let Some(a) = hub.agents().by_id(s.agent_id) else { return false };
@@ -178,7 +179,7 @@ fn agent_schedules(hub: &Hub, agent: i64) -> anyhow::Result<Vec<AgentSchedule>> 
     for s in list {
         let made = s.made_by.as_ref().is_some_and(|m| m.agent_id == agent);
         if !made && s.agent_id != agent { continue; }
-        let runs_at = if s.waiting_approval() { None } else { s.next_run.or_else(|| pending.get(&s.id).copied()) };
+        let runs_at = if s.waiting_approval() || s.finished(now) { None } else { s.next_run.or_else(|| pending.get(&s.id).copied()) };
         let counts = made && is_live(hub, &s, runs_at, now);
         result.push(AgentSchedule { schedule: s, runs_at, counts });
     }
@@ -209,13 +210,6 @@ fn check_live_limit(mine: &[AgentSchedule]) -> anyhow::Result<()> {
 
 /// When, as an agent gives it: exactly one of a cron line, a one-off time (`YYYY-MM-DDTHH:MM`
 /// in `tz`, or unix ms) or minutes from now.
-#[derive(Debug, Clone, Deserialize)]
-#[serde(untagged)]
-enum At {
-    Ms(i64),
-    Local(String),
-}
-
 fn when_of(cron: Option<String>, at: Option<At>, in_minutes: Option<i64>, now: i64) -> anyhow::Result<WhenInput> {
     let given = cron.is_some() as u8 + at.is_some() as u8 + in_minutes.is_some() as u8;
     ensure!(given == 1, "give exactly one of cron (e.g. \"0 16 * * 5\"), at (\"YYYY-MM-DDTHH:MM\") or in_minutes");
@@ -253,7 +247,13 @@ fn brief(hub: &Hub, s: &Schedule, counts: bool) -> Value {
         "prompt": s.prompt,
         "when": full["reading"],
         "status": full["status"],
-        "next_run": s.next_run.map(|t| local(s, t)),
+        "next_run": full["next_run"].as_i64().map(|t| local(s, t)),
+        "tz": s.tz,
+        "starts_at": s.starts_at,
+        "ends_at": s.ends_at,
+        "max_runs": s.max_runs,
+        "runs_completed": s.runs_completed,
+        "estimate": full["estimate"]["text"],
         "made_by": s.made_by.as_ref().map(|m| json!({"agent": m.agent, "kind": m.kind, "approved": m.approved_at.is_some()})),
         "counts_toward_limit": counts,
         "last_run": full["last_run"].get("outcome"),
@@ -390,6 +390,9 @@ pub fn tool(hub: &Hub, caller: SessionId, name: &str, args: Value) -> anyhow::Re
                 quiet_hours: Option<bool>,
                 #[serde(default)]
                 daily_cap: Option<u32>,
+                starts_at: Option<At>,
+                ends_at: Option<At>,
+                max_runs: Option<u32>,
                 #[serde(default)]
                 note_id: Option<NoteId>,
                 /// A schedule this one replaces: the human's click on Approve pauses it too.
@@ -414,8 +417,10 @@ pub fn tool(hub: &Hub, caller: SessionId, name: &str, args: Value) -> anyhow::Re
                 None => me.clone(),
             };
             let _making = hub.schedules.made.making.lock();
-            let mine = live_made(hub, me.id)?;
-            let waiting = mine.iter().filter(|s| s.proposed()).count();
+            let schedules = agent_schedules(hub, me.id)?;
+            // A proposal past its end frees a live place but still occupies an approval card.
+            let waiting = schedules.iter().filter(|s| s.proposed() && s.schedule.made_by.as_ref().is_some_and(|m| m.agent_id == me.id)).count();
+            let mine: Vec<_> = schedules.into_iter().filter(|s| s.counts).collect();
             ensure!(waiting < PROPOSALS_WAITING_MAX, "{waiting} of your proposals are already waiting for the human (at most {PROPOSALS_WAITING_MAX})");
             check_live_limit(&mine)?;
             let today = made_today(hub, me.id, MadeKind::Proposal, now);
@@ -432,6 +437,9 @@ pub fn tool(hub: &Hub, caller: SessionId, name: &str, args: Value) -> anyhow::Re
                 conversation: p.conversation,
                 quiet_hours: p.quiet_hours,
                 daily_cap: p.daily_cap.map(Some),
+                starts_at: p.starts_at.map(Some),
+                ends_at: p.ends_at.map(Some),
+                max_runs: p.max_runs.map(Some),
                 note: p.note_id.map(|id| Some(NoteChoice::Id { id })),
                 ..Default::default()
             };
@@ -534,31 +542,49 @@ pub fn estimate(hub: &Hub, agent: &Agent, s: &Schedule, now: i64) -> Value {
     let quiet = super::quiet_of(&settings);
     let tz = cron::zone(&s.tz).unwrap_or(jiff::tz::TimeZone::UTC);
     let per_day_cap = s.daily_cap.unwrap_or(u32::MAX).min(settings.unattended_cap);
+    let horizon = now + 7 * DAY_MS;
+    let expiry = plan::expiry_if_approved(s, &f, now);
+    let mut first = None;
     let (week, busiest) = match &s.when {
-        When::Once { at } => (Some(u32::from(*at > now || s.waiting_approval())), Some(1)),
+        _ if s.finished(now) => (Some(0), Some(0)),
+        When::Once { at } => {
+            first = (*at > now && s.allows(*at)).then_some(*at);
+            let n = u32::from(first.is_some_and(|t| t <= horizon));
+            (Some(n), Some(n))
+        }
         When::Cron { cron: line } => match cron::Cron::parse(line) {
             Ok(c) => {
                 let mut days: std::collections::BTreeMap<String, u32> = Default::default();
-                let mut t = now;
+                let mut t = s.starts_at.map_or(now, |a| now.max(a.saturating_sub(1)));
+                let mut total = 0;
                 for _ in 0..(7 * 24 * 4 + 8) {
                     let Some(n) = c.next_after(&tz, t) else { break };
-                    if n > now + 7 * DAY_MS {
+                    if !s.allows(n) || total >= s.remaining() {
+                        break;
+                    }
+                    first.get_or_insert(n);
+                    if n > horizon || expiry.is_some_and(|end| n >= end) {
                         break;
                     }
                     t = n;
                     if s.quiet_hours && quiet.contains(n) {
                         continue;
                     }
-                    *days.entry(cron::format(&tz, n, "%Y-%m-%d")).or_default() += 1;
+                    let day = days.entry(cron::format(&tz, n, "%Y-%m-%d")).or_default();
+                    if *day < per_day_cap {
+                        *day += 1;
+                        total += 1;
+                    }
                 }
-                let capped: Vec<u32> = days.values().map(|n| (*n).min(per_day_cap)).collect();
-                (Some(capped.iter().sum()), capped.iter().max().copied().or(Some(0)))
+                (Some(total), Some(days.values().copied().max().unwrap_or(0)))
             }
             Err(_) => (None, None),
         },
         // A trigger runs when its event comes: at most its daily cap.
-        _ => (None, s.daily_cap.map(|c| c.min(settings.unattended_cap))),
+        _ => (None, s.daily_cap.or(s.max_runs).map(|_| per_day_cap.min(s.remaining()))),
     };
+    let warning = plan::expiry_warning(s, &f, first, now);
+    let later = first.filter(|&t| t > horizon && s.starts_at.is_some());
     let billing = if f.subscription_claude {
         "claude_subscription"
     } else if crate::spend::bills_openrouter(hub, agent) {
@@ -577,6 +603,10 @@ pub fn estimate(hub: &Hub, agent: &Agent, s: &Schedule, now: i64) -> Value {
     let zone = s.tz.trim().replace('_', " ");
     let mut lines = Vec::new();
     lines.push(match (&s.when, week, busiest) {
+        _ if s.finished(now) => "Finished.".to_string(),
+        _ if let Some(message) = warning => message.to_string(),
+        _ if let Some(t) = later => format!("First run {}; none in the coming week.", local(s, t)),
+        (When::Once { .. }, _, _) if first.is_none() => "No run within the remaining window.".to_string(),
         (When::Once { at }, _, _) if other_zone => format!(
             "One run, {} {} time ({} here).",
             cron::format(&tz, *at, "%a %-d %b at %H:%M"),
@@ -593,6 +623,18 @@ pub fn estimate(hub: &Hub, agent: &Agent, s: &Schedule, now: i64) -> Value {
         (_, None, Some(b)) => format!("Runs when its event comes, at most {b} a day."),
         _ => "Runs when its event comes.".to_string(),
     });
+    // Cards already show a separate Limits row. Include the dates and progress in the
+    // standalone text that the CLI and MCP tools receive.
+    let mut limits = String::new();
+    if let Some(t) = s.starts_at {
+        limits.push_str(&format!(" Starts {}.", local(s, t)));
+    }
+    if let Some(t) = s.ends_at {
+        limits.push_str(&format!(" Ends {} (exclusive).", local(s, t)));
+    }
+    if let Some(max) = s.max_runs {
+        limits.push_str(&format!(" {} of {max} runs completed.", s.runs_completed));
+    }
     lines.push(match billing {
         "claude_subscription" => format!(
             "Uses your Claude subscription ({} is opted in to scheduled work){}; quiet hours {}.",
@@ -621,7 +663,7 @@ pub fn estimate(hub: &Hub, agent: &Agent, s: &Schedule, now: i64) -> Value {
         "recent_unattended_7d": recent,
         // How often, what pays for it, the caps that bound it: one sentence each.
         "lines": lines,
-        "text": lines.join(" "),
+        "text": format!("{}{limits}", lines.join(" ")),
     })
 }
 

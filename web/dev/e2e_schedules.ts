@@ -3,8 +3,8 @@
 // Pause all and Scheduling settings. Also runs alone against the mock, for quick iteration:
 //
 //   deno task build:dev && MOCK_PORT=17761 deno task mock &
-//   deno run --allow-net=127.0.0.1 --allow-run=chromium --allow-read=<shots> --allow-write=<shots>,/tmp \
-//     dev/e2e_schedules.ts http://127.0.0.1:17761/#token=dev <shots-dir>
+//   deno run --allow-net=127.0.0.1 --allow-run=chromium --allow-write=<shots> \
+//     dev/e2e_schedules.ts http://127.0.0.1:17761/#token=dev <shots-dir> [browser-profile-dir]
 import { type Browser, launch } from "./cdp.ts";
 import { triggerChecks } from "./e2e_triggers.ts";
 
@@ -53,7 +53,9 @@ export async function scheduleChecks(a: Browser, { shots, ok, check }: ScheduleC
     return `.sch-row[data-schedule="${await a.eval(`${row(name)}?.dataset.schedule`)}"]`;
   };
   const openMenu = async (name: string) => {
-    await a.click(`${await rowSel(name)} .sch-more`);
+    const more = `${await rowSel(name)} .sch-more`;
+    // The card can move while focus returns from a dialog. Activate the row's own button.
+    await a.eval(`document.querySelector(${js(more)}).click()`);
     await a.wait(`!!document.querySelector('.menu')`, 2000);
   };
   const setValue = (sel: string, v: string, ev = "input") =>
@@ -135,6 +137,12 @@ export async function scheduleChecks(a: Browser, { shots, ok, check }: ScheduleC
   );
   await a.wait(`document.querySelector('.sch-quiet-toggle')?.checked === true`, 2000);
   await shot("new-schedule-claude", ".sch-dlg", 8);
+  await setValue(".sch-prompt", "Review the weekly digest.");
+  await a.eval("document.querySelector('.sch-dlg .dlg-more').click()");
+  await a.wait("!!document.querySelector('.sch-start')", 1000);
+  await setValue(".sch-start", "2035-01-01T00:00");
+  await a.wait("document.querySelector('.sch-expiry-warning')?.textContent.includes('expire before it starts')", 3000);
+  check(await a.eval("document.querySelector('.sch-dlg button[type=submit]').disabled"), "a late Claude start cannot be saved");
   await a.key("Escape");
   await a.wait(`!document.querySelector('.sch-dlg')`, 2000);
   ok("New schedule… in an agent's menu preselects it; a Claude subscription agent shows the warning, quiet hours on");
@@ -185,12 +193,24 @@ export async function scheduleChecks(a: Browser, { shots, ok, check }: ScheduleC
   check((await a.eval(`document.querySelector('.sch-tz').value`)).length > 0, "the time zone defaults to this browser's");
   await a.eval(`document.querySelector('.sch-dlg .dlg-body').scrollTop = 1e6`);
   await shot("new-schedule-dialog-options", ".sch-dlg", 8);
+  await setValue(".sch-tz", "UTC");
+  await setValue(".sch-end", "2020-01-01T00:00");
+  await a.wait("document.querySelector('.sch-limit-hint.field-bad')?.textContent.includes('No run falls')", 3000);
+  check(await a.eval("document.querySelector('.sch-dlg button[type=submit]').disabled"), "an empty window cannot be saved");
+  await setValue(".sch-start", "2035-01-01T00:00");
+  await setValue(".sch-end", "2034-12-31T00:00");
+  await a.wait("document.querySelector('.sch-dlg button[type=submit]').disabled", 1000);
+  await setValue(".sch-end", "2035-01-15T00:00");
+  await setValue(".sch-max-runs", "2");
+  await a.wait("document.querySelectorAll('.sch-next-run').length === 2", 3000);
   const before: number = await a.eval(`${M}.schedules.value.length`);
   await a.click(".sch-dlg button[type=submit]");
   await a.wait(`!document.querySelector('.sch-dlg') && ${M}.schedules.value.length === ${before + 1}`, 3000);
   const made: any = await a.eval(`${M}.schedules.value.find((s) => s.name === 'Check the open issues and post the three oldest.')`);
   check(made && made.agent === "worker" && made.when.cron === "0 9 * * 1-5", `created as typed: ${JSON.stringify(made?.when)}`);
   await a.wait(`!!${row(made.name)}`, 2000);
+  check(made.next_run >= made.starts_at && made.next_run < made.ends_at && made.max_runs === 2, "created inside the window");
+  check(await a.eval(`${row(made.name)}.querySelector('.sch-window').textContent.includes('0 / 2 runs')`), "run progress on row");
   ok("New schedule: Codex first and preselected, Claude without Schedule disabled; Weekdays 09:00 reads and previews; created");
 
   // ---- Run now from the menu: a run in the history, then its reply opens in the message overlay
@@ -265,6 +285,13 @@ export async function scheduleChecks(a: Browser, { shots, ok, check }: ScheduleC
   await a.wait(`!!document.querySelector('.sch-dlg')`, 2000);
   check(await a.eval(`document.querySelector('.sch-preset select').value`) === "weekdays", "Weekdays again");
   check(await a.eval(`document.querySelector('.sch-agent-fixed')?.textContent.includes('worker')`), "the agent is fixed");
+  check(await a.eval("document.querySelector('.sch-start').value === '2035-01-01T00:00'"), "edit restores the local start");
+  check(await a.eval("document.querySelector('.sch-limit-hint').textContent.includes('0 completed')"), "the hint includes progress");
+  check(await a.eval("[...document.querySelectorAll('.sch-limits .field-label')].map(el => el.textContent).join() === 'Start (UTC),End (UTC),Max runs'"),
+    "both date labels use the schedule time zone");
+  await setValue(".sch-start", "");
+  await setValue(".sch-end", "");
+  await setValue(".sch-max-runs", "");
   await setValue(".sch-time", "10:30");
   await a.wait(`document.querySelector('.sch-reading')?.textContent === 'At 10:30, Monday to Friday'`, 3000);
   await a.click(".sch-dlg button[type=submit]");
@@ -273,6 +300,20 @@ export async function scheduleChecks(a: Browser, { shots, ok, check }: ScheduleC
     (await R("schedule.list", {})).schedules.find((s: any) => s.id === made.id).when.cron === "30 10 * * 1-5",
     "Save sent the new time",
   );
+  const edited = (await R("schedule.list", {})).schedules.find((s: any) => s.id === made.id);
+  check(edited.starts_at === null && edited.ends_at === null && edited.max_runs === null, "edit cleared all three limits");
+  await R("schedule.update", { id: made.id, ends_at: Date.now() - 1000 });
+  await a.wait(`${row(made.name)}.querySelector('.sch-next')?.textContent === 'finished'`, 2000);
+  await openMenu(made.name);
+  check(await menuItem("Edit…"), "a finished schedule can be edited");
+  await a.wait("document.querySelector('.sch-next-runs')?.textContent.includes('No run coming up')", 3000);
+  check(await a.eval("!document.querySelector('.sch-dlg button[type=submit]').disabled"), "an unchanged finished window allows edits");
+  await setValue(".sch-end", "2020-01-01T00:00");
+  await a.wait("!!document.querySelector('.sch-limit-hint.field-bad')", 3000);
+  check(await a.eval("document.querySelector('.sch-dlg button[type=submit]').disabled"), "a new empty window blocks edits");
+  await a.key("Escape");
+  await a.wait("!document.querySelector('.sch-dlg')", 2000);
+  ok("schedule limits constrain previews, survive an edit, clear and show finished at the end");
   // A CLI-made `@daily` with Skip next on: editing only the prompt leaves both alone.
   const cli: any = await R("schedule.create", { agent: "worker", prompt: "Nightly tidy", when: { kind: "cron", cron: "@daily" } });
   await R("schedule.skip", { id: cli.id, on: true });
@@ -313,13 +354,23 @@ export async function scheduleChecks(a: Browser, { shots, ok, check }: ScheduleC
   await a.wait(`!${row(made.name)}`, 2000);
   ok("Edit showed Weekdays and saved a new time; Remove… asked, then removed it");
 
+  const proposed = await R("mock.propose", { agent: "worker", name: "Weekly review" });
+  await R("schedule.update", { id: proposed.id, starts_at: "2035-01-01T00:00", max_runs: 4 });
+  await a.wait(`document.querySelector('.ny-prop[data-schedule="${proposed.id}"]')?.getAttribute('aria-label')?.includes('Starts 1 Jan 2035 00:00 · UTC · 0 / 4 runs')`, 3000);
+  await R("schedule.remove", { id: proposed.id });
+  ok("Needs you reads the proposed window and remaining runs aloud");
+
+  // Return focus to the workspace before the next palette command opens a note.
+  if (await a.eval("!!document.querySelector('.agent-card')")) await a.key("Escape");
+  await a.wait("!document.querySelector('.agent-card')", 2000);
+
   // Phase 2: triggers, the note's "Allow triggers", Then… steps, the spend in settings.
   await triggerChecks(a, { shots, ok, check });
 }
 
 if (import.meta.main) {
-  const [url, shots] = Deno.args;
-  const a = await launch(9345, "/tmp/muster-cdp-sched");
+  const [url, shots, profile = "/tmp/muster-cdp-sched"] = Deno.args;
+  const a = await launch(9345, profile);
   let step = 0;
   try {
     await a.send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-color-scheme", value: "dark" }] });

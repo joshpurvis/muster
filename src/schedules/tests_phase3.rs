@@ -33,6 +33,243 @@ fn no_quiet_hours(f: &Fixture) {
 // ----- proposals -----
 
 #[test]
+fn subscription_expiry_must_follow_the_first_slot() {
+    let now = at("UTC", "2027-01-01T09:00");
+    let f = Fixture::new(now);
+    as_agent(&f, "worker", 41);
+    let expiry = now + plan::EXPIRY_MS;
+    let timing = |start| json!({"agent":"cleo", "tz":"UTC", "starts_at":start, "when":{"kind":"cron","cron":"0 9 * * *"}});
+    let propose = |start| tool(&f, 41, "propose_schedule", json!({
+        "agent":"cleo", "prompt":"Check", "reason":"Trial", "cron":"0 9 * * *", "tz":"UTC", "starts_at":start,
+    }));
+    // Both a start eight days out and one just inside the week with its first slot at expiry.
+    for start in [expiry + plan::DAY_MS, expiry - MIN] {
+        let p = preview(&f.hub, serde_json::from_value(timing(start)).unwrap()).unwrap();
+        assert_eq!(p["expiry_warning"], plan::EXPIRES_BEFORE_START);
+        let mut input = timing(start);
+        input["prompt"] = json!("Check");
+        assert_eq!(f.create(input).unwrap_err().to_string(), plan::EXPIRES_BEFORE_START);
+        assert!(err(propose(start)).contains(plan::EXPIRES_BEFORE_START));
+    }
+    assert!(f.hub.schedules.list().is_empty());
+    let id = propose(expiry - plan::DAY_MS).unwrap()["schedule_id"].as_i64().unwrap();
+    let j = update(&f.hub, serde_json::from_value(json!({"id":id,"starts_at":expiry})).unwrap()).unwrap();
+    assert_eq!(j["estimate"]["lines"][0], plan::EXPIRES_BEFORE_START);
+    assert_eq!(j["estimate"]["runs_per_week"], 0);
+    assert!(err(approve(&f.hub, id, None)).contains(plan::EXPIRES_BEFORE_START));
+    assert!(f.hub.schedules.get(id).unwrap().waiting_approval());
+    // Approving later grants exactly seven days from approval, never from starts_at.
+    f.set(now + MIN);
+    let j = approve(&f.hub, id, None).unwrap();
+    assert_eq!(j["next_run"], expiry);
+    assert_eq!(j["expires_at"], expiry + MIN);
+    // An outside edit does not restart those seven days.
+    f.set(now + plan::DAY_MS);
+    update_held(&f.hub, serde_json::from_value(json!({"id":id, "prompt":"Review","starts_at":expiry + MIN})).unwrap(), WHY).unwrap();
+    assert!(err(approve(&f.hub, id, None)).contains(plan::EXPIRES_BEFORE_START));
+    renew(&f.hub, id, Some(WHY)).unwrap();
+    f.set(now + plan::DAY_MS + MIN);
+    assert_eq!(approve(&f.hub, id, None).unwrap()["expires_at"], expiry + plan::DAY_MS + MIN);
+}
+
+#[test]
+fn later_phases_estimate_the_first_actual_slot_in_the_schedule_zone() {
+    let now = at(LONDON, "2027-01-01T08:00");
+    let f = Fixture::new(now);
+    as_agent(&f, "worker", 41);
+    for (agent, start) in [("worker", "2027-01-08T07:00"), ("orla", "2027-01-09T12:00")] {
+        let r = tool(&f, 41, "propose_schedule", json!({
+            "agent":agent, "tz":LONDON, "prompt":"Review", "reason":"Trial", "cron":"0 9 * * 1", "starts_at":start,
+        })).unwrap();
+        let j = approve(&f.hub, r["schedule_id"].as_i64().unwrap(), None).unwrap();
+        assert_eq!(j["estimate"]["runs_per_week"], 0);
+        assert_eq!(j["estimate"]["lines"][0], "First run Mon 11 Jan 2027 09:00 GMT; none in the coming week.");
+        assert_eq!(j["next_run"], at(LONDON, "2027-01-11T09:00"));
+    }
+    // Subscription one-offs don't expire.
+    let t = now + 8 * plan::DAY_MS;
+    assert_eq!(f.create(json!({"agent":"cleo","prompt":"Review","when":{"kind":"once","at":t},"starts_at":t})).unwrap().next_run, Some(t));
+}
+
+#[test]
+fn empty_windows_are_refused_before_any_schedule_or_proposal_is_saved() {
+    let now = at("UTC", "2027-01-01T08:00");
+    let f = Fixture::new(now);
+    as_agent(&f, "worker", 41);
+    let message = "no run falls inside these dates or run limit";
+    for mut v in [
+        json!({"when":{"kind":"once","at":now + MIN},"starts_at":now + 2 * MIN}),
+        json!({"when":{"kind":"cron","cron":"0 9 * * *"},"ends_at":now}),
+        json!({"when":{"kind":"cron","cron":"0 9 * * *"},"ends_at":now + plan::HOUR_MS}),
+    ] {
+        v["tz"] = json!("UTC");
+        v["agent"] = json!("worker");
+        let p = preview(&f.hub, serde_json::from_value(v.clone()).unwrap()).unwrap();
+        assert_eq!(p["next"], json!([]));
+        v["prompt"] = json!("Check");
+        assert_eq!(f.create(v).unwrap_err().to_string(), message);
+    }
+    let r = tool(&f, 41, "propose_schedule", json!({"cron":"@daily", "prompt":"Check","reason":"Trial","ends_at":now}));
+    assert!(err(r).contains(message));
+    assert!(f.hub.schedules.list().is_empty());
+    let trigger = f.create(json!({"agent":"worker","prompt":"Check","when":{"kind":"url","name":"release"},"max_runs":1})).unwrap();
+    assert!(trigger.next_run.is_none());
+}
+
+#[test]
+fn proposal_estimates_and_live_places_respect_windows() {
+    let f = Fixture::new(at(LONDON, "2026-10-19T08:00"));
+    as_agent(&f, "worker", 41);
+    let start = at(LONDON, "2026-10-21T09:00");
+    let end = at(LONDON, "2026-10-23T09:00");
+    for max in [1, 7] {
+        let p = tool(&f, 41, "propose_schedule", json!({
+            "prompt": "Check queue", "reason": "Trial", "cron": "0 9 * * *", "tz": LONDON,
+            "starts_at": "2026-10-21T09:00", "ends_at": end, "max_runs": max,
+        })).unwrap();
+        let id = p["schedule_id"].as_i64().unwrap();
+        let estimate = p["estimate"].as_str().unwrap();
+        assert!(estimate.contains("Starts") && estimate.contains("Ends") && estimate.contains(&format!("0 of {max}")));
+        let j = approve(&f.hub, id, None).unwrap();
+        assert_eq!(j["estimate"]["runs_per_week"], max.min(2));
+        assert_eq!(j["next_run"], start);
+    }
+    f.set(start);
+    for mut r in f.tick() {
+        let s = f.hub.schedules.get(r.schedule_id).unwrap();
+        run::finish(&f.hub, &s, &mut r, Outcome::Replied, None).unwrap();
+    }
+    let list = || tool(&f, 41, "list_schedules", json!({})).unwrap();
+    let j = list();
+    assert_eq!(j["limits"]["live_schedules_you_made"], 1);
+    for s in j["schedules"].as_array().unwrap() {
+        assert_eq!(s["starts_at"], start);
+        assert_eq!(s["ends_at"], end);
+        assert_eq!(s["runs_completed"], 1);
+        assert_eq!(s["counts_toward_limit"], s["max_runs"] == 7);
+    }
+    f.set(end);
+    assert_eq!(list()["limits"]["live_schedules_you_made"], 0);
+    assert!(f.tick().is_empty(), "no catch-up at the exclusive end");
+    assert!(f.hub.schedules.list().iter().all(|s| s.next_run.is_none()));
+}
+
+#[test]
+fn a_queued_slot_cannot_cross_the_end_but_manual_runs_do_not_use_the_limit() {
+    let t = at(LONDON, "2026-10-19T09:00");
+    let f = Fixture::new(t - MIN);
+    let s = f.create(json!({"agent":"worker", "prompt":"Check", "tz":LONDON, "when":{"kind":"cron","cron":"0 * * * *"},
+        "ends_at":t + MIN, "max_runs":1})).unwrap();
+    let worker = f.hub.agents().get("worker").unwrap();
+    let route = crate::agents::Route { origin: Origin::Schedule, hop: 0, reply_to: None };
+    let msg = f.hub.store().insert_agent_message(&crate::agents::message_record(&worker, &s.sender(), None, route, "Check")).unwrap();
+    f.set(t);
+    let mut r = f.tick().pop().unwrap();
+    r.msg_id = Some(msg);
+    f.hub.store().update_run(&r).unwrap();
+    let source = crate::agents::Source::Chain(Prov { origin: Origin::Schedule, hop: 0, msg_id: Some(msg) });
+    assert!(submit_gate(&f.hub, &source, false).is_none());
+    f.set(t + MIN);
+    let action = submit_gate(&f.hub, &source, true).unwrap();
+    assert_eq!(action, Action::Skip(plan::OUTSIDE_WINDOW.into()));
+    run::unsent(&f.hub, msg, action);
+    let mut manual = Run::new(s.id, t + MIN, RunKind::Manual, t + MIN);
+    manual.id = f.hub.store().insert_run(&manual).unwrap();
+    run::finish(&f.hub, &s, &mut manual, Outcome::Replied, None).unwrap();
+    assert_eq!(f.hub.schedules.get(s.id).unwrap().runs_completed, 0);
+}
+
+#[test]
+fn an_ended_proposal_cannot_pause_its_replacement_target() {
+    let now = at(LONDON, "2026-10-19T08:00");
+    let f = Fixture::new(now);
+    as_agent(&f, "worker", 41);
+    let old = f.create(json!({"agent":"worker", "prompt":"Check", "when":{"kind":"cron","cron":"@daily"}})).unwrap();
+    let p = tool(&f, 41, "propose_schedule", json!({
+        "prompt":"Check", "reason":"Trial", "cron":"0 9 * * *", "tz":LONDON,
+        "ends_at":now + 2 * plan::HOUR_MS, "replaces":old.id,
+    })).unwrap();
+    f.set(now + 2 * plan::HOUR_MS);
+    assert!(approve(&f.hub, p["schedule_id"].as_i64().unwrap(), None).is_err());
+    assert!(!f.hub.schedules.get(old.id).unwrap().paused);
+}
+
+#[test]
+fn window_edits_only_hold_widening_changes() {
+    let now = at(LONDON, "2026-10-19T08:00");
+    let f = Fixture::new(now);
+    for (key, value) in [
+        ("starts_at", json!(now)), ("ends_at", json!(now + 3 * plan::DAY_MS)), ("max_runs", json!(8)),
+        ("starts_at", Value::Null), ("ends_at", Value::Null), ("max_runs", Value::Null),
+    ] {
+        let s = f.create(json!({"agent":"worker", "prompt":"Check", "tz":LONDON, "when":{"kind":"cron","cron":"0 9 * * *"}})).unwrap();
+        let change = |p| update_held(&f.hub, serde_json::from_value(p).unwrap(), HELD_WHY).unwrap();
+        let j = change(json!({"id":s.id, "starts_at":now + plan::DAY_MS, "ends_at":now + 2 * plan::DAY_MS, "max_runs":7}));
+        assert_eq!(j["status"], "active");
+        assert_eq!(j["next_run"], now + plan::DAY_MS + plan::HOUR_MS);
+        let j = change(json!({"id":s.id, (key):value}));
+        assert_eq!(j["held"]["what"], json!(["changed"]));
+        assert!(j["next_run"].is_null());
+    }
+}
+
+#[test]
+fn windows_validate_and_include_only_slots_before_the_end() {
+    let start = at(LONDON, "2026-10-21T09:00");
+    let f = Fixture::new(start - 2 * plan::DAY_MS);
+    let make = |end, max| f.create(json!({"agent":"worker","prompt":"Check","tz":LONDON,"when":{"kind":"cron","cron":"0 9 * * *"},
+        "starts_at":start,"ends_at":end,"max_runs":max}));
+    for end in [start, start - 1] {
+        assert!(make(end, 1).unwrap_err().to_string().contains("starts_at"));
+    }
+    for n in [0, 10001] {
+        assert!(make(start + 1, n).unwrap_err().to_string().contains("max_runs"));
+    }
+    let s = make(start + plan::DAY_MS, 7).unwrap();
+    assert_eq!(s.next_run, Some(start));
+    f.set(start - 1);
+    assert!(f.tick().is_empty());
+    f.set(start);
+    assert_eq!(f.tick()[0].slot, start);
+    assert_eq!(f.hub.schedules.get(s.id).unwrap().next_run, None);
+    assert!(renew(&f.hub, s.id, None).unwrap()["next_run"].is_null());
+}
+
+#[test]
+fn automatic_deliveries_count_once_across_reload_and_edits() {
+    let now = at(LONDON, "2026-10-19T08:00");
+    let f = Fixture::new(now);
+    let s = f.create(json!({"agent":"worker","prompt":"Check","tz":LONDON,"when":{"kind":"cron","cron":"0 * * * *"},
+        "max_runs":2,"notify":"never"})).unwrap();
+    let mut legacy = serde_json::to_value(&s).unwrap();
+    legacy.as_object_mut().unwrap().remove("runs_completed");
+    legacy.as_object_mut().unwrap().remove("max_runs");
+    assert_eq!(serde_json::from_value::<Schedule>(legacy).unwrap().runs_completed, 0);
+    for (i, outcome) in [Outcome::Skipped, Outcome::Refused, Outcome::Failed, Outcome::Replied, Outcome::TimedOut].into_iter().enumerate() {
+        f.set(now + (i as i64 + 1) * plan::HOUR_MS);
+        let mut r = f.tick().pop().unwrap();
+        if outcome == Outcome::TimedOut {
+            let a = f.hub.agents().get("worker").unwrap();
+            let route = crate::agents::Route { origin: Origin::Schedule, hop: 0, reply_to: None };
+            let msg = f.hub.store().insert_agent_message(&crate::agents::message_record(&a, &s.sender(), None, route, "Check")).unwrap();
+            f.hub.store().set_agent_message_delivered(msg, now).unwrap();
+            r.msg_id = Some(msg);
+        }
+        for _ in 0..2 {
+            run::finish(&f.hub, &s, &mut r, outcome, None).unwrap();
+        }
+        let loaded = Schedules::load(f.hub.store(), f.clock.clone()).unwrap().get(s.id).unwrap();
+        assert_eq!(loaded.runs_completed, (i as u32).saturating_sub(2));
+        assert_eq!(loaded.next_run.is_none(), i == 4);
+    }
+    f.set(now + 6 * plan::HOUR_MS);
+    assert!(f.tick().is_empty());
+    let j = update(&f.hub, serde_json::from_value(json!({"id":s.id,"max_runs":null})).unwrap()).unwrap();
+    assert_eq!(j["runs_completed"], 2);
+    assert_eq!(j["next_run"], now + 7 * plan::HOUR_MS);
+}
+
+#[test]
 fn a_proposal_never_runs_until_the_human_approves_it() {
     let t0 = at(LONDON, "2026-10-19T10:00");
     let f = Fixture::new(t0);

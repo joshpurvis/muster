@@ -891,9 +891,9 @@ pub enum ScheduleCmd {
     },
     /// Remove a schedule (and its history).
     Rm { id: i64 },
-    /// Pause a schedule; `--all` pauses every schedule. In a session: any schedule for a lead
-    /// agent or while you work for the human or a lead, else only your own (Muster says who
-    /// paused it).
+    /// Pause a schedule. `--all` pauses every schedule. A session working for the human or
+    /// on a lead's chain can pause any schedule, as can a lead doing scheduled work.
+    /// Webhook and add-on turns can pause only the agent's own schedules.
     Pause {
         #[arg(required_unless_present = "all")] id: Option<i64>,
         #[arg(long)] all: bool,
@@ -2692,7 +2692,7 @@ pub struct AgentOpts {
     pub self_handoff: Option<bool>,
     /// `agent edit --tools-up-front on|off`.
     pub tools_up_front: Option<bool>,
-    /// `agent edit --lead on|off`.
+    /// `agent edit --lead on|off` for Claude, Codex and Antigravity agents.
     pub lead: Option<bool>,
     pub claude_mode: Option<String>,
     pub codex_sandbox: Option<String>,

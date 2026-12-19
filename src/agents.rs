@@ -233,8 +233,8 @@ pub struct Agent {
     /// applies from its next start.
     pub tools_up_front: bool,
     /// A lead agent: what it sends and spawns from scheduled work goes as `Origin::Lead`, taken
-    /// like the human's by accept lists (`sending_prov`). Claude and Antigravity agents only (`can_lead`),
-    /// off by default, turned on only by the human (`check_lead`); no agent can set it, on itself or another.
+    /// like the human's by accept lists (`sending_prov`). Off by default for every kind.
+    /// Only the human can turn it on (`check_lead`).
     pub lead: bool,
     /// Workspaces besides its own that this agent may start sessions in (MCP `spawn_session` with
     /// `new_channel.workspace`, or a `channel_id` there), and reach the sessions it started there
@@ -330,14 +330,17 @@ impl Route {
     }
 }
 
-/// Can an agent of `kind` be a lead agent? Claude and Antigravity agents: a Codex agent takes
-/// scheduled and triggered work by default and stays under the origin rules.
+/// Every named agent kind can lead when the human opts in.
 pub fn can_lead(kind: SessionKind) -> bool {
+    matches!(kind, SessionKind::Claude | SessionKind::Antigravity | SessionKind::Codex)
+}
+
+/// Kind switching is independent of the lead role. Codex threads cannot switch.
+fn can_switch_kind(kind: SessionKind) -> bool {
     matches!(kind, SessionKind::Claude | SessionKind::Antigravity)
 }
 
-/// Does `a` count as the human for what it sends (`Agent::lead`)? Only a kind that can lead
-/// (`can_lead`): a Codex agent never does, whatever its stored flag says.
+/// May this agent pass scheduled work on as `Origin::Lead`?
 pub fn is_lead(a: &Agent) -> bool {
     a.lead && can_lead(a.kind)
 }
@@ -2215,8 +2218,8 @@ pub struct AgentUpdate {
     /// agents only; turning it on needs `by_owner`, turning it off works from anywhere.
     #[serde(default)]
     pub tools_up_front: Option<bool>,
-    /// Make it a lead agent (`Agent::lead`). Claude and Antigravity agents only; turning it on needs `by_owner`,
-    /// turning it off works from anywhere.
+    /// Turning lead on needs `by_owner` and a window click if the agent will take
+    /// scheduled or triggered work. Turning it off works from anywhere.
     #[serde(default)]
     pub lead: Option<bool>,
     /// The whole list of workspaces it may start sessions in (`Agent::spawn_workspaces`). Adding
@@ -2296,21 +2299,17 @@ fn check_tools_up_front(a: &Agent, by_owner: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// May this `agent.update` make `a` a lead agent? Only a Claude or Antigravity agent (`can_lead`:
-/// Codex agents keep the origin rules), and only by the human (`by_owner`, as for `check_tools_up_front`): a lead's messages and
-/// spawns count as the human's even in a scheduled or triggered turn. Turning it off works from
-/// anywhere.
+/// Only the human can grant the lead role. Turning it off works from anywhere.
 fn check_lead(a: &Agent, by_owner: bool) -> anyhow::Result<()> {
     anyhow::ensure!(
         can_lead(a.kind),
-        "only Claude and Antigravity agents can be lead agents: {} uses {}, and scheduled or triggered work it handles \
-         stays under the origin rules",
+        "only Claude, Codex and Antigravity agents can be lead agents: {} uses {}",
         a.name, a.kind.label()
     );
     anyhow::ensure!(
         by_owner,
         "only the human can make {name} a lead agent: in Edit agent (More options, \"Lead agent\") in Muster's window, or \
-         with `muster agent edit {name} --lead on` in a terminal outside Muster. This call came from inside a Muster \
+         with `muster agent edit {name} --lead on` outside Muster for a human-only agent. This call came from inside a Muster \
          session (an agent, or a shell tab), from a script, or from a program Muster can't identify, so it may be an agent's",
         name = a.name
     );
@@ -2349,9 +2348,8 @@ fn check_spawn_workspaces(hub: &Hub, a: &Agent, mut list: Vec<WorkspaceId>, wind
 /// takes scheduled and triggered work by default, and its thread can't follow), and only by the
 /// human (`by_owner`, as for `check_lead`): it changes which model runs the agent, on whose terms.
 fn check_kind_switch(a: &Agent, to: SessionKind, by_owner: bool) -> anyhow::Result<()> {
-    let ok = |k| matches!(k, SessionKind::Claude | SessionKind::Antigravity);
     anyhow::ensure!(
-        ok(a.kind) && ok(to),
+        can_switch_kind(a.kind) && can_switch_kind(to),
         "an agent switches only between Claude and Antigravity: {} uses {}. Make a new agent for {}",
         a.name, a.kind.label(), to.label()
     );
@@ -2397,7 +2395,7 @@ pub fn switch_permissions(p: Permissions, from: SessionKind, to: SessionKind) ->
 /// effort (the old CLI's names; the call's own, if any, are applied after), a pending account
 /// move, and for Antigravity what only Claude has: the account profile, OpenRouter, loading
 /// message tools up front and the self handoff right. Its permission modes follow
-/// (`switch_permissions`); its lead flag stays (both kinds can lead).
+/// (`switch_permissions`); the switch preserves its lead flag.
 fn switch_kind(next: &mut Agent, to: SessionKind) {
     let from = next.kind;
     next.kind = to;
@@ -2755,7 +2753,7 @@ pub fn update_full(hub: &Hub, req: AgentUpdate, outside: bool) -> anyhow::Result
     }
     if let Some(on) = req.lead {
         if on && !cur.lead {
-            check_lead(&cur, req.by_owner)?;
+            check_lead(&next, req.by_owner)?;
         }
         next.lead = on;
     }
@@ -2851,6 +2849,15 @@ pub fn update_full(hub: &Hub, req: AgentUpdate, outside: bool) -> anyhow::Result
 /// moving an agent to another account works from the CLI and agents too, the owner, 21 Nov 2026).
 pub fn widens_unattended(hub: &Hub, cur: &Agent, next: &Agent) -> Option<String> {
     let unattended = |o: &Origin| matches!(o, Origin::Schedule | Origin::Webhook);
+    // check_lead already requires the owner. With either tick still on, only the window
+    // shows the accepted origins alongside the authority the owner is granting.
+    if !cur.lead && next.lead && next.accepts_origins.iter().any(unattended) {
+        return Some(format!(
+            "{} accepts scheduled or triggered work. To make it a lead agent, review Schedule and Webhook in \
+             Muster's window under Edit agent, then select More options → \"Lead agent\".",
+            next.name
+        ));
+    }
     if next.accepts_origins.iter().any(|o| unattended(o) && !cur.accepts_origins.contains(o)) {
         return Some(format!(
             "letting {} take scheduled or triggered work takes a click in Muster's window: tick it under \
@@ -3527,8 +3534,10 @@ pub(crate) fn follow_kind(hub: &Hub, sid: SessionId) -> anyhow::Result<()> {
     if s.kind == a.kind {
         return Ok(());
     }
-    let ok = |k| matches!(k, SessionKind::Claude | SessionKind::Antigravity);
-    anyhow::ensure!(ok(s.kind) && ok(a.kind), "{}'s tab runs {}, which can't become {}", a.name, s.kind.label(), a.kind.label());
+    anyhow::ensure!(
+        can_switch_kind(s.kind) && can_switch_kind(a.kind),
+        "{}'s tab runs {}, which can't become {}", a.name, s.kind.label(), a.kind.label()
+    );
     hub.agents().update(hub.store(), a.id, |b| b.resume_id = None)?;
     hub.set_session_kind(sid, a.kind, a.account_profile_id)?;
     tracing::info!(agent = a.name, from = s.kind.as_str(), to = a.kind.as_str(), "its tab switched kind");
@@ -4549,10 +4558,11 @@ pub fn agent_json(b: &Agent, session: Option<&SessionInfo>) -> Value {
         "self_handoff_at": b.self_handoff_at,
         "tools_up_front": b.tools_up_front,
         "lead": b.lead,
+        "can_lead": can_lead(b.kind),
         // Workspaces besides its own it may start sessions in (Edit agent, "May start sessions in").
         "spawn_workspaces": b.spawn_workspaces,
         // The kinds Edit agent can switch it to and from (`AgentUpdate::kind`); empty for Codex.
-        "switch_kinds": if can_lead(b.kind) { json!(["claude", "antigravity"]) } else { json!([]) },
+        "switch_kinds": if can_switch_kind(b.kind) { json!(["claude", "antigravity"]) } else { json!([]) },
     })
 }
 
@@ -5321,14 +5331,17 @@ mod tests {
         assert_eq!(reach_kinds(&a, None), vec![SessionKind::Antigravity]);
     }
 
-    /// The lead section is true for both kinds that can lead, and only they get it.
     #[test]
-    fn the_lead_section_goes_to_claude_and_antigravity_leads_only() {
-        for (kind, lead) in [(SessionKind::Claude, true), (SessionKind::Antigravity, true), (SessionKind::Codex, false)] {
-            let a = Agent { lead: true, ..agent(kind) };
-            assert_eq!(is_lead(&a), lead, "{kind:?}");
-            assert_eq!(persona_text_for(&a).contains("## Lead agent"), lead, "{kind:?}");
+    fn every_named_agent_kind_gets_the_lead_section_only_when_enabled() {
+        for kind in [SessionKind::Claude, SessionKind::Antigravity, SessionKind::Codex] {
+            let mut a = agent(kind);
+            let base = persona_text_for(&a);
+            assert!(!base.contains("## Lead agent"));
+            a.lead = true;
+            assert!(is_lead(&a), "{kind:?}");
+            assert_eq!(persona_text_for(&a), format!("{base}{LEAD_SECTION}"));
         }
+        assert!(!can_lead(SessionKind::Shell));
         assert!(!LEAD_SECTION.contains("Claude"), "nothing in it is Claude's alone");
     }
 

@@ -39,6 +39,7 @@ import {
   unattendedWarning,
   upsertMessage,
   vendorGroups,
+  agentEditOptions,
   kindSwitchMessage,
   switchPermissions,
 } from "./agents.ts";
@@ -584,6 +585,24 @@ Deno.test("a busy tab's Restart confirmation asks again when its run or move cha
   const plain = restartShown(agent({ session_id: 7 }), run);
   assertEquals(plain, { pid: 100, move: null, to: null });
   assertEquals(restartShownChanged(plain, restartShown(moving, run)), true);
+});
+
+Deno.test("Codex can lead without being able to switch kind", () => {
+  for (const lead of [false, true]) {
+    const worker = agent({ kind: "codex", lead, can_lead: true, switch_kinds: [] });
+    assertEquals(agentEditOptions(worker), { canLead: true, canSwitchKind: false });
+  }
+  for (const kind of ["claude", "antigravity"] as const) {
+    const a = agent({ kind, lead: false, switch_kinds: ["claude", "antigravity"] });
+    assertEquals(agentEditOptions(a), { canLead: true, canSwitchKind: true });
+  }
+  // The last backend before Codex support sent both lead and an empty switch list.
+  const legacy = agent({ kind: "codex", lead: false, switch_kinds: [] });
+  assertEquals(agentEditOptions(legacy), { canLead: false, canSwitchKind: false });
+  assertEquals(agentEditOptions({ ...legacy, can_lead: false }), { canLead: false, canSwitchKind: false });
+  assertEquals(agentEditOptions({ ...legacy, can_lead: true, lead: undefined }), { canLead: false, canSwitchKind: false });
+  assertEquals(agentEditOptions(undefined), { canLead: false, canSwitchKind: false });
+  assertEquals(agentEditOptions(agent({ kind: "codex" })), { canLead: false, canSwitchKind: false });
 });
 
 Deno.test("kind switch maps defaults and explicit modes as the backend does", () => {

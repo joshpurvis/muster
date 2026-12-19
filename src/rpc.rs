@@ -1382,8 +1382,8 @@ async fn dispatch_inner(hub: &Arc<Hub>, who: &Principal, method: &str, params: V
             p.by_owner = from_session.is_none()
                 && (via == Via::Window || OWNER_TERMINAL.try_with(|ok| *ok).unwrap_or(false));
 
-            // Letting an agent take scheduled or triggered work, or moving one that does to or
-            // from the subscription, only with a click in the owner's window: checked with the
+            // Accepting unattended work, granting lead while accepting it, or moving such a
+            // Claude agent to or from the subscription takes a window click. Checked with the
             // record it changes, under one lock (`agents::widens_unattended`).
             let crate::agents::UpdateResult { agent: b, switch, kind_switch, persona_note } = crate::agents::update_full(hub, p, via == Via::Outside)?;
             // A move to another account: Save notes first and Now (`agents::switch_account`).
@@ -3871,6 +3871,12 @@ mod tests {
         hub.agents().update(hub.store(), writer.id, |a| a.lead = true).unwrap();
         assert_eq!(update(json!(other)).unwrap()["resume_schedule_id"], other);
 
+        for origin in [Origin::Webhook, Origin::parse("addon:counter").unwrap()] {
+            hub.agents().set_prov(2, Some(Prov { origin, ..SCHED })).unwrap();
+            assert!(update(json!(other)).unwrap_err().to_string().contains("lead agent"));
+            assert_eq!(post(2, sid).unwrap()["resume_schedule_id"], sid, "own schedule still allowed");
+        }
+        hub.agents().set_prov(2, None).unwrap();
         // Editing unrelated fields keeps the existing link, but setting it again needs authority.
         hub.agents().update(hub.store(), writer.id, |a| a.lead = false).unwrap();
         let edit = |summary| tool(&hub, 2, "update_card", json!({"id": card["id"], "summary": summary}));
@@ -4429,8 +4435,8 @@ mod tests {
     }
 
     /// The lead role: only the human turns it on (the window, or `muster agent edit NAME --lead on`
-    /// from the owner's terminal); a session's CLI, a script or a paired device is refused, a Codex
-    /// agent can't have it, and anyone may turn it off. The persona file says so.
+    /// from the owner's terminal). A session's CLI, a script or a paired device is refused.
+    /// Anyone may turn it off. The persona file says so.
     #[tokio::test]
     async fn only_the_human_makes_a_lead_agent() {
         let (hub, _st) = fixture();
@@ -4477,16 +4483,80 @@ mod tests {
         assert!(dispatch_via(&hub, &Principal::Local, "agent.update", on, Via::Window).await.is_err());
         assert!(!hub.agents().get("rpc-lena").unwrap().lead);
         std::fs::remove_file(&file).unwrap();
-        // Codex agents can't be leads, not even from the window.
-        crate::agents::create(&hub, NewAgent {
+    }
+
+    #[tokio::test]
+    async fn codex_lead_is_owner_only_and_never_grants_a_kind_switch() {
+        let (hub, _st) = fixture();
+        let a = crate::agents::create(&hub, NewAgent {
             working_location: None,
-            account_profile: None, provider: None, name: "rpc-cody".into(), kind: Some(SessionKind::Codex), model: None,
+            account_profile: None, provider: None, name: "rpc-codex-lead".into(), kind: Some(SessionKind::Codex), model: None,
             effort: None, persona: None, accepts: None, permissions: None, autostart: false, sleep_after_min: None,
         }).unwrap();
-        let e = dispatch_via(&hub, &Principal::Local, "agent.update", json!({"name": "rpc-cody", "lead": true}), Via::Window)
-            .await.map_err(|e| e.0).unwrap_err();
-        assert!(e.contains("Codex"), "{e}");
-        assert!(!hub.agents().get("rpc-cody").unwrap().lead);
+        assert!(!a.lead);
+        let initial = crate::agents::agent_json(&a, None);
+        assert_eq!(initial["switch_kinds"], json!([]));
+        assert_eq!(initial["can_lead"], true);
+        hub.agents().link_session(hub.store(), a.id, Some(3)).unwrap();
+        let file = hub.agents().home_dir_for(&a.name).join("AGENTS.md");
+        let base = std::fs::read_to_string(&file).unwrap();
+        assert!(!base.contains("## Lead agent"));
+        let edit = |lead| json!({"name": a.name, "lead": lead});
+        let window = |params| dispatch_via(&hub, &Principal::Local, "agent.update", params, Via::Window);
+        let cli = |params| OWNER_TERMINAL.scope(true, call(&hub, "agent.update", params));
+        let mut from = edit(true);
+        from["from_session"] = json!(3);
+        assert!(window(from.clone()).await.unwrap_err().0.contains("only the human"));
+        assert!(cli(from.clone()).await.unwrap_err().contains("only the human"));
+        assert!(call(&hub, "agent.update", edit(true)).await.unwrap_err().contains("only the human"));
+        assert!(!hub.agents().get(&a.name).unwrap().lead);
+
+        // Check the resulting accepts, including edits that drop just one of the two ticks.
+        for accepts in [json!(["human", "schedule", "webhook"]), json!(["human", "schedule"]), json!(["human", "webhook"])] {
+            let e = cli(json!({"name": a.name, "lead": true, "accepts": accepts})).await.unwrap_err();
+            assert!(e.contains("Muster's window") && e.contains("More options") && e.contains("Lead agent"), "{e}");
+            assert_eq!(hub.agents().get(&a.name).unwrap().accepts_origins, a.accepts_origins);
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), base);
+        }
+        let enabled = window(edit(true)).await.map_err(|e| e.0).unwrap();
+        assert_eq!(enabled["lead"], true);
+        assert_eq!(enabled["switch_kinds"], json!([]));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), format!("{base}{}", crate::agents::LEAD_SECTION));
+        for kind in ["claude", "antigravity"] {
+            let e = window(json!({"name": a.name, "kind": kind})).await.unwrap_err();
+            assert!(e.0.contains("only between Claude and Antigravity"), "{}", e.0);
+        }
+        let saved = hub.store().load_agents().unwrap().pop().unwrap();
+        assert!(saved.lead);
+        assert_eq!(saved.kind, SessionKind::Codex);
+        assert_eq!(saved.permissions, a.permissions);
+        assert_eq!(saved.accepts_origins, a.accepts_origins);
+        assert_eq!(saved.spawn_workspaces, a.spawn_workspaces);
+
+        let sid = paused_schedule(&hub, "rpc-editor");
+        let post = || crate::cards::tool(&hub, 3, "post_card", json!({
+            "project": "Beacon", "title": "Review", "summary": "Review the queue.", "resume_schedule_id": sid
+        }));
+        hub.agents().set_prov(3, Some(SCHED)).unwrap();
+        assert_eq!(post().unwrap()["resume_schedule_id"], sid);
+        for origin in [Origin::Webhook, Origin::parse("addon:counter").unwrap()] {
+            hub.agents().set_prov(3, Some(Prov { origin, ..SCHED })).unwrap();
+            assert!(post().unwrap_err().to_string().contains("lead agent"));
+        }
+        hub.agents().set_prov(3, Some(SCHED)).unwrap();
+        from["lead"] = json!(false);
+        assert_eq!(call(&hub, "agent.update", from).await.unwrap()["lead"], false);
+        assert!(post().unwrap_err().to_string().contains("lead agent"));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), base);
+
+        // The owner may narrow to human-only and enable lead in the same CLI edit.
+        let r = cli(json!({"name": a.name, "accepts": ["human"], "lead": true})).await.unwrap();
+        assert_eq!(r["lead"], true);
+        assert_eq!(r["switch_kinds"], json!([]));
+        assert_eq!(cli(edit(false)).await.unwrap()["lead"], false);
+        assert_eq!(cli(edit(true)).await.unwrap()["lead"], true);
+        assert_eq!(window(edit(false)).await.map_err(|e| e.0).unwrap()["lead"], false);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), base);
     }
 
     /// An Antigravity agent can be a lead: only the human turns it on, its persona says so, and
@@ -4555,6 +4625,7 @@ mod tests {
         assert_eq!(hub.agents().get("rpc-kai").unwrap().kind, SessionKind::Claude, "nothing changed");
         let r = window(to).await.unwrap();
         assert_eq!((r["kind"].as_str(), r["model"].as_str(), r["lead"].as_bool()), (Some("antigravity"), Some("gemini-4-neon-high"), Some(true)));
+        assert_eq!(r["switch_kinds"], json!(["claude", "antigravity"]));
         assert_eq!(r["kind_switch"]["outcome"], "next_start", "{r}");
         let kept = r["kind_switch"]["kept_aside"][0].as_str().unwrap();
         assert!(kept.strip_prefix("CLAUDE.md.before-edit-").unwrap().parse::<i64>().is_ok());

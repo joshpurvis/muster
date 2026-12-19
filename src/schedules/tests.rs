@@ -561,7 +561,9 @@ fn the_unattended_cap_counts_only_unattended_messages() {
         assert!(store.insert_agent_message_capped(&human, 0, 200, Some(2)).unwrap().is_ok());
     }
     assert!(store.insert_agent_message_capped(&sched, 0, 200, Some(2)).unwrap().is_ok());
-    assert!(store.insert_agent_message_capped(&sched, 0, 200, Some(2)).unwrap().is_ok());
+    let lead = crate::agents::message_record(&a, "worker", None, crate::agents::Route { origin: Origin::Lead, hop: 1, reply_to: None }, "build");
+    assert!(store.insert_agent_message_capped(&lead, 0, 200, Some(2)).unwrap().is_ok());
+    assert_eq!(store.insert_agent_message_capped(&lead, 0, 200, Some(2)).unwrap(), Err(crate::store::CapHit::Unattended(2)));
     assert_eq!(store.insert_agent_message_capped(&sched, 0, 200, Some(2)).unwrap(), Err(crate::store::CapHit::Unattended(2)));
     assert_eq!(store.count_unattended_since(id, 0).unwrap(), 2);
     assert_eq!(store.find_agent_message_from(id, "schedule:1", 0).unwrap().is_some(), true);

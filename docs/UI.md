@@ -1082,15 +1082,16 @@ sends only what changed (`schedule.settings.set`). The dialog scrolls in a short
   doesn't look each one up first. About 2,200 more tokens on every request, mostly cached.
   Applies from its next start." The closed More options line says "Message tools up front" when
   on. Only the owner's click turns it on (as for Can start itself fresh).
-- **Lead agent** (Edit only, Claude and Antigravity agents, off by default; after Load message tools up front):
-  in a turn a reminder or a schedule started, what it sends and the sessions it starts go as
+- **Lead agent** (Edit only, Claude, Codex and Antigravity agents, off by default). In a turn
+  a reminder or a schedule started, what it sends and the sessions it starts go as
   origin `lead`, which agents take like the owner's (`lead`, docs/MCP.md "Lead agents").
-  The hint leads with that (starting builders, messaging other agents), then that each
-  message still counts one step and a chain stops after 8, that a trigger's work keeps the usual
-  rules and nothing scheduled work reaches can set reminders or schedules, and that only the owner
-  turns it on. The closed More options line says "Lead agent" when on, and
-  the agent's row in the list shows a "lead" tag. Only the owner's click turns it on (as for Can
-  start itself fresh); it applies at once.
+  If Schedule or Webhook is ticked above, enabling the role requires a click in this window.
+  Both are ticked by default for Codex. With Schedule ticked, the hint adds
+  “It also accepts scheduled messages from other agents (Schedule is ticked above); in those turns, too, what it sends counts as yours.”
+  Each message still counts one step and a chain stops after 8. Webhook and add-on turns keep
+  the usual rules, and nothing scheduled work reaches can set reminders or schedules.
+  Only the owner can turn it on. The change applies immediately. The closed More options line says "Lead agent"
+  when on, and the agent's card shows a "lead" tag. Codex agents have no kind switch.
 - **May start sessions in** (Edit only; after Sleep when idle): one chip per workspace other
   than the one the agent's tab is in, sorted by name, none ticked by default; the workspace's
   folder shows on hover. A tick lets the agent start sessions in that repository through MCP

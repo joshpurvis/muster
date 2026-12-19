@@ -46,6 +46,7 @@ import {
   readMemoryFile,
   pendingMove,
   saveNotesBlocked,
+  agentEditOptions,
   kindSwitchMessage,
   switchMessage,
   switchPermissions,
@@ -556,7 +557,7 @@ interface Draft {
   selfHandoff: boolean;
   /** Muster's message tools in the prompt from the start (Edit, Claude only). */
   toolsUpFront: boolean;
-  /** A lead agent: what it sends from scheduled work is taken like the human's (Edit, Claude and Antigravity; the human's to set). */
+  /** A lead agent: what it sends from scheduled work is taken like the human's (only the human can enable it). */
   lead: boolean;
   /** Other workspaces it may start sessions in (Edit; the human's to grant, in this window only). */
   spawnWorkspaces: number[];
@@ -800,16 +801,13 @@ export function AgentDialog(
   const checkoutHint = d.working_location.mode === "worktree"
     ? "Keeps a separate branch and working files for this agent. The worktree is reused on subsequent starts."
     : "Shares files, branch and uncommitted changes with anyone using this checkout.";
-  /** Switching kind: an existing Claude or Antigravity agent on a backend that can. */
-  const canSwitchKind = !!agent && !!agent.switch_kinds?.includes(agent.kind);
+  const { canLead, canSwitchKind } = agentEditOptions(agent);
   /** The Kind choice differs from what it runs now. */
   const switching = !!agent && d.kind !== agent.kind;
   /** Self handoff: an existing Claude agent (staying Claude) on a backend that knows it. */
   const canSelfHandoff = !!agent && agent.kind === "claude" && d.kind === "claude" && agent.self_handoff !== undefined;
   /** Message tools up front: an existing Claude agent (staying Claude) on a backend that knows it. */
   const canToolsUpFront = !!agent && agent.kind === "claude" && d.kind === "claude" && agent.tools_up_front !== undefined;
-  /** Lead agent: an existing Claude or Antigravity agent on a backend that knows it. */
-  const canLead = !!agent && (agent.kind === "claude" || agent.kind === "antigravity") && agent.lead !== undefined;
   /** May start sessions in: an existing agent on a backend that knows it, offered every workspace
    * but the one its own tab is in (there it needs no leave). */
   const ownWorkspace = agent?.channel_id != null ? channels.value.find((c) => c.id === agent.channel_id)?.workspace_id : undefined;
@@ -1581,7 +1579,11 @@ export function AgentDialog(
                 </label>
                 <span id="lead-hint" class="field-hint sleep-after">
                   In a turn a reminder or a schedule started, it can still start builders and message other
-                  agents, which take its messages as if you sent them. Each message still counts one step,
+                  agents, which take its messages as if you sent them.{" "}
+                  {d.accepts.includes("schedule") && (
+                    <>It also accepts scheduled messages from other agents (Schedule is ticked above); in those turns, too, what it sends counts as yours.{" "}</>
+                  )}
+                  Each message still counts one step,
                   and a chain stops after 8. Work a trigger started keeps the usual rules, and nothing scheduled
                   work reaches can set reminders or schedules. Only you can turn this on.
                 </span>

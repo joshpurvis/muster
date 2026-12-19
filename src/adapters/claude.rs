@@ -588,7 +588,7 @@ impl Adapter for ClaudeAdapter {
     }
 
     /// Claude's dim suggestions (a predicted next prompt such as "send q-12 to a worker now",
-    /// "Press up to edit queued messages") sit in an otherwise empty one-line box with the
+    /// "Press up to edit queued messages") sit in an otherwise empty box with the
     /// cursor parked at its start; typing moves the cursor past the last character.
     fn composer_may_be_suggestion(&self, screen: &ScreenSnapshot) -> bool {
         if trust_dialog(screen) || permission_dialog(screen).is_some() {
@@ -598,7 +598,14 @@ impl Adapter for ClaudeAdapter {
         let Some(row) = input_row(lines) else { return false };
         prompt_marker(&lines[row]) == Some(false)
             && !lines[row].trim_start_matches('❯').trim().is_empty()
-            && lines.get(row + 1).is_some_and(|l| tui::is_rule(l))
+            // Trailing spaces disappear from snapshots. Each break must
+            // be forced by the margin or the next word not fitting.
+            && lines[row + 1..].iter().position(|l| tui::is_rule(l)).is_some_and(|n| {
+                lines[row..=row + n].windows(2).all(|pair| {
+                    let Some(word) = pair[1].split_whitespace().next() else { return false };
+                    pair[0].chars().count() + 1 + word.chars().count() > usize::from(screen.cols)
+                })
+            })
             && cursor_at_box_start(screen, row)
     }
 }

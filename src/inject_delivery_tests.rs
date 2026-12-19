@@ -194,3 +194,179 @@ async fn a_prompt_entered_twice_is_never_reviewed_as_not_entered() {
     assert!(!review.contains("did not press Enter"), "{review}");
     assert!(review.contains("may already be in the terminal"), "{review}");
 }
+
+/// A phone takes the size before sending. An idle hook is already in, but both the
+/// draft gate and the final paste check still have to read the narrow screen.
+#[tokio::test]
+async fn phone_width_idle_prompt_reaches_enter_without_a_desktop_redraw() {
+    let rule = "─".repeat(58);
+    let idle = format!("{rule}\n> Auto mode: edits & safe commands auto-approved\n  (shift+tab to cycle)\n{rule}\n? for shortcuts                auto · Gemini 4 Neon · high");
+    let rig = Rig::new("phone-idle", SessionKind::Antigravity, &idle);
+    rig.received.screen.lock().cols = 58;
+    let hub = Arc::downgrade(&rig.hub);
+    rig.script(move |data, screen| {
+        if is_paste(data) {
+            *screen = snap(&format!("{rule}\n> run checks\n{rule}\n                               auto · Gemini 4 Neon · high"));
+        } else if data == b"\r" {
+            hub.upgrade().unwrap().edit_session_for_test(1, |s| s.state = AgentState::Working);
+        }
+        screen.cols = 58;
+    });
+    assert!(rig.deliver(item("run checks")).await.unwrap(), "held as a draft");
+    assert_eq!(rig.inputs(), [b"\x1b[200~run checks\x1b[201~".to_vec(), b"\r".to_vec()]);
+}
+
+#[test]
+fn phone_width_clipped_mode_hint_is_not_a_draft() {
+    let rule = "─".repeat(58);
+    let hint = "Auto mode: edits & safe commands auto-approved (shift+tab to cycle)";
+    let read = |text: &str| {
+        let mut screen = snap(&format!("{rule}\n> {text}\n{rule}\n? for shortcuts                auto · Gemini 4 Neon · high"));
+        screen.cols = 58;
+        adapter_for(SessionKind::Antigravity).composer_text(&screen).unwrap()
+    };
+    assert_eq!(read(&hint[..56]), "");
+    assert_eq!(read(&format!("{}…", &hint[..55])), "");
+    for draft in ["Auto mode:", "Auto mode: edits & safe", "Auto mode: edits & safe commands before a release"] {
+        assert_eq!(read(draft), draft);
+    }
+}
+
+#[test]
+fn phone_width_codex_placeholder_across_rows() {
+    let mut screen = snap("› Improve documentation in\n  @filename\n\n  model");
+    screen.cols = 28;
+    let codex = adapter_for(SessionKind::Codex);
+    assert_eq!(codex.composer_text(&screen).as_deref(), Some(""));
+    screen.lines[1] = "  README".into();
+    assert_eq!(codex.composer_text(&screen).as_deref(), Some("Improve documentation in\nREADME"));
+}
+
+#[test]
+fn phone_width_claude_wrapped_idle_suggestion_respects_human_keys() {
+    let rig = Rig::new("phone-suggestion", SessionKind::Claude,
+        "────────────────────\n❯ check the shipping\n  costs\n────────────────────");
+    let hub = &rig.hub;
+    hub.edit_session_for_test(1, |s| s.state_since = crate::model::now_ms() - 1000);
+    {
+        let mut s = rig.received.screen.lock();
+        (s.cols, s.cursor_row, s.cursor_col) = (20, 1, 2);
+    }
+    assert!(has_any_text(hub, 1));
+    assert!(!has_draft(hub, 1));
+    hub.note_human_keys(1, b"x");
+    assert!(has_draft(hub, 1));
+}
+
+#[test]
+fn phone_width_codex_clipped_hint_requires_a_parked_cursor_and_no_keys() {
+    let rig = Rig::new("phone-codex", SessionKind::Codex, "› Improve documentation in");
+    let hub = &rig.hub;
+    hub.edit_session_for_test(1, |s| s.state_since = crate::model::now_ms() - 1000);
+    {
+        let mut s = rig.received.screen.lock();
+        (s.cols, s.cursor_col) = (26, 2);
+    }
+    assert!(!has_draft(hub, 1));
+    rig.received.screen.lock().cursor_col = 12;
+    assert!(has_draft(hub, 1));
+    rig.received.screen.lock().cursor_col = 2;
+    hub.note_human_keys(1, b"x");
+    assert!(has_draft(hub, 1));
+}
+
+/// At 34 columns only the right-aligned status fits under the box.
+/// Compare with the same prompt after a desktop redraw, keeping the queued
+/// item and the run identical. A genuine draft must still hold the queue.
+#[test]
+fn phone_width_queue_gate_matches_desktop_with_only_the_mode_footer() {
+    let rig = Rig::new("phone-redraw", SessionKind::Antigravity, "");
+    let hub = &rig.hub;
+    hub.injection.edit(1, |q| {
+        q.generation = Some(7);
+        q.items.push_back(item("run checks"));
+    }).unwrap();
+    let redraw = |cols: u16, text: &str, footer: &str| {
+        let rule = "─".repeat(cols.into());
+        let mut screen = snap(&format!("{rule}\n> {text}\n{rule}\n{footer}"));
+        screen.cols = cols;
+        *rig.received.screen.lock() = screen;
+        deferred(hub, 1, Some(7))
+    };
+    let status = "       auto · Gemini 4 Neon · high";
+    let full = "Auto mode: edits & safe commands auto-approved (shift+tab to cycle)";
+    assert!(!redraw(93, full, &format!("? for shortcuts{status}")));
+    assert!(wait_reason(hub, 1).is_none());
+    let wrapped = "Auto mode: edits & safe commands\n  auto-approved (shift+tab to\n  cycle)";
+    assert!(!redraw(34, wrapped, status));
+    assert!(wait_reason(hub, 1).is_none());
+    assert!(!redraw(34, "Auto mode: edits & safe commands", status));
+    hub.note_human_keys(1, b"x");
+    assert!(redraw(34, "Auto mode: edits & safe commands", status));
+    assert!(wait_reason(hub, 1).unwrap().needs_human);
+    assert!(redraw(34, wrapped, "       plan · Gemini 4 Neon · high"));
+}
+
+#[test]
+fn phone_width_claude_word_wrap_is_one_suggestion_but_paragraphs_are_drafts() {
+    let rig = Rig::new("phone-words", SessionKind::Claude, "");
+    let hub = &rig.hub;
+    hub.edit_session_for_test(1, |s| s.state_since = crate::model::now_ms() - 1000);
+    let show = |text: &str| {
+        let rule = "─".repeat(52);
+        let mut screen = snap(&format!("{rule}\n❯ {text}\n{rule}"));
+        (screen.cols, screen.cursor_row, screen.cursor_col) = (52, 1, 2);
+        *rig.received.screen.lock() = screen;
+        has_draft(hub, 1)
+    };
+    let suggestion = "Run the remaining checks and summarize the\n  deployment results";
+    assert!(!show(suggestion));
+    assert!(show("First paragraph\n  second paragraph"));
+    assert!(show("Run the remaining checks and summarize the\n\n  deployment results"));
+    assert!(show("Run the remaining checks and summarize the\n  deployment results\n  plus one more thing"));
+    hub.note_human_keys(1, b"x");
+    assert!(show(suggestion));
+}
+
+#[test]
+fn phone_width_codex_right_padding_and_ellipsis_require_no_typing() {
+    let rig = Rig::new("phone-margin", SessionKind::Codex, "");
+    let hub = &rig.hub;
+    hub.edit_session_for_test(1, |s| s.state_since = crate::model::now_ms() - 1000);
+    let show = |text: &str| {
+        let mut screen = snap(&format!("› {text}\n\n  model"));
+        (screen.cols, screen.cursor_col) = (34, 2);
+        *rig.received.screen.lock() = screen;
+        has_draft(hub, 1)
+    };
+    assert!(!show("Improve documentation in @file"));
+    assert!(!show("Improve documentation in @fil…"));
+    assert!(!show("Improve documentation in @f..."));
+    assert!(show("Improve documentation in"));
+    assert!(show("Improve documentation in @mine"));
+    hub.note_human_keys(1, b"x");
+    assert!(show("Improve documentation in @file"));
+}
+
+#[test]
+fn phone_width_status_only_clipped_hint_allows_paste_until_a_key_arrives() {
+    let rule = "─".repeat(46);
+    let footer = "                   auto · Gemini 4 Neon · high";
+    let hint = "Auto mode: edits & safe commands auto-approved (shift+tab to cycle)";
+    let idle = format!("{rule}\n> {}\n{rule}\n{footer}", &hint[..44]);
+    let rig = Rig::new("phone-clipped", SessionKind::Antigravity, &idle);
+    let hub = &rig.hub;
+    hub.edit_session_for_test(1, |s| s.state_since = crate::model::now_ms() - 1000);
+    rig.received.screen.lock().cols = 46;
+    let paste = || write_antigravity_input(hub, 1, adapter_for(SessionKind::Antigravity),
+        PromptKey::Paste, || hub.screen(1), || Ok(true)).unwrap();
+    assert!(has_any_text(hub, 1));
+    assert!(!has_draft(hub, 1));
+    assert!(paste());
+    rig.received.screen.lock().lines[3] = footer.replace("auto", "plan");
+    assert!(has_draft(hub, 1));
+    rig.received.screen.lock().lines[3] = footer.into();
+    hub.note_human_keys(1, b"x");
+    assert!(has_draft(hub, 1));
+    assert!(!paste());
+}

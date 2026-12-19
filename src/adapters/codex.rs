@@ -417,10 +417,19 @@ impl Adapter for CodexAdapter {
             text.push(l.trim().to_string());
         }
         let t = text.join("\n").trim().to_string();
-        if PLACEHOLDERS.contains(&t.as_str()) {
+        if PLACEHOLDERS.iter().any(|hint| tui::full_hint(&t, hint, screen.cols)) {
             return Some(String::new());
         }
         Some(t)
+    }
+
+    // A clipped hint can also be the start of a real prompt. Leave it
+    // visible to callers unless the idle and human-input checks also pass.
+    fn composer_may_be_suggestion(&self, screen: &ScreenSnapshot) -> bool {
+        let Some(row) = composer_row(&screen.lines) else { return false };
+        if usize::from(screen.cursor_row) != row || screen.cursor_col != 2 { return false }
+        self.composer_text(screen).is_some_and(|text| !text.contains('\n')
+            && PLACEHOLDERS.iter().any(|hint| tui::clipped_hint(&text, hint, screen.cols)))
     }
 
     fn clear_input_bytes(&self) -> Option<Vec<u8>> {

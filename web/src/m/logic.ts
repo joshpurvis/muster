@@ -34,8 +34,10 @@ export function phoneGrid(width: number, closedHeight: number, cell: Cell): Grid
 
 export function scrollPosition(position: number, base: number, height: number, overflow: number) {
   const y = Math.max(0, Math.min(position, base * height + overflow));
-  const row = Math.min(base, Math.floor(y / height));
-  const pan = Math.min(overflow, y - row * height);
+  const row = y >= base * height ? base : Math.floor(y / height);
+  // xterm paints whole rows on its own frame. Translating a fraction of
+  // a row and snapping it back before that paint makes the text vibrate.
+  const pan = row === base ? y - row * height : 0;
   return { row, pan, remainder: y - row * height - pan };
 }
 

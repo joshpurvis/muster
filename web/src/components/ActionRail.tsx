@@ -28,6 +28,8 @@ import {
   span,
   time,
 } from "../cards_model.ts";
+import { notDelivered } from "../questions.ts";
+import { AnswerActions } from "./QuestionsView.tsx";
 import { queuedMerges } from "../prs_merges.ts";
 
 export function SymbolIcon({ name }: { name: string }) {
@@ -231,6 +233,8 @@ export function QuickActions({ c, dock = false }: { c: Item; dock?: boolean }) {
 function Row({ c, first }: { c: Item; first: boolean }) {
   const open = hereIds.value.has(c.tab), due = c.data.due_at, now = clock.value;
   const wait = snoozed(c);
+  const q = c.question;
+  const failed = q?.status === "answered" && notDelivered(q.answer?.delivery);
   // Open in a tab somewhere is quieter than the card a group is showing right now.
   const shown = open && !!layout.value && allPanes(layout.value.root).some((p) => p.active === c.tab);
   return (
@@ -254,7 +258,11 @@ function Row({ c, first }: { c: Item; first: boolean }) {
       <h4>{c.title}</h4>
       <p>{c.summary}</p>
       <div class="f">
-        {wait ? <span class="a-due">Wakes in {span(c.data.snoozed_until! - now)}</span> : due != null
+        {failed
+          ? <span class="a-due warm" title="Answer not delivered">Not delivered</span>
+          : wait
+          ? <span class="a-due">Wakes in {span(c.data.snoozed_until! - now)}</span>
+          : due != null
           ? (
             <span
               class={"a-due" + (due - now <= 4 * hour ? " hot" : due - now <= 24 * hour ? " warm" : "")}
@@ -266,8 +274,10 @@ function Row({ c, first }: { c: Item; first: boolean }) {
             </span>
           )
           : <span class="a-due">Waiting {span(now - c.data.created_at)}</span>}
-        <QuickActions c={c} />
-        <button type="button" class="a-start" onClick={() => startCard(c)}>{open ? "Open" : "Start"}</button>
+        {failed ? <AnswerActions q={q} rail /> : <QuickActions c={c} />}
+        <button type="button" class="a-start" onClick={() => startCard(c)}>
+          {open || failed ? "Open" : "Start"}
+        </button>
       </div>
     </article>
   );

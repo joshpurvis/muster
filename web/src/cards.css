@@ -102,6 +102,7 @@
 .a-card .a-num{font-family:var(--font-mono);font-size:11px;font-weight:600;font-variant-numeric:tabular-nums;color:var(--text-muted)}
 .a-card h4{margin:6px 0 2px;font-size:13px;line-height:1.35;font-weight:600;color:var(--text);text-wrap:pretty}
 .a-card p{margin:0;font-size:12px;line-height:1.42;color:var(--text-muted);display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+.a-card .qv-dismiss{flex:none;height:24px;padding:0 8px;font-size:12px;border-radius:6px;margin-right:3px}
 .a-card .f{display:flex;align-items:center;gap:3px;margin-top:8px}
 .a-due{display:inline-flex;align-items:center;gap:5px;font-size:11.5px;font-weight:600;color:var(--text-faint);margin-right:auto;white-space:nowrap}
 .a-due.hot,.a-due.warm{color:var(--warn-text)}

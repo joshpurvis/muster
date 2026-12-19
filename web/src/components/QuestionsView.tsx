@@ -9,6 +9,7 @@ import { RewriteLine, RewriteDetails } from "./CardRewrite.tsx";
 //
 // Left for later steps (docs/UI.md): the key sheet and one-key answers, Later and Skip, the
 // product and age filters, find, one question at a time, pasting a picture into an answer.
+import { signal } from "@preact/signals";
 import { createContext, type ComponentChildren } from "preact";
 import { useContext, useId, useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import {
@@ -699,6 +700,7 @@ export function Answering({ q, now, compact=false }: { q: Question; now: number;
 async function dismissOne(q: Question) {
   try {
     await dismissQuestions([q.id], true);
+    dismissSentToast(q.id);
     toast("info", `Dismissed ${q.number}’s delivery warning`, 4000);
   } catch (e) {
     toast("error", `Couldn't dismiss ${q.number}: ${errText(e)}`);
@@ -726,6 +728,34 @@ async function undo(q: Question) {
   } catch (e) {
     toast("error", `Couldn't take back the answer to ${q.number}: ${errText(e)}`);
   }
+}
+
+// A question can be visible in the rail and the card at the same time.
+const busyAnswers = signal<number[]>([]);
+
+export function AnswerActions({ q, rail = false }: { q: Question; rail?: boolean }) {
+  const busy = busyAnswers.value.includes(q.id);
+  const run = async (action: (q: Question) => Promise<void>) => {
+    if (busyAnswers.peek().includes(q.id)) return;
+    busyAnswers.value = [...busyAnswers.peek(), q.id];
+    try {
+      await action(q);
+    } finally {
+      busyAnswers.value = busyAnswers.peek().filter((id) => id !== q.id);
+    }
+  };
+  return <>
+    {notDelivered(q.answer?.delivery) && (
+      <button type="button" class="qv-btn qv-dismiss" disabled={busy} onClick={() => run(dismissOne)}>
+        Dismiss
+      </button>
+    )}
+    {!rail && q.can_undo && (
+      <button type="button" class="qv-btn" disabled={busy} onClick={() => run(undo)}>
+        Undo
+      </button>
+    )}
+  </>;
 }
 
 function ProgressBadge({ q }: { q: Question }) {
@@ -762,12 +792,11 @@ function ProgressDetails({ q }: { q: Question }) {
   </>;
 }
 
-export function Answered({ q, now }: { q: Question; now: number }) {
+export function Answered({ q, now, docked = false }: { q: Question; now: number; docked?: boolean }) {
   const a = q.answer!;
   const happened = whatHappened(q, now);
   const chosen = pickedText(q, a.picked);
   const rest = a.picked.length ? q.options.filter((o) => !a.picked.includes(o.letter)).map((o) => o.text) : [];
-  const [busy, setBusy] = useState(false);
   // Until the asker has read it: look again now and then (its delivery has no event of its own
   // when it is typed in, and a session's queue none at all).
   useEffect(() => {
@@ -792,21 +821,12 @@ export function Answered({ q, now }: { q: Question; now: number }) {
         <div><span>How</span><span>{howText(q, now)}</span></div>
         <div><span>What happened</span><span class={cx(happened.warn && "qv-warn")} aria-live="polite">{happened.text}</span></div>
       </div>
-      <div class="qv-acts">
-        {notDelivered(a.delivery) && (
-          <button type="button" class="qv-btn" disabled={busy}
-            onClick={async () => { setBusy(true); await dismissOne(q); setBusy(false); }}>
-            Dismiss
-          </button>
-        )}
-        {q.can_undo && (
-          <button type="button" class="qv-btn" disabled={busy}
-            onClick={async () => { setBusy(true); await undo(q); setBusy(false); }}>
-            Undo
-          </button>
-        )}
-        <Links q={q} />
-      </div>
+      {docked ? <Links q={q} /> : (
+        <div class="qv-acts">
+          <AnswerActions q={q} />
+          <Links q={q} />
+        </div>
+      )}
     </>
   );
 }

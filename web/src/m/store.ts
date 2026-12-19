@@ -31,7 +31,7 @@ interface Viewer {
   since(): Since | null;
   disconnected(): void;
   update(info: SessionInfo): void;
-  grid(): Grid;
+  grid(): Grid | null;
 }
 /** Replay sizes (docs/ANDROID.md "Reconnect and battery"). Opening a session brings up to 256 KiB
  * of its history; coming back to it (the app was in the background, or the connection dropped)
@@ -44,9 +44,9 @@ const RESUME_REPLAY_BYTES = 65536;
 const PING_EVERY_MS = 25000;
 const PING_TIMEOUT_MS = 10000;
 
-const stored = load<Prefs>("m.prefs", { fontSize: 11, termSize: "follow" });
+const stored = load<Prefs>("m.prefs", { fontSize: 13, termSize: "follow" });
 export const prefs = signal<Prefs>({
-  fontSize: Math.max(7, Math.min(20, Number(stored?.fontSize) || 11)),
+  fontSize: Math.max(7, Math.min(20, Number(stored?.fontSize) || 13)),
   termSize: stored?.termSize === "keep" ? "keep" : "follow",
 });
 export const sessions = signal(new Map<number, SessionInfo>());
@@ -306,7 +306,25 @@ export function scrollProgram(sid: number, data: Uint8Array): boolean {
   return true;
 }
 
-/** Resize only on an explicit action; approval uses the version rendered by its caller. */
+async function resize(s: SessionInfo, target: Grid) {
+  const current = sessions.peek().get(s.id) ?? s;
+  if (current.size_owner !== `device:${device.peek()!.id}` ||
+    current.cols !== target.cols || current.rows !== target.rows) {
+    await rpc.call("session.resize", { id: s.id, ...target });
+  }
+}
+
+// Fit on local layout changes and reconnection. Never echo a desktop resize.
+export function fitViewer(term: Viewer) {
+  const s = sessions.peek().get(term.sid);
+  if (!s || viewer !== term || !canInteract.peek() || document.hidden ||
+    prefs.peek().termSize !== "follow" || s.state === "exited") return;
+  const target = term.grid();
+  // Best effort. An explicit action retries and reports any failure.
+  if (target) resize(s, target).catch(() => {});
+}
+
+/** Recheck ownership before input. Approval uses the version rendered by its caller. */
 export async function act<T = unknown>(s: SessionInfo, method: string, params: object = {}, grid?: Grid) {
   if (!canInteract.peek()) {
     throw new Error(ready.peek() ? "This device has view access only" : "Disconnected");
@@ -317,14 +335,10 @@ export async function act<T = unknown>(s: SessionInfo, method: string, params: o
   }
   if (prefs.peek().termSize === "follow" && method !== "session.interrupt") {
     const target = viewer?.sid === s.id ? viewer.grid() : grid;
-    if (!target) throw new Error("Open the session to measure the terminal");
-    const current = sessions.peek().get(s.id) ?? s;
-    if (
-      current.size_owner !== `device:${device.peek()!.id}` || current.cols !== target.cols ||
-      current.rows !== target.rows
-    ) {
-      await rpc.call("session.resize", { id: s.id, ...target });
-    }
+    if (target === undefined) throw new Error("Open the session to measure the terminal");
+    // A null grid means rotation with the keyboard open. Input can still
+    // use the existing PTY until we have a reliable height.
+    if (target) await resize(s, target);
   }
   return await rpc.call<T>(method, { id: s.id, ...params });
 }
@@ -363,6 +377,7 @@ export function start() {
     if (info) viewer!.update(info);
     attached = null;
     attach();
+    if (viewer && info) fitViewer(viewer);
   };
   rpc.onEvent = (event) => {
     switch (event.event) {

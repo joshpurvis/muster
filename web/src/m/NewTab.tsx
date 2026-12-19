@@ -168,7 +168,7 @@ function NewTabScreen() {
                 First prompt <span class="optional">optional</span>
               </span>
               <textarea
-                rows={4}
+                rows={3}
                 value={prompt}
                 placeholder="What should the agent do?"
                 autoCapitalize="sentences"
@@ -209,11 +209,12 @@ function FolderField({ value, onChange }: { value: string; onChange: (v: string)
   const shown = entries.filter((e) => e.replace(/\/$/, "") !== value.replace(/\/$/, ""));
   return (
     <div class="folder-field">
+      <label class="field-label" for="folder-path">Folder path</label>
       <input
+        id="folder-path"
         ref={input}
         value={value}
         placeholder="~/projects/my-repo"
-        aria-label="Folder path"
         autoCapitalize="off"
         autoCorrect="off"
         autoComplete="off"

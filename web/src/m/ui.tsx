@@ -99,13 +99,13 @@ export function Settings() {
               value={p.termSize}
               onChange={(e) => setPrefs({ termSize: e.currentTarget.value as "follow" | "keep" })}
             >
-              <option value="follow">Follow my actions</option>
+              <option value="follow">Fit to phone</option>
               <option value="keep">Keep desktop size</option>
             </select>
           </label>
           <p>
             {p.termSize === "follow"
-              ? "Fits your phone when you send or approve."
+              ? "Fits when you open, rotate, zoom or send. Your computer takes it back on focus or typing."
               : "Drag sideways to see wide output."}
           </p>
           <AlertSettings />

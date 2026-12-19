@@ -74,6 +74,9 @@ export class PhoneTerminal {
   private raf = 0;
   private momentum = 0;
   private panX = 0;
+  private fitWidth = false;
+  private manualZoom = false;
+  private scrollVersion = 0;
   private panY = 0;
   private scrollRemainder = 0;
   private disposed = false;
@@ -120,7 +123,8 @@ export class PhoneTerminal {
     this.term.unicode.activeVersion = "11";
     // Read-only view: the addon's query answers go nowhere, since nothing sends onData.
     try {
-      this.term.loadAddon(new ImageAddon({ storageLimit: 32, pixelLimit: 2048 * 2048 }));
+      // The mobile CSP blocks the SIXEL decoder's WebAssembly. Keep inline images.
+      this.term.loadAddon(new ImageAddon({ sixelSupport: false, storageLimit: 32, pixelLimit: 2048 * 2048 }));
     } catch (err) {
       console.error("image addon failed to load", err);
     }
@@ -130,7 +134,7 @@ export class PhoneTerminal {
     textarea.setAttribute("inputmode", "none");
     textarea.tabIndex = -1;
     this.term.attachCustomKeyEventHandler(() => false);
-    this.term.onScroll(() => this.render());
+    // Render after writes and explicit scrolls, never mid-parse on xterm scroll events.
     this.observer = new ResizeObserver(() => {
       if (this.selecting) return;
       if (this.pinned) {
@@ -146,8 +150,21 @@ export class PhoneTerminal {
     this.render();
   }
 
-  private cell() {
+  private rawCell() {
     return cellSize(this.term.options.fontSize!, this.term);
+  }
+  // Only shrink automatically to a readable size. Beyond that, leave
+  // the overflow for panning. Explicit zoom controls the displayed size.
+  private scale() {
+    const width = this.surface.clientWidth;
+    if (!this.fitWidth || this.manualZoom || !width) return 1;
+    const fit = width / (this.term.cols * this.rawCell().width);
+    return Math.min(1, Math.max(9 / this.term.options.fontSize!, fit));
+  }
+  private cell() {
+    const { width, height } = this.rawCell();
+    const scale = this.scale();
+    return { width: width * scale, height: height * scale };
   }
   private maxPan() {
     return Math.max(0, this.term.rows * this.cell().height - this.surface.clientHeight);
@@ -188,7 +205,7 @@ export class PhoneTerminal {
   /** Send |count| wheel notches, up when negative, at `at`. True when sent. */
   private wheel(count: number, at: { col: number; row: number }) {
     const encoding = (this.term as any)._core?.coreMouseService?.activeEncoding ?? "SGR";
-    const report = wheelReport(count < 0, at.col, at.row, encoding, this.cell());
+    const report = wheelReport(count < 0, at.col, at.row, encoding, this.rawCell());
     if (!report || !this.scrollProgram(repeatBytes(report, Math.abs(count)))) return false;
     noteWheel(this.program, count, at, sessionBusy(this.info));
     return true;
@@ -202,18 +219,25 @@ export class PhoneTerminal {
     const target = scrollPosition(position, b.baseY, h, this.maxPan());
     this.panY = target.pan;
     this.scrollRemainder = target.remainder;
-    this.term.scrollLines(target.row - b.viewportY);
+    this.scrollVersion++;
+    if (target.row !== b.viewportY) this.term.scrollToLine(target.row);
     this.render();
   }
   private render() {
     if (this.disposed) return;
     const cell = this.cell();
     this.panX = Math.max(0, Math.min(this.panX, this.term.cols * cell.width - this.surface.clientWidth));
-    this.host.style.width = `${Math.ceil(this.term.cols * cell.width)}px`;
-    this.host.style.transform = `translate(${-this.panX}px, ${-this.panY}px)`;
+    const width = `${Math.ceil(this.term.cols * this.rawCell().width)}px`;
+    const x = Math.round(this.panX), y = Math.round(this.panY), scale = this.scale();
+    const transform = x || y || scale !== 1 ? `translate3d(${-x}px, ${-y}px, 0px) scale(${scale})` : "none";
+    if (this.host.style.width !== width) this.host.style.width = width;
+    if (this.host.style.transform !== transform) this.host.style.transform = transform;
     if (!this.replaying && !this.programScrolls()) this.forgetProgram();
-    this.pinned = this.atBottom();
-    this.onBottom(this.pinned);
+    const bottom = this.atBottom();
+    if (bottom !== this.pinned) {
+      this.pinned = bottom;
+      this.onBottom(bottom);
+    }
   }
   private forgetProgram() {
     Object.assign(this.program, { back: 0, behind: false, at: null });
@@ -224,6 +248,7 @@ export class PhoneTerminal {
    * was busy meanwhile (a program stops at its bottom). If that can't be sent (offline), or the
    * replay that says what's on screen hasn't arrived yet, the program stays marked. */
   bottom() {
+    cancelAnimationFrame(this.momentum);
     const p = this.program;
     if (this.replaying) {
       // Not yet known whether the program is in front: send nothing, forget nothing.
@@ -242,7 +267,9 @@ export class PhoneTerminal {
     this.scrollTo(Infinity);
   }
   grid() {
-    return phoneGrid(this.surface.clientWidth, this.closedHeight(), this.cell());
+    // The touch surface is hidden during text selection. The viewport stays mounted.
+    const height = this.closedHeight();
+    return height > 0 ? phoneGrid(this.host.parentElement!.clientWidth, height, this.rawCell()) : null;
   }
   update(info: SessionInfo) {
     this.info = info;
@@ -250,20 +277,29 @@ export class PhoneTerminal {
     this.program = programScrollFor(programScroll, info);
     noteBusy(this.program, sessionBusy(info));
     if (info.cols === this.term.cols && info.rows === this.term.rows) return;
-    const pinned = this.atBottom();
+    const pinned = this.pinned;
+    this.scrollVersion++;
+    if (info.cols !== this.term.cols) this.manualZoom = false;
     this.term.resize(info.cols, info.rows);
     if (pinned) this.end();
     else this.render();
   }
-  fontSize(size: number) {
-    if (size === this.term.options.fontSize) return;
-    const pinned = this.atBottom();
-    this.term.options.fontSize = size;
+  configure(size: number, mode: "follow" | "keep") {
+    const pinned = this.pinned;
+    this.scrollVersion++;
+    this.fitWidth = mode === "follow";
+    if (size !== this.term.options.fontSize) {
+      this.manualZoom = true;
+      this.term.options.fontSize = size;
+    } else if (!this.fitWidth) {
+      this.manualZoom = false;
+    }
     if (pinned) this.end();
     else this.render();
   }
   select(active: boolean) {
     this.selecting = active;
+    this.scrollVersion++;
     cancelAnimationFrame(this.momentum);
   }
   snapshot() {
@@ -275,7 +311,7 @@ export class PhoneTerminal {
       ...all,
       offset: all.offsets[first] ?? 0,
       screen: bufferText(buffer, first, last).text,
-      cell: this.cell(),
+      cell: this.rawCell(),
     };
   }
   /** `attach_info` for this session: says what the next replay frame is. */
@@ -314,8 +350,12 @@ export class PhoneTerminal {
   private flush() {
     this.raf = 0;
     if (this.disposed || !this.queue.length) return;
-    const pinned = this.atBottom();
-    const position = this.position();
+    // xterm keeps its own scrollback anchored, including when old rows
+    // expire. Only a pan within the last screen looks pinned to xterm.
+    const b = this.term.buffer.active;
+    const anchor = b.type === "normal" && !this.pinned && b.viewportY === b.baseY
+      ? this.position() : null;
+    const version = this.scrollVersion;
     const data = new Uint8Array(this.queue.reduce((n, p) => n + p.length, 0));
     let offset = 0;
     for (const part of this.queue) {
@@ -324,7 +364,12 @@ export class PhoneTerminal {
     }
     this.queue = [];
     this.term.write(data, () => {
-      if (!this.disposed) this.scrollTo(pinned ? Infinity : position);
+      if (this.disposed) return;
+      if (anchor !== null && version === this.scrollVersion && this.term.buffer.active.type === "normal") {
+        this.scrollTo(anchor);
+      } else {
+        this.render();
+      }
     });
   }
 
@@ -348,7 +393,7 @@ export class PhoneTerminal {
       time = e.timeStamp;
       if (points.size === 2) {
         distance = spacing();
-        font = this.term.options.fontSize!;
+        font = this.term.options.fontSize! * this.scale();
       }
     }, options);
     this.surface.addEventListener("pointermove", (e) => {
@@ -356,10 +401,23 @@ export class PhoneTerminal {
       const point = { x: e.clientX, y: e.clientY };
       points.set(e.pointerId, point);
       if (points.size >= 2) {
-        this.onFont(Math.max(7, Math.min(20, Math.round(font * spacing() / Math.max(1, distance) * 2) / 2)));
+        const size = Math.max(7, Math.min(20, Math.round(font * spacing() / Math.max(1, distance) * 2) / 2));
+        if (size === this.term.options.fontSize && !this.manualZoom) {
+          // A pinch from 9 displayed pixels back to the stored size need
+          // not change the preference. It still cancels the local fit.
+          this.manualZoom = true;
+          this.render();
+        }
+        this.onFont(size);
       } else {
         const dx = last.x - point.x, dy = last.y - point.y;
-        if (!axis && Math.hypot(dx, dy) >= 2) axis = Math.abs(dx) > Math.abs(dy) ? "x" : "y";
+        if (!axis) {
+          // Accumulate small moves from touch-down. A little sideways drift
+          // should never lock out vertical scroll on a fitted terminal.
+          if (Math.hypot(dx, dy) < 6) return;
+          const wide = this.term.cols * this.cell().width > this.surface.clientWidth + 1;
+          axis = wide && Math.abs(dx) > Math.abs(dy) * 1.3 ? "x" : "y";
+        }
         if (axis === "x") {
           this.panX += dx;
           this.render();
@@ -382,7 +440,7 @@ export class PhoneTerminal {
       if (e.type === "pointercancel" || axis !== "y" || e.timeStamp - time > 100) return;
       let previous = performance.now();
       const step = (now: number) => {
-        const dt = Math.min(32, now - previous);
+        const dt = Math.max(0, Math.min(32, now - previous));
         previous = now;
         this.scrollBy(velocity * dt, last);
         velocity *= Math.pow(0.94, dt / 16);
@@ -394,6 +452,7 @@ export class PhoneTerminal {
     this.surface.addEventListener("pointercancel", end, options);
     this.surface.addEventListener("wheel", (e) => {
       e.preventDefault();
+      cancelAnimationFrame(this.momentum);
       this.scrollBy(e.deltaY, { x: e.clientX, y: e.clientY });
     }, { ...options, passive: false });
   }

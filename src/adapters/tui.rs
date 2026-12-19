@@ -135,6 +135,32 @@ pub fn is_solid_rule(line: &str) -> bool {
     t.chars().count() >= 10 && t.chars().all(|c| c == '─' || c == '━')
 }
 
+/// An exact ASCII hint after a two-cell marker, including one wrapped at
+/// a space or inside a word. Preserve spaces within each line.
+pub fn full_hint(text: &str, hint: &str, cols: u16) -> bool {
+    if text == hint { return true }
+    if !text.contains('\n') || hint.len() + 2 <= usize::from(cols) { return false }
+    let mut left = hint;
+    for line in text.lines() {
+        let line = line.trim_start();
+        if line.is_empty() { return false }
+        let Some(rest) = left.strip_prefix(line) else { return false };
+        left = rest.strip_prefix(' ').unwrap_or(rest);
+    }
+    left.is_empty()
+}
+
+/// A prefix is ambiguous. Require evidence of an empty box from the
+/// caller. CLIs can reserve a small right margin, and snapshots trim spaces.
+pub fn clipped_hint(text: &str, hint: &str, cols: u16) -> bool {
+    let width = usize::from(cols).saturating_sub(2);
+    const MARGIN: usize = 2;
+    let prefix = text.strip_suffix('…').or_else(|| text.strip_suffix("...")).unwrap_or(text);
+    let used = text.chars().count();
+    prefix.len() >= 12 && prefix.len() < hint.len() && hint.starts_with(prefix)
+        && used <= width && width - used <= MARGIN && hint.len() > width.saturating_sub(MARGIN)
+}
+
 /// Index of the last line matching `pred`.
 pub fn rfind(lines: &[String], pred: impl Fn(&str) -> bool) -> Option<usize> {
     lines.iter().rposition(|l| pred(l))

@@ -24,9 +24,11 @@ export function Pair() {
           value={code}
           maxLength={16}
           autoCapitalize="characters"
-          autoComplete="off"
+          autoComplete="one-time-code"
+          autoCorrect="off"
+          enterKeyHint="go"
           spellcheck={false}
-          placeholder="ABCDEFGHJ"
+          placeholder="9 characters"
           disabled={pairBusy.value}
           onInput={(e) => setCode(normalizeCode(e.currentTarget.value).slice(0, 9))}
           aria-describedby="pair-hint pair-error"

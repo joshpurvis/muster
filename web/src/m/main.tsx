@@ -63,14 +63,21 @@ function App() {
   );
 }
 
+let frame = 0;
 const viewport = () => {
-  const vv = visualViewport;
-  document.documentElement.style.setProperty("--view-height", `${vv?.height ?? innerHeight}px`);
-  document.documentElement.style.setProperty("--view-top", `${vv?.offsetTop ?? 0}px`);
+  frame = 0;
+  const style = document.documentElement.style;
+  const height = Math.round(visualViewport?.height ?? innerHeight);
+  const top = Math.round(visualViewport?.offsetTop ?? 0);
+  if (style.getPropertyValue("--view-height") !== `${height}px`) style.setProperty("--view-height", `${height}px`);
+  if (style.getPropertyValue("--view-top") !== `${top}px`) style.setProperty("--view-top", `${top}px`);
 };
-visualViewport?.addEventListener("resize", viewport);
-visualViewport?.addEventListener("scroll", viewport);
-addEventListener("resize", viewport);
+function scheduleViewport() {
+  if (!frame) frame = requestAnimationFrame(viewport);
+}
+visualViewport?.addEventListener("resize", scheduleViewport);
+visualViewport?.addEventListener("scroll", scheduleViewport);
+addEventListener("resize", scheduleViewport);
 viewport();
 start();
 listenToServiceWorker(openSessionId);

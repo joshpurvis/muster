@@ -363,8 +363,10 @@ function RenameForm(
         data-autofocus
         value={name}
         maxLength={60}
-        aria-label="Name"
-        autoCapitalize="sentences"
+        aria-labelledby="sheet-title"
+        autoCapitalize="off"
+        autoCorrect="off"
+        spellcheck={false}
         autoComplete="off"
         enterKeyHint="done"
         onInput={(e) => setName(e.currentTarget.value)}

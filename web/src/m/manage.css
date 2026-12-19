@@ -141,6 +141,14 @@
   line-height: 1.55;
   margin-top: 10px;
 }
+.sheet-input:focus,
+.folder-field input:focus,
+.new-tab-body textarea:focus {
+  border-color: var(--accent);
+  outline: 3px solid var(--accent-soft);
+  outline-offset: 0;
+  background: var(--bg-1);
+}
 .sheet-input {
   display: block;
   width: 100%;
@@ -295,13 +303,14 @@
   height: 48px;
   padding: 0 12px;
   font-family: var(--mono);
-  font-size: 15px;
+  font-size: 16px;
 }
 .new-tab-body textarea {
   padding: 10px 12px;
   line-height: 1.5;
   resize: vertical;
-  min-height: 104px;
+  min-height: 88px;
+  max-height: 40dvh;
 }
 .folder-suggestions {
   margin-top: 6px;
@@ -345,7 +354,7 @@
   border-radius: 12px;
   background: var(--bg-2);
 }
-@media (max-width: 400px) {
+@media (max-width: 480px) {
   .segmented {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));

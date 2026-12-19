@@ -472,6 +472,15 @@ fn approval_dialog(lines: &[String], cols: u16) -> Option<ApprovalDialog> {
     })
 }
 
+fn mode_hint(footer: &str) -> Option<&'static str> {
+    match footer.split('·').next()?.trim() {
+        "auto" => Some("Auto mode: edits & safe commands auto-approved (shift+tab to cycle)"),
+        "accept-edits" => Some("Accept-edits mode: file edits auto-approved (shift+tab to cycle)"),
+        "plan" => Some("Plan mode: research & plan only (shift+tab to cycle)"),
+        _ => None,
+    }
+}
+
 impl Adapter for AntigravityAdapter {
     fn kind(&self) -> SessionKind {
         SessionKind::Antigravity
@@ -614,14 +623,22 @@ impl Adapter for AntigravityAdapter {
             .collect::<Vec<_>>()
             .join("\n");
         let text = text.trim_end();
-        let mode = footer.split('·').next()?.trim();
-        if matches!((mode, text),
-            ("auto", "Auto mode: edits & safe commands auto-approved (shift+tab to cycle)") |
-            ("accept-edits", "Accept-edits mode: file edits auto-approved (shift+tab to cycle)") |
-            ("plan", "Plan mode: research & plan only (shift+tab to cycle)")) {
+        let Some(hint) = mode_hint(footer) else { return Some(text.to_string()) };
+        let shortcuts = under.is_some_and(|line| line.trim_start().starts_with("? for shortcuts"));
+        if tui::full_hint(text, hint, screen.cols)
+            || (shortcuts && tui::clipped_hint(text, hint, screen.cols))
+        {
             return Some(String::new());
         }
         Some(text.to_string())
+    }
+
+    // The status alone can mean either a narrow empty box or a real draft.
+    // Preserve the raw text until the injector checks for human input.
+    fn composer_may_be_suggestion(&self, screen: &ScreenSnapshot) -> bool {
+        let Some(bottom) = tui::rfind(&screen.lines, tui::is_solid_rule) else { return false };
+        let Some(hint) = screen.lines.get(bottom + 1).and_then(|line| mode_hint(line)) else { return false };
+        self.composer_text(screen).is_some_and(|text| tui::clipped_hint(&text, hint, screen.cols))
     }
 
     fn interrupt_bytes(&self) -> Vec<u8> {

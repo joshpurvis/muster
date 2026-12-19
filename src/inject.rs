@@ -707,7 +707,7 @@ pub(crate) fn has_draft(hub: &Hub, id: SessionId) -> bool {
     })
 }
 
-/// Any text in session `id`'s input box, Claude's dim suggestion too: what `has_draft` reads as
+/// Any text in session `id`'s input box, including possible suggestions that `has_draft` reads as
 /// empty only by the keys this backend saw typed (src/auto_reset.rs, after a backend restart).
 pub(crate) fn has_any_text(hub: &Hub, id: SessionId) -> bool {
     hub.session(id).is_some_and(|s| hub.screen(id).and_then(|screen| adapter_for(s.kind).composer_text(&screen))
@@ -1822,20 +1822,27 @@ fn note_other_view(hub: &Hub, id: SessionId) {
     }
 }
 
-/// The input box's text, with the agent's own dim suggestion read as empty. Claude draws a
+/// The input box's text, with the agent's own dim suggestion read as empty. This includes a
+/// clipped Antigravity or Codex hint, which could also be the start of a real draft. Claude draws a
 /// suggested next prompt in the empty box after a turn; read as the human's draft, it held
 /// queued messages until the human happened to send something (4 Nov: ~45 min). It counts
 /// as a suggestion only while the session is idle and the human hasn't typed into it since
 /// it went idle: a real draft (even with the cursor moved back to its start) follows keys.
 fn composer(hub: &Hub, id: SessionId, adapter: &dyn Adapter) -> Option<String> {
     let screen = hub.screen(id)?;
-    let text = adapter.composer_text(&screen)?;
+    composer_on_screen(hub, id, adapter, &screen)
+}
+
+// The last check before a paste must make the same decision on its own fresh snapshot.
+fn composer_on_screen(hub: &Hub, id: SessionId, adapter: &dyn Adapter,
+    screen: &crate::adapters::ScreenSnapshot) -> Option<String> {
+    let text = adapter.composer_text(screen)?;
     let untouched = || hub.session(id).is_some_and(|info| {
         let now = crate::model::now_ms();
         let typed_at = hub.human_input_of(id).map(|(_, at)| now - at.elapsed().as_millis() as i64);
         untouched_since_idle(info.state, info.state_since, typed_at)
     });
-    if !text.trim().is_empty() && adapter.composer_may_be_suggestion(&screen) && untouched() {
+    if !text.trim().is_empty() && adapter.composer_may_be_suggestion(screen) && untouched() {
         return Some(String::new());
     }
     Some(text)
@@ -1982,7 +1989,7 @@ fn write_antigravity_input(hub: &Hub, id: SessionId, adapter: &dyn Adapter, key:
     let at_rest = adapter.is_ready(info.state) && !antigravity_working(adapter, &screen, info.state);
     let ready = match key {
         PromptKey::Interrupt => matches!(info.state, AgentState::Working | AgentState::Stuck),
-        PromptKey::Paste => at_rest && adapter.composer_text(&screen).is_some_and(|s| s.trim().is_empty()),
+        PromptKey::Paste => at_rest && composer_on_screen(hub, id, adapter, &screen).is_some_and(|s| s.trim().is_empty()),
         PromptKey::Submit(_) => at_rest && adapter.composer_text(&screen).is_some(),
     };
     if !ready { return Ok(false); }

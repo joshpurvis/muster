@@ -324,6 +324,9 @@ if (import.meta.main) {
       features: [{ name: "prefers-color-scheme", value: "dark" }],
     });
     await b.size(412, 915, true);
+    await b.send("Page.addScriptToEvaluateOnNewDocument", {
+      source: `addEventListener("securitypolicyviolation", e => console.error("CSP", e.violatedDirective))`,
+    });
     await b.goto(`${origin}/m/`);
     await b.wait("!!document.querySelector('#pair-code')");
     const shot = async (name: string) => {
@@ -360,6 +363,132 @@ if (import.meta.main) {
     await b.wait("!!document.querySelector('.xterm-rows')");
     await b.sleep(300);
     await shot("session-composer");
+    const size = async (cols: number) => {
+      const info = (await rpc("hello")).sessions.find((s: any) => s.id === shell.id);
+      ensure(info.size_owner === "device:1" && info.cols > cols, "Phone did not fit the session");
+      const screen = await b.rect(".xterm-screen");
+      const view = await b.rect(".touch-surface");
+      ensure(screen && view && screen.w <= view.w + 1, "Terminal clipped");
+      return info.cols;
+    };
+    const portrait = await size(0);
+    // Rotate into a new width with the keyboard still up. The short
+    // viewport must never be used for PTY rows, even during a reconnect.
+    await b.eval("document.querySelector('.input-row textarea').focus()");
+    await b.size(412, 500, true);
+    await b.sleep(300);
+    await b.size(915, 230, true);
+    await b.sleep(350);
+    const rotated = (await rpc("hello")).sessions.find((s: any) => s.id === shell.id);
+    ensure(rotated.cols === portrait, "Keyboard height resized the PTY on rotation");
+    await b.size(915, 412, true);
+    await b.sleep(300);
+    await b.eval("document.querySelector('.input-row textarea').blur()");
+    await shot("landscape");
+    await size(portrait);
+    await b.size(412, 915, true);
+    await b.sleep(400);
+    ensure(await size(0) === portrait, "Rotation did not restore portrait width");
+    await rpc("session.resize", { id: shell.id, cols: 110, rows: 36 });
+    await b.sleep(400);
+    const desktop = (await rpc("hello")).sessions.find((s: any) => s.id === shell.id);
+    ensure(desktop.size_owner === "local" && desktop.cols === 110, "Phone echoed desktop resize");
+    // A wide desktop must stay readable even when the phone cannot
+    // resize it. Simulate the scope returned by /me on the next resume.
+    const displayedFont = () => b.eval<number>(`(() => {
+      const scale = new DOMMatrix(getComputedStyle(document.querySelector('.phone-terminal')).transform).a;
+      return scale * parseFloat(getComputedStyle(document.querySelector('.xterm-rows')).fontSize);
+    })()`);
+    const scaled = await displayedFont();
+    ensure(scaled >= 8.99 && scaled < 13, "Expected a scaled desktop grid with a 9px floor");
+    await b.click(".select-toggle");
+    await b.wait("!!document.querySelector('.selection-text')");
+    ensure(await b.eval(`(() => {
+      const style = getComputedStyle(document.querySelector('.selection-text'));
+      return parseFloat(style.lineHeight) >= parseFloat(style.fontSize) * 1.1;
+    })()`), "Selection lines overlap");
+    await b.click(".select-toggle");
+    await b.eval(`globalThis.originalFetch = fetch;
+      globalThis.fetch = async (url, options) => {
+        const response = await originalFetch(url, options);
+        if (url !== '/api/device/me') return response;
+        const {device} = await response.json();
+        return Response.json({device: {...device, scopes: ['view']}});
+      };
+      document.dispatchEvent(new Event('freeze'))`);
+    await rpc("session.resize", { id: shell.id, cols: 200, rows: 36 });
+    await b.eval("document.dispatchEvent(new Event('resume'))");
+    await b.wait("document.body.innerText.includes('view access only')");
+    await b.sleep(350);
+    const wide = (await b.rect(".xterm-screen"))!;
+    ensure(wide.w > 397 && await displayedFont() >= 8.99, "View-only grid is unreadable");
+    const fingers = (type: string, ...xs: number[]) =>
+      b.send("Input.dispatchTouchEvent", { type, touchPoints: xs.map((x, id) => ({ x, y: 250, id })) });
+    await fingers("touchStart", 310);
+    await fingers("touchMove", 210);
+    await fingers("touchMove", 100);
+    await fingers("touchEnd");
+    ensure((await b.rect(".xterm-screen"))!.x < wide.x - 50, "Wide grid did not pan");
+    await fingers("touchStart", 145, 265);
+    await fingers("touchMove", 105, 305);
+    await fingers("touchMove", 85, 325);
+    await fingers("touchEnd");
+    await b.sleep(350);
+    const zoomed = await displayedFont();
+    ensure(zoomed > 12, "Local fit cancelled pinch zoom");
+    console.log(`Wide grid font: ${scaled.toFixed(1)}px, pinch zoom: ${zoomed.toFixed(1)}px`);
+    const remote = (await rpc("hello")).sessions.find((s: any) => s.id === shell.id);
+    ensure(remote.size_owner === "local" && remote.cols === 200, "View-only phone changed the PTY");
+    await b.eval(`globalThis.fetch = originalFetch;
+      document.dispatchEvent(new Event('freeze'));
+      document.dispatchEvent(new Event('resume'))`);
+    await b.wait("!document.querySelector('.composer-disabled')");
+    await b.sleep(350);
+    await size(0);
+    await b.click("[aria-label=Settings]");
+    await b.eval(`const font = document.querySelector('.settings-panel input');
+      font.value = '12'; font.dispatchEvent(new Event('input', {bubbles:true}))`);
+    await b.click("[aria-label=Settings]");
+    await b.sleep(400);
+    await size(portrait);
+
+    // Drag while output arrives. A delayed write must never restore an older
+    // position from the same gesture, even for a single animation frame.
+    const print = (data: string) => rpc("session.input", { id: shell.id, data: data + "\r" });
+    await print("for i in {1..120}; do echo row-$i; done");
+    await b.wait("document.body.innerText.includes('row-120')");
+    const pull = async () => {
+      const touch = (type: string, y: number) =>
+        b.send("Input.dispatchTouchEvent", { type, touchPoints: y ? [{ x: 180, y }] : [] });
+      await touch("touchStart", 140);
+      for (let i = 1; i <= 22; i++) await touch("touchMove", 140 + 18 * i);
+      await b.sleep(140);
+      await touch("touchEnd", 0);
+      await b.sleep(120);
+    };
+    await pull();
+    await b.wait("!!document.querySelector('.jump-bottom')");
+    await print("for i in {1..20}; do echo live-$i; sleep 0.03; done");
+    await b.eval(`globalThis.samples = [];
+      function sample() {
+        samples.push(document.querySelector('.xterm-rows').firstElementChild.textContent.trim());
+        if (samples.length < 90) requestAnimationFrame(sample);
+      }
+      sample()`);
+    await pull();
+    await b.wait("samples.length === 90");
+    const rows = (await b.eval<string[]>("samples")).map((s) => Number(/^row-(\d+)$/.exec(s)?.[1]));
+    ensure(rows.at(-1)! < rows[0] && rows.every((n, i) => !i || n <= rows[i - 1]), "Scroll jumped or went blank");
+    await b.click(".jump-bottom");
+    await b.wait("document.body.innerText.includes('live-20')");
+    // The mock uses a real shell. Leave it reading no keys while it displays
+    // the full-screen program, then close the channel in the cleanup below.
+    await print("printf '\\033[?1049h\\033[?1000h\\033[?1006h\\033[2J\\033[Hfull-screen'; sleep 4");
+    await b.wait("document.querySelector('.xterm-rows').textContent.includes('full-screen')");
+    await pull();
+    await b.wait("!!document.querySelector('.jump-bottom')");
+    await b.click(".jump-bottom");
+    await b.wait("!document.querySelector('.jump-bottom')");
     await b.click(".touch-surface");
     ensure(
       await b.eval("!document.activeElement.classList.contains('xterm-helper-textarea')"),
@@ -386,7 +515,12 @@ if (import.meta.main) {
     );
     await b.size(412, 915, true);
     await b.wait("Math.abs(document.querySelector('.mobile-app').getBoundingClientRect().height - 915) < 1");
-    await b.click('[aria-label="Minimise composer"]');
+    await b.click(".tools-toggle");
+    await b.wait("!!document.querySelector('.key-chips')");
+    ensure(await b.eval(`!!document.querySelector('button[aria-label="Terminal keys"][aria-expanded=true]')`),
+      "Open keys toggle lost its accessible name");
+    await shot("keys");
+    await b.click(".tool-actions button");
     await b.wait("!!document.querySelector('.composer-wrap.collapsed')");
     await b.click('[aria-label="Expand composer"]');
     await b.wait("!!document.querySelector('.composer-wrap:not(.collapsed) .input-row textarea')");
@@ -397,7 +531,7 @@ if (import.meta.main) {
     await b.eval("history.back()");
     await b.wait("!!document.querySelector('.session-list')");
     ensure(
-      !b.console.some((line) => line.startsWith("exception:") || /Content Security Policy/.test(line)),
+      !b.console.some((line) => /^(exception|error):|Content Security Policy/.test(line)),
       b.console.join("\n"),
     );
     console.log("Mobile walkthrough passed");

@@ -592,8 +592,8 @@ pub fn rule_verdict(f: &FreshFacts, rule: Rule) -> Verdict {
     if !f.claude && !f.antigravity {
         return Keep("only Claude and Antigravity agents report their conversation's size");
     }
-    // Antigravity reports no task counts: a command it started can still run while it looks idle,
-    // and a restart would kill it. Asleep, nothing runs.
+    // Keep automatic cold restarts limited to sleeping Antigravity agents. Older
+    // helpers can omit task counts and a narrow terminal can hide the indicators.
     if f.antigravity && !f.asleep {
         return Keep("a running Antigravity agent may have a task under way that Muster can't see");
     }
@@ -627,7 +627,7 @@ pub fn fresh_facts(hub: &Hub, a: &Agent, session: Option<&SessionInfo>, now: i64
     // also sees any state change or new work that arrived while reading the transcript.
     let refreshed;
     let session = match session {
-        Some(s) if s.state == AgentState::Idle && s.background > 0 => {
+        Some(s) if s.kind == SessionKind::Claude && s.state == AgentState::Idle && s.background > 0 => {
             // The final restart guard is synchronous. Let the daemon run other tasks while
             // this check reads the transcript, including the first scan of a long conversation.
             let scan = || crate::sleep::reconcile_background(hub, s.id);
@@ -644,13 +644,16 @@ pub fn fresh_facts(hub: &Hub, a: &Agent, session: Option<&SessionInfo>, now: i64
     let Some(info) = session else { return FreshFacts { now, ..FreshFacts::default() } };
     let live = info.state != AgentState::Exited && hub.live_session_ids().contains(&info.id);
     let keys = hub.human_input_of(info.id).is_some_and(|(_, at)| at.elapsed().as_millis() < HUMAN_TYPING_MS);
-    let (_, f) = crate::sleep::facts(hub, a);
+    let (checked, f) = crate::sleep::facts(hub, a);
+    // The screen check may have reconciled an old Antigravity task count.
+    let info = checked.as_ref().filter(|s| s.id == info.id && s.kind == SessionKind::Antigravity).unwrap_or(info);
     let idle = live && agents::session_idle(info);
     FreshFacts {
         claude: a.kind == SessionKind::Claude,
         antigravity: a.kind == SessionKind::Antigravity,
         idle,
-        working: live && (info.subagents > 0 || info.background > 0 || f.active_at.is_some_and(|at| at >= info.state_since)),
+        working: live && (info.subagents > 0 || info.background > 0 || f.screen_tasks
+            || f.active_at.is_some_and(|at| at >= info.state_since)),
         asleep: !live && a.asleep_at.is_some(),
         // By the cache's lifetime, whether or not the cold warnings are shown.
         cold_for: hub.cache_gone_at(info).filter(|t| now >= *t).map(|_| now - info.last_turn_at.unwrap_or(now)),

@@ -60,6 +60,8 @@ pub struct HookCursor {
 pub struct HookSession {
     pub generation: u64,
     pub subagents: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background_ended_at: Option<i64>,
     pub last_hook_at: i64,
     /// Work the run started in the background that hasn't reported back (src/sleep.rs).
     #[serde(default, skip_serializing_if = "crate::sleep::Background::is_empty")]
@@ -2630,6 +2632,18 @@ impl Store {
             .filter(|saved| saved.generation == generation))
     }
 
+    /// Reconcile the current run's existing checkpoint under the hub lock. A
+    /// screen-only run must not acquire a synthetic hook or conversation.
+    pub fn save_background(&self, id: SessionId, generation: u64, background: &crate::sleep::Background, ended_at: i64)
+        -> anyhow::Result<()> {
+        if let Some(mut saved) = self.load_hook_session(id, generation)? {
+            saved.background = background.clone();
+            saved.background_ended_at = Some(ended_at);
+            self.save_runtime(&format!("hook-session:{id}"), &saved)?;
+        }
+        Ok(())
+    }
+
     /// Mark message `id` as typed into an agent whose prompt cache had likely expired. False
     /// when it was marked already (a prompt submitted again after a retry) or is gone.
     pub fn set_agent_message_cold(&self, id: i64, idle_ms: i64) -> anyhow::Result<bool> {
@@ -3616,6 +3630,7 @@ impl Store {
                     queued: r.get::<_, i64>(14)?.max(0) as u32, quiet_waiting: 0,
                     subagents: 0,
                     background: 0,
+                    background_ended_at: None,
                     queue_held: None,
                     size_owner: None,
                     input_interrupted: false,

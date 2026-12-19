@@ -399,6 +399,7 @@ mod tests {
             queued: 0, quiet_waiting: 0,
             subagents: 0,
             background: 0,
+            background_ended_at: None,
             queue_held: None,
             size_owner: None,
             input_interrupted: false,

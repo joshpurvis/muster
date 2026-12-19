@@ -324,12 +324,20 @@ pub fn admit(hub: &Arc<Hub>, id: SessionId) -> anyhow::Result<Admitted> {
     Ok(g.admit(id))
 }
 
-/// Work a Claude run started in the background (`run_in_background`: a sub-agent, a command)
-/// that hasn't reported back. It runs inside the CLI's process, so a sleep would end it:
-/// `blocker` refuses while any is (`SessionInfo::background`). Kept per run with its hook state
+/// Work running inside a CLI's process, which a sleep would end. Claude reports individual
+/// launches and completions. Antigravity reports a count in each title callback.
+/// `blocker` checks the count (`SessionInfo::background`). Kept per run with its hook state
 /// (`store::HookSession`), so a reload keeps it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Background {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub antigravity_tasks: Option<u32>,
+    /// Capture time of the latest title snapshot, even when it reported zero tasks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub antigravity_at: Option<i64>,
+    /// Remember a visible task only to detect its disappearance on this run.
+    #[serde(skip)]
+    pub screen_tasks: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tasks: Vec<BgTask>,
     /// Sub-agents that reported back. One can go on (its notice may be interim): a later hook
@@ -439,12 +447,13 @@ fn notice_ids(text: &str) -> Option<(Option<&str>, Option<&str>)> {
 
 impl Background {
     pub fn is_empty(&self) -> bool {
-        self.tasks.is_empty() && self.done.is_empty() && self.transcript.is_none()
+        self.antigravity_at.is_none() && self.antigravity_tasks.is_none()
+            && self.tasks.is_empty() && self.done.is_empty() && self.transcript.is_none()
     }
 
     /// Background tasks still running.
     pub fn running(&self) -> u32 {
-        self.tasks.len() as u32
+        self.antigravity_tasks.unwrap_or(self.tasks.len() as u32)
     }
 
     /// The tasks `is_done` picks have reported back.
@@ -778,6 +787,8 @@ pub struct Facts {
     pub queue_idle: bool,
     /// Text sits in its input box.
     pub draft: bool,
+    /// Live task indicator on the current screen, including runs with older hook helpers.
+    pub screen_tasks: bool,
     /// Messages on their way to it.
     pub deliveries: u32,
     /// A wake is in progress.
@@ -813,6 +824,9 @@ pub fn blocker(agent: &Agent, info: Option<&SessionInfo>, f: &Facts, why: Why) -
     if info.subagents > 0 {
         return Some("its sub-agents are still working".into());
     }
+    if f.screen_tasks || (info.kind == SessionKind::Antigravity && info.background > 0) {
+        return Some("it has background work still running (commands, timers or daemon tasks). See /tasks and stop the work there to let it sleep".into());
+    }
     if info.background > 0 {
         return Some(match info.background {
             1 => "it has background work still running (a sub-agent or a command it started in the background)".into(),
@@ -841,9 +855,10 @@ pub fn blocker(agent: &Agent, info: Option<&SessionInfo>, f: &Facts, why: Why) -
     None
 }
 
-/// When `info` last did anything: came to rest, talked to its model, or got the human's keys.
+/// Last activity, including work completed between turns while the CLI still looks idle.
 pub fn idle_since(info: &SessionInfo, human_at: Option<i64>) -> i64 {
-    info.state_since.max(info.last_turn_at.unwrap_or(0)).max(human_at.unwrap_or(0))
+    info.state_since.max(info.last_turn_at.unwrap_or(0)).max(info.background_ended_at.unwrap_or(0))
+        .max(human_at.unwrap_or(0))
 }
 
 /// Has `agent` been idle long enough to sleep on its own at `now`?
@@ -886,12 +901,25 @@ fn human_at(hub: &Hub, id: SessionId, now: i64) -> Option<i64> {
 
 pub(crate) fn facts(hub: &Hub, a: &Agent) -> (Option<SessionInfo>, Facts) {
     let Some(sid) = a.session_id else { return (None, Facts::default()) };
-    let info = hub.session(sid);
+    let mut info = hub.session(sid);
+    // Read the draft and task indicators from the same frame. Apply observations
+    // only to the run that supplied the frame.
+    let resting = info.as_ref().filter(|i| i.state == AgentState::Idle || crate::adapters::claude::stopped_with_error(i));
+    let agy = resting.filter(|i| i.kind == SessionKind::Antigravity).and_then(|_| hub.pty_generation(sid));
+    let screen = resting.and_then(|_| hub.screen(sid));
+    let draft = resting.is_some_and(|i| crate::inject::has_draft_on_screen(hub, i, screen.as_ref()));
+    let mut screen_tasks = false;
+    if let (Some(generation), Some(frame)) = (agy, screen.as_ref()) {
+        use crate::adapters::antigravity;
+        screen_tasks = antigravity::has_background_work(frame);
+        let clear = !draft && !screen_tasks && antigravity::clean_idle_footer(frame);
+        info = hub.observe_antigravity_tasks(sid, generation, screen_tasks, clear);
+    }
     let f = Facts {
         live: hub.live_session_ids().contains(&sid),
         queue_idle: crate::inject::queue_idle(hub, sid),
-        draft: info.as_ref().is_some_and(|i| i.state == AgentState::Idle || crate::adapters::claude::stopped_with_error(i))
-            && crate::inject::has_draft(hub, sid),
+        draft,
+        screen_tasks,
         deliveries: hub.agents().sleep.deliveries(a.id),
         waking: hub.agents().sleep.waking(a.id),
         active_at: hub.agents().active_delivered_at(sid),
@@ -953,7 +981,7 @@ pub(crate) async fn sleep_held(hub: &Arc<Hub>, name: &str, why: Why, _held: &cra
         return Ok(a);
     }
     if let Some(sid) = a.session_id
-        && hub.session(sid).is_some_and(|i| i.background > 0)
+        && hub.session(sid).is_some_and(|i| i.kind == SessionKind::Claude && i.background > 0)
     {
         refresh_background(hub, sid).await;
     }
@@ -1709,7 +1737,7 @@ async fn sweep(hub: &Arc<Hub>) {
     let now = now_ms();
     let quiet_ms = check_every().as_millis() as i64;
     for info in hub.sessions() {
-        if info.state == AgentState::Idle && info.background > 0
+        if info.kind == SessionKind::Claude && info.state == AgentState::Idle && info.background > 0
             && now - idle_since(&info, human_at(hub, info.id, now)) >= quiet_ms
         {
             refresh_background(hub, info.id).await;
@@ -1812,6 +1840,119 @@ mod tests {
 
     fn ready() -> Facts {
         Facts { live: true, queue_idle: true, ..Facts::default() }
+    }
+
+    #[tokio::test]
+    async fn antigravity_background_work_prevents_sleep_until_the_screen_clears() {
+        use crate::adapters::tui::testutil::snap;
+        use crate::terminal::testing::{live, serving_host};
+
+        let hub = hub(false);
+        let mut a = hub.agents().by_id(1).unwrap();
+        a.kind = SessionKind::Antigravity;
+        a.sleep_after_min = Some(120);
+        let (service, dir, host) = serving_host("agy-background");
+        hub.install_terminal_for_test(1, live(&service, 1, 1, &dir));
+        hub.edit_session_for_test(1, |s| {
+            s.kind = a.kind;
+            s.state = AgentState::Idle;
+            s.state_since = 1;
+        });
+        let fresh = || crate::relay::fresh_facts(&hub, &a, hub.session(1).as_ref(), now_ms());
+        *host.screen.lock() = snap(include_str!("adapters/fixtures/antigravity_timer_row.txt"));
+        let (info, f) = facts(&hub, &a);
+        assert!(due(&a, info.as_ref().unwrap(), None, now_ms()));
+        assert!(!f.draft);
+        for why in [Why::Idle, Why::Manual, Why::Move, Why::Reset, Why::Card] {
+            let reason = blocker(&a, info.as_ref(), &f, why);
+            assert!(reason.as_deref().is_some_and(|s| s.contains("background")), "{why:?}: {reason:?}");
+        }
+        assert!(fresh().working);
+
+        *host.screen.lock() = snap(include_str!("adapters/fixtures/antigravity_idle_auto.txt"));
+        let (info, f) = facts(&hub, &a);
+        assert_eq!(blocker(&a, info.as_ref(), &f, Why::Idle), None);
+        assert!(!fresh().working);
+        let cleared = info.unwrap();
+        assert!(!due(&a, &cleared, None, now_ms()), "give the completion turn time to start");
+        assert!(due(&a, &cleared, None, now_ms() + 120 * minute_ms()));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn antigravity_background_callback_completion_restarts_idle_time() {
+        let hub = hub(false);
+        hub.test_unconfirmed_launch(1, true, "fixture");
+        hub.edit_session_for_test(1, |s| {
+            s.kind = SessionKind::Antigravity;
+            s.state = AgentState::Idle;
+            s.state_since = 1;
+        });
+        let mut a = hub.agents().by_id(1).unwrap();
+        a.sleep_after_min = Some(120);
+        let status = |sequence, at, payload| {
+            let cursor = crate::store::HookCursor { instance: "fixture".into(), sequence };
+            hub.handle_spooled_hook("run-token", "state", payload, &cursor, Some(at)).unwrap();
+            hub.session(1).unwrap()
+        };
+        let now = now_ms() - 1000;
+        let running = status(1, 10, json!({"agent_state":"idle","task_count":1}));
+        assert!(due(&a, &running, None, now));
+        let finished = status(2, now, json!({"agent_state":"idle","task_count":0}));
+        assert_eq!(finished.background, 0);
+        assert!(!due(&a, &finished, None, now));
+        assert!(due(&a, &finished, None, now + 120 * minute_ms()));
+        assert_eq!(finished.last_turn_at, running.last_turn_at);
+        assert_eq!(status(3, now + 1, json!({"agent_state":"idle","subagents":[{"status":"waiting"}]})).subagents, 1);
+        let done = status(4, now + 2, json!({"agent_state":"idle","subagents":[{"status":"idle"}]}));
+        assert_eq!(done.subagents, 0);
+        assert!(!due(&a, &done, None, now + 120 * minute_ms()));
+        assert_eq!(idle_since(&done, None), now + 2);
+        let repeated = status(5, now + 3, json!({"agent_state":"idle"}));
+        assert_eq!(idle_since(&repeated, None), now + 2);
+    }
+
+    #[tokio::test]
+    async fn antigravity_background_stale_counts_need_a_clean_idle_screen() {
+        use crate::adapters::tui::testutil::snap;
+        use crate::terminal::testing::{live, serving_host};
+        let hub = hub(false);
+        let a = hub.agents().by_id(1).unwrap();
+        let (service, dir, host) = serving_host("agy-stale");
+        hub.install_terminal_for_test(1, live(&service, 1, 1, &dir));
+        hub.test_unconfirmed_launch(1, true, "fixture");
+        hub.edit_session_for_test(1, |s| {
+            s.kind = SessionKind::Antigravity;
+            s.state = AgentState::Idle;
+            s.state_since = 1;
+        });
+        let report = |sequence, at| {
+            let cursor = crate::store::HookCursor { instance: "fixture".into(), sequence };
+            hub.handle_spooled_hook("run-token", "state", json!({"agent_state":"idle","task_count":1}), &cursor, Some(at)).unwrap();
+        };
+        let read = |screen: &str| {
+            *host.screen.lock() = snap(screen);
+            facts(&hub, &a).0.unwrap()
+        };
+        let idle = include_str!("adapters/fixtures/antigravity_idle_auto.txt");
+        report(1, now_ms() - 10 * 60_000);
+        for screen in ["? for shortcuts", include_str!("adapters/fixtures/antigravity_working.txt"),
+            include_str!("adapters/fixtures/antigravity_timer_row.txt"),
+            include_str!("adapters/fixtures/antigravity_typed_narrow.txt")] {
+            assert_eq!(read(screen).background, 1);
+        }
+        let timer = include_str!("adapters/fixtures/antigravity_timer_row.txt");
+        assert_eq!(read(&timer.replace(" · 1 task(s) · /tasks", "")).background, 1);
+        assert_eq!(read(&format!("{} · 1 task(s)", idle.trim_end())).background, 1);
+        let cleared = read(idle);
+        assert_eq!(cleared.background, 0);
+        let saved = hub.store().load_hook_session(1, 1).unwrap().unwrap();
+        assert_eq!(saved.background.running(), 0);
+        assert_eq!(saved.background_ended_at, cleared.background_ended_at);
+        assert!(!due(&a, &cleared, None, now_ms()));
+        report(2, now_ms());
+        assert_eq!(read(idle).background, 1, "fresh callback wins over the screen");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]
@@ -2171,6 +2312,8 @@ mod tests {
         sweep(&hub).await;
         assert_eq!(hub.session(1).unwrap().background, 0);
         assert!(hub.agents().by_id(a.id).unwrap().asleep_at.is_none());
+        let enabled = Agent { sleep_after_min: Some(120), ..a };
+        assert!(!due(&enabled, &hub.session(1).unwrap(), None, now_ms()));
         std::fs::remove_dir_all(dir).unwrap();
     }
 

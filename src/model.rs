@@ -503,15 +503,16 @@ pub struct SessionInfo {
     /// Quiet messages waiting for its next turn (src/quiet.rs). Runtime only: recounted at start.
     #[serde(default)]
     pub quiet_waiting: u32,
-    /// Built-in subagents (Claude Code's Agent/Task tool) the agent is running right now, from
-    /// its hooks. Runtime only: not persisted, 0 after a restart.
+    /// Active built-in subagents, from Claude's tool hooks or Antigravity's title callback.
     #[serde(default)]
     pub subagents: u32,
-    /// Background sub-agents and commands the run started (`run_in_background`) that haven't
-    /// reported back, from its hooks (src/sleep.rs `Background`). An agent never sleeps while one
-    /// runs: stopping the CLI would end it.
+    /// Claude's outstanding background work or Antigravity's active task count.
+    /// May include subagents. Stopping the CLI would end this work.
     #[serde(default)]
     pub background: u32,
+    /// Completion restarts idle sleep without changing turn attribution or the prompt cache.
+    #[serde(skip)]
+    pub background_ended_at: Option<i64>,
     /// Its queued prompts have waited too long to be typed (src/held.rs): since when, why and
     /// from whom. Runtime only: None after a restart, until they have waited that long again.
     #[serde(default, skip_serializing_if = "Option::is_none")]

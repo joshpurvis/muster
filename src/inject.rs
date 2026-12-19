@@ -22,7 +22,7 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast::error::RecvError;
 
-use crate::adapters::{Adapter, adapter_for};
+use crate::adapters::{Adapter, ScreenSnapshot, adapter_for};
 use crate::hub::{Hub, ServerEvent};
 use crate::relay::LetterId;
 use crate::model::{AgentState, Decision, EventKind, SessionId, SessionKind};
@@ -701,10 +701,14 @@ pub(crate) fn while_queue_idle<T>(hub: &Hub, id: SessionId, f: impl FnOnce() -> 
 
 /// Text sits in session `id`'s input box (a draft of the human's, as far as Muster can tell).
 pub(crate) fn has_draft(hub: &Hub, id: SessionId) -> bool {
-    hub.session(id).is_some_and(|s| match composer(hub, id, adapter_for(s.kind)) {
+    hub.session(id).is_some_and(|s| has_draft_on_screen(hub, &s, hub.screen(id).as_ref()))
+}
+
+pub(crate) fn has_draft_on_screen(hub: &Hub, s: &crate::model::SessionInfo, screen: Option<&ScreenSnapshot>) -> bool {
+    match screen.and_then(|frame| composer_on_screen(hub, s.id, adapter_for(s.kind), frame)) {
         Some(text) => !text.trim().is_empty(),
         None => s.kind == SessionKind::Antigravity,
-    })
+    }
 }
 
 /// Any text in session `id`'s input box, Claude's dim suggestion too: what `has_draft` reads as
@@ -1828,14 +1832,17 @@ fn note_other_view(hub: &Hub, id: SessionId) {
 /// as a suggestion only while the session is idle and the human hasn't typed into it since
 /// it went idle: a real draft (even with the cursor moved back to its start) follows keys.
 fn composer(hub: &Hub, id: SessionId, adapter: &dyn Adapter) -> Option<String> {
-    let screen = hub.screen(id)?;
-    let text = adapter.composer_text(&screen)?;
+    composer_on_screen(hub, id, adapter, &hub.screen(id)?)
+}
+
+fn composer_on_screen(hub: &Hub, id: SessionId, adapter: &dyn Adapter, screen: &ScreenSnapshot) -> Option<String> {
+    let text = adapter.composer_text(screen)?;
     let untouched = || hub.session(id).is_some_and(|info| {
         let now = crate::model::now_ms();
         let typed_at = hub.human_input_of(id).map(|(_, at)| now - at.elapsed().as_millis() as i64);
         untouched_since_idle(info.state, info.state_since, typed_at)
     });
-    if !text.trim().is_empty() && adapter.composer_may_be_suggestion(&screen) && untouched() {
+    if !text.trim().is_empty() && adapter.composer_may_be_suggestion(screen) && untouched() {
         return Some(String::new());
     }
     Some(text)

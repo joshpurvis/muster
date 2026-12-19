@@ -13,7 +13,7 @@
 //!   huge tool result doesn't bloat the event log.
 //! - Antigravity's title callback accepts `state`, and its `PreInvocation` hook sends
 //!   `UserPromptSubmit`. Both strip account and workspace data to an allowlist: `state` keeps only
-//!   validated state, approval status and conversation id (and sends quota/context numbers beside
+//!   validated state, task counts, approval and conversation id (and sends quota/context numbers beside
 //!   it to `POST /usage/antigravity`, src/antigravity_usage.rs) with no stdout; `UserPromptSubmit`
 //!   forwards only new explicit user turns (`invocationNum == 0` and newest transcript step
 //!   `USER_INPUT` / `USER_EXPLICIT`), keeps only `prompt` and `session_id`, and always prints `{}`
@@ -342,7 +342,28 @@ pub(crate) fn antigravity_state(value: &serde_json::Value) -> Option<serde_json:
     {
         state.insert("session_id".into(), id.into());
     }
+    // agy 1.6.0 title (StatusLineData). Subagents include inactive entries and
+    // private names. Reduce them to a count here, revalidate that count on inbox replay.
+    let count = |v: &Value| u32::try_from(v.as_u64()?).ok();
+    if let Some(n) = input.get("task_count").and_then(count) {
+        state.insert("task_count".into(), n.into());
+    }
+    if let Some(list) = input.get("subagents").and_then(Value::as_array) {
+        let active = list.iter().filter(|s| {
+            matches!(s.get("status").and_then(Value::as_str), Some("running" | "waiting"))
+        }).count();
+        state.insert("active_subagents".into(), active.into());
+    }
     Some(Value::Object(state))
+}
+
+/// Only Muster's reduced wire format has an active_subagents count.
+pub(crate) fn antigravity_state_wire(value: &serde_json::Value) -> Option<serde_json::Value> {
+    let mut state = antigravity_state(value)?;
+    if let Some(n) = value["active_subagents"].as_u64().and_then(|n| u32::try_from(n).ok()) {
+        state["active_subagents"] = n.into();
+    }
+    Some(state)
 }
 
 /// Antigravity's `PreInvocation` payload as a sanitized `UserPromptSubmit` body. Only the
@@ -626,22 +647,30 @@ mod tests {
             "email": "someone@example.invalid", "plan_tier": "sample", "quota": 42,
             "cwd": "/demo-app", "unknown": {"account": "someone@example.invalid"},
             "agent_state": "tool_use", "tool_confirmation_pending": false,
-            "conversation_id": "conv-demo-1", "session_id": "older"
+            "conversation_id": "conv-demo-1", "session_id": "older", "task_count": 3,
+            "subagents": [{"name":"demo", "role":"sample", "status":"running"}, {"status":"waiting"},
+                {"status":"idle"}, {"status":"killed"}, {"status":"unexpected"}, {}]
         });
         let bytes = callback_body("antigravity", "state", &serde_json::to_vec(&raw).unwrap()).unwrap();
         let wire = std::str::from_utf8(&bytes).unwrap();
         assert!(!wire.contains("email") && !wire.contains("example.invalid"));
         assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), json!({
-            "agent_state":"tool_use", "tool_confirmation_pending":false, "session_id":"conv-demo-1"
+            "agent_state":"tool_use", "tool_confirmation_pending":false, "session_id":"conv-demo-1",
+            "task_count":3, "active_subagents":2
         }));
     }
 
     #[test]
     fn antigravity_state_rejects_invalid_values_and_other_events() {
         for raw in [br#"{"agent_state":"bad@state","conversation_id":"--evil","tool_confirmation_pending":1}"#.as_slice(),
+                    br#"{"task_count":-1,"subagents":"running"}"#,
+                    br#"{"task_count":4294967296,"active_subagents":"1"}"#,
+                    br#"{"task_count":1.5,"active_subagents":-1}"#,
                     br#"{"agent_state":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}"#] {
             assert_eq!(callback_body("antigravity", "state", raw).unwrap(), b"{}");
         }
+        assert_eq!(callback_body("antigravity", "state", br#"{"active_subagents":3}"#).unwrap(), b"{}");
+        assert_eq!(antigravity_state_wire(&serde_json::json!({"active_subagents":4294967296_u64})), Some(serde_json::json!({})));
         assert_eq!(callback_body("antigravity", "state", b"[]"), None);
         assert_eq!(callback_body("antigravity", "state", b"invalid"), None);
         assert_eq!(callback_body("antigravity", "other", b"{}"), None);

@@ -936,6 +936,7 @@ impl Hub {
             let opened = saved_hook.is_some();
             let hook = saved_hook.filter(|_| info.state != AgentState::Exited);
             info.subagents = hook.as_ref().map_or(0, |saved| saved.subagents);
+            info.background_ended_at = hook.as_ref().and_then(|saved| saved.background_ended_at);
             let background = hook.as_ref().map_or_else(Default::default, |saved| saved.background.clone());
             info.background = background.running();
             let last_hook_at = hook.as_ref().map_or(0, |saved| saved.last_hook_at);
@@ -3548,6 +3549,7 @@ impl Hub {
                 queued: 0, quiet_waiting: 0,
                 subagents: 0,
                 background: 0,
+                background_ended_at: None,
                 queue_held: None,
                 size_owner: None,
                 input_interrupted: false,
@@ -3924,6 +3926,7 @@ impl Hub {
             info.exit_code = None;
             info.subagents = 0;
             info.background = 0;
+            info.background_ended_at = None;
             info.title = None;
             info.queued = 0;
             // A human first prompt on the command line bypasses the injector. Persist its
@@ -3980,6 +3983,7 @@ impl Hub {
                         info.exit_code = previous.exit_code;
                         info.subagents = previous.subagents;
                         info.background = previous.background;
+                        info.background_ended_at = previous.background_ended_at;
                         info.title = previous.title.clone();
                         info.queued = previous.queued;
                         info.provider = previous.provider;
@@ -4551,6 +4555,35 @@ impl Hub {
         });
     }
 
+    /// Unlike a missing callback, a complete idle screen can retire a stale task
+    /// count. Keep subagents separate: a waiting child need not have a task row.
+    pub(crate) fn observe_antigravity_tasks(&self, id: SessionId, generation: u64, running: bool, clear: bool)
+        -> Option<SessionInfo> {
+        const STALE_MS: i64 = 5 * 60_000;
+        let mut g = self.inner.lock();
+        let e = g.sessions.get_mut(&id).filter(|e| e.generation == generation)?;
+        if e.info.kind == SessionKind::Antigravity && e.info.state == AgentState::Idle {
+            let now = now_ms();
+            let ended = e.background.screen_tasks && !running;
+            e.background.screen_tasks = running;
+            let stale = clear && e.info.background > 0
+                && now - e.background.antigravity_at.unwrap_or(e.last_hook_at) >= STALE_MS;
+            if stale {
+                e.background.antigravity_tasks = None;
+                e.info.background = 0;
+                tracing::debug!(session = id, "cleared stale Antigravity task count on idle screen");
+            }
+            if stale || ended {
+                e.info.background_ended_at = Some(now);
+                if let Err(err) = self.store.save_background(id, generation, &e.background, now) {
+                    tracing::warn!(session = id, "saving background completion: {err}");
+                }
+                if stale { self.publish_session(&e.info); }
+            }
+        }
+        Some(e.info.clone())
+    }
+
     /// Apply `f` to the background work of run `generation` of session `id` as it is now, under
     /// the hub lock (some reported back where no hook said so; a hook may have registered more
     /// meanwhile, which `f` keeps). In memory: the saved hook state is rechecked the same way
@@ -4562,6 +4595,9 @@ impl Hub {
         f(&mut e.background);
         if e.background.running() != before {
             e.info.background = e.background.running();
+            if e.info.background == 0 {
+                e.info.background_ended_at = Some(now_ms());
+            }
             self.publish_session(&e.info);
         }
     }
@@ -5037,6 +5073,14 @@ impl Hub {
                 }
                 anyhow::bail!("unknown session token");
             };
+            // Title helpers can finish out of order. Discard the entire older snapshot
+            // before it can switch conversations, undo a completion or change the cache.
+            // The inbox acknowledges a skipped row normally, without advancing other sessions.
+            if entry.info.kind == SessionKind::Antigravity && event == "state"
+                && captured_at.is_some_and(|at| at < entry.background.antigravity_at.unwrap_or(entry.last_hook_at))
+            {
+                return Ok(());
+            }
             // A target can enqueue hooks before its spawn acknowledgement returns. That is
             // safe to apply: start_process installs the run's initial state together with
             // its launch record and never resets it on acknowledgement. Waiting here would
@@ -5044,7 +5088,7 @@ impl Hub {
             let mut info = entry.info.clone();
             let payload = if info.kind == SessionKind::Antigravity {
                 match event {
-                    "state" => crate::hookcmd::antigravity_state(&payload).unwrap_or_else(|| serde_json::json!({})),
+                    "state" => crate::hookcmd::antigravity_state_wire(&payload).unwrap_or_else(|| serde_json::json!({})),
                     "UserPromptSubmit" => crate::hookcmd::antigravity_prompt_wire(&payload).unwrap_or_else(|| serde_json::json!({})),
                     _ => serde_json::json!({}),
                 }
@@ -5065,6 +5109,16 @@ impl Hub {
                 // Replayed callbacks count from when the helper captured them.
                 let at = captured_at.map_or(now, |t| t.min(now));
                 if antigravity_status {
+                    // A title snapshot replaces the counts, including omitted zeros.
+                    // A conversation ID alone says nothing about work in progress.
+                    if payload.get("agent_state").is_some() || payload.get("task_count").is_some()
+                        || payload.get("active_subagents").is_some()
+                    {
+                        background.antigravity_at = Some(at);
+                        info.subagents = payload["active_subagents"].as_u64().unwrap_or(0) as u32;
+                        background.antigravity_tasks = payload["task_count"].as_u64().filter(|&n| n > 0).map(|n| n as u32);
+                        info.background = background.running();
+                    }
                     let previous = if unverified_working { AgentState::Starting }
                         else { callback.as_ref().map_or(from, |base| base.state) };
                     let switched = entry.conversation.is_some() && change.conversation != entry.conversation;
@@ -5113,6 +5167,11 @@ impl Hub {
                 if background.after_hook(captured_at, event, &payload) {
                     info.background = background.running();
                 }
+                if (entry.info.background > 0 && info.background == 0)
+                    || (entry.info.subagents > 0 && info.subagents == 0)
+                {
+                    info.background_ended_at = Some(at.max(info.background_ended_at.unwrap_or(0)));
+                }
                 if info.last_turn_at != entry.info.last_turn_at {
                     self.cache_rules.lock().refresh(&mut info);
                 }
@@ -5131,7 +5190,8 @@ impl Hub {
             let forgotten = self.agents.by_session(entry.info.id).is_some_and(|a| a.asleep_at.is_some() && a.resume_id.is_none());
             let fenced = entry.fenced_generation == Some(entry.generation) || forgotten;
             let mut runtime = crate::store::HookSession { generation: entry.generation,
-                subagents: info.subagents, last_hook_at, conversation: change.conversation.clone(),
+                subagents: info.subagents, background_ended_at: info.background_ended_at,
+                last_hook_at, conversation: change.conversation.clone(),
                 background: background.clone(),
                 conversation_sure: change.sure, fenced, child: change.child, ..Default::default() };
             if !fenced {
@@ -8397,7 +8457,8 @@ mod tests {
         assert_eq!(started.info.last_turn_at, Some(10));
         let token = hub.terminal_records.lock()[&2].token.clone();
         // The very first callback names a different conversation. Only the launch knew "demo".
-        hub.handle_hook(&token, "state", serde_json::json!({"agent_state":"idle","session_id":"next"})).unwrap();
+        hub.handle_hook_checkpoint(&token, "state", serde_json::json!({"agent_state":"idle","session_id":"next"}),
+            None, u64::MAX, Some(15), None).unwrap();
         assert_eq!(hub.session(2).unwrap().last_turn_at, None);
 
         // A screen dialog masks a genuine Working callback at the time of the reload.
@@ -8410,6 +8471,10 @@ mod tests {
         let hub = Hub::new(cfg, store).unwrap();
         assert_eq!(hub.session(2).unwrap().state, AgentState::Working);
         assert!(!hub.inner.lock().sessions[&2].unverified_working);
+        hub.handle_hook_checkpoint(&token, "state", serde_json::json!({"agent_state":"idle","task_count":1}),
+            None, u64::MAX, Some(19), None).unwrap();
+        let recovered = hub.session(2).unwrap();
+        assert_eq!((recovered.state, recovered.background), (AgentState::Working, 0));
         hub.handle_hook_checkpoint(&token, "state", serde_json::json!({"agent_state":"idle"}),
             None, u64::MAX, Some(30), None).unwrap();
         assert_eq!(hub.session(2).unwrap().last_turn_at, Some(30));
@@ -8561,6 +8626,54 @@ mod tests {
             ..Default::default() }).unwrap();
         crate::agents::update(&hub, patch("plan"), false).unwrap();
         assert_eq!(hub.channel(1).unwrap().permissions.claude_mode, ClaudeMode::Plan);
+    }
+
+    #[test]
+    fn antigravity_background_rejects_older_title_snapshots() {
+        let hub = move_fixture();
+        hub.edit_session_for_test(2, |s| { s.kind = SessionKind::Antigravity; s.state = AgentState::Idle; });
+        hub.inner.lock().tokens.insert("fixture".into(), 2);
+        let status = |at, state, count| {
+            hub.handle_hook_checkpoint("fixture", "state", serde_json::json!({
+                "agent_state":state, "task_count":count, "conversation_id":format!("demo-{at}")
+            }), None, u64::MAX, Some(at), None).unwrap();
+            let info = hub.session(2).unwrap();
+            (info.state, info.background)
+        };
+        assert_eq!(status(20, "idle", 1), (AgentState::Idle, 1));
+        assert_eq!(status(10, "working", 0), (AgentState::Idle, 1));
+        assert_eq!(status(30, "idle", 0), (AgentState::Idle, 0));
+        assert_eq!(status(25, "idle", 2), (AgentState::Idle, 0));
+        let saved = hub.store.load_hook_session(2, 0).unwrap().unwrap();
+        assert_eq!(saved.conversation.as_deref(), Some("demo-30"));
+        assert_eq!(saved.background.running(), 0);
+    }
+
+    #[test]
+    fn antigravity_idle_task_counts_replace_the_run_checkpoint() {
+        let hub = move_fixture();
+        hub.set_state_for_test(2, AgentState::Idle);
+        hub.edit_session_for_test(2, |s| s.kind = SessionKind::Antigravity);
+        hub.inner.lock().tokens.insert("fixture".into(), 2);
+        let check = |raw, counts| {
+            let wire = crate::hookcmd::antigravity_state(&raw).unwrap();
+            hub.handle_hook("fixture", "state", wire).unwrap();
+            let info = hub.session(2).unwrap();
+            assert_eq!(info.state, AgentState::Idle);
+            assert_eq!((info.background, info.subagents), counts);
+            let saved = hub.store.load_hook_session(2, 0).unwrap().unwrap();
+            assert_eq!((saved.background.running(), saved.subagents), counts);
+            assert!(hub.store.load_hook_session(2, 1).unwrap().is_none());
+        };
+        let running = serde_json::json!({"agent_state":"idle", "task_count":2,
+            "subagents":[{"status":"running"}, {"status":"idle"}]});
+        check(running.clone(), (2, 1));
+        check(running, (2, 1));
+        check(serde_json::json!({"session_id":"conv-demo"}), (2, 1));
+        check(serde_json::json!({"agent_state":"idle", "task_count":0, "subagents":[{"status":"waiting"}]}), (0, 1));
+        check(serde_json::json!({"agent_state":"idle", "subagents":[{"status":"killed"}]}), (0, 0));
+        check(serde_json::json!({"agent_state":"idle", "task_count":1}), (1, 0));
+        check(serde_json::json!({"agent_state":"idle"}), (0, 0));
     }
 
     #[test]

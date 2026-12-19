@@ -148,6 +148,8 @@ pub struct Fields {
     changes: Vec<prs::PrRow>,
     worked_example: Option<prs::PrExample>,
     primary_action: Option<Primary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_schedule_id: Option<i64>,
     details: Option<String>,
     note_to_self: Option<String>,
     #[serde(flatten)]
@@ -366,6 +368,22 @@ fn post(hub: &Hub, source: &str, poster: Option<Who>, args: Value, patch: bool) 
         .and_then(|p| hub.session(p.session_id))
         .map(|s| s.channel_id);
     validate(hub, &fields)?;
+    // Patches inherit omitted fields, even if a previously linked schedule is gone.
+    if let Some(id) = fields.resume_schedule_id
+        && (!patch || args.get("resume_schedule_id").is_some()
+            || old.as_ref().and_then(|c| c.fields.resume_schedule_id) != Some(id))
+    {
+        let agent = poster
+            .as_ref()
+            .and_then(|p| relay::agent_then(hub, p.agent_id?, p.agent_created_at))
+            .context("only a named agent can set resume_schedule_id")?;
+        let schedule = hub.schedules.get(id)
+            .with_context(|| format!("no schedule {id} (see list_schedules)"))?;
+        ensure!(
+            schedule.belongs_to(agent.id) || crate::agents::is_lead(&agent),
+            "only a lead agent can link schedule {id} because it neither runs on you nor was made by you"
+        );
+    }
     if let Some(old) = &old
         && !opening
         && old.fields == fields
@@ -678,14 +696,14 @@ fn notify(hub: &Arc<Hub>, poster: Who, label: String, text: String) {
         tracing::info!(?label,status=?delivery.status,"card outcome");
     });
 }
-fn callback(hub: &Hub, c: &Card, action: &str, reason: Option<&str>) {
+fn callback(hub: &Hub, c: &Card, action: &str, reason: Option<&str>, resumed_schedule: Option<&str>) {
     let Some(url) = &c.fields.callback_url else {
         return;
     };
     let Ok(t) = local(hub, url) else { return };
     let body =
         json!({"card_id":c.id,"external_id":c.fields.external_id,"action":action,"reason":reason,
-        "snoozed_until":c.fields.extra.snoozed_until,"at":now_ms()})
+        "snoozed_until":c.fields.extra.snoozed_until,"resumed_schedule":resumed_schedule,"at":now_ms()})
         .to_string();
     // Connect directly to loopback. No proxy, credentials, DNS lookup or redirects.
     let id = c.id;
@@ -807,8 +825,9 @@ pub fn human(hub: &Arc<Hub>, method: &str, args: Value) -> Result<Value> {
         }
         "card" => {
             let mut c = hub.store().card(id)?;
+            let resume = action == "complete" && args["resume_schedule"] == true;
             ensure!(
-                c.status == "open" && args.get("updated_at").is_none_or(|v| v == c.updated_at),
+                c.status == "open" && args.get("updated_at").map_or(!resume, |v| v == c.updated_at),
                 "check the latest card"
             );
             match action {
@@ -845,9 +864,13 @@ pub fn human(hub: &Arc<Hub>, method: &str, args: Value) -> Result<Value> {
                 questions::publish(hub, &q);
                 return Ok(saved.context("Missing reminder")?.publish(hub));
             }
-            let v = c.save(hub)?;
+            let mut v = c.save(hub)?;
+            // The card is saved. Report its outcome even if saving the schedule fails.
+            let result = c.fields.resume_schedule_id.filter(|_| resume)
+                .map_or(Ok(None), |sid| crate::schedules::resume_from_card(hub, sid));
+            let resumed = result.as_ref().ok().and_then(|name| name.as_deref());
             if matches!(action, "complete" | "snooze" | "reject") {
-                callback(hub, &c, action, reason);
+                callback(hub, &c, action, reason, resumed);
             }
             if c.status != "open"
                 && let Some(p) = c.poster
@@ -857,14 +880,18 @@ pub fn human(hub: &Arc<Hub>, method: &str, args: Value) -> Result<Value> {
                     p,
                     format!("A{id}"),
                     format!(
-                        "The human marked A{id} ({}) {}.\n{}\n{}\n{}",
+                        "The human marked A{id} ({}) {}{}.\n{}\n{}\n{}",
                         c.fields.title,
                         c.status,
+                        resumed.map(|name| format!(" and resumed schedule {name}")).unwrap_or_default(),
                         c.fields.summary,
                         reason.unwrap_or_default(),
                         c.fields.note_to_self.unwrap_or_default()
                     ),
                 );
+            }
+            if let Some(name) = result.context("Card marked done, but the schedule could not resume")? {
+                v["resumed_schedule"] = json!(name);
             }
             Ok(v)
         }

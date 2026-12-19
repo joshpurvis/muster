@@ -16,6 +16,10 @@ export interface Item {
   action?: ActionCard;
 }
 
+export function completionLabel(label: string | undefined, resume: boolean) {
+  return resume ? `${label ?? "Mark done"} & resume schedule` : label ?? "Mark as done";
+}
+
 export function item(data: Item["data"]): Item {
   if ("asker" in data) {
     return {

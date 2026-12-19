@@ -1940,7 +1940,7 @@ async function handle(method: string, p: any, ws?: WebSocket): Promise<unknown> 
     return {};
   }
   if (method.startsWith("schedule.") || method.startsWith("trigger.")) return sched.handle(method, p);
-  if (method === "mock.rail_seed") return seedRail();
+  if (method === "mock.rail_seed") return seedRail(p.resume_schedule_id);
   if (method === "card.list") return { cards: [...actions.values()].filter(c=>!p.status||p.status===c.status) };
   if (method === "card.video") return {url:"/api/cards/video/"+clipKey};
   if (method === "card.picture") return {src:checkout(p.index>0)};
@@ -1957,12 +1957,21 @@ async function handle(method: string, p: any, ws?: WebSocket): Promise<unknown> 
     if (!c) throw new Error("Unknown action");
     if(method==="card.get")return c;
     if(method==="card.toggle_step"&&c.steps)c.steps[p.index].done=!c.steps[p.index].done;
-    if(method==="card.complete")c.status="done";
+    let resumed_schedule;
+    if (method === "card.complete") {
+      if (c.status !== "open" || ((p.resume_schedule === true || "updated_at" in p) && p.updated_at !== c.updated_at)) {
+        throw new Error("check the latest card");
+      }
+      c.status = "done";
+      if (p.resume_schedule === true && c.resume_schedule_id != null) {
+        resumed_schedule = sched.resumePaused(c.resume_schedule_id);
+      }
+    }
     if(method==="card.reject"){c.status="rejected";c.rejected={reason:p.reason,at:now()}}
     if(method==="card.snooze"||method==="card.unsnooze")c.snoozed_until=p.snoozed_until;
     c.updated_at=Math.max(c.updated_at+1,now());
     broadcast("card_upserted",c);
-    return c;
+    return { ...c, resumed_schedule };
   }
   if (method === "mock.matrix_seed") return addCards({ questions: sampleQuestions, prs: samplePrs });
   if (method === "pr.picture") {
@@ -2791,7 +2800,7 @@ function checkout(after: boolean) {
     }" stroke-width="4"/></svg>`;
   return "data:image/svg+xml;charset=utf-8," + encodeURIComponent(svg);
 }
-function seedRail() {
+function seedRail(resume_schedule_id?: number) {
   const h = 3600000, t = now();
   const videos = [{ path: "/sample/checkout.webm", caption: "Coupon applied", duration_s: 4 }];
   const copy_blocks = [{
@@ -2888,10 +2897,17 @@ function seedRail() {
     age_min: 300,
     if_no_answer: "Keep it.",
   });
+  const worker = resume_schedule_id != null ? agentNamed("worker") : undefined;
+  const linked: Partial<ActionCard> = worker ? {
+    resume_schedule_id,
+    source: "agent:" + worker.id,
+    poster: { label: worker.name, kind: "codex", session_id: 42, agent_id: worker.id },
+  } : {};
   const samples: Partial<ActionCard>[] = [
     {
       project: "Beacon",
       title: "Send the launch email to 42 beta testers",
+      ...linked,
       summary: "The draft is ready. Copy it into the mailing list and send it before the announcement.",
       due_at: t + 3 * h,
       est_minutes: 2,
@@ -2929,6 +2945,7 @@ function seedRail() {
     {
       project: "Beacon",
       title: "Publish the launch recap",
+      ...linked,
       summary: "The recap is ready for review.",
       snoozed_until: t + 3 * h,
     },

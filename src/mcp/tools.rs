@@ -2236,6 +2236,7 @@ fn card_definitions() -> Vec<Value> {
         "steps":{"type":"array","items":{"type":"object","properties":{"text":card_text(500),"done":{"type":"boolean"}},"required":["text"]}},
         "pictures":question["pictures"],"links":question["links"],"details":card_text(4000),"note_to_self":card_text(4000),
         "callback_url":{"type":"string","description":"Optional loopback HTTP endpoint for human outcomes."},
+        "resume_schedule_id":{"type":["integer","null"],"minimum":1,"description":"Offer to resume a paused schedule when the human marks this card done. Named agents may link schedules they run or made, leads may link any. Use null to clear."},
         "primary_action":{"type":"object","properties":{"label":card_text(60),"url":card_text(2048),"style":card_text(40)},"required":["label"]}
     });
     let post = tool("post_card","Post an action card",

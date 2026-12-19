@@ -18,7 +18,17 @@ import {
 } from "./tree.ts";
 import type { Channel } from "../types.ts";
 import {
-  channelFor, discussion, duration, hour, item, type Item, morning, reminderLabel, sections, waitingSince,
+  channelFor,
+  completionLabel,
+  discussion,
+  duration,
+  hour,
+  item,
+  type Item,
+  morning,
+  reminderLabel,
+  sections,
+  waitingSince,
 } from "../cards_model.ts";
 function equal(a: unknown, b: unknown) {
   if (JSON.stringify(a) !== JSON.stringify(b)) {
@@ -69,6 +79,13 @@ Deno.test("Discuss uses the question channel and includes the reminder without a
   equal(channelFor(reminder, [{ id: 7 } as Channel], new Map(), 2), 7);
   equal(channelFor(reminder, [], new Map(), 2), 2);
   equal(discussion(reminder).includes("Please check Q538."), true);
+});
+
+Deno.test("completion labels keep the card action and only offer resume for paused schedules", () => {
+  equal(completionLabel("Mark as sent", true), "Mark as sent & resume schedule");
+  equal(completionLabel(undefined, true), "Mark done & resume schedule");
+  equal(completionLabel("Mark as sent", false), "Mark as sent");
+  equal(completionLabel(undefined, false), "Mark as done");
 });
 
 Deno.test("card ids round-trip in disjoint numeric bands", () => {

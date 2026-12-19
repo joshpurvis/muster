@@ -1,5 +1,6 @@
 import {
   blankWhen,
+  canResumeFromCard,
   defaultOnce,
   defaultScheduleAgent,
   draftOfWhen,
@@ -295,6 +296,18 @@ Deno.test("window labels use the schedule zone and the remaining automatic runs"
   eq(nextLabel(s, s.ends_at!).text, "finished");
   eq(nextLabel({ ...s, runs_completed: 7 }, NOW).text, "finished");
   eq(windowLabel(sched({})), "");
+});
+
+Deno.test("a stale paused card cannot resume a finished schedule", () => {
+  const s = sched({ status: "paused", paused: true, ends_at: NOW + 1, max_runs: 2, runs_completed: 1 });
+  eq(canResumeFromCard(s, NOW), true);
+  eq(canResumeFromCard(s, NOW + 1), false);
+  eq(canResumeFromCard({ ...s, runs_completed: 2 }, NOW), false);
+  eq(canResumeFromCard({ ...s, runs_completed: 3 }, NOW), false);
+  eq(canResumeFromCard({ ...s, status: "done" }, NOW), false);
+  eq(canResumeFromCard({ ...s, expires_at: NOW }, NOW), false);
+  eq(canResumeFromCard({ ...s, next_run: null }, NOW), false);
+  eq(canResumeFromCard({ ...s, trigger: true, next_run: null }, NOW), true);
 });
 
 function windowMock() {

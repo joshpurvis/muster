@@ -1,14 +1,15 @@
 import { useEffect, useState } from "preact/hooks";
 import { allItems, clock, fetchItem } from "../cards.ts";
-import { deadline, type Item, projectColor, span } from "../cards_model.ts";
+import { completionLabel, deadline, type Item, projectColor, span } from "../cards_model.ts";
 import { parseCardTab } from "../layout/tree.ts";
 import { rpc } from "../rpc.ts";
 import { REFRESH_EVERY_MS, refreshPrs, resultIssues, stillWaits } from "../prs.ts";
 import { draftFor, notDelivered } from "../questions.ts";
-import { toast } from "../state.ts";
+import { canResumeFromCard } from "../schedules.ts";
+import { schedules, toast } from "../state.ts";
 import { startCard } from "../actions.ts";
 import { copyText } from "../util.ts";
-import { IconCheck, IconCopy, IconPanel } from "../icons.tsx";
+import { IconCheck, IconClock, IconCopy, IconPanel } from "../icons.tsx";
 import { CardCtx, CardPeek } from "./CardPeek.tsx";
 import { closePeek } from "../card_peek.ts";
 import { CardReminder, QuickActions, SymbolIcon, update } from "./ActionRail.tsx";
@@ -197,6 +198,28 @@ function CardBody({ c }: { c: Item }) {
   const delivery = q?.answer?.delivery;
   const failed = notDelivered(delivery);
   const action = a?.primary_action;
+  const resumable = () => open && a?.resume_schedule_id != null
+    ? schedules.value.find((s) => s.id === a.resume_schedule_id && canResumeFromCard(s, Date.now()))
+    : undefined;
+  const resume = resumable();
+  // Refresh at the boundary even if no schedule event arrives between card clock ticks.
+  const until = Math.min(resume?.ends_at ?? Infinity, resume?.expires_at ?? Infinity);
+  useEffect(() => {
+    const delay = until - Date.now();
+    if (delay > 2_147_483_647) return;
+    const timer = setTimeout(() => clock.value = Date.now(), Math.max(0, delay));
+    return () => clearTimeout(timer);
+  }, [until, now]);
+  const label = completionLabel(action?.label, !!resume);
+  const actionLink = action?.url && (
+    <button
+      type="button"
+      class="btn"
+      onClick={(e) => openLink(action.url!, context, e.currentTarget)}
+    >
+      Open {URL.canParse(action.url) ? new URL(action.url).hostname : "link"}
+    </button>
+  );
   const details = [
     ["Who notices", p?.who_notices],
     ["Tests", p?.tests],
@@ -380,22 +403,43 @@ function CardBody({ c }: { c: Item }) {
                   <Answering q={q} now={now} compact />
                 </div>
               )}
+              {resume && (
+                <div class="a-resume">
+                  <span>
+                    <IconClock size={14} />
+                    <span>
+                      Paused schedule · <strong>{resume.name}</strong>
+                    </span>
+                  </span>
+                  {actionLink}
+                </div>
+              )}
               <div class="bt">
                 {a && (
-                  <button type="button" class="btn primary" onClick={() => void update(c, "complete")}>
-                    <IconCheck size={14} />
-                    {action?.label ?? "Mark as done"}
-                  </button>
-                )}
-                {action?.url && (
                   <button
                     type="button"
-                    class="btn"
-                    onClick={(e) => openLink(action.url!, context, e.currentTarget)}
+                    class="btn primary"
+                    aria-label={label}
+                    data-tip={resume ? `Resume “${resume.name}” when marking this card done` : undefined}
+                    onClick={() => void update(c, "complete", resume && resumable() ? { resume_schedule: true } : {})}
                   >
-                    Open {URL.canParse(action.url) ? new URL(action.url).hostname : "link"}
+                    <IconCheck size={14} />
+                    <span>{label}</span>
                   </button>
                 )}
+                {resume
+                  ? (
+                    <button
+                      type="button"
+                      class="btn ghost"
+                      aria-label="Mark done only"
+                      data-tip={`Leave “${resume.name}” paused`}
+                      onClick={() => void update(c, "complete", { resume_schedule: false })}
+                    >
+                      Mark done only
+                    </button>
+                  )
+                  : actionLink}
                 <span class="sp" />
                 <QuickActions c={c} dock />
               </div>

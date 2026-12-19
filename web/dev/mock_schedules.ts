@@ -1057,6 +1057,12 @@ export function scheduleMock(deps: ScheduleDeps) {
 
   return {
     handle, seed, propose, weekdayAt, noteChanged, noteTriggersChanged,
+    resumePaused(id: number) {
+      const s = list.find((s) => s.id === id && json(s).status === "paused");
+      if (!s) return;
+      handle("schedule.pause", { id, on: false });
+      return s.name;
+    },
     hold: (id: number, text: string) => hold(get(id), text, false),
   };
 }

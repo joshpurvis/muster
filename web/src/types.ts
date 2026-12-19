@@ -887,6 +887,7 @@ export interface ActionCard extends CardExtra {
   source: string;
   external_id?: string;
   steps?: { text: string; done: boolean }[];
+  resume_schedule_id?: number;
   primary_action?: { label: string; url?: string; style?: string };
   changes?: Pr["comparison_rows"];
   worked_example?: Pr["worked_example"];

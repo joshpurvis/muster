@@ -608,7 +608,15 @@ Only the claimed desktop window can send the following writes, under the same ch
 `question.answer`. They return the updated record. Send `id`, plus `post` on PRs.
 Action writes can include the observed `updated_at` to reject stale clicks.
 
-- `card.complete` marks the action done. `card.toggle_step` flips the step at `index`.
+- `card.complete` marks the action done. With `resume_schedule: true` it also resumes the
+  card's stored `resume_schedule_id` only if the schedule still has status `paused`.
+  Resuming requires the observed `updated_at`. Omit `resume_schedule` or send `false`
+  to complete the card alone. Named agents can link schedules they run or created.
+  Leads can link any schedule. The window reads the name and state from `schedule.list`
+  and schedule events. A successful resume emits `schedule_upserted` alongside
+  `card_upserted` and includes the name in the reply (`resumed_schedule`) and poster
+  notice. Missing, active, held, proposed, expired and finished schedules stay unchanged.
+- `card.toggle_step` flips the step at `index`.
 - Each of `card`, `question` and `pr` accepts `.snooze` with a future `snoozed_until`,
   `.unsnooze` to clear it and `.reject` with optional `reason` (up to 500 characters).
   Snooze is active only while `snoozed_until > now`. Expiry needs neither a write nor
@@ -630,7 +638,8 @@ A source is `app:<slug>` with 1–64 lowercase ASCII letters, digits or interior
 An optional `callback_url` takes HTTP on `127.0.0.1` or `localhost` with an explicit port
 outside Muster’s own ports. On a human completion, snooze or rejection Muster sends a
 best-effort asynchronous JSON POST with `card_id`, `external_id`, `action` (`complete`,
-`snooze` or `reject`), `reason`, `snoozed_until` and `at`. Missing values can be null.
+`snooze` or `reject`), `reason`, `snoozed_until`, `resumed_schedule` (the name of the schedule
+actually resumed, otherwise null) and `at`. Missing values can be null.
 Muster connects directly to loopback, follows no redirects and times out after four seconds.
 Use the list endpoint to reconcile missed updates.
 

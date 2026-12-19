@@ -544,6 +544,12 @@ function finished(s: Schedule, now: number): boolean {
     (s.status === "done" && (s.starts_at != null || s.ends_at != null || s.max_runs != null));
 }
 
+/** A paused snapshot can outlive its window before the next schedule update arrives. */
+export function canResumeFromCard(s: Schedule, now: number): boolean {
+  return s.status === "paused" && s.paused && (s.trigger || s.next_run !== null) &&
+    !finished(s, now) && !isExpired(s, now);
+}
+
 /** What a schedule row's second line says about its next run. */
 /** Expired: the backend says so, or its `expires_at` has passed (between slots the backend may
  * not have said yet; the panel's clock does). */

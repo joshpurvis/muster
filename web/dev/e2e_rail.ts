@@ -14,11 +14,16 @@ try {
   await b.size(1440, 900);
   await b.goto(url);
   await b.wait("globalThis.__muster?.windowId.value != null");
-  await b.eval(`(async()=>{
+  const scheduleId = await b.eval<number>(`(async()=>{
     const m=globalThis.__muster;
     const w=await m.rpc.call("workspace.add",{path:"/tmp",name:"Northstar"});
     await m.rpc.call("channel.create",{workspace_id:w.id,window_id:m.windowId.value,name:"Checkout total",agent:"codex",prompt:"Review the order total."});
-    await m.rpc.call("mock.rail_seed",{});
+    const schedule=await m.rpc.call("schedule.create",{
+      agent:"worker",name:"Daily launch digest",prompt:"Prepare the launch digest.",
+      when:{kind:"cron",cron:"0 9 * * *"},paused:true
+    });
+    await m.rpc.call("mock.rail_seed",{resume_schedule_id:schedule.id});
+    return schedule.id;
   })()`);
   await count(8);
   await dismiss();
@@ -85,6 +90,41 @@ try {
   await b.click(".rh-btn");
   await wait(".action-rail.left");
   await b.click("[data-kind=card] .a-start");
+  const rpc = (method: string, params: unknown) =>
+    b.eval(`globalThis.__muster.rpc.call('${method}', ${JSON.stringify(params)})`);
+  const combined =
+    "document.querySelector('.a-dock .btn.primary')?.textContent.includes('Mark as sent & resume schedule')";
+  await b.wait(combined);
+  const only = '.a-dock [aria-label="Mark done only"]';
+  await wait(only);
+  await b.wait("document.querySelector('.a-resume')?.textContent.includes('Daily launch digest')");
+  await b.wait("document.querySelector('.a-dock .btn.primary')?.dataset.tip.includes('Daily launch digest')");
+  await b.size(1100, 800);
+  await b.wait(`document.querySelector('.a-dock').clientWidth < 410`);
+  const fits = await b.eval(`(() => {
+    const dock = document.querySelector('.a-dock');
+    return dock.scrollWidth <= dock.clientWidth && [...dock.querySelectorAll('button')].every(
+      button => button.scrollWidth <= button.clientWidth && button.scrollHeight <= button.clientHeight
+    );
+  })()`);
+  if (!fits) throw new Error("Narrow action dock clipped a button");
+  await b.size(1440, 900);
+  await rpc("schedule.pause", { id: scheduleId, on: false });
+  await b.wait(
+    "!document.querySelector('.a-resume') && document.querySelector('.a-dock .btn.primary')?.textContent.includes('Mark as sent')",
+  );
+  await b.wait(`!document.querySelector('${only}')`);
+  await rpc("schedule.pause", { id: scheduleId, on: true });
+  await b.wait(combined);
+  // Leave the card open past a paused trigger's end without a fresh status event.
+  const end = Date.now() + 1500;
+  await rpc("schedule.update", { id: scheduleId, when: { kind: "url", name: "launch" }, ends_at: end });
+  await b.wait(`globalThis.__muster.schedules.value.some(s => s.id === ${scheduleId} && s.ends_at === ${end})`);
+  await b.wait(combined);
+  await b.wait(`!document.querySelector('.a-resume') && !document.querySelector('${only}')`);
+  if (Date.now() < end) throw new Error("Resume disappeared before the schedule ended");
+  await rpc("schedule.update", { id: scheduleId, when: { kind: "cron", cron: "0 9 * * *" }, ends_at: null });
+  await b.wait(combined);
   await wait(".step input");
   await b.click(".cbtn");
   await wait(".cbtn.done");
@@ -97,8 +137,21 @@ try {
   await b.click(".a-dock [aria-label=Discuss]");
   await b.wait("globalThis.__muster.windowSessions.value.length===" + (n + 1));
   await dismiss();
+  await b.wait(combined);
   await b.click(".a-dock .btn.primary");
   await count(7);
+  await b.wait(
+    "document.querySelector('.toast-list')?.textContent.includes('resumed “Daily launch digest”')",
+  );
+  const { schedules } = await rpc("schedule.list", {});
+  const saved = await rpc("card.get", { id: 1 });
+  if (
+    saved.status !== "done" || schedules.find((s: { id: number }) => s.id === scheduleId)?.paused !== false
+  ) {
+    throw new Error("Expected a completed card and resumed schedule");
+  }
+  await dismiss();
+  console.log("Live schedule state, one-click completion and resume feedback passed");
   await b.click(".a-card [aria-label=Reject]");
   await b.click(".card-pop .quick button");
   await b.click(".card-pop .danger");
@@ -113,8 +166,6 @@ try {
   console.log("Answer undo, docking, copying, checklist, fresh discussion, completion and rejection passed");
 
   await b.click(".a-types button:nth-child(3)");
-  const rpc = (method: string, params: unknown) =>
-    b.eval(`globalThis.__muster.rpc.call('${method}', ${JSON.stringify(params)})`);
   for (const fromDock of [true, false]) {
     const { id } = await rpc("mock.question_post", {
       asker_session: 9999,
@@ -171,6 +222,35 @@ try {
     }
     console.log("Failed delivery dismissed from " + (fromDock ? "the sticky dock" : "the rail"));
   }
+
+  // The recap shares the schedule but has no custom completion label.
+  await rpc("schedule.pause", { id: scheduleId, on: true });
+  await rpc("card.unsnooze", { id: 5 });
+  await b.click(".a-types button:last-child");
+  await b.eval(`(() => {
+    const select = document.querySelector('.a-view select');
+    select.value = 'Beacon';
+    select.dispatchEvent(new Event('change', { bubbles: true }));
+  })()`);
+  await count(1);
+  await dismiss();
+  await b.click("[data-kind=card] .a-start");
+  await wait(only);
+  await b.wait(
+    "document.querySelector('.a-dock .btn.primary')?.textContent.includes('Mark done & resume schedule')",
+  );
+  await b.click(only);
+  await count(0);
+  await b.wait("document.querySelector('.toast-list')?.textContent.includes('Schedule unchanged')");
+  const recap = await rpc("card.get", { id: 5 });
+  const after = await rpc("schedule.list", {});
+  if (
+    recap.status !== "done" ||
+    after.schedules.find((s: { id: number }) => s.id === scheduleId)?.paused !== true
+  ) {
+    throw new Error("Mark done only must leave the schedule paused");
+  }
+  console.log("Narrow dock, custom and default labels, and Mark done only passed");
 } catch (e) {
   console.error(b.console.slice(-5), await b.eval("document.body.innerText.slice(-1600)"));
   throw e;

@@ -270,6 +270,13 @@ async fn dispatch_inner(hub: &Arc<Hub>, who: &Principal, method: &str, params: V
         // Questions for the human (docs/PROTOCOL.md "Questions"): read-only here (the human's
         // client reads every question), plus the first number before any exists. Posting, withdrawing and recording an answer are MCP tools
         // only, so each carries its session's identity and guards.
+        "card.complete" => {
+            require_local(who, method)?;
+            if via != Via::Window || params.get("from_session").is_some() {
+                return Err(RpcError("mark cards done only with a click in Muster's window".into()));
+            }
+            Ok(crate::cards::human(hub, method, params)?)
+        }
         "card.list" | "card.get" | "card.picture" | "card.video" => {
             require_local(who, method)?;
             Ok(crate::cards::read(hub, method, params)?)
@@ -1836,7 +1843,7 @@ fn widening(method: &str) -> bool {
 /// (`prefs.set {antigravity_messaging}`, what the ⋯ menu sends, and `antigravity_messaging.set`).
 fn by_window(method: &str, params: &Value) -> bool {
     widening(method)
-        || matches!(method, "antigravity_messaging.set" | "card_writer.set" | "link.open")
+        || matches!(method, "antigravity_messaging.set" | "card_writer.set" | "link.open" | "card.complete")
         || (method == "prefs.set" && ["auto_reset", "antigravity_messaging"].iter().any(|k| params.get(*k).is_some()))
 }
 
@@ -2868,7 +2875,7 @@ async fn handle_request(
                 let _ = resp.send(Message::Text(response(&req.id, r).to_string().into())).await;
             });
         }
-        "card.complete" | "card.toggle_step" | "card.reject" | "card.snooze" | "card.unsnooze"
+        "card.toggle_step" | "card.reject" | "card.snooze" | "card.unsnooze"
         | "question.reject" | "question.snooze" | "question.unsnooze"
         | "pr.reject" | "pr.snooze" | "pr.unsnooze" => {
             let (hub, who, resp, link) = (hub.clone(), who.clone(), resp.clone(), link.clone());
@@ -3817,6 +3824,173 @@ mod tests {
         // A program the backend runs: never chosen from a paired device.
         let e = dispatch(&hub, &Principal::Device { id: 1 }, "prefs.set", json!({"shell": "sh"})).await.unwrap_err();
         assert!(e.0.contains("only available on this computer"), "{}", e.0);
+    }
+
+    fn paused_schedule(hub: &Hub, name: &str) -> i64 {
+        agent(hub, name);
+        let id = hub.agents().get(name).unwrap().id;
+        hub.agents().update(hub.store(), id, |a| a.accepts_origins.push(Origin::Schedule)).unwrap();
+        let input = json!({"agent": name, "name": "Daily digest", "prompt": "Read the queue",
+            "paused": true, "when": {"kind": "cron", "cron": "0 9 * * *"}});
+        crate::schedules::create(hub, serde_json::from_value(input).unwrap()).unwrap()["id"].as_i64().unwrap()
+    }
+
+    fn queue_card(hub: &Hub) -> (i64, Value) {
+        let sid = paused_schedule(hub, "writer");
+        let writer = hub.agents().get("writer").unwrap();
+        hub.agents().link_session(hub.store(), writer.id, Some(2)).unwrap();
+        let card = crate::cards::tool(hub, 2, "post_card", json!({
+            "project": "Beacon", "title": "Refill the queue", "summary": "Add the next batch of updates.",
+            "resume_schedule_id": sid
+        })).unwrap();
+        assert_eq!(card["resume_schedule_id"], sid);
+        (sid, card)
+    }
+
+    #[tokio::test]
+    async fn card_schedule_requires_an_existing_schedule_and_authority() {
+        use crate::cards::tool;
+        let (hub, _st) = fixture();
+        let (sid, card) = queue_card(&hub);
+        let other = paused_schedule(&hub, "editor");
+        let post = |caller, target| tool(&hub, caller, "post_card", json!({
+            "project": "Beacon", "title": "Check the queue", "summary": "Check the next batch.",
+            "resume_schedule_id": target
+        }));
+        assert!(post(1, sid).unwrap_err().to_string().contains("agent sessions"));
+        assert!(post(3, sid).unwrap_err().to_string().contains("named agent"));
+        assert!(post(2, other).unwrap_err().to_string().contains("lead agent"));
+        assert!(post(2, 999).unwrap_err().to_string().contains("no schedule"));
+        let update = |target: Value| tool(&hub, 2, "update_card",
+            json!({"id": card["id"], "resume_schedule_id": target}));
+        assert!(update(json!(other)).is_err());
+        assert!(update(json!(999)).is_err());
+        assert!(update(Value::Null).unwrap()["resume_schedule_id"].is_null());
+        assert_eq!(update(json!(sid)).unwrap()["resume_schedule_id"], sid);
+        let writer = hub.agents().get("writer").unwrap();
+        hub.agents().update(hub.store(), writer.id, |a| a.lead = true).unwrap();
+        assert_eq!(update(json!(other)).unwrap()["resume_schedule_id"], other);
+
+        // Editing unrelated fields keeps the existing link, but setting it again needs authority.
+        hub.agents().update(hub.store(), writer.id, |a| a.lead = false).unwrap();
+        let edit = |summary| tool(&hub, 2, "update_card", json!({"id": card["id"], "summary": summary}));
+        assert_eq!(edit("Add more updates.").unwrap()["resume_schedule_id"], other);
+        assert!(update(json!(other)).unwrap_err().to_string().contains("lead agent"));
+        crate::schedules::remove(&hub, other).unwrap();
+        assert_eq!(edit("Review the queue.").unwrap()["resume_schedule_id"], other);
+        assert!(update(json!(other)).unwrap_err().to_string().contains("no schedule"));
+    }
+
+    #[tokio::test]
+    async fn card_schedule_resumes_only_on_an_explicit_current_window_click() {
+        let (hub, _st) = fixture();
+        let (sid, card) = queue_card(&hub);
+        let p = json!({"id": card["id"], "updated_at": card["updated_at"], "resume_schedule": true});
+        assert!(by_window("card.complete", &p));
+        assert!(call(&hub, "card.complete", p.clone()).await.unwrap_err().contains("window"));
+        let click = |args| dispatch_via(&hub, &Principal::Local, "card.complete", args, Via::Window);
+        let mut session = p.clone();
+        session["from_session"] = json!(2);
+        assert!(click(session).await.unwrap_err().0.contains("window"));
+        let missing = click(json!({"id": card["id"], "resume_schedule": true})).await.unwrap_err();
+        assert_eq!(missing.0, "check the latest card");
+        assert!(click(json!({"id": card["id"], "resume_schedule": true, "updated_at": 0})).await.is_err());
+        assert!(hub.schedules.get(sid).unwrap().paused);
+        let mut events = hub.subscribe();
+        let done = click(p.clone()).await.map_err(|e| e.0).unwrap();
+        assert_eq!(done["status"], "done");
+        assert_eq!(done["resumed_schedule"], "Daily digest");
+        assert!(!hub.schedules.get(sid).unwrap().paused);
+        assert!(matches!(events.try_recv(), Ok(ServerEvent::CardUpserted(c)) if c["status"] == "done"));
+        assert!(matches!(events.try_recv(), Ok(ServerEvent::ScheduleUpserted(s)) if s["id"] == sid && s["paused"] == false));
+        crate::schedules::set_paused(&hub, sid, true, None).unwrap();
+        assert!(click(p).await.is_err());
+        assert!(hub.schedules.get(sid).unwrap().paused);
+    }
+
+    #[tokio::test]
+    async fn card_schedule_callback_reports_only_an_actual_resume() {
+        use axum::{Json, Router, routing::post};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/outcome", listener.local_addr().unwrap());
+        let (tx, mut rx) = tokio::sync::mpsc::channel(2);
+        let app = Router::new().route("/outcome", post(move |Json(body): Json<Value>| async move {
+            tx.send(body).await.unwrap();
+        }));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        for resume in [false, true] {
+            let (hub, _st) = fixture();
+            let (sid, card) = queue_card(&hub);
+            let updated = crate::cards::tool(&hub, 2, "update_card",
+                json!({"id": card["id"], "callback_url": url})).unwrap();
+            let args = json!({"id":card["id"], "updated_at":updated["updated_at"], "resume_schedule":resume});
+            let done = dispatch_via(&hub, &Principal::Local, "card.complete", args, Via::Window)
+                .await.map_err(|e| e.0).unwrap();
+            let body = tokio::time::timeout(std::time::Duration::from_secs(3), rx.recv()).await.unwrap().unwrap();
+            assert_eq!(body["action"], "complete");
+            assert_eq!(body.get("resumed_schedule"), Some(&done["resumed_schedule"]));
+            assert_eq!(body["resumed_schedule"].as_str(), resume.then_some("Daily digest"));
+            assert_eq!(hub.schedules.get(sid).unwrap().paused, !resume);
+        }
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn card_schedule_completion_preserves_approval_and_expiry() {
+        use crate::schedules::{FakeClock, plan, schedule_json};
+        for state in ["held", "expired", "proposed"] {
+            let (hub, _st) = fixture();
+            let (mut sid, mut card) = queue_card(&hub);
+            match state {
+                "held" => {
+                    call(&hub, "schedule.update", json!({"id": sid, "prompt": "Inspect both queues"})).await.unwrap();
+                }
+                "expired" => {
+                    let expiry = hub.schedules.get(sid).unwrap().renewed_at + plan::EXPIRY_MS;
+                    hub.schedules.set_clock(Arc::new(FakeClock(expiry.into())));
+                }
+                _ => {
+                    let proposal = call(&hub, "schedule.propose", json!({"from_session": 2,
+                        "prompt": "Read the queue", "cron": "0 9 * * *", "reason": "Daily review"})).await.unwrap();
+                    sid = proposal["schedule_id"].as_i64().unwrap();
+                    crate::schedules::set_paused(&hub, sid, true, None).unwrap();
+                    card = crate::cards::tool(&hub, 2, "update_card",
+                        json!({"id": card["id"], "resume_schedule_id": sid})).unwrap();
+                }
+            }
+            let before = hub.schedules.get(sid).unwrap();
+            assert!(before.paused);
+            assert_eq!(schedule_json(&hub, &before)["status"], state);
+            let args = json!({"id":card["id"], "updated_at":card["updated_at"], "resume_schedule":true});
+            let done = dispatch_via(&hub, &Principal::Local, "card.complete", args, Via::Window)
+                .await.map_err(|e| e.0).unwrap();
+            assert_eq!(done["status"], "done");
+            assert!(done.get("resumed_schedule").is_none());
+            assert_eq!(hub.schedules.get(sid).unwrap(), before);
+        }
+    }
+
+    #[tokio::test]
+    async fn card_schedule_plain_completion_active_and_removed_are_harmless() {
+        for state in ["paused", "active", "removed"] {
+            let (hub, _st) = fixture();
+            let (sid, card) = queue_card(&hub);
+            let mut p = json!({"id": card["id"], "updated_at": card["updated_at"]});
+            if state != "paused" {
+                p["resume_schedule"] = json!(true);
+                if state == "active" {
+                    crate::schedules::set_paused(&hub, sid, false, None).unwrap();
+                } else {
+                    crate::schedules::remove(&hub, sid).unwrap();
+                }
+            }
+            let before = hub.schedules.get(sid).map(|s| (s.paused, s.updated_at));
+            let done = dispatch_via(&hub, &Principal::Local, "card.complete", p, Via::Window)
+                .await.map_err(|e| e.0).unwrap();
+            assert_eq!(done["status"], "done");
+            assert!(done.get("resumed_schedule").is_none());
+            assert_eq!(hub.schedules.get(sid).map(|s| (s.paused, s.updated_at)), before);
+        }
     }
 
     #[tokio::test]

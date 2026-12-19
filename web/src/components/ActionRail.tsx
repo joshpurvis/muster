@@ -61,8 +61,18 @@ export function SymbolIcon({ name }: { name: string }) {
     </svg>
   );
 }
-export function update(c: Item, action: string, args?: Record<string, unknown>) {
-  return changeItem(c, action, args).catch((e) => toast("error", String(e.message ?? e)));
+export async function update(c: Item, action: string, args?: Record<string, unknown>) {
+  try {
+    const resumed = await changeItem(c, action, args);
+    if (action === "complete" && args?.resume_schedule != null) {
+      toast(
+        "success",
+        resumed ? `Marked done and resumed “${resumed}”.` : "Marked done. Schedule unchanged.",
+      );
+    }
+  } catch (e) {
+    toast("error", e instanceof Error ? e.message : String(e));
+  }
 }
 function CardPopover(
   { c, button, reject, close }: { c: Item; button: HTMLElement; reject: boolean; close: () => void },
@@ -225,7 +235,7 @@ export function QuickActions({ c, dock = false }: { c: Item; dock?: boolean }) {
               : set({ button: e.currentTarget, reject: name === "Reject" })}
         >
           <SymbolIcon name={name} />
-          {dock && name}
+          {dock && <span>{name}</span>}
         </button>
       ))}
       {popover && (

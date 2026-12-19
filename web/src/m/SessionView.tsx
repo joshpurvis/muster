@@ -4,6 +4,7 @@ import { Composer } from "./Composer.tsx";
 import {
   bindTerminal,
   closeSession,
+  fitViewer,
   markOpened,
   notify,
   prefs,
@@ -21,24 +22,16 @@ export function SessionView({ session: s }: { session: SessionInfo }) {
   const surface = useRef<HTMLDivElement>(null);
   const pre = useRef<HTMLPreElement>(null);
   const terminal = useRef<PhoneTerminal | null>(null);
-  const closedHeight = useRef(0);
+  const closedHeights = useRef(new Map<number, number>());
+  const deferred = useRef<{ width: number; height: number } | null>(null);
   const [bottom, setBottom] = useState(true);
   const [snapshot, setSnapshot] = useState<ReturnType<PhoneTerminal["snapshot"]> | null>(null);
-  const fontSize = prefs.value.fontSize;
+  const { fontSize, termSize } = prefs.value;
   const onHeight = useCallback((height: number) => {
     stage.current?.style.setProperty("--composer-height", `${height + 16}px`);
   }, []);
   useLayoutEffect(() => {
     const el = stage.current!;
-    let width = el.clientWidth;
-    const measure = () => {
-      if (el.clientWidth !== width) closedHeight.current = 0;
-      width = el.clientWidth;
-      closedHeight.current = Math.max(closedHeight.current, el.clientHeight);
-    };
-    measure();
-    const ro = new ResizeObserver(measure);
-    ro.observe(el);
     const term = new PhoneTerminal(
       s.id,
       host.current!,
@@ -46,7 +39,7 @@ export function SessionView({ session: s }: { session: SessionInfo }) {
       s,
       prefs.peek().fontSize,
       () =>
-        closedHeight.current - 8 -
+        (closedHeights.current.get(el.clientWidth) ?? 0) - 8 -
         parseFloat(getComputedStyle(el.querySelector(".composer-wrap")!).paddingBottom),
       setBottom,
       (size) => setPrefs({ fontSize: size }),
@@ -57,13 +50,54 @@ export function SessionView({ session: s }: { session: SessionInfo }) {
     markOpened(s);
     clearAlert(s.id);
     return () => {
-      ro.disconnect();
       bindTerminal(null);
       term.dispose();
       terminal.current = null;
     };
   }, [s.id]);
-  useLayoutEffect(() => terminal.current?.fontSize(fontSize), [fontSize]);
+  // Watch the stage, not the composer or xterm. The keyboard and a growing
+  // draft shrink the visible area without changing the remote grid.
+  const lastWidth = useRef(0);
+  useLayoutEffect(() => {
+    const el = stage.current!;
+    const term = terminal.current!;
+    term.configure(fontSize, termSize);
+    let timer = 0;
+    const measure = (force = false) => {
+      const width = el.clientWidth, height = el.clientHeight;
+      if (!width || !height) return;
+      const known = closedHeights.current.get(width);
+      const rotated = lastWidth.current !== width;
+      lastWidth.current = width;
+      // A first visit to this orientation with the IME up has no valid
+      // height yet. Android can dismiss it without blurring the textarea.
+      if (!known && el.querySelector(".composer textarea:focus")) {
+        const waiting = deferred.current;
+        if (waiting?.width !== width || height <= waiting.height) {
+          deferred.current = { width, height };
+          clearTimeout(timer);
+          return;
+        }
+      }
+      deferred.current = null;
+      if (!force && !rotated && known && height <= known) return;
+      closedHeights.current.set(width, Math.max(known ?? 0, height));
+      clearTimeout(timer);
+      timer = setTimeout(() => fitViewer(term), 140);
+    };
+    measure(true);
+    const ro = new ResizeObserver(() => measure());
+    ro.observe(el);
+    const onBlur = () => {
+      if (deferred.current) measure();
+    };
+    el.addEventListener("focusout", onBlur);
+    return () => {
+      el.removeEventListener("focusout", onBlur);
+      ro.disconnect();
+      clearTimeout(timer);
+    };
+  }, [s.id, fontSize, termSize]);
   useLayoutEffect(() => {
     const el = pre.current;
     if (!snapshot || !el?.firstChild) return;

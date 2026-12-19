@@ -1,6 +1,6 @@
 import {
   afterAnswer, ageText, choose, draftFor, howText, matrixLetters, pickedText, readyToSend, sendsText, sortAnswered, sortOpen, typeWords,
-  notDelivered, questionBadgeCount, whatHappened, whoText,
+  notDelivered, progressLabel, questionBadgeCount, whatHappened, whoText,
 } from "./questions_model.ts";
 import type { Question, SessionInfo } from "./types.ts";
 
@@ -23,6 +23,21 @@ function q(id: number, over: Partial<Question> = {}): Question {
 }
 
 const session = (state: SessionInfo["state"]) => ({ id: 3, state } as SessionInfo);
+
+Deno.test("answered questions show progress and mark only open reminders as stalled", () => {
+  const answered = q(1, { status: "answered" });
+  equal(progressLabel(answered), null);
+  equal(progressLabel({ ...answered, follow_through: null }), null);
+  for (const [stage, label] of [
+    ["pending", "In progress"], ["merged", "Merged"], ["staging_verified", "Staging verified"],
+    ["blocked", "Blocked"], ["done", "Done"], ["not_applicable", null],
+  ] as const) {
+    equal(progressLabel({ ...answered, follow_through: { stage, updated_at: 1 } }), label);
+  }
+  const merged = { stage: "merged" as const, updated_at: 1 };
+  equal(progressLabel({ ...answered, follow_through: { ...merged, stalled_card_id: 4 } }), "Stalled");
+  equal(progressLabel({ ...answered, follow_through: { ...merged, dismissed: true } }), "Merged");
+});
 
 Deno.test("open questions: holding up work first, oldest first in each; answered newest first", () => {
   const list = sortOpen([q(1), q(2, { holding_up: "the build" }), q(3), q(4, { holding_up: "a merge" }),

@@ -21,7 +21,7 @@ pub struct ToolOutput {
 
 /// Tool names in the order `tools/list` returns them (deterministic, per spec guidance).
 #[cfg(test)]
-pub const TOOL_NAMES: [&str; 47] = [
+pub const TOOL_NAMES: [&str; 48] = [
     "request_session", "reply_session", "session_messages", "subscribe_channel", "channel_updates",
     "whoami",
     "list_channels",
@@ -42,7 +42,7 @@ pub const TOOL_NAMES: [&str; 47] = [
     "panel_open", "panel_update", "panel_close", "list_panels", "wait_for_panel_event", "panel_event",
     "note_list", "note_read", "note_write", "note_append", "note_open",
     "list_schedules", "propose_schedule", "set_reminder", "pause_schedule", "delete_schedule",
-    "post_question", "list_questions", "withdraw_question", "record_answer",
+    "post_question", "list_questions", "withdraw_question", "record_answer", "update_question_follow_through",
     "post_pr", "withdraw_pr",
     "post_card", "update_card", "withdraw_card", "list_cards",
 ];
@@ -492,6 +492,7 @@ fn question_definitions() -> Vec<Value> {
             json!({"type":"object","properties":{
                 "changes":comparison_rows(true), "subject":card_text(40), "worked_example":worked_example(true),
                 "background":card_text(1200), "technical":card_text(1600),
+                "track_follow_through":{"type":"boolean","default":true,"description":"Set to false when you only need information."},
                 "question":line(300, "The question, one sentence on one line."),
                 "context":line(1000, "One or two sentences in plain words: what this is about."),
                 "example":line(800, "A concrete example of what changes for a customer or for the human with each answer."),
@@ -508,7 +509,7 @@ fn question_definitions() -> Vec<Value> {
                 "links":{"type":"array","maxItems":4,"items":{"type":"object","properties":{"label":line(80, "What it opens, e.g. Open the pull request."),"url":{"type":"string","description":"An http(s) address (opens in the browser), or a Muster link to show in Muster's window: muster://panel/<id>, muster://note/<id>, muster://tab/<id> or muster://agent/<name> (the `link` that panel_open, note_write and the other tools return)."}},"required":["label","url"],"additionalProperties":false}}
             },"required":["question","context","example","if_no_answer","note_to_self"],"additionalProperties":false}), false),
         tool("list_questions", "List questions for the human",
-            "List the questions agents posted for the human: number (Q<n>), asker, product, question, options with the asker's pick, what it holds up, and for open ones the asker's state now (running, asleep, cold: whether its next message re-reads its whole conversation). Answered ones carry the answer, who recorded it and how it was delivered. Oldest first, the newest limit; shown are those you may read: your own, those of sessions you started, those asked in your workspace or one whose output a sharing rule lets you read (named agents read all). With number: that one question in full (its note_to_self included). With mine=true: only yours (as a named agent, also those you asked before a restart), e.g. to check an answer before asking again.",
+            "List the questions agents posted for the human: number (Q<n>), asker, product, question, options with the asker's pick, what it holds up, and for open ones the asker's state now (running, asleep, cold: whether its next message re-reads its whole conversation). Answered ones carry the answer, who recorded it, how it was delivered and any follow_through updates. Oldest first, the newest limit; shown are those you may read: your own, those of sessions you started, those asked in your workspace or one whose output a sharing rule lets you read (named agents read all). With number: that one question in full (its note_to_self included). With mine=true: only yours (as a named agent, also those you asked before a restart), e.g. to check an answer before asking again.",
             json!({"type":"object","properties":{
                 "number":number,
                 "status":{"type":"string","enum":["open","writing","answered","withdrawn","rejected","all"],"default":"open"},
@@ -525,6 +526,15 @@ fn question_definitions() -> Vec<Value> {
                 "words":line(4000, "What the human typed, verbatim, e.g. \"Q3 a, but ask the lead first\"."),
                 "pick":letters
             },"required":["number","words"],"additionalProperties":false}), false),
+        tool("update_question_follow_through", "Report progress after an answer",
+            "Report what happened after the human answered a question. Each report replaces the previous update and clears any stalled reminder. Use blocked when waiting for help, or not_applicable when the answer is for information only. The asker, a named agent or the session that started the asker can report progress.",
+            json!({"type":"object","properties":{
+                "number":number,
+                "stage":{"type":"string","enum":["merged","staging_verified","done","blocked","not_applicable"]},
+                "note":{"type":"string","minLength":1,"maxLength":500},
+                "url":line(2000,"Web address or Muster link to the work."),
+                "blocked_by":{"type":"integer","minimum":1,"description":"Number of another question holding up this work."}
+            },"required":["number","stage"],"additionalProperties":false}), false),
     ]
 }
 
@@ -727,7 +737,7 @@ pub async fn call_tool<B: Backend>(
         "panel_open" | "panel_update" | "panel_close" | "list_panels" | "wait_for_panel_event" | "panel_event" => panel_tool(st, caller, name, map).await,
         "note_list" | "note_read" | "note_write" | "note_append" | "note_open" => note_tool(st, caller, name, map),
         "list_schedules" | "propose_schedule" | "set_reminder" | "pause_schedule" | "delete_schedule" => schedule_tool(st, caller, name, map),
-        "post_question" | "list_questions" | "withdraw_question" | "record_answer" => question_tool(st, caller, name, map).await,
+        "post_question" | "list_questions" | "withdraw_question" | "record_answer" | "update_question_follow_through" => question_tool(st, caller, name, map).await,
         "post_card" | "list_cards" | "update_card" | "withdraw_card" | "post_pr" | "withdraw_pr" => pr_tool(st, caller, name, map),
         _ => return Err(()),
     };
@@ -801,7 +811,7 @@ fn schedule_tool<B: Backend>(st: &McpState<B>, caller: SessionId, name: &str, ar
         .map(|v| pretty(&v)).map_err(|e| format!("{e:#}"))
 }
 
-/// Questions for the human (src/questions.rs). Posting, withdrawing and recording share the post
+/// Questions for the human (src/questions.rs). All writes, including progress reports, share the post
 /// rate limit, so a loop can't flood the human with questions.
 async fn question_tool<B: Backend>(st: &McpState<B>, caller: SessionId, name: &str, args: &Map<String, Value>) -> TResult {
     caller_session(st, caller)?;

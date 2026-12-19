@@ -71,6 +71,17 @@ Deno.test("small touch movements accumulate even when the grid has no vertical o
   equal(scrollPosition(-2, 100, 14, 45), { row: 0, pan: 0, remainder: 0 });
 });
 
+Deno.test("scrollback accumulates pixels without translating between xterm paints", () => {
+  equal(scrollPosition(153, 100, 14, 45), { row: 10, pan: 0, remainder: 13 });
+  equal(scrollPosition(1413, 100, 14, 45), { row: 100, pan: 13, remainder: 0 });
+  equal(scrollPosition(Infinity, 31, 12.35, 0).row, 31);
+  for (let y = 0; y < 1400; y++) {
+    const { row, pan, remainder } = scrollPosition(y, 100, 14, 45);
+    equal(pan, 0);
+    equal(row * 14 + remainder, y);
+  }
+});
+
 Deno.test("selection joins soft wraps, retains boundary spaces and maps physical rows", () => {
   const lines = [
     { text: "Hello ", isWrapped: false },

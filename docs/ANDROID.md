@@ -185,7 +185,7 @@ calls `channel.mark_read` only when the user opens a session. Shared with change
   still report `OPEN` and `kick()` (:112-117) would skip it. Backoff (:179-184) is reused.
 - `terms.ts`: a `resizePolicy` gate in `sendResize` (:305-316) that all paths go through:
   `onResize` (:230), `fitNow` (:365-375), `attach` (:406-419) and `reattachAll` (:422-433).
-  On mobile it is `"explicit"`: only the `follow`-mode pre-action resize goes out. `attach`
+  The phone sends a resize in `follow` mode as described under Terminal width. `attach`
   passes the mobile replay mode. `disableStdin` stays true regardless of the `connStatus`
   effect (:580-583), `term.textarea` gets `readOnly` and `inputmode="none"`, and a transparent
   overlay takes pointer events (scroll, pinch, selection via long-press) so the textarea is
@@ -209,13 +209,12 @@ maths do not double-offset):
 2. **Session**: xterm read-only in a horizontally scrollable, pinch-zoomable container; a fixed
    bottom bar positioned with `visualViewport` (`offsetTop + height`), containing: the approval
    row (Approve / Always / Deny → `session.approve` with `state_since`, hidden otherwise), the
-   chip row (Esc, Enter, Tab, Shift+Tab, ← ↑ ↓ →, Ctrl-C, 1 2 3 → `session.keys`; plus
+   **Keys** drawer (Esc, Enter, Tab, Shift+Tab, ← ↑ ↓ →, Ctrl-C, 1 2 3 → `session.input` with `keys`; plus
    **Stop** → `session.interrupt`, which sends Esc to agents and Ctrl-C to shells,
    src/adapters/claude.rs:456, src/adapters/shell.rs:97), and a textarea with
    autocorrect/dictation/paste whose Send goes through `session.send` (bracketed paste, then
    Enter, src/adapters/mod.rs:91-102; queued while busy, src/inject.rs:1-10). A queued reply shows
-   "queued (n)" from `SendOutcome` (src/inject.rs:39-45). Long-press Send offers "Interrupt
-   and send". A settings sheet holds `termSize` and notification opt-in.
+   "queued (n)" from `SendOutcome` (src/inject.rs:39-45). Open **Keys** or long-press Send for **Interrupt & send**. A settings sheet holds `termSize` and notification opt-in.
 
    **An asleep named agent** (its run stopped while idle, detail `asleep`; docs/PROTOCOL.md
    "Sleep and wake") is listed with the live sessions, not under "Exited". Its composer stays
@@ -255,45 +254,23 @@ maths do not double-offset):
 
 ## Terminal width
 
-The daemon's resize is "last resizer wins" (src/rpc.rs:197-207 → src/pty.rs:460), and the
-desktop re-sends a size on attach and reconnect (web/src/terms.ts:406-433) but otherwise only
-when its own `cols/rows` change (:305-316, `sentCols/sentRows`), so an implicit phone resize
-would leave the desktop pane wrong until its next layout change.
+The last resizer wins. `session.resize` sets `size_owner` to `"local"` or `"device:<id>"`.
+The hub broadcasts a session update even if only the owner changed. A resize can cause the
+agent to redraw on both screens. The phone stores its choice of `termSize` and font size in
+`muster.m.prefs`. The defaults are `follow` and 13 px.
 
-- **Option A, keep the desktop size.** Phone renders the session's real grid, shrinks the font
-  to fit the width when that stays legible (≥ 9 px), otherwise pans. No protocol change; no
-  reflow on the desktop. Cost: 160-column output is small or needs panning on a 6" screen.
-- **Option B, ownership follows the last interaction.** Phone resizes the PTY when it acts;
-  the desktop takes it back on pane focus or keypress. Every handoff makes the TUI redraw on
-  both screens.
-
-Decision: **B is the default, A is a per-client setting.** Both run on the same protocol.
-
-- **Setting.** `termSize: "follow" | "keep"` (default `follow`), a per-viewer pref in
-  `localStorage` (desktop: `muster.prefs`, web/src/state.ts:226-231; mobile: its own
-  `muster.m.prefs`; `localStorage` survives PWA relaunches). A client choice, so it lives in
-  the client, not the `devices` row; the daemon never knows the mode.
-- **Protocol.** `SessionInfo` gains `size_owner: string | null` (`"local"` or
-  `"device:<id>"`), set by `session.resize` from the caller's principal. `resize_session`
-  already emits `session_upserted` on a size change (src/hub.rs:1534-1538 via :636); it must
-  also emit when only `size_owner` changes. A-mode clients simply never call `session.resize`.
-- **Phone, `follow`.** Before `session.send`, `session.keys` or `session.approve`, if
-  `size_owner` is not this device, call `session.resize` with the grid that fits the phone
-  (`estimateGrid`, web/src/terms.ts:570-576, after `setFontSize` with the mobile size and
-  with the mobile host padding instead of the desktop constants at :548-549), then act.
-  Viewing never resizes.
-- **Phone, `keep`.** Never resizes; renders the real `cols/rows`, fits the font when legible,
-  else pans and pinch-zooms.
-- **Desktop, both modes.** Re-sends its fit size when the pane gets focus or a key is typed
-  (`focusin` :231, `onData` :224) and `size_owner` is not `"local"`, resetting
-  `sentCols/sentRows` (:309) first so the dedupe does not swallow it. A keypress costs nothing
-  when the desktop already owns the size.
-- **Everyone.** When `session_upserted` changes `cols/rows` for a shown session the client
-  does not own, it sets `sentCols/sentRows` to the new size *first* and then calls
-  `term.resize`; otherwise `onResize` (:230) would echo a `session.resize` and flip
-  `size_owner` straight back to the desktop. The desktop pane keeps that smaller grid until its
-  own next fit (pane resize, font change) or focus/keypress, which is the intended take-back.
-  The redraw is the accepted cost of B and the reason A stays available.
+- **Phone, `follow` (Fit to phone).** An interactive phone fits a running terminal on open,
+  width change, font change, reconnect and switching back to this setting. It checks ownership
+  and size again before input, including a send that wakes a sleeping agent. The grid uses the largest
+  stage height at this width so opening the keyboard does not shorten the PTY. Rotating with
+  the keyboard open reuses a known height for that width or waits for the keyboard to close.
+  After desktop take-back or with view-only access, automatic fitting stops at 9 px. Drag
+  sideways for wider output or pinch to set the font size. Incoming size changes never
+  trigger a resize back.
+- **Phone, `keep`.** Never resizes the PTY. The selected font size stays in effect and wide
+  output can be panned or pinch-zoomed.
+- **Desktop.** `sessionSizeChanged` records a phone grid before applying it so xterm's
+  resize callback does not echo the change. `takeSizeBack` refits on focus or user input.
 
 ## Notifications
 
@@ -487,8 +464,7 @@ of the Tailscale/PWA phases.
 
 ## Open questions
 
-1. Width is decided (B default, A as a setting). Should `follow` also resize on plain
-   viewing after a long press on the terminal, or only on send/keys/approve as planned?
+1. Resolved. Fit to phone is the default and Keep desktop size remains available.
 2. Default scope for `muster pair`: `interact` (recommended) or also `manage` (spawn tabs)?
 3. Decided and built: Web Push, with self-hosted ntfy as an optional fallback (`MUSTER_NTFY_URL`).
 4. Pin devices to `Tailscale-User-Login` as planned (enforced only when the header is present

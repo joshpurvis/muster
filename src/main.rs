@@ -2108,6 +2108,23 @@ async fn daemon_main(openrouter_key: Option<openrouter::ApiKey>, launch: Option<
     spend::spawn(hub.clone());
     usage_history::spawn(hub.clone());
 
+    // Check for stalled approvals after startup, then every five minutes.
+    {
+        let hub = hub.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            loop {
+                let h = hub.clone();
+                match tokio::task::spawn_blocking(move || questions::check_stalled_follow_through(&h, model::now_ms())).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => tracing::warn!("checking for stalled approvals: {e:#}"),
+                    Err(e) => tracing::warn!("stalled approval check interrupted: {e}"),
+                }
+                tokio::time::sleep(Duration::from_secs(300)).await;
+            }
+        });
+    }
+
     // Event log retention (also applied at startup).
     {
         let hub = hub.clone();

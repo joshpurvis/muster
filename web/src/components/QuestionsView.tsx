@@ -15,7 +15,7 @@ import { useContext, useId, useEffect, useLayoutEffect, useRef, useState } from 
 import {
   afterAnswer, ageText, answeredQuestions, choose, clockText, dismissQuestions, type Draft, draftFor, drafts, HOLD_SECONDS, howText,
   loadPicture, matrixLetters, notDelivered, openQuestions, pickedText, pictures, questions, questionsFilter, readyToSend, refreshQuestion, selectedQuestion,
-  sendAnswer, sendsText, setDraft, typeWords, undoAnswer, whatHappened, whoText,
+  progressLabel, sendAnswer, sendsText, setDraft, typeWords, undoAnswer, whatHappened, whoText,
 } from "../questions.ts";
 import type { ComparisonCell, PictureFocus, Question, QuestionChoice } from "../types.ts";
 import { agents, agentsLoaded, dismissToastKey, focusedGroup, focusedTabId, sessions, shownAlone, toast } from "../state.ts";
@@ -25,6 +25,8 @@ import { QUESTIONS_TAB } from "../layout/tree.ts";
 import { cardPeeks, closePeek, peekLink } from "../card_peek.ts";
 import { CardCtx, CardPeek } from "./CardPeek.tsx";
 import { cx } from "../util.ts";
+import { fetchItem } from "../cards.ts";
+import { openQuestionsTab } from "../actions.ts";
 import { markdownLinks, parseMusterLink, type TextPart, webAddress } from "../links.ts";
 
 /** Below this width the list and the question take turns (the phone layout of the mock). */
@@ -218,6 +220,7 @@ function QuestionList({ list, filter, current, now, onPick }: {
                 {q.product && <><span>{q.product}</span><span aria-hidden="true">·</span></>}
                 <span>{q.asker.label}</span>
                 {q.status === "open" && <><span aria-hidden="true">·</span><span>{ageText(now - q.created_at)}</span></>}
+                <ProgressBadge q={q} />
                 {notDelivered(q.answer?.delivery)
                   ? <span class="qv-tag delivery-failed">Not delivered</span>
                   : q.answer?.delivery.dismissed_at != null
@@ -755,6 +758,40 @@ export function AnswerActions({ q, rail = false }: { q: Question; rail?: boolean
   </>;
 }
 
+function ProgressBadge({ q }: { q: Question }) {
+  const label = progressLabel(q);
+  if (!label) return null;
+  const warn = label === "Stalled" || label === "Blocked";
+  return <span class={cx("qv-tag", warn ? "block" : label === "In progress" ? "dismissed" : "ans")}>{label}</span>;
+}
+
+async function openBlocker(id: number) {
+  try {
+    if (!questions.peek().has(id)) await fetchItem("question", id);
+    openQuestionsTab(id);
+  } catch {
+    toast("error", "Couldn’t open Q" + id + ".");
+  }
+}
+
+function ProgressDetails({ q }: { q: Question }) {
+  const f = q.follow_through;
+  if (!f) return null;
+  const link = f.url && (parseMusterLink(f.url) || webAddress(f.url));
+  return <>
+    {progressLabel(q) && <div><span>Progress</span><span><ProgressBadge q={q} /></span></div>}
+    {f.note && <div><span>Agent’s update</span><span class="qv-words">{f.note}</span></div>}
+    {f.blocked_by != null && <div><span>Waiting for</span><span>
+      <button type="button" class="qv-inline-link" onClick={() => void openBlocker(f.blocked_by!)}>
+        Q{f.blocked_by}
+      </button>
+    </span></div>}
+    {f.url && link && <div><span>Related work</span><span>
+      <InlineLink part={{ label: "View work", url: f.url, muster: parseMusterLink(f.url) }} inButton={false} />
+    </span></div>}
+  </>;
+}
+
 export function Answered({ q, now, docked = false }: { q: Question; now: number; docked?: boolean }) {
   const a = q.answer!;
   const happened = whatHappened(q, now);
@@ -780,6 +817,7 @@ export function Answered({ q, now, docked = false }: { q: Question; now: number;
         </p>
       )}
       <div class="qv-fate">
+        <ProgressDetails q={q} />
         <div><span>How</span><span>{howText(q, now)}</span></div>
         <div><span>What happened</span><span class={cx(happened.warn && "qv-warn")} aria-live="polite">{happened.text}</span></div>
       </div>

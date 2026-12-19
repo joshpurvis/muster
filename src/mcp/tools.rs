@@ -383,6 +383,9 @@ pub fn tool_definitions() -> Vec<Value> {
     propose.insert("agent".into(), json!({"type":"string","description":"The agent it runs on (default: you). It must take scheduled work."}));
     propose.insert("name".into(), json!({"type":"string","maxLength":80}));
     when_props(&mut propose);
+    propose.insert("starts_at".into(), json!({"type":["string","integer"],"description":"Inclusive start, YYYY-MM-DDTHH:MM in tz or unix milliseconds."}));
+    propose.insert("ends_at".into(), json!({"type":["string","integer"],"description":"Exclusive end, YYYY-MM-DDTHH:MM in tz or unix milliseconds."}));
+    propose.insert("max_runs".into(), json!({"type":"integer","minimum":1,"maximum":10000,"description":"Stop after this many delivered automatic runs."}));
     propose.insert("conversation".into(), json!({"type":"string","enum":["continue","fresh"],"description":"continue (default): each run joins the agent's conversation; fresh: a new conversation each run."}));
     propose.insert("quiet_hours".into(), json!({"type":"boolean","description":"Skip runs in the human's quiet hours (default: on for Claude subscription agents)."}));
     propose.insert("daily_cap".into(), json!({"type":"integer","minimum":1,"maximum":200,"description":"At most this many runs a day."}));
@@ -395,11 +398,11 @@ pub fn tool_definitions() -> Vec<Value> {
     remind.insert("tz".into(), json!({"type":"string"}));
     remind.insert("name".into(), json!({"type":"string","maxLength":80}));
     tools.extend([
-        tool("list_schedules", "List schedules", "List the schedules that run on you or that you made (proposals, reminders): id, agent, name, prompt, when, status (proposed: waiting for the human's approval; active, paused, expired, done), next run, who made it, and the last run's outcome. counts_toward_limit marks the schedules included in limits.live_schedules_you_made. Done one-offs with no pending run do not count. Also whether you take scheduled work at all (the human sets that).",
+        tool("list_schedules", "List schedules", "List the schedules that run on you or that you made (proposals, reminders): id, agent, name, prompt, when, status (proposed: waiting for the human's approval; active, paused, expired, done), next run, date limits (unix ms), max_runs, runs_completed, who made it, and the last run's outcome. counts_toward_limit marks the schedules included in limits.live_schedules_you_made. Finished schedules do not count. Also whether you take scheduled work at all (the human sets that).",
             empty_schema(), true),
-        tool("propose_schedule", "Propose schedule", "Propose a schedule (recurring with cron, or a one-off with at or in_minutes) for you or another agent that takes scheduled work. It does NOT run until the human approves it with a click in Muster's sidebar, where they see the prompt, the timing, the agent, your reason and the estimated use; they may edit or dismiss it. Each run is a message marked as scheduled, under every limit the human set (per-agent daily caps, spend caps, quiet hours, a Claude subscription agent's 7-day expiry). Refused while you handle scheduled or triggered work. Limits: 3 proposals waiting, 10 a day, 5 live schedules you made. Done one-offs with no pending run do not count. Triggers and \"Then\" steps are the human's to set up. Replacing a schedule? Pass replaces: approving pauses the old one in the same click.",
+        tool("propose_schedule", "Propose schedule", "Propose a schedule (recurring with cron, or a one-off with at or in_minutes) for you or another agent that takes scheduled work. It does NOT run until the human approves it with a click in Muster's sidebar, where they see the prompt, the timing, the agent, your reason and the estimated use; they may edit or dismiss it. Each run is a message marked as scheduled, under every limit the human set (per-agent daily caps, spend caps, quiet hours, a Claude subscription agent's 7-day expiry). Refused while you handle scheduled or triggered work. Limits: 3 proposals waiting, 10 a day, 5 live schedules you made. Finished schedules do not count. Triggers and \"Then\" steps are the human's to set up. Replacing a schedule? Pass replaces: approving pauses the old one in the same click.",
             json!({"type":"object","properties":Value::Object(propose),"required":["prompt","reason"],"additionalProperties":false}), false),
-        tool("set_reminder", "Set reminder", "Have Muster send you a prompt once, 5 minutes to 24 hours from now (\"check CI again in 20 minutes\"), without asking the human: a one-off for yourself only, delivered as scheduled work into your current conversation. You must take scheduled work (the human sets that). Refused while you handle scheduled or triggered work, so a reminder can't set the next one. At most 3 waiting, 15 minutes apart, 10 a day, within the 5 live schedules you made. Done one-offs with no pending run do not count. For anything recurring, later or for another agent, use propose_schedule.",
+        tool("set_reminder", "Set reminder", "Have Muster send you a prompt once, 5 minutes to 24 hours from now (\"check CI again in 20 minutes\"), without asking the human: a one-off for yourself only, delivered as scheduled work into your current conversation. You must take scheduled work (the human sets that). Refused while you handle scheduled or triggered work, so a reminder can't set the next one. At most 3 waiting, 15 minutes apart, 10 a day, within the 5 live schedules you made. Finished schedules do not count. For anything recurring, later or for another agent, use propose_schedule.",
             json!({"type":"object","properties":Value::Object(remind),"required":["prompt"],"additionalProperties":false}), false),
         tool("pause_schedule", "Pause schedule", "Pause a schedule so it skips its runs. A lead agent (in any turn), or any session whose current work is the human's (the human typed it, or it came from an agent the human or a lead set going), may pause any schedule; in scheduled or triggered work, only one that runs on you or that you made. Muster tells the human who paused what. Only the human can resume it.",
             json!({"type":"object","properties":{"schedule_id":schedule_id},"required":["schedule_id"],"additionalProperties":false}), false),
@@ -2159,6 +2162,9 @@ mod tests {
         for d in &defs {
             assert_eq!(d["inputSchema"]["type"], "object", "{}", d["name"]);
             assert!(d["description"].as_str().unwrap().len() > 30);
+            if matches!(d["name"].as_str(), Some("list_schedules" | "propose_schedule" | "set_reminder")) {
+                assert!(d["description"].as_str().unwrap().contains("Finished schedules do not count."));
+            }
         }
         assert!(!names.iter().any(|n| n.contains("approve")));
     }

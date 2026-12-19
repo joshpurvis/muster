@@ -217,6 +217,10 @@ interface Sched {
   note_id: number | null;
   quiet_hours: boolean;
   daily_cap: number | null;
+  starts_at: number | null;
+  ends_at: number | null;
+  max_runs: number | null;
+  runs_completed: number;
   paused: boolean;
   skip_next: boolean;
   next_run: number | null;
@@ -277,15 +281,37 @@ export function scheduleMock(deps: ScheduleDeps) {
     subClaude(agentOf(s)) || stepAgentIds(s.then).some((id) => subClaude(deps.agents().find((a) => a.id === id)));
   const expiresAt = (s: Sched) => anySubClaude(s) && s.when.kind !== "once" ? s.window_from + 7 * DAY : null;
 
-  function firstSlot(when: When, after: number): number | null {
+  function limitsOf(p: any, tz: string, before?: Sched) {
+    const read = (key: "starts_at" | "ends_at") => {
+      if (!(key in p)) return before?.[key] ?? null;
+      const value = p[key];
+      if (value == null) return null;
+      const ms = typeof value === "number" ? value : zonedToMs(value, tz);
+      if (!Number.isFinite(ms)) throw new Error("Use YYYY-MM-DDTHH:MM");
+      return ms;
+    };
+    const starts_at = read("starts_at"), ends_at = read("ends_at");
+    const max_runs: number | null = "max_runs" in p ? p.max_runs ?? null : before?.max_runs ?? null;
+    if (max_runs != null && (!Number.isInteger(max_runs) || max_runs < 1 || max_runs > 10000)) {
+      throw new Error("max_runs must be between 1 and 10000");
+    }
+    if (starts_at != null && ends_at != null && starts_at >= ends_at) throw new Error("starts_at must be before ends_at");
+    return { starts_at, ends_at, max_runs, runs_completed: before?.runs_completed ?? 0 };
+  }
+
+  type Limits = ReturnType<typeof limitsOf>;
+  const finished = (s: Limits, t: number) => (s.ends_at != null && t >= s.ends_at) ||
+    (s.max_runs != null && s.runs_completed >= s.max_runs);
+
+  function firstSlot(when: When, after: number, limits: Limits): number | null {
     if (isTrig(when)) return null;
     if (when.kind === "once") {
       if (!(when.at > after)) throw new Error("that time has passed: pick a time in the future");
       if (when.at - after > 366 * DAY) throw new Error("a one-off schedule can be at most a year ahead");
-      return when.at;
+      return finished(limits, when.at) || (limits.starts_at != null && when.at < limits.starts_at) ? null : when.at;
     }
     const c = parseCron(when.cron);
-    let t = nextAfter(c, after);
+    let t = nextAfter(c, Math.max(after, (limits.starts_at ?? after) - 1));
     if (t === null) throw new Error(`\`${when.cron}\` never runs`);
     const first = t;
     for (let i = 0; i < 60 && t !== null; i++) {
@@ -297,7 +323,7 @@ export function scheduleMock(deps: ScheduleDeps) {
       }
       t = n;
     }
-    return first;
+    return finished(limits, first) ? null : first;
   }
 
   function triggerReading(w: Trig): string {
@@ -333,10 +359,49 @@ export function scheduleMock(deps: ScheduleDeps) {
     return a !== null && b !== null && b - a <= HOUR ? "skip" : "run_once";
   }
 
+  function expiryWarning(expires: boolean, first: number | null, from = now()) {
+    return expires && first != null && from + 7 * DAY <= first
+      ? "A Claude subscription schedule expires 7 days after approval unless renewed. This one would expire before it starts."
+      : null;
+  }
+
+  function checkFirst(s: Sched, first: number | null) {
+    if (!isTrig(s.when) && first === null) throw new Error("no run falls inside these dates or run limit");
+    const warning = expiryWarning(anySubClaude(s) && s.when.kind !== "once", isTrig(s.when) ? s.starts_at : first);
+    if (warning) throw new Error(warning);
+  }
+
+  function estimate(s: Sched) {
+    const end = now() + 7 * DAY;
+    const cron = s.when.kind === "cron" ? parseCron(s.when.cron) : null;
+    let slot = s.when.kind === "once" && s.when.at <= now() ? null : firstSlot(s.when, now(), s);
+    const first = isTrig(s.when) ? s.starts_at : slot;
+    const expires = anySubClaude(s) && s.when.kind !== "once";
+    const days = new Map<number, number>();
+    const cap = Math.min(s.daily_cap ?? Infinity, settings.unattended_cap);
+    let count = 0;
+    while (slot != null && (expires ? slot < end : slot <= end) && !finished(s, slot) && count < (s.max_runs ?? Infinity) - s.runs_completed) {
+      const day = Math.floor(slot / DAY);
+      const used = days.get(day) ?? 0;
+      if (used < cap && !(s.quiet_hours && inQuiet(slot))) {
+        days.set(day, used + 1);
+        count++;
+      }
+      slot = cron ? nextAfter(cron, slot) : null;
+    }
+    const max = Math.max(0, ...days.values());
+    const text = expiryWarning(expires, first) ?? (count
+      ? `${count} run${count === 1 ? "" : "s"} in the coming week, at most ${max} a day.`
+      : !isTrig(s.when) && s.starts_at != null && first != null && first > end
+      ? `First run ${fmtLong(first, s.tz)} ${s.tz}; none in the coming week.`
+      : "No run in the coming week.");
+    return { runs_per_week: count, max_per_day: max, billing: "codex", text, lines: null };
+  }
+
   function json(s: Sched) {
     const a = agentOf(s);
     const exp = expiresAt(s);
-    const expired = exp !== null && now() > exp;
+    const expired = exp !== null && now() >= exp;
     const r = runs.get(s.id) ?? [];
     return {
       id: s.id,
@@ -355,11 +420,15 @@ export function scheduleMock(deps: ScheduleDeps) {
       note_title: s.note_id !== null ? deps.noteTitle(s.note_id) : null,
       quiet_hours: s.quiet_hours,
       daily_cap: s.daily_cap,
+      starts_at: s.starts_at,
+      ends_at: s.ends_at,
+      max_runs: s.max_runs,
+      runs_completed: s.runs_completed,
       paused: s.paused,
       skip_next: s.skip_next,
-      next_run: s.next_run,
+      next_run: finished(s, now()) ? null : s.next_run,
       last_slot: s.last_slot,
-      status: waiting(s) ? "proposed" : expired ? "expired" : s.next_run === null && !isTrig(s.when) ? "done" : s.paused ? "paused" : "active",
+      status: waiting(s) ? "proposed" : finished(s, now()) ? "done" : expired ? "expired" : s.next_run === null && !isTrig(s.when) ? "done" : s.paused ? "paused" : "active",
       expires_at: exp,
       expires_soon: exp !== null && !expired && exp - now() <= DAY,
       created_at: s.created_at,
@@ -376,9 +445,7 @@ export function scheduleMock(deps: ScheduleDeps) {
         : null,
       url: s.when.kind === "url" ? `http://127.0.0.1:7433/api/trigger/${s.when.name}` : null,
       made_by: s.made_by ? { ...s.made_by, replaces: replacesJson(s.made_by.replaces) } : null,
-      estimate: waiting(s)
-        ? { runs_per_week: 1, max_per_day: 1, billing: "codex", text: "1 run in the coming week, at most 1 a day.", lines: null }
-        : null,
+      estimate: waiting(s) ? estimate(s) : null,
     };
   }
   const waiting = (s: Sched) => !!s.made_by && s.made_by.approved_at === null;
@@ -476,9 +543,18 @@ export function scheduleMock(deps: ScheduleDeps) {
     return deps.note(v).id;
   }
 
-  function record(s: Sched, r: any) {
+  function countRun(s: Sched, r: { kind: string; outcome: string }, delivered = ["blocked", "timed_out", "no_reply"].includes(r.outcome)) {
+    if (["manual", "chain"].includes(r.kind) || ["pending", "skipped", "refused"].includes(r.outcome)) return;
+    if (delivered || r.outcome === "replied") {
+      s.runs_completed++;
+      if (finished(s, now())) s.next_run = null;
+    }
+  }
+
+  function record(s: Sched, r: any, delivered?: boolean) {
     const arr = runs.get(s.id) ?? [];
     const i = arr.findIndex((x) => x.id === r.id);
+    if (i < 0 || arr[i].outcome === "pending") countRun(s, r, delivered);
     if (i < 0) arr.push(r);
     else arr[i] = r;
     runs.set(s.id, arr.slice(-500));
@@ -593,7 +669,9 @@ export function scheduleMock(deps: ScheduleDeps) {
     if (!prompt.trim()) throw new Error("the prompt must not be empty");
     if (list.length >= 200) throw new Error("200 schedules in all is the limit");
     const t = now();
+    const limits = limitsOf(p, tz);
     const s: Sched = {
+      ...limits,
       then: thenIn(p.then, origin),
       pending: null,
       watch: null,
@@ -612,13 +690,14 @@ export function scheduleMock(deps: ScheduleDeps) {
       daily_cap: p.daily_cap === undefined && isTrig(when) ? 10 : capOf(p.daily_cap),
       paused: !!p.paused,
       skip_next: false,
-      next_run: firstSlot(when, t),
+      next_run: firstSlot(when, t, limits),
       last_slot: null,
       window_from: t,
       created_at: t,
       updated_at: t,
       made_by: madeBy,
     };
+    checkFirst(s, s.next_run);
     // A proposal keeps no next run until it is approved, and is published once, as a proposal.
     if (madeBy && madeBy.approved_at === null) s.next_run = null;
     if (at !== undefined) s.created_at = s.updated_at = s.window_from = at;
@@ -636,9 +715,14 @@ export function scheduleMock(deps: ScheduleDeps) {
     if ("then" in p) s.then = thenIn(p.then, origin);
     // As the backend: an equal timing (compared by meaning, roughly) keeps Skip next.
     const same = JSON.stringify(when) === JSON.stringify(s.when) && tz === s.tz;
+    const limits = limitsOf(p, tz, s);
+    if (!same || "starts_at" in p || "ends_at" in p || "max_runs" in p) {
+      const next = firstSlot(when, now(), limits);
+      if (!same || next !== s.next_run) s.skip_next = false;
+      s.next_run = next;
+      Object.assign(s, limits);
+    }
     if (!same) {
-      s.next_run = firstSlot(when, now());
-      s.skip_next = false;
       s.pending = null;
       if (when.kind === "url" && !s.secret) s.secret = crypto.randomUUID().replaceAll("-", "");
     }
@@ -709,8 +793,10 @@ export function scheduleMock(deps: ScheduleDeps) {
         const s = get(p.id);
         if (!waiting(s)) throw new Error("it doesn't wait for approval");
         if (p.seen !== undefined && p.seen !== s.updated_at) throw new Error("it changed since you looked; look again");
-        const next = firstSlot(s.when, now());
-        s.made_by!.approved_at = now();
+        const next = firstSlot(s.when, now(), s);
+        checkFirst(s, next);
+        s.window_from = now();
+        s.made_by!.approved_at = s.window_from;
         s.next_run = next;
         s.updated_at = now();
         // The schedule it replaces is paused in the same click (src/schedules/mod.rs `approve`).
@@ -752,7 +838,7 @@ export function scheduleMock(deps: ScheduleDeps) {
         const s = get(p.id);
         if (expiresAt(s) === null) throw new Error("only a Claude subscription agent's recurring schedule expires; this one doesn't");
         s.window_from = now();
-        if (s.next_run === null || s.next_run < now()) s.next_run = firstSlot(s.when, now());
+        if (s.next_run === null || s.next_run < now()) s.next_run = firstSlot(s.when, now(), s);
         return publish(s);
       }
       case "schedule.run": {
@@ -777,7 +863,7 @@ export function scheduleMock(deps: ScheduleDeps) {
         // Dev only: a run of schedule `id` failed now ({id, outcome, reason}); the second in a
         // row gets the backend's "failed twice" notice, with a button that opens the schedule.
         const s = get(p.id);
-        record(s, newRun(s, { outcome: p.outcome ?? "refused", reason: p.reason ?? null, finished_at: now() }));
+        record(s, newRun(s, { outcome: p.outcome ?? "refused", reason: p.reason ?? null, finished_at: now() }), p.delivered);
         const f = failingOf(runs.get(s.id) ?? []);
         if (f?.runs === 2) {
           broadcast("notice", { level: "warn", text: `${agentOf(s)?.name}: "${s.name}" has failed twice: ${f.reason}`, schedule: s.id });
@@ -817,7 +903,11 @@ export function scheduleMock(deps: ScheduleDeps) {
       case "schedule.preview": {
         const tz = String(p.tz ?? "").trim() || MOCK_ZONE;
         const when = whenIn(p.when, tz, p.id);
-        const a = p.agent ? agentNamed(p.agent) : undefined;
+        const existing = p.id ? get(p.id) : undefined;
+        const limits = limitsOf(p, tz, existing);
+        const a = p.agent ? agentNamed(p.agent) : existing && agentOf(existing);
+        const expires = when.kind !== "once" && (subClaude(a) || (p.then_agents ?? []).some((name: string) => subClaude(agentNamed(name))));
+        const from = existing && !waiting(existing) ? existing.window_from : now();
         if (isTrig(when)) {
           return {
             reading: reading(when, tz),
@@ -827,20 +917,22 @@ export function scheduleMock(deps: ScheduleDeps) {
             quiet: [],
             quiet_hours_default: subClaude(a),
             missed_default: "run_once",
-            expires: subClaude(a),
+            expires,
+            expiry_warning: expiryWarning(expires, limits.starts_at, from),
             trigger: true,
             note_triggers_off: when.kind === "note" && !deps.noteTriggers(when.note_id),
             daily_cap_default: 10,
           };
         }
         const next: number[] = [];
-        const first = firstSlot(when, now());
+        const first = firstSlot(when, now(), limits);
         if (first !== null) next.push(first);
         if (when.kind === "cron") {
           const c = parseCron(when.cron);
-          while (next.length < 3) {
+          const remaining = (limits.max_runs ?? Infinity) - limits.runs_completed;
+          while (next.length && next.length < Math.min(3, remaining)) {
             const n = nextAfter(c, next.at(-1)!);
-            if (n === null) break;
+            if (n === null || finished(limits, n)) break;
             next.push(n);
           }
         }
@@ -852,7 +944,8 @@ export function scheduleMock(deps: ScheduleDeps) {
           quiet: next.map((t) => quietOn && inQuiet(t)),
           quiet_hours_default: subClaude(a),
           missed_default: missedDefault(when),
-          expires: subClaude(a) && when.kind === "cron",
+          expires,
+          expiry_warning: expiryWarning(expires, first, from),
         };
       }
       case "schedule.settings.get":
@@ -891,6 +984,8 @@ export function scheduleMock(deps: ScheduleDeps) {
     history: {
       slot: number;
       outcome: string;
+      /** A failed or ended turn may have stopped before the prompt was delivered. */
+      delivered?: boolean;
       kind?: string;
       reason?: string;
       mins?: number;
@@ -917,7 +1012,7 @@ export function scheduleMock(deps: ScheduleDeps) {
         event: h.event ? { at: h.slot, text: h.event, count: 1, payload: false } : null,
         ...(h.agent ? { parent_run: prevRun?.id ?? null, step: "s", agent: a.name } : {}),
       });
-      if (h.outcome !== "skipped") {
+      if (h.outcome !== "skipped" && h.delivered !== false) {
         const from = `${isTrig(s.when) ? "trigger" : "schedule"}:${s.id}${h.agent ? `/then:${r.id}` : ""}`;
         const m = deps.sendMessage(a, from, h.agent ? (s.then?.on_success?.prompt ?? s.prompt) : s.prompt, h.outcome === "refused" ? h.reason : null);
         m.created_at = h.slot;
@@ -929,6 +1024,7 @@ export function scheduleMock(deps: ScheduleDeps) {
         r.message = m;
       }
       (runs.get(s.id) ?? runs.set(s.id, []).get(s.id)!).push(r);
+      countRun(s, r, h.delivered);
       s.last_slot = h.slot;
     }
     return s;

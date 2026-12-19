@@ -28,6 +28,7 @@ pub const MAX_SLEEP_MS: i64 = MINUTE_MS;
 /// A gap this big between the wall clock and the monotonic clock is a jump.
 pub const JUMP_MS: i64 = 2 * MINUTE_MS;
 
+pub const OUTSIDE_WINDOW: &str = "outside the schedule's dates or run limit";
 pub const PAUSED: &str = "paused";
 pub const PAUSED_ALL: &str = "all schedules paused";
 pub const WAITING: &str = "it waits for your approval (an agent's proposal, or made or changed outside Muster's window)";
@@ -42,7 +43,26 @@ pub struct Facts {
 /// When a Claude subscription agent's recurring schedule stops (None: it doesn't).
 pub fn expires_at(s: &Schedule, f: &Facts) -> Option<i64> {
     // A proposal's 7 days start when it is approved.
-    (f.subscription_claude && s.when.recurs() && !s.waiting_approval()).then_some(s.renewed_at + EXPIRY_MS)
+    if s.waiting_approval() { return None; }
+    subscription_expiry(s, f, s.renewed_at)
+}
+
+fn subscription_expiry(s: &Schedule, f: &Facts, from: i64) -> Option<i64> {
+    (f.subscription_claude && s.when.recurs()).then_some(from + EXPIRY_MS)
+}
+
+pub fn expiry_if_approved(s: &Schedule, f: &Facts, now: i64) -> Option<i64> {
+    subscription_expiry(s, f, if s.approval_renews() { now } else { s.renewed_at })
+}
+
+pub const EXPIRES_BEFORE_START: &str =
+    "A Claude subscription schedule expires 7 days after approval unless renewed. This one would expire before it starts.";
+
+/// Unlike `expires_at`, this also checks the seven days a new proposal would get if approved now.
+/// For an event trigger the start is the earliest possible event, even without a fixed slot.
+pub fn expiry_warning(s: &Schedule, f: &Facts, first: Option<i64>, now: i64) -> Option<&'static str> {
+    let earliest = if s.when.is_trigger() { s.starts_at } else { first }?;
+    (expiry_if_approved(s, f, now)? <= earliest).then_some(EXPIRES_BEFORE_START)
 }
 
 /// The quiet hours, in this machine's time zone.
@@ -132,7 +152,7 @@ type Slots = (i64, u32, Option<i64>);
 fn slot_at(s: &Schedule, now: i64) -> Option<Result<Slots, String>> {
     let first = s.next_run?;
     // An agent's proposal never runs before the human approves it (it keeps no next run either).
-    if first > now || s.waiting_approval() {
+    if first > now || s.waiting_approval() || !s.allows(first) || !s.allows(now) {
         return None;
     }
     Some(match &s.when {
@@ -151,7 +171,7 @@ fn slot_at(s: &Schedule, now: i64) -> Option<Result<Slots, String>> {
                         _ => break,
                     }
                 }
-                Ok((slot, count, c.next_after(&tz, now)))
+                Ok((slot, count, c.next_after(&tz, now).filter(|&n| s.allows(n))))
             }
         },
     })

@@ -525,15 +525,35 @@ export function longWhen(ms: number): string {
   return `${DAY_SHORT[d.getDay()]} ${d.getDate()} ${MONTH_SHORT[d.getMonth()]} ${hhmm(d)}`;
 }
 
+/** Compact dates on rows, full wall times on approval cards and in tooltips. */
+export function windowLabel(s: Schedule, full = false): string {
+  const dates: string[] = [];
+  const date = (ms: number) => {
+    const [y, m, day, h, min] = partsIn(ms, s.tz);
+    return `${day} ${MONTH_SHORT[m - 1]}` + (full ? ` ${y} ${pad(h)}:${pad(min)}` : "");
+  };
+  if (s.starts_at != null) dates.push(`Starts ${date(s.starts_at)}`);
+  if (s.ends_at != null) dates.push(`Ends ${date(s.ends_at)}`);
+  if (full && dates.length) dates.push(s.tz);
+  if (s.max_runs != null) dates.push(`${s.runs_completed ?? 0} / ${s.max_runs} runs`);
+  return dates.join(" · ");
+}
+
+function finished(s: Schedule, now: number): boolean {
+  return (s.ends_at != null && now >= s.ends_at) || (s.max_runs != null && (s.runs_completed ?? 0) >= s.max_runs) ||
+    (s.status === "done" && (s.starts_at != null || s.ends_at != null || s.max_runs != null));
+}
+
 /** What a schedule row's second line says about its next run. */
 /** Expired: the backend says so, or its `expires_at` has passed (between slots the backend may
  * not have said yet; the panel's clock does). */
 export function isExpired(s: Schedule, now: number): boolean {
-  return s.status === "expired" || (s.expires_at !== null && now >= s.expires_at);
+  return !finished(s, now) && (s.status === "expired" || (s.expires_at !== null && now >= s.expires_at));
 }
 
 export function nextLabel(s: Schedule, now: number): { text: string; tone: "next" | "paused" | "expired" | "done" } {
   if (s.status === "proposed" || s.status === "held") return { text: "waiting for your approval", tone: "paused" };
+  if (finished(s, now)) return { text: "finished", tone: "done" };
   if (s.status === "done" || (s.next_run === null && s.when.kind === "once")) return { text: "done", tone: "done" };
   if (isExpired(s, now)) return { text: "expired", tone: "expired" };
   if (s.paused) return { text: "paused", tone: "paused" };
@@ -551,7 +571,7 @@ export function nextLabel(s: Schedule, now: number): { text: string; tone: "next
 /** "expires today", "expires tomorrow", "expires Mon 09:00" (Claude subscription agents' recurring
  * schedules, shown the day before), or null. */
 export function expiresLabel(s: Schedule, now: number): string | null {
-  if (!s.expires_soon || s.expires_at === null || isExpired(s, now)) return null;
+  if (finished(s, now) || !s.expires_soon || s.expires_at === null || isExpired(s, now)) return null;
   const at = nextWhen(s.expires_at, now);
   return at.startsWith("today") ? "expires today" : at.startsWith("tomorrow") ? "expires tomorrow" : `expires ${at}`;
 }
@@ -756,6 +776,8 @@ export function proposalFacts(s: Schedule, here = ""): { label: string; value: s
     { label: "When", value: readingWithZone(s, here, true) },
     { label: "Agent", value: s.agent ?? "(removed)" },
   ];
+  const limits = windowLabel(s, true);
+  if (limits) out.push({ label: "Limits", value: limits });
   const extras: string[] = [];
   if (s.conversation === "fresh") extras.push("a fresh conversation each run");
   if (s.quiet_hours) extras.push("skips quiet hours");
@@ -806,6 +828,9 @@ export interface ScheduleFields {
   note: NoteChoice;
   quiet_hours: boolean;
   daily_cap: number | null;
+  starts_at?: string | number | null;
+  ends_at?: string | number | null;
+  max_runs?: number | null;
   /** The "Then…" steps (null: none). */
   then?: ThenInput | null;
 }
@@ -822,6 +847,10 @@ export function schedulePatch(before: Schedule, f: ScheduleFields): Partial<Sche
   if (f.notify !== before.notify) p.notify = f.notify;
   if (f.quiet_hours !== before.quiet_hours) p.quiet_hours = f.quiet_hours;
   if (f.daily_cap !== before.daily_cap) p.daily_cap = f.daily_cap;
+  for (const key of ["starts_at", "ends_at"] as const) {
+    if (f[key] !== undefined && f[key] !== (before[key] ?? null)) p[key] = f[key];
+  }
+  if (f.max_runs !== undefined && f.max_runs !== (before.max_runs ?? null)) p.max_runs = f.max_runs;
   if (f.then !== undefined && JSON.stringify(f.then) !== JSON.stringify(thenInputOf(before.then))) p.then = f.then;
   const n = f.note;
   if (n === null ? before.note_id !== null : "id" in n ? n.id !== before.note_id : n.title.toLowerCase() !== (before.note_title ?? "").toLowerCase()) {

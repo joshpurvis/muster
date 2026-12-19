@@ -89,6 +89,16 @@ pub fn tick(hub: &Arc<Hub>, now: i64) -> Vec<Run> {
     let quiet = quiet_of(&settings);
     let mut start = Vec::new();
     for s in hub.schedules.list() {
+        if s.finished(now) {
+            // A suspend may have taken us past the end with a catch-up still outstanding.
+            if s.next_run.is_some() {
+                match hub.schedules.edit(s.id, |_| Ok(())) {
+                    Ok(x) => publish(hub, &x),
+                    Err(e) => tracing::warn!(schedule = s.id, "{e:#}"),
+                }
+            }
+            continue;
+        }
         let Some(agent) = hub.agents().by_id(s.agent_id) else { continue };
         let f = super::facts_for(hub, &agent, &s);
         if plan::warn_expiry(&s, &f, now) {
@@ -409,6 +419,9 @@ async fn execute(hub: &Arc<Hub>, mut run: Run) -> anyhow::Result<()> {
         if s.waiting_approval() {
             return finish(hub, &s, &mut run, Outcome::Skipped, Some(plan::WAITING.into()));
         }
+        if !s.permits_run(&run, sched.now()) {
+            return finish(hub, &s, &mut run, Outcome::Skipped, Some(plan::OUTSIDE_WINDOW.into()));
+        }
         if run.kind != RunKind::Manual {
             let settings = sched.settings();
             // A step belongs to its run: the schedule's daily cap and floor were the run's.
@@ -665,9 +678,30 @@ pub(super) fn finish(hub: &Hub, s: &Schedule, run: &mut Run, outcome: Outcome, r
     run.reason = reason;
     run.finished_at = Some(hub.schedules.now());
     // The step comes from the schedule as it is now (it may have been edited while this ran).
-    let current = hub.schedules.get(s.id).unwrap_or_else(|| s.clone());
-    let next = next_step(&current, run, hub.schedules.now());
-    let child = hub.store().finish_run_with_child(run, next.child())?;
+    let (current, next, child) = {
+        let mut g = hub.schedules.inner.lock();
+        let Some(mut current) = g.list.get(&s.id).cloned() else { return Ok(()) };
+        let now = hub.schedules.now();
+        let next = next_step(&current, run, now);
+        // A delivered prompt counts even if the turn subsequently blocked or timed out.
+        // Run now and follow-up steps don't consume the schedule's own allowance.
+        let counted = !matches!(run.kind, RunKind::Manual | RunKind::Chain)
+            && !matches!(outcome, Outcome::Skipped | Outcome::Refused)
+            && (outcome == Outcome::Replied
+                || run.msg_id.map(|id| hub.store().agent_message_delivered_at(id)).transpose()?.flatten().is_some());
+        if counted {
+            current.runs_completed = current.runs_completed.saturating_add(1);
+            current.enforce_window(now);
+            current.updated_at = now;
+        }
+        let Some(child) = hub.store().finish_run_with_child(run, next.child(), counted.then_some(&current))? else {
+            return Ok(()); // Already finished by another waiter.
+        };
+        if counted {
+            g.list.insert(s.id, current.clone());
+        }
+        (current, next, child)
+    };
     let agent = hub.agents().by_id(run.agent_id.unwrap_or(s.agent_id)).map(|a| a.name).unwrap_or_else(|| "?".into());
     // A step's reply is the step agent's: only the schedule's own replies go to its note.
     if outcome == Outcome::Replied && run.kind != RunKind::Chain {

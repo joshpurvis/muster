@@ -182,6 +182,24 @@ here they are refused with where to do it (docs/SCHEDULING_PLAN.md "Approval and
 The unattended cap and the quiet hours are not: `muster schedule settings` changes them either
 way, here and in an agent's session.
 
+Both `schedule add` and `schedule propose` accept `--starts-at` (inclusive), `--ends-at`
+(exclusive) and `--max-runs` (1–10,000 delivered automatic runs). Use Unix milliseconds or
+`YYYY-MM-DDTHH:MM` in `--tz`. Skips, refusals, manual runs and follow-up steps do not count.
+The first limit reached stops the schedule. `schedule ls` shows dates and progress.
+
+On non-expiring agents such as Codex or OpenRouter, you can approve a later phase more
+than 7 days in advance. For example, run daily checks during the first week and three
+checks a week thereafter. The end of the first phase prevents overlap even if a check is skipped.
+
+Recurring Claude subscription schedules expire 7 days after approval unless renewed.
+A later start does not move that deadline. Create and approve each phase less than 7 days
+before its first slot. Muster refuses a phase whose first slot is at or after expiry.
+
+```sh
+muster schedule add worker --daily 09:00 --tz UTC --starts-at 2027-01-01T00:00 --ends-at 2027-01-08T00:00 --max-runs 7 "Review the queue"
+muster schedule add worker --weekly mon,wed,fri@09:00 --tz UTC --starts-at 2027-01-08T00:00 "Review the queue"
+```
+
 | Command | What it does |
 |---|---|
 | `muster schedule add <agent> TIMING [options] [PROMPT...]` | Create one (`schedule.create`). TIMING is one of `--every 15m\|30m\|1h\|2h\|3h\|4h\|6h\|8h\|12h`, `--hourly` (or `--hourly=:MM`), `--daily HH:MM`, `--weekdays HH:MM`, `--weekly DAYS@HH:MM` (`mon@09:00`, `mon,thu@17:30`), `--cron "M H DOM MON DOW"` (at most every 15 minutes) or `--at WHEN` (once: `HH:MM` for the next one, `"YYYY-MM-DD HH:MM"`, or `+20m` / `+2h`). PROMPT as for `send` (none or `-`: stdin); it may use `{date}`, `{last_run}` and `{last_reply}`. Options: `--name`, `--tz ZONE` (default: this machine's), `--if-missed auto\|run\|skip`, `--fresh` (a new conversation each run), `--notify failure\|always\|never`, `--note <id\|title>` (append each reply there; a new title makes the note), `--quiet-hours on\|off` (default on for a Claude subscription agent), `--max-per-day N` (at most N runs a day, each counted toward the day it was scheduled for in its time zone, so a catch-up after midnight counts toward the day it missed; Run now doesn't count), `--paused`. Prints `schedule ID: <reading> (<zone>)` and that it waits for your approval (above); made in Muster's window instead, it prints its next time and, for a Claude subscription agent, the 7-day expiry. |
@@ -255,7 +273,7 @@ limits"). Schedules you make or widen from the command line wait the same way (a
 
 | Command | What it does |
 |---|---|
-| `muster schedule propose TIMING --reason "…" [--agent NAME] [options] [PROMPT...]` | **Inside an agent's session only**: propose a schedule as that agent (its MCP `propose_schedule`). TIMING as for `add`; options `--name`, `--tz`, `--fresh`, `--quiet-hours on\|off`, `--max-per-day N`, `--note <id>`, `--replaces <id>` (a schedule this one replaces: your click on Approve pauses it). Prints `schedule ID: proposed (…)` and its estimated use. |
+| `muster schedule propose TIMING --reason "…" [--agent NAME] [options] [PROMPT...]` | **Inside an agent's session only**: propose a schedule as that agent (its MCP `propose_schedule`). TIMING as for `add`; options `--name`, `--tz`, `--fresh`, `--quiet-hours on\|off`, `--max-per-day N`, `--starts-at`, `--ends-at`, `--max-runs N`, `--note <id>`, `--replaces <id>` (a schedule this one replaces: your click on Approve pauses it). Prints `schedule ID: proposed (…)` and its estimated use. |
 | `muster schedule remind --at WHEN [PROMPT...]` | **Inside an agent's session only**: a one-off reminder for itself, 5 minutes to 24 hours ahead (`+20m`, `15:30`, `"YYYY-MM-DD HH:MM"`), no approval (its MCP `set_reminder`). A relative time is sent as minutes (`in_minutes`), counted by the daemon, so `--at +5m` is exactly 5 minutes ahead. |
 
 Inside a session, `muster schedule pause <id>` runs its `pause_schedule` (docs/MCP.md

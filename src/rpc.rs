@@ -1669,26 +1669,7 @@ async fn dispatch_inner(hub: &Arc<Hub>, who: &Principal, method: &str, params: V
                     let p: P = parse(params)?;
                     Ok(crate::schedules::runs(hub, p.id, p.before, p.limit)?)
                 }
-                "schedule.preview" => {
-                    #[derive(Deserialize)]
-                    struct P {
-                        when: crate::schedules::WhenInput,
-                        #[serde(default)]
-                        tz: Option<String>,
-                        #[serde(default)]
-                        quiet_hours: Option<bool>,
-                        #[serde(default)]
-                        agent: Option<String>,
-                        /// The schedule being edited (a URL trigger keeps its own name).
-                        #[serde(default)]
-                        id: Option<i64>,
-                        /// The "Then…" steps' agents (their rules show in the preview too).
-                        #[serde(default)]
-                        then_agents: Vec<String>,
-                    }
-                    let p: P = parse(params)?;
-                    Ok(crate::schedules::preview(hub, &p.when, p.tz.as_deref(), p.quiet_hours, p.agent.as_deref(), p.id, &p.then_agents)?)
-                }
+                "schedule.preview" => Ok(crate::schedules::preview(hub, parse(params)?)?),
                 "trigger.fire" => {
                     #[derive(Deserialize)]
                     #[serde(deny_unknown_fields)]

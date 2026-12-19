@@ -721,6 +721,7 @@ type Schedule = {
   missed: "auto" | "run_once" | "skip"; missed_effective: "run_once" | "skip";
   conversation: "continue" | "fresh"; notify: "on_failure" | "always" | "never";
   note_id: number | null; note_title: string | null; quiet_hours: boolean; daily_cap: number | null;
+  starts_at: number | null; ends_at: number | null; max_runs: number | null; runs_completed: number;
   paused: boolean; skip_next: boolean /* the next slot will be skipped */;
   next_run: number | null /* null: a one-off that ran */; last_slot: number | null;
   status: "active" | "paused" | "expired" | "done";
@@ -742,7 +743,7 @@ type ScheduleSettings = { paused: boolean /* "Pause all schedules" */; quiet_sta
 | Method | Params | Result |
 |---|---|---|
 | `schedule.list` | `{agent?}` | `{schedules: Schedule[], settings: ScheduleSettings}` |
-| `schedule.create` | `{agent, prompt, when: WhenInput, name?, tz? = local zone, missed? = "auto", conversation? = "continue", notify? = "on_failure", note?: {id} \| {title}, quiet_hours?, daily_cap?, paused? = false, from_session?}` | `Schedule`. Refused when the agent doesn't accept the `schedule` origin (a Claude agent only does if the human ticked Schedule, with its warning). `name` defaults to the prompt's first line (60 bytes). `note: {title}` uses the note with that title (case-insensitive) or makes one. `quiet_hours` defaults on for a Claude agent on its subscription, off for Codex and OpenRouter agents. `daily_cap`: runs that reach the agent per day, each counted toward the calendar day (in the schedule's `tz`) of its slot, not of its delivery (1–200, `null` or 0: none). A cron line may not run more often than every 15 minutes; a one-off must be in the future and at most a year ahead. Prompt up to 16 KB; 200 schedules in all. |
+| `schedule.create` | `{agent, prompt, when: WhenInput, name?, tz? = local zone, missed? = "auto", conversation? = "continue", notify? = "on_failure", note?: {id} \| {title}, quiet_hours?, daily_cap?, starts_at?, ends_at?, max_runs?, paused? = false, from_session?}` | `Schedule`. Refused when the agent doesn't accept the `schedule` origin (a Claude agent only does if the human ticked Schedule, with its warning). `name` defaults to the prompt's first line (60 bytes). `note: {title}` uses the note with that title (case-insensitive) or makes one. `quiet_hours` defaults on for a Claude agent on its subscription, off for Codex and OpenRouter agents. `daily_cap`: runs that reach the agent per day, each counted toward the calendar day (in the schedule's `tz`) of its slot, not of its delivery (1–200, `null` or 0: none). A cron line may not run more often than every 15 minutes; a one-off must be in the future and at most a year ahead. Prompt up to 16 KB; 200 schedules in all. |
 | `schedule.update` | `{id, ...any create field but agent}` | `Schedule`. A `when` or `tz` that fires at other times recomputes the next run and clears Skip next; the same timing written differently (`@daily` for `0 0 * * *`) changes nothing. `note: null` and `daily_cap: null` clear them. |
 | `schedule.remove` | `{id, waiting? = false}` | `{removed: id}`; its runs go too. Removing an agent removes its schedules. `waiting` (the window's Dismiss): remove it only while it still waits for approval, decided under the removal's lock; once approved or changed it is refused ("…so it stays"). |
 | `schedule.pause` | `{id, on? = true}` | `Schedule`. Paused, its slots are recorded once as `skipped: paused` and pass. |
@@ -750,13 +751,28 @@ type ScheduleSettings = { paused: boolean /* "Pause all schedules" */; quiet_sta
 | `schedule.run` | `{id}` | `Run` (pending, or skipped when its previous run is still going). Runs now as origin `schedule`, outside its timing, quiet hours and its daily cap; the agent's caps still apply. |
 | `schedule.renew` | `{id}` | `Schedule`. Restarts the 7-day window of a Claude subscription agent's recurring schedule; an expired one runs again from its next time. |
 | `schedule.runs` | `{id, before?, limit? = 20 (1..200)}` | `{runs: Run[], more}`, newest first, below run id `before`. The newest 500 runs per schedule are kept. |
-| `schedule.preview` | `{when: WhenInput, tz?, quiet_hours?, agent?}` | `{reading, tz, when /* resolved */, next: number[] /* up to 3 */, quiet: boolean[] /* each falls in quiet hours (with quiet_hours, else the agent's default) */, quiet_hours_default, missed_default: "run_once" \| "skip", expires: boolean}`. Errors as `schedule.create` would give them. The dialog calls it as you type. |
+| `schedule.preview` | `{when: WhenInput, tz?, quiet_hours?, agent?, starts_at?, ends_at?, max_runs?, id?, then_agents?}` | `{reading, tz, when /* resolved */, next: number[] /* up to 3 */, quiet: boolean[] /* each falls in quiet hours (with quiet_hours, else the agent's default) */, quiet_hours_default, missed_default: "run_once" \| "skip", expires: boolean, expiry_warning: string \| null}`. Pass `id` when editing to include completed runs and the existing renewal date. The dialog calls it as you type. |
 | `schedule.settings.get` | `{}` | `ScheduleSettings` |
 | `schedule.settings.set` | `{paused?, quiet_start?, quiet_end?, unattended_cap? (1..200)}` | `ScheduleSettings`. Emits `schedule_settings` and a `schedule_upserted` per schedule. The unattended cap and the quiet hours change from anywhere, either way, also from an agent's session when they are the only fields (`muster schedule settings`); a change that loosens another limit is taken only from a click in Muster's window (Phase 3, "Held"). |
 
 Events: `schedule_upserted` (`Schedule`) when one is made or changed or its next run moves,
 `schedule_removed {id, agent_id}`, `schedule_run` (`Run`) when a run is recorded or changes
 (sent, finished), and `schedule_settings` (`ScheduleSettings`).
+
+**Schedule windows.** Create, update and preview accept optional `starts_at` (inclusive) and
+`ends_at` (exclusive) as Unix milliseconds or `YYYY-MM-DDTHH:MM` in `tz`. Responses use milliseconds.
+The start must precede the end. A cron slot exactly at the start qualifies.
+A new timed schedule with limits must have an eligible slot. Preview returns an empty
+`next` for an empty window and an `expiry_warning` when the first slot is at or after
+subscription expiry. Creation, proposal and approval reject that expiry conflict. A catch-up or queued
+prompt cannot start at or after the end. Pass `max_runs` (1–10,000) to stop after that many automatic
+runs reach the agent. Set any limit to `null` to clear it on update. Omitted fields keep their values.
+
+`runs_completed` is read-only. It advances once as each delivered run finishes, even after a timeout.
+Skipped, refused and undelivered runs, manual Run now requests and “Then…” steps use no allowance.
+The count survives edits, renewal, history pruning and restarts. Older records start at zero.
+When no eligible slot remains or the limit is reached, `next_run` is null and the schedule is
+`done`. Preview uses the edited schedule's count when given its `id`.
 
 **Timing.** The day rule is Vixie cron's, as cronie has it: a day field written starting with
 `*` (`*`, `*/2`) is a wildcard, and then a day must match both fields (`*/2` with `*` is odd days,
@@ -1053,7 +1069,7 @@ type FilesWhen = { kind: "files"; folder: string /* absolute, links resolved */;
 | Method | Params | Result |
 |---|---|---|
 | `schedule.approve` | `{id, seen?}` | `Schedule`. The owner approves an agent's proposal or a held schedule: checked again as if made now (its agent, and every step's, still takes the work; a one-off's time hasn't passed: otherwise refused, to edit or dismiss), then it runs like any schedule from its next time. A proposal that names a schedule it replaces (`made_by.replaces`) pauses that one in the same step, saved together with the approval; the result then has `replaced: {id, name, paused, gone?}` (`paused: false, gone: true` when it was removed before the click, which doesn't stop the approval), and a notice names it. A Claude subscription agent's 7 days start now for a proposal, a held new schedule or a held renewal, and stay as they were for a held change. `seen`: the `updated_at` the owner looked at (the UI sends it); a schedule changed since is refused. **Only a click in Muster's window** (below). Refused everywhere else: `/api/rpc` and so the CLI, a WebSocket without a window or the UI's origin, a paired device, an agent's session or an agent-driven shell (`from_session`), a client run inside a session, a connection whose program can't be told. See docs/SCHEDULING_PLAN.md "Approval and its limits" for what that does and doesn't stop. Dismissing is `schedule.remove` with `waiting`. |
-| `schedule.propose` | `{from_session, prompt, reason, cron? \| at? \| in_minutes?, agent?, name?, tz?, conversation?, quiet_hours?, daily_cap?, note_id?}` | MCP `propose_schedule`'s result. Only from an agent's own session (`muster schedule propose`): it runs that tool as the agent (its rules, rate limit and audit). Anyone else is refused. |
+| `schedule.propose` | `{from_session, prompt, reason, cron? \| at? \| in_minutes?, agent?, name?, tz?, conversation?, quiet_hours?, daily_cap?, starts_at?, ends_at?, max_runs?, note_id?}` | MCP `propose_schedule`'s result. Only from an agent's own session (`muster schedule propose`): it runs that tool as the agent (its rules, rate limit and audit). Anyone else is refused. |
 | `schedule.remind` | `{from_session, prompt, in_minutes? \| at?, name?, tz?}` | MCP `set_reminder`'s result, likewise. |
 | `schedule.pause` / `schedule.remove` | from an agent's session (any session that isn't a shell; for `schedule.pause`, also a shell an agent typed into) | Run as its MCP `pause_schedule` / `delete_schedule`, with that tool's rules (pausing only: `on: false` stays the human's). |
 | `schedule.settings.set` | also `watch_folders: string[]` (the whole list; existing folders, `~/` allowed, made absolute with links resolved; not `/`; at most 20) | `ScheduleSettings`. Removing a folder stops the file triggers inside it: their waiting events go, their prompts still in an agent's queue are taken back, and a run due is `skipped`. |
@@ -1072,7 +1088,7 @@ outside the window, and there:
 | Call | From outside the window |
 |---|---|
 | `schedule.create` | Made, but held: `status: "held"`, `held.what: ["made"]`, no `next_run`. At most 10 new held schedules wait at once (counted with the insert, so calls at once can't pass it); one nobody approves is removed after 7 days (decided again as it is removed: one approved meanwhile stays). |
-| `schedule.update` | A change that only narrows (name, notify, quiet hours on, a lower or new daily cap, pausing) applies; any other (prompt, timing, time zone, steps, note, missed rule, conversation, quiet hours off, a higher or no cap) is made but held (`changed`), and its prompts still in an agent's queue are taken back, Run now's included. |
+| `schedule.update` | A change that only narrows (name, notify, quiet hours on, a new or lower daily or total cap, a new or later start, a new or earlier end, pausing) applies; any other (prompt, timing, time zone, steps, note, missed rule, conversation, quiet hours off, starting earlier, ending later, raising a cap or clearing a limit) is made but held (`changed`), and its prompts still in an agent's queue are taken back, Run now's included. |
 | `schedule.pause` | `on: true` applies; `on: false` resumes it held (`resumed`). |
 | `schedule.skip` | `on: true` applies; `on: false` undoes it held (`unskipped`). |
 | `schedule.renew` | Held (`renewed`); the approval renews it from then. A schedule that doesn't expire is left as it is. |
@@ -1088,9 +1104,9 @@ approved, once, under the agent's caps.
 
 A proposal is stored like any schedule with `made_by` and no `next_run`; every write to it keeps
 `next_run` empty while it waits (the human may edit it before approving), and the scheduler,
-Run now and Skip next refuse it. A proposal nobody approves is removed after 7 days, and a reminder
+Run now and Skip next refuse it. Approval requires an eligible future slot for a timed schedule. If none remains, a schedule it would replace stays unchanged. A proposal nobody approves is removed after 7 days, and a reminder
 one day after it ran. Every schedule an agent made carries `estimate`: its runs in the coming 7
-days after quiet hours and the caps (its own daily cap and the agent's unattended cap), what pays
+days within its dates, after quiet hours, daily caps and the remaining run allowance, what pays
 (the agent's provider), and the caps that bound it, with the agent's unattended messages of the
 last 7 days. Making a proposal sends a notice (and a desktop notification) that it waits.
 

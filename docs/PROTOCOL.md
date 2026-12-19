@@ -342,14 +342,26 @@ conversation stay (`src/sleep.rs`). Its session is `exited` with detail `asleep`
 says `asleep: true` with `asleep_at`; both are saved, so it stays asleep across a backend reload
 and a full restart (recovery keeps the `asleep` detail, and autostart leaves it asleep). A
 per-agent setting, off by default: `sleep_after_min` (5 to 10080) puts it to sleep once it has
-been idle that long, measured from the latest of: when it came to rest, its last model request
-(`last_turn_at`), and the human's last keystroke in its tab (never within 2 minutes of one). The
-check runs every 30 s. `agent.sleep` (`muster agent sleep`, Sleep in its row menu) does it
-now. Never while it is working, starting, waiting for approval or a question, shows an error or
-looks stuck, has running sub-agents, has background work running (`SessionInfo.background`: a
-sub-agent or command started with `run_in_background`, or moved to the background while it ran
-(a command past its timeout, Ctrl+B: its tool result has a `backgroundTaskId`), that hasn't
-reported back). A conversation clear or compaction can leave this work running. Muster checks
+been idle that long. The idle interval starts over when the agent comes to rest, makes a
+model request (`last_turn_at`), finishes its last background task or subagent, or receives
+a human keystroke. Automatic sleep waits at least two minutes after a keystroke. The check
+runs every 30 s. Completing work between turns gives the CLI time to process the result
+without changing the prompt cache clock. `agent.sleep` (`muster agent sleep`, Sleep in its
+row menu) skips the idle interval. Both paths wait while the agent is working, starting,
+waiting for approval or a question, showing an error, stuck or running background work.
+
+For Antigravity, `SessionInfo.background` holds the active task count from the title callback.
+Commands, timers and daemon tasks can all keep an agent awake. Use `/tasks` to see them
+and stop any you want to end before sleeping. Sleep and cold restarts also check the live
+footer and running rows below the input box, including on runs with older helpers. When a
+visible task disappears, the idle interval starts over. After five minutes without a new
+task snapshot, a complete idle footer with an empty composer and no task indicators can
+clear a stale task count. This leaves the separate subagent count intact.
+
+For Claude, `SessionInfo.background` counts sub-agents and commands that have yet to report
+back. This includes work started with `run_in_background` and work moved to the background
+while it ran (a timed-out command or Ctrl+B, with `backgroundTaskId` in the tool result).
+A conversation clear or compaction can leave this work running. Muster checks
 the launch transcript, subsequent conversations in the same run and the owning sub-agent's
 transcripts for completion, failure or a confirmed stop. It opens these files beneath the
 launch profile’s `projects` directory. A completion notice needs Claude’s task-notification
@@ -1188,7 +1200,9 @@ directory never moves.
 `SessionInfo.subagents` counts the built-in subagents a
 Claude session is running right now (its Agent/Task tool): +1 on the tool's `PreToolUse`, -1
 on its `PostToolUse`/`PostToolUseFailure`, reset to 0 on `SessionStart`, `SessionEnd`, `Stop`, `StopFailure` (a turn's end) and when the process exits, so a missed hook can't leave it stuck. Background
-subagents return at launch, so only foreground ones are counted. Changes emit
+subagents return at launch, so only foreground ones are counted. For Antigravity the count
+includes subagents marked `running` or `waiting` in the latest title callback. The task
+and subagent counts can overlap. Changes emit
 `session_upserted`. The count survives application-backend replacement for the same
 terminal generation and resets on an explicit terminal restart. Hook-derived state,
 count, grace timestamp and reply attribution commit with the inbox cursor, so a
@@ -1440,8 +1454,11 @@ server's) run without an approval prompt in every mode, as for Claude. agy 1.5.1
 user's `permissions.allow` list with the one in `--settings` for the session (checked 23 Nov
 2026; its `ask` and `deny` lists still apply and still win), which is why the user's rules are
 copied in. They are read at each launch; a missing or malformed file adds none.
-The helper forwards only a validated `agent_state`, boolean `tool_confirmation_pending`
-and a valid conversation ID as `session_id`. It drops account and usage fields before
+The helper forwards only a validated `agent_state`, boolean `tool_confirmation_pending`,
+a valid conversation ID as `session_id`, unsigned `task_count` and the `active_subagents`
+count Muster derives from `subagents[].status`. Each state snapshot replaces both counts,
+with omitted counts taken as zero. The backend ignores snapshots captured before the
+latest applied snapshot in the same run. The helper drops names, account and usage fields before
 the durable inbox or HTTP transport. Separately, it sends the plan quota's four allowlisted
 buckets, as numbers only, to `POST /usage/antigravity` (above); nothing else of the input. The `state` event updates the tab and supplies
 the ID for `--conversation` on restart. Set `MUSTER_ANTIGRAVITY_SETTINGS=0` on the

@@ -9,7 +9,7 @@ use std::path::Path;
 pub struct AntigravityAdapter;
 pub(crate) const LAST_STATE: &str = "antigravity-state-last";
 
-/// The helper writes at most three short fields. Ignore links, devices and oversized files
+/// The helper writes only short fields and counts. Ignore links, devices and oversized files
 /// when checking its deduplication record or adopting a run from an older backend.
 pub(crate) fn read_last_state(path: &Path) -> Option<Vec<u8>> {
     use std::io::Read;
@@ -364,6 +364,50 @@ fn composer_rules(lines: &[String], mut bottom: usize) -> Option<(usize, usize, 
         top = tui::rfind(&lines[..bottom], tui::is_solid_rule)?;
     }
     Some((top, bottom, walked))
+}
+
+/// The built-in footer includes "N task(s) · /tasks" (agy 1.6.0). Older helpers
+/// filter the count out of title callbacks. On narrow screens the footer can wrap
+/// or disappear, leaving the running row in a ruled block below the input box.
+pub(crate) fn has_background_work(screen: &ScreenSnapshot) -> bool {
+    let lines = &screen.lines;
+    let Some(bottom) = tui::rfind(lines, tui::is_solid_rule) else { return false };
+    let compact = |rows: &[String]| rows.iter().flat_map(|l| l.split_whitespace()).collect::<String>();
+    let positive = |n: &str| n.parse::<u32>().is_ok_and(|n| n > 0);
+    let footer = compact(&lines[bottom + 1..]);
+    if let Some((prefix, _)) = footer.split_once("task(s)·/tasks")
+        && positive(prefix.rsplit(|c: char| !c.is_ascii_digit()).next().unwrap_or_default())
+    {
+        return true;
+    }
+
+    // Never scan a transcript or the draft itself. Require a prompt followed by
+    // its lower rule and at least one further rule enclosing the status rows.
+    let Some(prompt) = tui::rfind(&lines[..bottom], |l| l.starts_with('>')) else { return false };
+    let below_prompt = &lines[prompt + 1..bottom];
+    below_prompt.split(|l| tui::is_solid_rule(l)).skip(1).any(|block| {
+        compact(block).split('●').skip(1).any(|row| {
+            if let Some((time, text)) = row.strip_prefix('[').and_then(|r| r.split_once(']')) {
+                return time.len() == 8 && time.bytes().enumerate().all(|(i, c)|
+                    if i == 2 || i == 5 { c == b':' } else { c.is_ascii_digit() })
+                    && text.ends_with("running");
+            }
+            ["taskrunning(/tasks)", "tasksrunning(/tasks)"].iter()
+                .any(|suffix| row.strip_suffix(suffix).is_some_and(positive))
+        })
+    })
+}
+
+/// Only a full idle footer can contradict an old positive title count. A partial
+/// redraw, clipped task indicator or a status block with an unreadable row cannot.
+pub(crate) fn clean_idle_footer(screen: &ScreenSnapshot) -> bool {
+    let lines = &screen.lines;
+    let Some(bottom) = tui::rfind(lines, tui::is_solid_rule) else { return false };
+    let Some((_, _, false)) = composer_rules(lines, bottom) else { return false };
+    let mut rows = lines[bottom + 1..].iter().map(|s| s.trim()).filter(|s| !s.is_empty());
+    let Some(status) = rows.next().and_then(|l| l.strip_prefix("? for shortcuts")) else { return false };
+    rows.next().is_none() && !status.contains("task(s)") && !status.contains("/tasks")
+        && status.split_once(" · ").is_some_and(|(mode, model)| !mode.trim().is_empty() && !model.trim().is_empty())
 }
 
 /// agy's footer says it works: `esc to cancel` (or `esc to interrupt`) heads a line, in column 0,
@@ -866,6 +910,42 @@ mod tests {
                 .approve_bytes(Decision::ApproveAlways, &snap(&persistent_only))
                 .is_none()
         );
+    }
+
+    #[test]
+    fn background_work_only_in_the_footer_or_below_the_composer() {
+        let active = |s: &str| has_background_work(&snap(s));
+        for fixture in [
+            include_str!("fixtures/antigravity_timer_row.txt"),
+            include_str!("fixtures/antigravity_task_wait_typed.txt"),
+            include_str!("fixtures/antigravity_working_task_empty.txt"),
+            include_str!("fixtures/antigravity_working_typed_task.txt"),
+        ] {
+            assert!(active(fixture));
+            assert!(active(&fixture.replace(" · 1 task(s) · /tasks", "")), "row alone");
+        }
+        let rule = "──────────────────────────";
+        let prompt = format!("{rule}\n>\n{rule}");
+        let footer = "? for shortcuts  auto · demo";
+        let idle = format!("{prompt}\n{footer}");
+        let row = "  ● [12:34:56] build running";
+        let tasks = " · 2 task(s) · /tasks";
+        assert!(active(&format!("{idle}{tasks}")));
+        assert!(active(&format!("{idle}{tasks} · 60%")));
+        assert!(active(&format!("{prompt}\n? for shortcuts  12 task(s) · /tasks · 60%")));
+        assert!(active(&format!("{idle} · 2 ta\nsk(s) · /ta\nsks")));
+        for status in [row, "  ● 1 task running (/tasks)", "  ● 2 tasks running (/tasks)",
+            "  ● [12:34:56] build run\n    ning", "  ● 1 task running\n    (/tasks)"] {
+            assert!(active(&format!("{prompt}\n{status}\n{rule}\n{footer}")), "{status}");
+            assert!(!active(&format!("{status}\n{footer}{tasks}\n{idle}")), "transcript");
+            assert!(!active(&format!("{rule}\n> {status}{tasks}\n{rule}\n{footer}")), "draft");
+        }
+        for status in ["  ● [12:34:56] build completed", "  ● 0 tasks running (/tasks)", "  ● build running"] {
+            assert!(!active(&format!("{prompt}\n{status}\n{rule}\n{footer}")), "{status}");
+        }
+        assert!(!active(&format!("{idle} · 0 task(s) · /tasks")));
+        assert!(!active(&format!("{idle} · 1 task(s)")));
+        assert!(!active(include_str!("fixtures/antigravity_idle_auto.txt")));
     }
 
     #[test]

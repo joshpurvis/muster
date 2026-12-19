@@ -11,7 +11,7 @@ import { copyText } from "../util.ts";
 import { IconCheck, IconCopy, IconPanel } from "../icons.tsx";
 import { CardCtx, CardPeek } from "./CardPeek.tsx";
 import { closePeek } from "../card_peek.ts";
-import { QuickActions, SymbolIcon, update } from "./ActionRail.tsx";
+import { CardReminder, QuickActions, SymbolIcon, update } from "./ActionRail.tsx";
 import {
   AnswerActions,
   Answered,
@@ -249,6 +249,7 @@ function CardBody({ c }: { c: Item }) {
               {" · " + c.number}
               {d.est_minutes != null && " · about " + d.est_minutes + " min"}
             </span>
+            <CardReminder c={c} />
             {d.due_at != null && (
               <span class="chip warn" title={new Date(d.due_at).toLocaleString()}>
                 {deadline(d.due_at, now)}

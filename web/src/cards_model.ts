@@ -58,6 +58,17 @@ export function item(data: Item["data"]): Item {
     who: data.source === "muster:follow_through" ? "Muster" : data.poster?.label || data.source,
   };
 }
+export function waitingSince(c: Item) {
+  return c.action?.opened_at ?? c.data.created_at;
+}
+
+export function reminderLabel(card: ActionCard | undefined, now: number) {
+  if (card?.status !== "open" || (card.snoozed_until ?? 0) > now) return null;
+  const minutes = card.nag_every_min;
+  if (!minutes) return null;
+  return "Reminds every " + (minutes % 60 === 0 ? minutes / 60 + "h" : minutes + "m");
+}
+
 export function channelFor(
   c: Item,
   channels: Channel[],
@@ -122,7 +133,7 @@ export function projectColor(name: string) {
 }
 export type Sort = "deadline" | "oldest" | "newest" | "project";
 export function sections(rows: Item[], sort: Sort): [string, Item[]][] {
-  const oldest = (a: Item, b: Item) => a.data.created_at - b.data.created_at;
+  const oldest = (a: Item, b: Item) => waitingSince(a) - waitingSince(b);
   if (sort === "deadline") {
     return [
       [

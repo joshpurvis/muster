@@ -2,6 +2,7 @@
 use crate::{
     hub::{Hub, ServerEvent},
     model::{SessionId, now_ms},
+    notify::{self, CardTarget, Note},
     prs,
     questions::{self, Link, Picture},
     relay::{self, Who},
@@ -132,6 +133,10 @@ pub struct Fields {
     #[serde(default = "action")]
     pub kind: String,
     pub external_id: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    alert: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    nag_every_min: Option<u32>,
     callback_url: Option<String>,
     #[serde(default)]
     steps: Vec<Step>,
@@ -157,14 +162,26 @@ pub struct Card {
     pub source: String,
     pub status: String,
     pub created_at: i64,
+    /// Absent on records created before recurring cards. Use created_at then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opened_at: Option<i64>,
     pub updated_at: i64,
     poster: Option<Who>,
     withdraw_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) last_nagged_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) pending_alert: bool,
     media_version: i64,
     #[serde(flatten)]
     pub fields: Fields,
 }
 impl Card {
+    fn alert(&self, hub: &Hub, at: i64, kind: &str) {
+        send_alert(hub, CardTarget::One(self.id), kind, at, self.fields.extra.channel_id,
+            format!("A{} · {}", self.id, self.fields.title), self.fields.summary.clone());
+    }
+
     fn dir(&self, hub: &Hub) -> PathBuf {
         hub.store()
             .card_dir(self.id)
@@ -176,6 +193,9 @@ impl Card {
         v
     }
     fn save(&mut self, hub: &Hub) -> Result<Value> {
+        if self.status != "open" || self.fields.extra.snoozed_until.is_some_and(|t| t > now_ms()) {
+            self.pending_alert = false;
+        }
         hub.store()
             .save_card(self, Some(self.updated_at), |_| Ok(()))?;
         Ok(self.publish(hub))
@@ -188,6 +208,10 @@ fn local(hub: &Hub, url: &str) -> Result<crate::web_preview::Target> {
 }
 fn validate(hub: &Hub, f: &Fields) -> Result<()> {
     f.extra.validate()?;
+    ensure!(
+        f.nag_every_min.is_none_or(|m| (15..=1440).contains(&m)),
+        "nag_every_min must be between 15 and 1440 minutes"
+    );
     ensure!(f.extra.project.is_some(), "project is required");
     ensure!(
         length(&f.title, 4, 200) && !f.title.contains(['\r', '\n']),
@@ -269,6 +293,16 @@ fn external(hub: &Hub, source: &str, args: &Value) -> Result<Option<Card>> {
 }
 
 fn post(hub: &Hub, source: &str, poster: Option<Who>, args: Value, patch: bool) -> Result<Value> {
+    let reopen = match args.get("reopen") {
+        None => false,
+        Some(value) => value.as_bool().context("reopen must be a boolean")?,
+    };
+    if reopen {
+        ensure!(
+            !patch && poster.is_some() && args["external_id"].is_string(),
+            "reopen requires post_card with external_id"
+        );
+    }
     let old = if patch {
         Some(hub.store().card(id(&args)?)?)
     } else if args.get("external_id").is_some() || poster.is_none() {
@@ -281,8 +315,16 @@ fn post(hub: &Hub, source: &str, poster: Option<Who>, args: Value, patch: bool) 
         if !patch && poster.is_none() && c.status != "open" {
             return Ok(json!(c));
         }
-        ensure!(c.status == "open", "card is already closed");
+        ensure!(
+            !reopen || c.status != "rejected",
+            "the human rejected this card; post a new external_id or ask first"
+        );
+        ensure!(
+            c.status == "open" || (reopen && matches!(c.status.as_str(), "done" | "withdrawn")),
+            "card is already closed"
+        );
     }
+    let opening = old.as_ref().is_none_or(|c| c.status != "open");
     let mut raw = if patch {
         json!(&old.as_ref().unwrap().fields)
     } else {
@@ -293,14 +335,20 @@ fn post(hub: &Hub, source: &str, poster: Option<Who>, args: Value, patch: bool) 
             !matches!(
                 k.as_str(),
                 "rejected" | "snoozed_until" | "channel_id" | "status" | "poster" | "media_version"
-            ) && !(patch && k == "external_id"),
+                    | "last_nagged_at" | "pending_alert" | "opened_at"
+            ) && !(patch && k == "external_id")
+                && !(poster.is_none() && matches!(k.as_str(), "alert" | "nag_every_min")),
             "cannot set {k}"
         );
         raw[k] = v.clone();
     }
     let mut fields: Fields = serde_json::from_value(raw)?;
     // A feed may resend its snapshot after the human has checked some steps.
-    if !patch && let Some(previous) = &old {
+    if opening && old.is_some() {
+        for step in &mut fields.steps {
+            step.done = false;
+        }
+    } else if !patch && let Some(previous) = &old {
         for (index, step) in fields.steps.iter_mut().enumerate() {
             if args["steps"][index].get("done").is_none()
                 && let Some(prior) = previous.fields.steps.get(index)
@@ -310,13 +358,16 @@ fn post(hub: &Hub, source: &str, poster: Option<Who>, args: Value, patch: bool) 
             }
         }
     }
-    fields.extra.snoozed_until = old.as_ref().and_then(|c| c.fields.extra.snoozed_until);
+    if !opening {
+        fields.extra.snoozed_until = old.as_ref().and_then(|c| c.fields.extra.snoozed_until);
+    }
     fields.extra.channel_id = poster
         .as_ref()
         .and_then(|p| hub.session(p.session_id))
         .map(|s| s.channel_id);
     validate(hub, &fields)?;
     if let Some(old) = &old
+        && !opening
         && old.fields == fields
         && (poster.is_none() || old.poster == poster)
     {
@@ -334,14 +385,35 @@ fn post(hub: &Hub, source: &str, poster: Option<Who>, args: Value, patch: bool) 
         ),
     };
     let now = now_ms();
+    let wants_alert = fields.alert || fields.nag_every_min.is_some();
+    let alert = opening && wants_alert && reminders_enabled();
+    let (pending_alert, last_nagged_at) = match old.as_ref().filter(|_| !opening) {
+        None => {
+            let defer = alert && crate::schedules::quiet_of(&hub.schedules.settings()).contains(now);
+            (defer, (alert && !defer).then_some(now))
+        }
+        Some(previous) => {
+            let restart = fields.nag_every_min.is_some_and(|next| {
+                previous.fields.nag_every_min.is_none_or(|prior| next < prior)
+            });
+            let last = if restart { Some(now) } else { previous.last_nagged_at };
+            (previous.pending_alert && wants_alert, last)
+        }
+    };
     let mut c = Card {
         id: old.as_ref().map_or(0, |c| c.id),
         created_at: old.as_ref().map_or(now, |c| c.created_at),
+        opened_at: Some(match &old {
+            Some(c) if !opening => c.opened_at.unwrap_or(c.created_at),
+            _ => now,
+        }),
         updated_at: now,
         source: source.into(),
         poster,
         status: "open".into(),
         withdraw_reason: None,
+        pending_alert,
+        last_nagged_at,
         fields,
         media_version: old.as_ref().map_or(0, |c| c.media_version),
     };
@@ -358,8 +430,72 @@ fn post(hub: &Hub, source: &str, poster: Option<Who>, args: Value, patch: bool) 
     {
         let _ = std::fs::remove_dir_all(old.dir(hub));
     }
-    Ok(c.publish(hub))
+    let result = c.publish(hub);
+    if alert && !pending_alert && notify::has_sink(hub) {
+        c.alert(hub, now, "open");
+    }
+    Ok(result)
 }
+
+fn reminders_enabled() -> bool {
+    std::env::var_os("MUSTER_CARD_REMINDERS").as_deref() != Some(std::ffi::OsStr::new("0"))
+}
+
+fn send_alert(
+    hub: &Hub, target: CardTarget, kind: &str, at: i64, channel_id: Option<i64>,
+    summary: String, body: String,
+) {
+    notify::dispatch(hub, &Note {
+        summary, body, card: Some(target), session_id: None, channel_id,
+        state: None, state_since: at, state_seq: 0,
+    });
+    let card_id = match target {
+        CardTarget::One(id) => Some(id),
+        CardTarget::Summary => None,
+    };
+    tracing::info!(card_id, kind, "card alert sent");
+}
+
+pub(crate) fn spawn_nags(hub: Arc<Hub>) {
+    if !reminders_enabled() {
+        return;
+    }
+    tokio::spawn(async move {
+        loop {
+            if let Err(e) = nag_tick(&hub, now_ms()) {
+                tracing::warn!("checking card reminders: {e:#}");
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(45)).await;
+        }
+    });
+}
+
+fn nag_tick(hub: &Hub, now: i64) -> Result<()> {
+    if !reminders_enabled() || !notify::has_sink(hub)
+        || crate::schedules::quiet_of(&hub.schedules.settings()).contains(now)
+    {
+        return Ok(());
+    }
+    let due = hub.store().due_card_nags(now)?;
+    if due.is_empty() {
+        return Ok(());
+    }
+    let claimed = hub.store().claim_card_nags(due, now)?;
+    if claimed.len() > 2 {
+        let mut ids = claimed.iter().take(8).map(|c| format!("A{}", c.id)).collect::<Vec<_>>().join(", ");
+        if claimed.len() > 8 {
+            ids.push_str(", …");
+        }
+        send_alert(hub, CardTarget::Summary, "summary", now, None,
+            format!("{} action cards need you", claimed.len()), ids);
+    } else {
+        for card in claimed {
+            card.alert(hub, now, if card.pending_alert { "open" } else { "reminder" });
+        }
+    }
+    Ok(())
+}
+
 pub(crate) const FOLLOW_THROUGH: &str = "muster:follow_through";
 
 pub(crate) fn stall_key(number: i64) -> String {
@@ -419,7 +555,8 @@ pub(crate) fn stall_card(hub: &Hub, q: &questions::Question, stage: questions::F
     validate(hub, &fields)?;
     Ok(Card {
         id: 0, source: FOLLOW_THROUGH.into(), status: "open".into(), created_at: now,
-        updated_at: now, poster: None, withdraw_reason: None, media_version: 0, fields,
+        opened_at: Some(now), updated_at: now, poster: None, withdraw_reason: None,
+        last_nagged_at: None, pending_alert: false, media_version: 0, fields,
     })
 }
 

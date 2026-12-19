@@ -1330,6 +1330,30 @@ HTTPS or loopback HTTP URL. The link opens separately from completion. Use `chan
 and `worked_example` as on a PR, `pictures` and `links` as on a question, and `details` for
 technical context. See [local callbacks](PROTOCOL.md#action-cards) for `callback_url`.
 
+For recurring work, send a complete `post_card` with the same `external_id` and
+`reopen: true`. Only done and withdrawn cards can reopen. A rejection is final for that
+key. Ask the human before posting the request again under a new key. Omitting `reopen`
+or sending `false` keeps closed cards closed.
+
+Reopening preserves the card id and `created_at`, resets `opened_at` for wait times,
+clears the withdrawal and snooze, and starts all supplied steps unchecked. Reposting
+an open card keeps its snooze and matching step progress.
+
+Both `post_card` and `update_card` accept `alert` (default false) and `nag_every_min`
+(an integer from 15 to 1440). Either `alert: true` or an interval requests a desktop
+and phone alert where enabled on creation or reopening. Schedule quiet hours defer
+this alert until the first check afterward. Snoozing or closing cancels a pending
+opening alert.
+
+An interval also repeats the reminder while the card is open. Editing or reposting an
+open card sends no immediate alert. Adding or shortening an interval starts a full
+wait from the edit. Repeats pause during quiet hours and snoozes, then resume with a
+single reminder if overdue. When more than two cards are due together, Muster sends
+one summary. Closing stops reminders. To stop repeats without closing, send
+`update_card` with the id and `nag_every_min: null`. Setting only `alert: false`
+leaves an existing interval active. The daemon setting `MUSTER_CARD_REMINDERS=0`
+disables both opening alerts and repeats.
+
 #### Shared fields for all three card types
 
 `post_card`, `post_question` and `post_pr` accept `due_at` (Unix milliseconds), `due_label`

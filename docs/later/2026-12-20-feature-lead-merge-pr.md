@@ -1,0 +1,6 @@
+# Deferred review notes — `feature/lead-merge-pr` (2026-12-20)
+
+1. **`src/pr.rs` (`gh pr merge` atomic head pin only)**: GitHub CLI's `--match-head-commit` atomically pins the head SHA, not the target base branch. Muster minimizes the window by fetching `state`, `isDraft`, `headRefOid`, `baseRefName`, `url`, and merge-queue flags in one GraphQL call immediately before writing and verifying them on readback (reporting mismatches as `unknown`), as documented in `docs/MCP.md`.
+2. **`src/prs/lead.rs` (multi-hop `Origin::Human` chains)**: Human-rooted forwarded messages (`Origin::Human` with `hop >= 1`) remain eligible per the spec in `docs/MCP.md`. Tightening to `hop == 0` only is a policy option if direct-turn-only restriction is ever wanted.
+3. **`src/rpc.rs` (`pr.merges` access scope)**: `pr.merges` requires the local desktop client token (`require_local`, refusing paired devices) rather than full owner-process proof; tightening to owner-only is optional if local agent sessions shouldn't inspect merge audit rows.
+4. **`src/mcp/mod.rs` (`own_processes` IPv4 loopback)**: Matches `127.0.0.1` in `/proc/net/tcp*`, which matches Muster's IPv4 loopback listener; if IPv6 `::1` binding is added later, extend to `/proc/net/tcp6`.

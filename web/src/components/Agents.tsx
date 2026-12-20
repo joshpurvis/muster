@@ -48,6 +48,8 @@ import {
   pendingMove,
   saveNotesBlocked,
   agentEditOptions,
+  leadDisclosure,
+  leadPatch,
   scheduleNamesAgent,
   kindSwitchMessage,
   switchMessage,
@@ -561,6 +563,7 @@ interface Draft {
   toolsUpFront: boolean;
   /** A lead agent: what it sends from scheduled work is taken like the human's (only the human can enable it). */
   lead: boolean;
+  mergePr: boolean;
   /** Other workspaces it may start sessions in (Edit; the human's to grant, in this window only). */
   spawnWorkspaces: number[];
 }
@@ -583,6 +586,7 @@ function fromTemplate(t: AgentTemplate): Draft {
     selfHandoff: false,
     toolsUpFront: false,
     lead: false,
+    mergePr: false,
     spawnWorkspaces: [],
   };
 }
@@ -605,6 +609,7 @@ function fromAgent(a: Agent): Draft {
     selfHandoff: !!a.self_handoff,
     toolsUpFront: !!a.tools_up_front,
     lead: !!a.lead,
+    mergePr: !!a.merge_pr,
     spawnWorkspaces: [...(a.spawn_workspaces ?? [])].sort((x, y) => x - y),
   };
 }
@@ -626,6 +631,7 @@ const BLANK: Draft = {
   selfHandoff: false,
   toolsUpFront: false,
   lead: false,
+  mergePr: false,
   spawnWorkspaces: [],
 };
 
@@ -657,6 +663,7 @@ export function AgentDialog(
   /** "May start sessions in" as the dialog opened: Save sends only the ticks changed here, applied to
    * the list as it is then, so a workspace taken away meanwhile (another window) doesn't come back. */
   const openedStartIn = useRef(d.spawnWorkspaces);
+  const openedRights = useRef({ lead: agent?.lead, merge_pr: agent?.merge_pr });
   const openedKind = useRef(agent?.kind);
   const [kindTouched, setKindTouched] = useState(false);
   const [permTouched, setPermTouched] = useState(false);
@@ -851,12 +858,13 @@ export function AgentDialog(
   /** The ticked ones that still exist (a removed workspace's id is dropped on save). */
   const startInPicked = d.spawnWorkspaces.filter((w) => startIn.some((x) => x.id === w));
   const moreSummary = [
+    canLead && d.lead && "Lead agent",
+    canLead && d.lead && d.mergePr && "Can merge plumbing PRs",
     or && (d.provider === "openrouter" ? "OpenRouter" : "Subscription"),
     d.autostart ? "Autostart on" : "No autostart",
     d.sleep ? (sleepMin ? `Sleeps after ${sleepMin} min idle` : "Sleep time needs fixing") : "Never sleeps",
     canSelfHandoff && d.selfHandoff && "Can start itself fresh",
     canToolsUpFront && d.toolsUpFront && "Message tools up front",
-    canLead && d.lead && "Lead agent",
     startInPicked.length > 0 && `May start in ${startInPicked.length === 1 ? startIn.find((w) => w.id === startInPicked[0])?.name : `${startInPicked.length} workspaces`}`,
   ].filter(Boolean).join(" · ");
   const keyHint = or && !or.key_present && (
@@ -916,7 +924,7 @@ export function AgentDialog(
       if ((agent.sleep_after_min ?? 0) !== sleepMin) patch.sleep_after_min = sleepMin;
       if (canSelfHandoff && d.selfHandoff !== before.selfHandoff) patch.self_handoff = d.selfHandoff;
       if (canToolsUpFront && d.toolsUpFront !== before.toolsUpFront) patch.tools_up_front = d.toolsUpFront;
-      if (canLead && d.lead !== before.lead) patch.lead = d.lead;
+      if (canLead) Object.assign(patch, leadPatch(openedRights.current, d.lead, d.mergePr));
       if (agent.spawn_workspaces !== undefined) {
         const opened = openedStartIn.current;
         const added = startInPicked.filter((w) => !opened.includes(w));
@@ -1618,24 +1626,42 @@ export function AgentDialog(
                     data-field="lead"
                     aria-describedby="lead-hint"
                     checked={d.lead}
-                    onChange={(e) => set({ lead: (e.target as HTMLInputElement).checked })}
+                    onChange={(e) => {
+                      const lead = e.currentTarget.checked;
+                      set({ lead, mergePr: lead && d.mergePr });
+                    }}
                   />
                   <span class="toggle-track">
                     <span class="toggle-thumb" />
                   </span>
                   <span>
-                    Lead agent <span class="muted">(its messages from scheduled work count as yours)</span>
+                    Lead agent <span class="muted">(scheduled messages count as yours)</span>
                   </span>
                 </label>
                 <span id="lead-hint" class="field-hint sleep-after">
-                  In a turn a reminder or a schedule started, it can still start builders and message other
-                  agents, which take its messages as if you sent them.{" "}
-                  {d.accepts.includes("schedule") && (
-                    <>It also accepts scheduled messages from other agents (Schedule is ticked above); in those turns, too, what it sends counts as yours.{" "}</>
-                  )}
-                  Each message still counts one step,
-                  and a chain stops after 8. Work a trigger started keeps the usual rules, and nothing scheduled
-                  work reaches can set reminders or schedules. Only you can turn this on.
+                  {leadDisclosure(d.accepts)}
+                </span>
+              </div>
+            )}
+            {canLead && d.lead && agent?.merge_pr !== undefined && (
+              <div class="sleep-field">
+                <label class="toggle">
+                  <input
+                    type="checkbox"
+                    data-field="merge-pr"
+                    aria-describedby="merge-pr-hint"
+                    checked={d.mergePr}
+                    onChange={(e) => set({ mergePr: e.currentTarget.checked })}
+                  />
+                  <span class="toggle-track">
+                    <span class="toggle-thumb" />
+                  </span>
+                  <span>Merge plumbing PRs <span class="muted">(without your click)</span></span>
+                </label>
+                <span id="merge-pr-hint" class="field-hint sleep-after">
+                  Only on human-origin turns, this agent can use merge_pr in any repository where your gh login
+                  can merge. An active PR card blocks it. Only you can grant this permission. Turning off Lead
+                  agent removes it.
                 </span>
               </div>
             )}

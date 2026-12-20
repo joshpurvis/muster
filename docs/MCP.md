@@ -133,7 +133,7 @@ and targets in them are refused.
 | `wait_for_state` | `session_id`, `states?`, `timeout_seconds? = 300` (max 1800), `after_ms?` | `{state, detail, reached, timed_out, ended, waited_ms, queued, …}`. |
 | `post_to_channel` | `text`, `channel_id?` (default: caller's) | Logs an `agent_post` event (`{session_id, text}`) on the human-visible timeline. |
 | `get_diff` | `channel_id?` (default: caller's), `max_bytes? = 60000` (max 400000) | `worktree::diff(channel.cwd, channel.base_branch)`. Past `max_bytes` it is cut at a line boundary with a note listing the changed files (first 200). |
-| `list_agents` | — | `{agents: [{id, name, kind, model, effort, persona, permissions, accepts_origins, autostart, home_dir, channel_id, session_id, state, detail, resumable, created_at, sleep_after_min, asleep, asleep_at, self_handoff, self_handoff_at, tools_up_front, lead, can_lead, spawn_workspaces, is_me}], your_origin: {origin, hop}}`. `spawn_workspaces`: ids of the workspaces besides its own the agent may start sessions in ("Starting sessions in another workspace"). `lead`: a lead agent (see "Lead agents" under Agents); a lead's `your_origin` is then `lead` in a scheduled turn. All agents, whatever the caller's workspace. `asleep`: its process was stopped while idle (state `exited`, detail `asleep`); asking it wakes it, which re-reads its whole conversation unless a pending account move starts it in a new one (docs/PROTOCOL.md "Sleep and wake"). Listing never wakes anyone. |
+| `list_agents` | — | `{agents: [{id, name, kind, model, effort, persona, permissions, accepts_origins, autostart, home_dir, channel_id, session_id, state, detail, resumable, created_at, sleep_after_min, asleep, asleep_at, self_handoff, self_handoff_at, tools_up_front, lead, merge_pr, can_lead, spawn_workspaces, is_me}], your_origin: {origin, hop}}`. `spawn_workspaces`: ids of the workspaces besides its own the agent may start sessions in ("Starting sessions in another workspace"). `lead`: a lead agent (see "Lead agents" under Agents); a lead's `your_origin` is then `lead` in a scheduled turn. All agents, whatever the caller's workspace. `asleep`: its process was stopped while idle (state `exited`, detail `asleep`); asking it wakes it, which re-reads its whole conversation unless a pending account move starts it in a new one (docs/PROTOCOL.md "Sleep and wake"). Listing never wakes anyone. |
 | `ask_agent` | `agent` (name, case-insensitive), `text`, `timeout_seconds? = 600` (max 1800) | `{agent, msg_id, session_id, reply, state, detail, timed_out, ended, origin, hop, sent_at_ms, started, woke, woke_note?, waited_ms, note?, unattributed_output?}`. Starts the agent if it has no live session (`woke: true` when it was asleep: it restarted into its conversation first), sends `[muster msg <id> from <sender> origin=<o> hop=<n>]` plus the text through the injection queue (`from = "session:<caller>"`), then waits for **this message's** turn: until the agent reports a final message attributed to it (Stop hook, Codex notify), or, after the message was typed in, stops on a prompt, question or error (`reply: null` and a `note`), or exits. If the agent goes idle after it with no attributed final message (3 s grace), `reply` is null and `unattributed_output` holds its last 60 terminal lines, with a `note` that they may belong to another prompt. The agent's `reply` to this message while the ask waits ends it with that text as `reply`. After a timeout, a later final message can reach a Claude sender as a quiet note. Every sender can find the full text in the message log. See "Agents" below. |
 | `tell_agent` | `agent`, `text`, `wake` (required) | Returns without waiting. The final message of a waking tell can reach a Claude sender as a quiet note. Codex and Antigravity senders see it in the message log. `wake: true`: delivered now as `ask_agent`'s message is (the agent starts or wakes if needed), without waiting for the turn: `{agent, msg_id, wake, status: "delivered"\|"queued", session_id, woke, started, origin, hop, sent_at_ms, note}`. `wake: false`: kept for the agent's next turn that can take it (`{agent, msg_id, wake, status: "waiting", waiting, origin, hop, sent_at_ms, note}`); see "Quiet messages" below. Same checks as `ask_agent` either way. |
 | `reply` | `msg_id`, `text`, `wake? = true` | `{msg_id, status, delivered, note, delivered_as, session_id, origin, hop}`. Answers a message delivered to the caller's agent after the turn that received it; see "Late replies" below. A waiting ask returns it only when it brings no origin the question's chain didn't have. The reply travels one hop beyond the question. At hop 9 the carrier is a quiet end-of-chain note. A schedule's run whose turn left no final message takes it as its reply under the same rule (`status: "returned"`). With `wake: false`, unless a waiting ask takes it, the asker gets it at the start of its next turn that can take it instead of a new turn (refused, nothing stored, when the reply is rooted in two kinds of unattended work, or on `lead` work when an existing agent or a live session asked: send it with `wake: true`). Errors (nothing stored, no rate-limit slot used): the caller isn't a named agent, the message wasn't delivered to it (unknown, another agent's, refused, still queued), it already has a reply, empty or over 100 000 chars, starts with `!` (unless shell commands are allowed), or, with `wake: false`, over 6,000 characters (an emoji such as 😀 counts as two) or 150 lines. |
@@ -877,7 +877,10 @@ as the new persona. Revoking a right alone saves the flag and leaves a hand-edit
 **Lead agents.** The role is off by default for Claude, Codex and Antigravity agents. Only the
 human can turn it on. If the agent accepts Schedule or Webhook after the edit, use Edit agent >
 More options > "Lead agent" in Muster's window. Both are ticked by default for Codex.
-With Schedule ticked, the hint says “It also accepts scheduled messages from other agents (Schedule is ticked above); in those turns, too, what it sends counts as yours.”
+With Schedule ticked, the grant also covers scheduled messages from other agents.
+Direct GitHub merges require the separate **Merge plumbing PRs** grant under Lead agent.
+The same owner and window restrictions apply. It starts off even for existing leads.
+Turning off Lead agent also revokes merging (see “Pull requests to merge”).
 For a human-only agent, the owner can also run `muster agent edit <name> --lead on` from a
 terminal outside Muster.
 
@@ -897,7 +900,7 @@ next reminder. The stricter origin still wins when chains meet (`human` < `lead`
 lifted, and what isn't:
 - the human's work stays `human`; a trigger's (`webhook`) or an add-on's work is never lifted, so
   outside triggers stay blocked from Claude agents even through a lead;
-- keys (`muster keys`) reach a Claude session only from the human's own chain: never from scheduled
+- keys (`muster keys`) reach Claude and any Lead agent only from the human's own chain, never from scheduled
   work, `lead` included (raw input carries no route into the turn it starts);
 - a message on `lead` work can't wait for a later turn, since only a `lead` turn could show it:
   `tell_agent`, `send_message`, and a `reply` to an existing agent or a live session (even one
@@ -911,7 +914,8 @@ says how), and its lead section is the same text. A lead keeps its role when the
 Antigravity and Codex (see “Switching an agent's kind” in docs/PROTOCOL.md).
 No MCP tool grants the role. Anyone may
 turn it off, which is saved even when the persona file can't be rewritten. A lead's persona file
-includes a "Lead agent" section.
+includes a "Lead agent" section. Only leads with the separate merge grant get the additional
+"Merge plumbing PRs" section.
 
 Schema migration v42 clears pre-existing Codex lead flags once, because older backends ignored
 them. The owner must explicitly enable the role after upgrading. Turn Codex leads off before
@@ -1608,6 +1612,7 @@ merges with a click there; Muster's own code does the merge, never a model. Code
 | Tool | Arguments | Result |
 |---|---|---|
 | `post_pr` | `repo` (OWNER/NAME on GitHub), `number`, `head_sha` (the full 40-character id of the commit to merge, as pushed), `summary`, `who_notices`, `tests`, `undo`, `after_merge`, `details?`, `pictures?: [{path, caption, side: "before" \| "after", focus?}]`, `changes?`, `subject?`, `worked_example?`, `costs?`, `technical?` | `{card: "P<n>", repo, number, head_sha, status: "waiting", replaced, result_goes_to, note, left_out?}`, at once: posting never calls GitHub. Refused, with every problem listed: a repo that isn't OWNER/NAME, a number outside 1 to 2^53, a `head_sha` that isn't 40 hex digits, no `summary` (20 to 600 characters), `who_notices` (10 to 300), `tests` (10 to 1000), `undo` (10 to 500) or `after_merge` (5 to 500), unknown fields. Pictures: at most 6, absolute paths (no control characters, not a symlink) of png, jpg, gif, webp or svg files, an image by their content, 8 MiB each and 24 MiB in all (counting the pictures kept, not those left out), each with a one-line caption and its side; Muster copies them into its data directory (`prs/<card>/<post>/`) when the card is posted, so a later rebuild in the agent's folder can't change what the human sees. A picture more than 3 times as tall as it is wide (a full-page phone screenshot, 390 × 8000: fitted to the window it is a sliver too narrow to read) is left out, not refused: the card is posted with the rest, the picture keeps its place in the pairs (marked `too_tall` with its size; Muster keeps no copy, and the window shows a line saying so instead), and `left_out` lists each one (number, path, size) with what to post instead: one screen (a phone: about 390 × 844), or a few such crops. Its size comes from the file's header (PNG, JPEG with its EXIF rotation, GIF, WebP, or the `<svg>` tag's width and height, else its viewBox); a picture whose header gives no size is kept. A picture over 8 MiB is refused as before; its problem line adds "a full-page screenshot? post a crop of one screen". At most 20 open cards per poster and 100 in all. The optional comparison fields are described below. Old cards render as before. |
+| `merge_pr` | `repo` (OWNER/NAME), `number` (integer 1 through 2^53), `head_sha` (40 lowercase hex digits), `base` (exact target branch, no whitespace or control characters), `reason` (one line of plain English, 1–240 characters after trimming) | Only a Lead agent with `merge_pr` enabled on an active human-origin turn. Returns `{audit_id, repo, number, head_sha, base, reason, status, merge_commit, detail}`. Only `merged` confirms success. Both `refused` and `unknown` set MCP `isError` and explain why in `detail`. |
 | `withdraw_pr` | `repo`, `number`, `reason` (5 to 500 characters) | `{card, repo, number, status: "withdrawn"}`. Only its poster (a named agent across its restarts and fresh starts, else the same session), or once that poster has ended (a session) or was removed (a named agent) what started it; only while the card is open and not being merged. A withdrawn card's pictures are deleted. |
 
 A PR with `changes` opens as a Matrix. Send `changes` with `costs` or `worked_example` because these fields appear only in the before/after table. Each limit below counts characters.
@@ -1623,10 +1628,38 @@ A PR with `changes` opens as a Matrix. Send `changes` with `costs` or `worked_ex
 
 All comparison text accepts `[label](url)` card links. Cards without comparison rows keep the original layout.
 
-Both share the post rate limit with `post_question` and the note and panel writes. Every call is
-audited (`mcp_call`).
+Posting and withdrawing share the post rate limit with `post_question` and the note and panel writes.
+Every call is audited (`mcp_call`).
 
-**One card per pull request.** A pull request has one open card (waiting, being merged, stale, or
+**Direct plumbing merges.** With explicit owner permission a named Lead can merge without
+another click in any repository where the owner's `gh` login can merge. The agent explains
+why the PR is plumbing. Shell permissions are unchanged.
+
+Muster verifies the MCP peer through the session's process tree. It checks the grant, live
+CLI kind, working turn and original provenance again just before writing. Only a human-rooted
+main turn (no provenance or `human`) qualifies. A stop, new prompt or restart invalidates
+the call. Scheduled work (including `lead`), webhooks, add-ons, spawned sessions and delegated
+sessions cannot merge. Muster refuses while it sees subagents or background tasks. A CLI
+that shares its MCP connection without reporting a worker cannot identify that worker separately.
+
+A writing, waiting, merging, stale or changes-asked card blocks the call. The error names the
+card and status. Rejected and withdrawn cards normally allow a direct merge. A human request
+for changes still blocks that exact commit after withdrawal or reposting. Push a new commit or
+leave the merge to the human. A merged card reports that it already merged. Only one merge
+or post can run at a time per repo and PR, ignoring repo case.
+
+After the normal live checks, the queue query checks the open state, draft flag, head,
+base and URL again. GitHub's `--match-head-commit` binds only the head. A retarget between
+the last check and write can still change the outcome. A mismatched readback or missing
+merge commit gives `unknown`. After an ambiguous write failure Muster reads back up to three
+times, two seconds apart. Check GitHub before retrying an unknown result. Disconnecting
+does not cancel a merge in progress.
+
+Each session gets six verified attempts per minute. Unverified peers and retries refused
+by the limit do not consume quota. The local `pr.merges` RPC lists the audit, retaining
+confirmed and unknown outcomes and the latest 1,000 refusals plus active rate-limit entries.
+
+**One card per pull request.** A pull request has one open card (writing, waiting, being merged, stale, or
 changes asked; repo names ignore case). Posting the same repo and number again replaces it,
 keeping its number: the new commit, words and pictures, and what Muster read of the old one starts
 over. Only the card's poster posts it again (or, once that poster has ended or was removed, the session
@@ -1634,15 +1667,15 @@ or named agent that started it, which is where its messages went); nobody does w
 merged. The new post's pictures are written before it replaces the old one: if they can't be, nothing
 changes.
 
-**What Merge does.** Only a click in Muster's window merges (docs/PROTOCOL.md "Pull requests to
-merge"): no MCP tool, CLI command or `/api/rpc` call does. On the click Muster reads the pull request
-from GitHub again (`gh pr view <n> --repo <repo> --json …`) and refuses unless all four rules pass:
+**What Merge does.** Only a click in Muster's window merges a card (docs/PROTOCOL.md "Pull requests to
+merge"). Both the card click and a direct lead merge read the pull request
+from GitHub again (`gh pr view <n> --repo <repo> --json …`) and refuse unless all four rules pass:
 it is open, not a draft and auto-merge isn't on for it; GitHub's newest commit is `head_sha`; it
 doesn't conflict with its base (GitHub still working that out doesn't refuse on its own); and no
 GitHub check failed or is still running (a check run passes when completed with success, neutral or
 skipped, a status when success; anything else counts as failed; no checks at all passes). A reply
-missing any of those fields refuses too. It also refuses when the base branch isn't the one the
-human saw, when GitHub knows the pull request by another repo name now, and when it merges through
+missing any of those fields refuses too. It also refuses when the base branch differs from the one the
+human saw or the lead specified, when GitHub knows the pull request by another repo name now, and when it merges through
 a merge queue (GitHub's `isMergeQueueEnabled` for it, the question gh itself asks: there gh would
 queue it or turn on auto-merge instead of merging, and GitHub would merge it later its own way) or
 GitHub doesn't answer that. Then the one write: `gh pr merge <n> --repo=<repo> --merge

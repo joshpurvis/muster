@@ -721,7 +721,7 @@ pub fn connection_holder_in(peer: SocketAddr, server: SocketAddr, roots: &std::c
 
 /// `connection_holder_in`, judging only the processes seen holding the connection: one that
 /// hides its descriptors never counts (Unknown when none is seen). For proving a call is a
-/// session's own (`self_handoff::own_processes`), where "might hold it" isn't enough.
+/// session's own (`mcp::own_processes`), where "might hold it" isn't enough.
 pub fn connection_holder_seen(peer: SocketAddr, server: SocketAddr, roots: &std::collections::HashSet<u32>,
     cgroups: &[String]) -> Holder {
     holder(peer, server, roots, cgroups, true)

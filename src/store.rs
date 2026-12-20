@@ -760,6 +760,26 @@ const MIGRATIONS: &[&str] = &[
     "#,
     // v42: older backends ignored this flag for Codex. Require a fresh owner grant.
     "UPDATE agents SET lead = 0 WHERE kind = 'codex';",
+    // v43: retain the caller and intended target even after the session or agent goes away.
+    r#"
+    ALTER TABLE agents ADD COLUMN merge_pr INTEGER NOT NULL DEFAULT 0;
+    CREATE TABLE lead_pr_merges (
+      id INTEGER PRIMARY KEY AUTOINCREMENT, at_ms INTEGER NOT NULL,
+      agent_id INTEGER, agent_name TEXT, session_id INTEGER NOT NULL,
+      repo TEXT NOT NULL, number INTEGER, head_sha TEXT NOT NULL, base TEXT NOT NULL,
+      reason TEXT NOT NULL, status TEXT NOT NULL, merge_commit TEXT, detail TEXT,
+      verified INTEGER NOT NULL DEFAULT 0, charged_at INTEGER
+    );
+    CREATE INDEX lead_pr_merges_rate ON lead_pr_merges(session_id, charged_at);
+    CREATE INDEX lead_pr_refusals ON lead_pr_merges(id) WHERE status = 'refused';
+    CREATE TABLE pr_change_requests (
+      repo TEXT NOT NULL, number INTEGER NOT NULL, head_sha TEXT NOT NULL, card_id INTEGER NOT NULL,
+      PRIMARY KEY(repo, number, head_sha)
+    );
+    INSERT OR IGNORE INTO pr_change_requests SELECT repo, number, head_sha, id FROM prs
+      WHERE status = 'changes_asked' OR CASE WHEN json_valid(record) THEN json_extract(record, '$.changes') END IS NOT NULL;
+    CREATE INDEX prs_merged ON prs(repo, number) WHERE status = 'merged';
+    "#,
 ];
 
 /// The first non-blank line of `head`, trimmed, at most 120 characters (a note's preview).
@@ -1691,6 +1711,73 @@ impl Store {
         raw.map(|r| Self::row_pr(id, &r)).transpose()
     }
 
+    pub fn merged_pr_id(&self, repo: &str, number: u64) -> anyhow::Result<Option<i64>> {
+        Ok(self.conn.lock().query_row(
+            "SELECT id FROM prs WHERE repo = ?1 AND number = ?2 AND status = 'merged' LIMIT 1",
+            params![repo.to_ascii_lowercase(), number], |r| r.get(0)).optional()?)
+    }
+
+    pub fn challenged_pr(&self, repo: &str, number: u64, sha: &str) -> anyhow::Result<Option<i64>> {
+        Ok(self.conn.lock().query_row(
+            "SELECT card_id FROM pr_change_requests WHERE repo = ?1 AND number = ?2 AND head_sha = ?3",
+            params![repo.to_ascii_lowercase(), number, sha], |r| r.get(0)).optional()?)
+    }
+
+    /// Record even unverified calls. A crash during a write leaves the outcome unknown.
+    pub fn begin_lead_merge(&self, a: &crate::prs::LeadAttempt) -> anyhow::Result<i64> {
+        let conn = self.conn.lock();
+        let at = now_ms();
+        conn.execute("INSERT INTO lead_pr_merges(at_ms, agent_id, agent_name, session_id, repo, number, head_sha, base, reason, status, detail)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'unknown', 'No final result recorded. Check GitHub before retrying.')",
+            params![at, a.agent_id, a.agent_name, a.session_id, a.repo, a.number, a.head_sha, a.base, a.reason])?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    /// Only verified callers get here. A retry while limited never moves the window.
+    pub fn charge_lead_merge(&self, id: i64, at: i64) -> anyhow::Result<bool> {
+        let conn = self.conn.lock();
+        let allowed: bool = conn.query_row(
+            "SELECT NOT EXISTS(SELECT 1 FROM lead_pr_merges
+             WHERE session_id = (SELECT session_id FROM lead_pr_merges WHERE id = ?1)
+             AND charged_at > ?2 LIMIT 1 OFFSET 5)", params![id, at - 60_000], |r| r.get(0))?;
+        let n = conn.execute("UPDATE lead_pr_merges SET verified = 1, charged_at = ?2 WHERE id = ?1 AND verified = 0",
+            params![id, allowed.then_some(at)])?;
+        anyhow::ensure!(n == 1, "lead merge audit {id} missing or already charged");
+        Ok(allowed)
+    }
+
+    pub fn finish_lead_merge(&self, id: i64, status: &str, commit: Option<&str>, detail: Option<&str>) -> anyhow::Result<()> {
+        let conn = self.conn.lock();
+        let n = conn.execute(
+            "UPDATE lead_pr_merges SET status = ?2, merge_commit = ?3, detail = ?4 WHERE id = ?1",
+            params![id, status, commit, detail])?;
+        anyhow::ensure!(n == 1, "missing lead merge audit row {id}");
+        // Keep the newest 1,000 refusals plus any still needed by an active window.
+        // Never prune unknown outcomes (including in-flight attempts) or confirmed merges.
+        if status == "refused" {
+            conn.execute("DELETE FROM lead_pr_merges WHERE status = 'refused'
+                AND (charged_at IS NULL OR charged_at <= ?1)
+                AND id <= (SELECT id FROM lead_pr_merges WHERE status = 'refused' ORDER BY id DESC LIMIT 1 OFFSET 1000)",
+                [now_ms() - 60_000])?;
+        }
+        Ok(())
+    }
+
+    pub fn lead_pr_merges(&self, before: Option<i64>) -> anyhow::Result<Vec<serde_json::Value>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare("SELECT id, at_ms, agent_id, agent_name, session_id, repo, number, head_sha, base,
+            reason, status, merge_commit, detail, verified FROM lead_pr_merges WHERE id < ?1 ORDER BY id DESC LIMIT 100")?;
+        let rows = stmt.query_map([before.unwrap_or(i64::MAX)], |r| Ok(serde_json::json!({
+            "audit_id": r.get::<_, i64>(0)?, "at_ms": r.get::<_, i64>(1)?,
+            "agent_id": r.get::<_, Option<i64>>(2)?, "agent_name": r.get::<_, Option<String>>(3)?,
+            "session_id": r.get::<_, SessionId>(4)?, "repo": r.get::<_, String>(5)?, "number": r.get::<_, Option<i64>>(6)?,
+            "head_sha": r.get::<_, String>(7)?, "base": r.get::<_, String>(8)?, "reason": r.get::<_, String>(9)?,
+            "status": r.get::<_, String>(10)?, "merge_commit": r.get::<_, Option<String>>(11)?, "detail": r.get::<_, Option<String>>(12)?,
+            "verified": r.get::<_, bool>(13)?
+        })))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
     /// The open card of pull request `repo` #`number`, if any.
     pub fn open_pr(&self, repo: &str, number: u64) -> anyhow::Result<Option<crate::prs::Pr>> {
         let open = crate::prs::OPEN_STATUSES.iter().map(|s| format!("'{}'", s.as_str())).collect::<Vec<_>>().join(", ");
@@ -1740,6 +1827,12 @@ impl Store {
         if after != before {
             // Strictly increasing: the window keeps the newest copy of a card by it.
             after.updated_at = now_ms().max(before.updated_at + 1);
+            // Record the human's objection atomically with the card. Reposting can
+            // overwrite the same card, and withdrawal can hide it from the open list.
+            if after.status == crate::prs::Status::ChangesAsked && before.status != after.status {
+                tx.execute("INSERT OR IGNORE INTO pr_change_requests(repo, number, head_sha, card_id) VALUES (?1, ?2, ?3, ?4)",
+                    params![after.repo.to_ascii_lowercase(), after.number, after.head_sha, id])?;
+            }
             tx.execute("UPDATE prs SET status = ?2, head_sha = ?3, updated_at = ?4, record = ?5 WHERE id = ?1",
                 params![id, after.status.as_str(), after.head_sha, after.updated_at, serde_json::to_string(&after)?])?;
         }
@@ -1777,7 +1870,7 @@ impl Store {
             "SELECT id, name, kind, model, effort, persona, home_dir, permissions, accepts_origins, session_id,
                     resume_id, created_at, channel_id, autostart, account_profile_id, provider, sleep_after_min, asleep_at,
                     asleep_autostart, working_location, reset_on_next_start, handoff_from, self_handoff, self_handoff_at,
-                    tools_up_front, lead, spawn_workspaces
+                    tools_up_front, lead, spawn_workspaces, merge_pr
              FROM agents ORDER BY id",
         )?;
         let rows = st.query_map([], |r| {
@@ -1816,6 +1909,7 @@ impl Store {
                 self_handoff_at: r.get(23)?,
                 tools_up_front: r.get::<_, i64>(24)? != 0,
                 lead: r.get::<_, i64>(25)? != 0,
+                merge_pr: r.get::<_, i64>(27)? != 0,
                 // Unreadable (written by hand): none, so it stays in its own workspace.
                 spawn_workspaces: serde_json::from_str(&r.get::<_, String>(26)?).unwrap_or_default(),
             })
@@ -1831,9 +1925,9 @@ impl Store {
             "INSERT INTO agents (name, kind, model, effort, persona, home_dir, permissions, accepts_origins,
                                session_id, resume_id, created_at, channel_id, autostart, account_profile_id, provider,
                                sleep_after_min, asleep_at, asleep_autostart, working_location, reset_on_next_start,
-                               handoff_from, self_handoff, self_handoff_at, tools_up_front, lead, spawn_workspaces)
+                               handoff_from, self_handoff, self_handoff_at, tools_up_front, lead, spawn_workspaces, merge_pr)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21,
-                     ?22, ?23, ?24, ?25, ?26)",
+                     ?22, ?23, ?24, ?25, ?26, ?27)",
             params![
                 b.name,
                 b.kind.as_str(),
@@ -1860,7 +1954,8 @@ impl Store {
                 b.self_handoff_at,
                 b.tools_up_front as i64,
                 b.lead as i64,
-                serde_json::to_string(&b.spawn_workspaces)?
+                serde_json::to_string(&b.spawn_workspaces)?,
+                b.merge_pr as i64
             ],
         )?;
         Ok(conn.last_insert_rowid())
@@ -1920,7 +2015,7 @@ impl Store {
                     asleep_autostart = CASE WHEN asleep_at IS NULL THEN NULL ELSE ?7 END,
                     provider = ?8, sleep_after_min = ?9, working_location = ?10, reset_on_next_start = ?11,
                     account_profile_id = ?12, handoff_from = ?13, self_handoff = ?14, tools_up_front = ?15,
-                    lead = ?16, kind = ?17, spawn_workspaces = ?18 WHERE id = ?1",
+                    lead = ?16, kind = ?17, spawn_workspaces = ?18, merge_pr = ?19 WHERE id = ?1",
             params![
                 b.id,
                 b.model,
@@ -1939,7 +2034,8 @@ impl Store {
                 b.tools_up_front as i64,
                 b.lead as i64,
                 b.kind.as_str(),
-                serde_json::to_string(&b.spawn_workspaces)?
+                serde_json::to_string(&b.spawn_workspaces)?,
+                b.merge_pr as i64
             ],
         )?;
         anyhow::ensure!(updated == 1, "agent {} disappeared while saving", b.name);
@@ -4244,6 +4340,60 @@ mod tests {
     }
 
     #[test]
+    fn migration_v43_preserves_all_leads_without_granting_github_access() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("muster.db");
+        let conn = Connection::open(&path).unwrap();
+        for sql in &MIGRATIONS[..42] { conn.execute_batch(sql).unwrap(); }
+        conn.pragma_update(None, "user_version", 42).unwrap();
+        conn.execute_batch("
+            INSERT INTO agents(name,kind,home_dir,created_at,lead) VALUES
+                ('builder','codex','/home/demo/builder',0,1),
+                ('writer','claude','/home/demo/writer',0,1),
+                ('reviewer','antigravity','/home/demo/reviewer',0,1);
+            INSERT INTO prs(status,poster_session,repo,number,head_sha,created_at,updated_at,record)
+                VALUES ('changes_asked',2,'acme/demo-app',7,'1111111111111111111111111111111111111111',0,0,'{}');
+        ").unwrap();
+        drop(conn);
+        let store = Store::open(&path).unwrap();
+        let agents = store.load_agents().unwrap();
+        assert_eq!(agents.len(), 3);
+        for a in agents {
+            assert!(a.lead && !a.merge_pr);
+            let persona = crate::agents::persona_text_for(&a);
+            assert!(persona.ends_with(crate::agents::LEAD_SECTION) && !persona.contains("merge_pr"));
+        }
+        assert_eq!(store.challenged_pr("Acme/Demo-App", 7, &"1".repeat(40)).unwrap(), Some(1));
+    }
+
+    #[test]
+    fn lead_merge_retries_never_extend_the_window_and_only_old_refusals_are_pruned() {
+        let store = Store::open_memory().unwrap();
+        let a = crate::prs::LeadAttempt { agent_id: Some(1), agent_name: Some("builder".into()), session_id: 2,
+            repo: "acme/demo-app".into(), number: Some(7), head_sha: "1".repeat(40), base: "main".into(), reason: "Update CI".into() };
+        let attempt = |at| {
+            let id = store.begin_lead_merge(&a).unwrap();
+            let allowed = store.charge_lead_merge(id, at).unwrap();
+            store.finish_lead_merge(id, "refused", None, None).unwrap();
+            allowed
+        };
+        let start = now_ms() - 120_000;
+        for _ in 0..6 { assert!(attempt(start)); }
+        for delta in [1, 30_000, 59_999] { assert!(!attempt(start + delta)); }
+        assert!(attempt(start + 60_000));
+        for status in ["merged", "unknown"] {
+            let id = store.begin_lead_merge(&a).unwrap();
+            store.finish_lead_merge(id, status, None, None).unwrap();
+        }
+        for _ in 0..1001 {
+            let id = store.begin_lead_merge(&a).unwrap();
+            store.finish_lead_merge(id, "refused", None, None).unwrap();
+        }
+        assert_eq!(count(&store, "SELECT COUNT(*) FROM lead_pr_merges WHERE status='refused'"), 1000);
+        assert_eq!(count(&store, "SELECT COUNT(*) FROM lead_pr_merges WHERE status IN ('merged','unknown')"), 2);
+    }
+
+    #[test]
     fn migration_v42_clears_only_old_codex_lead_flags_once() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("muster.db");
@@ -4416,9 +4566,11 @@ mod tests {
 
     #[test]
     fn usage_upgrade_repairs_history_entry_points_inserts_and_quota() {
-        let store = Store::open_memory().unwrap();
-        store.conn.lock().execute_batch(r#"
-            DROP TABLE cards;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("muster.db");
+        let conn = Connection::open(&path).unwrap();
+        for sql in &MIGRATIONS[..39] { conn.execute_batch(sql).unwrap(); }
+        conn.execute_batch(r#"
             PRAGMA user_version=39;
             INSERT INTO usage_history VALUES
                 ('antigravity','gemini',10080,10,24,5000),
@@ -4434,7 +4586,8 @@ mod tests {
                 '{"buckets":{"gemini-weekly":{"used_percentage":18,"resets_at":5000,"observed_at":30},
                 "3p-5h":{"used_percentage":100,"resets_at":5000,"observed_at":5100000}}}');
         "#).unwrap();
-        store.migrate().unwrap();
+        drop(conn);
+        let store = Store::open(&path).unwrap();
         assert_eq!(store.usage_history(0).unwrap().len(), 3);
         assert!(store.usage_history(40).unwrap().iter().all(|r| r.3.at == 10 || r.3.at == 5_000_000));
         let saved: crate::antigravity_usage::Stored = store.load_runtime(crate::antigravity_usage::STATE_KEY).unwrap().unwrap();
@@ -4803,7 +4956,7 @@ mod tests {
             session_id: None,
             resume_id: None,
             created_at: 5,
-            autostart: false, sleep_after_min: None, asleep_at: None, self_handoff: false, self_handoff_at: None, tools_up_front: false, lead: false, spawn_workspaces: Vec::new(),
+            autostart: false, sleep_after_min: None, asleep_at: None, self_handoff: false, self_handoff_at: None, tools_up_front: false, lead: false, merge_pr: false, spawn_workspaces: Vec::new(),
         };
         b.id = s.insert_agent(&b).unwrap();
         // Names are unique case-insensitively.

@@ -17,11 +17,10 @@ const DRAFT_CONFLICTING: &str = include_str!("prs_fixtures/draft_conflicting.jso
 const CLOSED: &str = include_str!("prs_fixtures/closed.json");
 const MERGED: &str = include_str!("prs_fixtures/merged.json");
 const NOT_FOUND: &str = include_str!("prs_fixtures/not_found.stderr");
-/// `Gh::queue`'s question for Muster's own #20 (gh 2.102.1): no merge queue.
+/// The queue response for CHECKS_PASSED, with its target repeated in the same read.
 const QUEUE_NONE: &str = include_str!("prs_fixtures/queue_none.json");
-/// The same reply for a pull request whose base merges through a queue (no repo at hand has one,
-/// so this one is the captured reply with the value flipped).
-const QUEUE_ON: &str = r#"{"data":{"repository":{"pullRequest":{"isMergeQueueEnabled":true,"isInMergeQueue":false}}}}"#;
+/// The same response with a merge queue.
+const QUEUE_ON: &str = r#"{"data":{"repository":{"pullRequest":{"isMergeQueueEnabled":true,"isInMergeQueue":false,"state":"OPEN","isDraft":false,"headRefOid":"48dfa61af872fdf6d21c1e80ced33fdd50948ace","baseRefName":"trunk","url":"https://github.com/acme/notes-app/pull/15068"}}}}"#;
 
 /// The head commit of `open_checks_passed.json`: the card's posted commit in the merge tests.
 const HEAD: &str = "48dfa61af872fdf6d21c1e80ced33fdd50948ace";
@@ -123,6 +122,10 @@ fn fixture() -> Arc<Hub> {
 }
 
 fn fixture_on(store: crate::store::Store) -> Arc<Hub> {
+    fixture_at(store, 0)
+}
+
+fn fixture_at(store: crate::store::Store, port: u16) -> Arc<Hub> {
     if store.load_sessions().map(|s| s.is_empty()).unwrap_or(true) {
         let ws = store.insert_workspace("repo", "/w/repo", false, 0).unwrap();
         let mut ch = crate::mcp::guard::test_channel(0);
@@ -137,7 +140,7 @@ fn fixture_on(store: crate::store::Store) -> Arc<Hub> {
         }
     }
     let cfg = crate::hub::HubConfig {
-        port: 0,
+        port,
         client_token: "t".into(),
         muster_bin: PathBuf::from("/bin/true"),
         terminal_host: None,
@@ -526,6 +529,7 @@ impl FakeGh {
         let script = format!(r#"#!/bin/sh
 echo "$@" >> '{d}/calls'
 if [ "$1" = api ]; then
+  while [ -f '{d}/queue.hold' ]; do sleep 0.01; done
   if [ -f '{d}/queue.err' ]; then cat '{d}/queue.err' >&2; exit 1; fi
   if [ -f '{d}/queue.json' ]; then cat '{d}/queue.json'; else cat '{d}/queue_none.json'; fi
   exit 0
@@ -533,11 +537,13 @@ fi
 case "$2" in
 view)
   if [ -f '{d}/view.err' ]; then cat '{d}/view.err' >&2; exit 1; fi
-  cat '{d}/view.json';;
+  cat '{d}/view.json'
+  if [ -f '{d}/delayed.json' ]; then mv '{d}/delayed.json' '{d}/view.json'; fi;;
 merge)
   [ -f '{d}/merge.sleep' ] && sleep "$(cat '{d}/merge.sleep')"
   code=0; [ -f '{d}/merge.exit' ] && code="$(cat '{d}/merge.exit')"
   [ -f '{d}/merge.err' ] && cat '{d}/merge.err' >&2
+  if [ -f '{d}/second.json' ]; then cp '{d}/second.json' '{d}/delayed.json'; fi
   if [ "$code" = 0 ]; then
     [ -f '{d}/merged.json' ] && cp '{d}/merged.json' '{d}/view.json'
     [ -f '{d}/later.err' ] && cp '{d}/later.err' '{d}/view.err'
@@ -1251,7 +1257,7 @@ async fn asking_for_changes_and_not_now() {
 }
 
 #[tokio::test]
-async fn nothing_but_a_click_in_the_window_merges() {
+async fn nothing_but_a_click_in_the_window_merges_a_card() {
     let hub = fixture();
     post(&hub, 3, good()).unwrap();
     let local = crate::devices::Principal::Local;
@@ -1353,4 +1359,426 @@ fn a_full_page_phone_picture_is_left_out_and_its_poster_told() {
     assert!(e.iter().any(|x| x.contains("not found")) && !e.iter().any(|x| x.contains("post a crop of one screen")), "{e:?}");
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(hub.store().prs_root());
+}
+
+// ----- human-origin lead merges -----
+
+fn lead_args() -> Value {
+    json!({"repo":"acme/notes-app", "number":15068, "head_sha":HEAD, "base":"trunk", "reason":"Refresh the test runner."})
+}
+
+fn install_lead(hub: &Hub) -> Agent {
+    use crate::terminal::testing::{live, serving_host};
+    let (service, path, _) = serving_host("pr-lead");
+    for id in [2, 3, 4] {
+        hub.install_terminal_for_test(id, live(&service, id, 1, &path));
+        hub.edit_session_for_test(id, |s| s.state = AgentState::Working);
+    }
+    let a = agent(hub, "maintainer", SessionKind::Claude, 2);
+    hub.agents().update(hub.store(), a.id, |a| { a.lead = true; a.merge_pr = true; }).unwrap();
+    hub.agents().by_id(a.id).unwrap()
+}
+
+async fn blocked(hub: &Arc<Hub>, gh: &FakeGh, caller: SessionId, args: Value, why: &str) {
+    let v = lead_merge(hub, gh.gh.clone(), caller, args).await.unwrap();
+    assert_eq!(v["status"], "refused", "{v}");
+    assert!(v["detail"].as_str().unwrap().contains(why), "{why}: {v}");
+    assert!(!v["detail"].as_str().unwrap().contains("post the card again"), "{v}");
+    assert!(!v["detail"].as_str().unwrap().contains("Check again"), "{v}");
+    let row = &hub.store().lead_pr_merges(None).unwrap()[0];
+    assert_eq!(row["audit_id"], v["audit_id"]);
+    assert_eq!(row["status"], "refused");
+    assert_eq!(row["session_id"], caller);
+}
+
+#[tokio::test]
+async fn lead_merge_requires_its_own_live_named_session_and_matching_kind() {
+    let hub = fixture();
+    let gh = FakeGh::new(CHECKS_PASSED);
+    let a = install_lead(&hub);
+    blocked(&hub, &gh, 3, lead_args(), "named Lead").await;
+    agent(&hub, "builder", SessionKind::Codex, 3);
+    blocked(&hub, &gh, 3, lead_args(), "human-designated").await;
+    blocked(&hub, &gh, 4, lead_args(), "named Lead").await;
+    hub.edit_session_for_test(2, |s| s.subagents = 1);
+    blocked(&hub, &gh, 2, lead_args(), "subagents").await;
+    hub.edit_session_for_test(2, |s| s.subagents = 0);
+    hub.edit_background(2, 1, |bg| {
+        bg.after_hook(Some(1), "PreToolUse", &json!({"tool_name":"Agent","tool_input":{"run_in_background":true}}));
+    });
+    blocked(&hub, &gh, 2, lead_args(), "subagents").await;
+    hub.edit_background(2, 1, |bg| bg.tasks.clear());
+    hub.agents().update(hub.store(), a.id, |a| a.kind = SessionKind::Codex).unwrap();
+    blocked(&hub, &gh, 2, lead_args(), "kind switch").await;
+    hub.edit_session_for_test(2, |s| s.state = AgentState::Exited);
+    blocked(&hub, &gh, 2, lead_args(), "live session").await;
+    hub.agents().link_session(hub.store(), a.id, Some(4)).unwrap();
+    blocked(&hub, &gh, 4, lead_args(), "spawned").await;
+    assert!(gh.calls().is_empty());
+}
+
+#[tokio::test]
+async fn lead_merge_mcp_reports_refusals_as_errors_and_audits_the_rate_limit() {
+    let hub = fixture();
+    install_lead(&hub);
+    let st = crate::mcp::McpState::new(crate::mcp::backend::HubBackend(hub.clone()));
+    for origin in [Origin::Schedule, Origin::Lead, Origin::Webhook, Origin::Addon(crate::addon::Identity::parse("addon:demo").unwrap())] {
+        hub.agents().set_prov(2, Some(agents::Prov { origin, hop: 1, msg_id: None })).unwrap();
+        let out = crate::mcp::tools::call_tool(&st, 2, "merge_pr", &lead_args()).await.unwrap();
+        assert!(out.is_error, "{}", out.text);
+        let v: Value = serde_json::from_str(&out.text).unwrap();
+        assert_eq!(v["status"], "refused");
+        assert!(v["detail"].as_str().unwrap().contains(origin.as_str()), "{v}");
+    }
+    hub.agents().set_prov(2, None).unwrap();
+    for args in [json!([]), Value::Null, json!({})] {
+        let out = crate::mcp::tools::call_tool(&st, 2, "merge_pr", &args).await.unwrap();
+        assert!(out.is_error);
+    }
+    let rows = hub.store().lead_pr_merges(None).unwrap();
+    assert_eq!(rows.len(), 7);
+    assert!(rows[0]["detail"].as_str().unwrap().contains("rate limit"));
+    assert!(rows.iter().all(|r| r["status"] == "refused"));
+}
+
+#[tokio::test]
+async fn lead_merge_validates_the_complete_target_and_reason() {
+    for (key, value) in [
+        ("repo", json!("missing-owner")), ("number", json!(0)), ("number", json!(9007199254740993u64)),
+        ("number", json!(1.5)), ("head_sha", json!(HEAD.to_uppercase())), ("head_sha", json!("abc")),
+        ("base", json!(" main")), ("base", json!("a\nb")), ("base", json!("")), ("reason", json!(" ")),
+        ("reason", json!("x".repeat(241))), ("reason", json!(null)), ("admin", json!(true)),
+    ] {
+        let hub = fixture();
+        install_lead(&hub);
+        let gh = FakeGh::new(CHECKS_PASSED);
+        let mut args = lead_args();
+        args[key] = value;
+        blocked(&hub, &gh, 2, args, if key == "admin" { "accepts only" } else { key }).await;
+        assert!(gh.calls().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn lead_merge_respects_every_open_card_and_prior_merges_across_repo_case() {
+    for status in OPEN_STATUSES.into_iter().chain([Status::Merged, Status::Rejected, Status::Withdrawn]) {
+        let hub = fixture();
+        install_lead(&hub);
+        let gh = FakeGh::new(CHECKS_PASSED);
+        gh.set("merged.json", &merged_view());
+        post(&hub, 3, good()).unwrap();
+        hub.store().update_pr(1, |p| { p.status = status; Ok(()) }).unwrap();
+        let mut args = lead_args();
+        args["repo"] = json!(" Acme/Notes-App ");
+        if matches!(status, Status::Rejected | Status::Withdrawn) {
+            let v = lead_merge(&hub, gh.gh.clone(), 2, args).await.unwrap();
+            assert_eq!(v["status"], "merged", "{v}");
+            assert_eq!(gh.merges().len(), 1);
+        } else {
+            blocked(&hub, &gh, 2, args, "P1").await;
+            assert!(hub.store().lead_pr_merges(None).unwrap()[0]["detail"].as_str().unwrap().contains(status.as_str()));
+            assert!(gh.calls().is_empty());
+        }
+        assert_eq!(hub.store().pr(1).unwrap().unwrap().status, status);
+    }
+}
+
+#[tokio::test]
+async fn lead_merge_checks_live_github_before_the_write() {
+    for (field, value, why) in [
+        ("isDraft", json!(true), "draft"), ("state", json!("CLOSED"), "closed"),
+        ("headRefOid", json!(OTHER), "new commits"), ("baseRefName", json!("main"), "base branch"),
+        ("mergeable", json!("CONFLICTING"), "conflicts"), ("mergeable", Value::Null, "lacked"),
+        ("autoMergeRequest", json!({}), "auto-merge"),
+        ("statusCheckRollup", serde_json::from_str::<Value>(STATUS_FAILED).unwrap()["statusCheckRollup"].clone(), "failed"),
+        ("statusCheckRollup", serde_json::from_str::<Value>(CHECK_RUNNING).unwrap()["statusCheckRollup"].clone(), "still running"),
+        ("url", json!("https://github.com/acme/demo-app/pull/15068"), "another name"),
+        ("queue", json!(true), "merge queue"), ("queued", json!(true), "merge queue"), ("unread", json!(true), "couldn't check"),
+    ] {
+        let hub = fixture();
+        install_lead(&hub);
+        let gh = FakeGh::new(&view_with(|v| v[field] = value));
+        match field {
+            "queue" => gh.set("queue.json", QUEUE_ON),
+            "queued" => gh.set("queue.json", &QUEUE_NONE.replace("\"isInMergeQueue\":false", "\"isInMergeQueue\":true")),
+            "unread" => gh.set("queue.err", "unavailable"),
+            _ => {}
+        }
+        blocked(&hub, &gh, 2, lead_args(), why).await;
+        assert!(gh.merges().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn lead_merge_serializes_posts_and_duplicates_and_survives_client_cancellation() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("pr.db");
+    let hub = fixture_on(crate::store::Store::open(&db).unwrap());
+    let a = install_lead(&hub);
+    hub.agents().set_prov(2, Some(agents::Prov { origin: Origin::Human, hop: 1, msg_id: None })).unwrap();
+    let gh = FakeGh::new(CHECKS_PASSED);
+    gh.set("merge.sleep", "0.5");
+    gh.set("merged.json", &merged_view());
+    let (h, g) = (hub.clone(), gh.gh.clone());
+    let first = tokio::spawn(async move { lead_merge(&h, g, 2, lead_args()).await });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while gh.merges().is_empty() { tokio::time::sleep(Duration::from_millis(10)).await; }
+    }).await.unwrap();
+    first.abort();
+    let mut args = lead_args();
+    args["repo"] = json!("ACME/notes-app");
+    blocked(&hub, &gh, 2, args, "already in progress").await;
+    assert!(post(&hub, 3, good()).unwrap_err().to_string().contains("already in progress"));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while hub.store().lead_pr_merges(None).unwrap()[1]["status"] == "unknown" {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.unwrap();
+    assert_eq!(gh.merges(), vec![merge_args("acme/notes-app", 15068, HEAD).join(" ")]);
+    drop(hub);
+    let hub = fixture_on(crate::store::Store::open(&db).unwrap());
+    let local = crate::devices::Principal::Local;
+    assert!(crate::rpc::dispatch(&hub, &crate::devices::Principal::Device { id: 1 }, "pr.merges", json!({})).await.is_err());
+    let Ok(v) = crate::rpc::dispatch(&hub, &local, "pr.merges", json!({"before":2})).await else { panic!("pr.merges") };
+    let row = &v["merges"][0];
+    assert_eq!(row["status"], "merged", "{v}");
+    assert_eq!(row["agent_id"], a.id);
+    assert_eq!(row["agent_name"], "maintainer");
+    assert_eq!(row["merge_commit"], MERGE_COMMIT);
+    assert_eq!(row["reason"], lead_args()["reason"]);
+    assert_eq!(row["audit_id"], 1);
+}
+
+#[tokio::test]
+async fn lead_merge_verifies_the_head_after_writing_and_audits_unknown_results() {
+    for timeout in [true, false] {
+        let hub = fixture();
+        install_lead(&hub);
+        let mut gh = FakeGh::new(CHECKS_PASSED);
+        if timeout {
+            gh.set("merge.sleep", "5");
+            Arc::make_mut(&mut gh.gh).merge_timeout = Duration::from_millis(300);
+        } else {
+            gh.set("merged.json", &merged_view().replace(HEAD, OTHER));
+        }
+        let v = lead_merge(&hub, gh.gh.clone(), 2, lead_args()).await.unwrap();
+        assert_eq!(v["status"], "unknown", "{v}");
+        assert_eq!(v["merge_commit"], Value::Null);
+        assert_eq!(hub.store().lead_pr_merges(None).unwrap()[0]["status"], "unknown");
+        assert_eq!(gh.merges().len(), 1);
+        assert_eq!(gh.calls().iter().filter(|c| c.starts_with("pr view")).count(), 4);
+    }
+}
+
+#[tokio::test]
+async fn lead_merge_rechecks_provenance_after_the_queue_read() {
+    for (change, why) in [("origin", "human-origin"), ("revoke", "grant"), ("stop", "active working"),
+        ("prompt", "turn changed"), ("handoff", "turn changed"), ("restart", "restarted")] {
+        let hub = fixture();
+        let a = install_lead(&hub);
+        hub.register_hook_for_test("lead-hook", 2);
+        let gh = FakeGh::new(CHECKS_PASSED);
+        gh.set("queue.hold", "");
+        let (h, g) = (hub.clone(), gh.gh.clone());
+        let call = tokio::spawn(async move { lead_merge(&h, g, 2, lead_args()).await });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !gh.calls().iter().any(|c| c.starts_with("api ")) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.unwrap();
+        match change {
+            "origin" => hub.agents().set_prov(2, Some(agents::Prov { origin: Origin::Lead, hop: 1, msg_id: None })).unwrap(),
+            "revoke" => hub.agents().update(hub.store(), a.id, |a| a.merge_pr = false).unwrap(),
+            "stop" => hub.handle_hook("lead-hook", "Stop", json!({})).unwrap(),
+            "prompt" => hub.handle_hook("lead-hook", "UserPromptSubmit", json!({"prompt":"next task"})).unwrap(),
+            "handoff" => hub.agents().set_self_handoff_at(hub.store(), a.id, now_ms()).unwrap(),
+            "restart" => hub.set_generation_for_test(2, 2),
+            _ => unreachable!(),
+        }
+        std::fs::remove_file(gh.dir.join("queue.hold")).unwrap();
+        let result = call.await.unwrap().unwrap();
+        assert_eq!(result["status"], "refused", "{result}");
+        assert!(result["detail"].as_str().unwrap().contains(why), "{change}: {result}");
+        assert!(gh.merges().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn lead_merge_checks_the_mcp_peer_and_reports_the_exact_commit() {
+    use crate::mcp::PEER;
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let client = std::net::TcpStream::connect(server.local_addr().unwrap()).unwrap();
+    let (_socket, peer) = server.accept().unwrap();
+    let hub = fixture_at(crate::store::Store::open_memory().unwrap(), server.local_addr().unwrap().port());
+    install_lead(&hub);
+    hub.set_pid_for_test(2, Some(std::process::id()));
+    let gh = FakeGh::new(CHECKS_PASSED);
+    gh.set("merged.json", &merged_view());
+    PEER.scope(None, blocked(&hub, &gh, 2, lead_args(), "which program")).await;
+    // A different session root shares this process's cgroup but does not own its socket.
+    let mut sibling = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+    assert_eq!(crate::server::cgroup_of(sibling.id()), crate::server::cgroup_of(std::process::id()));
+    hub.set_pid_for_test(2, Some(sibling.id()));
+    for _ in 0..6 {
+        PEER.scope(Some(peer), blocked(&hub, &gh, 2, lead_args(), "own session")).await;
+    }
+    sibling.kill().unwrap();
+    sibling.wait().unwrap();
+    assert!(hub.store().lead_pr_merges(None).unwrap().iter().all(|v| v["verified"] == false));
+    hub.set_pid_for_test(2, Some(std::process::id()));
+    assert!(gh.calls().is_empty());
+    let v = PEER.scope(Some(peer), lead_merge(&hub, gh.gh.clone(), 2, lead_args())).await.unwrap();
+    assert_eq!(v["status"], "merged", "{v}");
+    assert_eq!(v["merge_commit"], MERGE_COMMIT);
+    assert_eq!(v["head_sha"], HEAD);
+    assert_eq!(v["audit_id"], 8);
+    drop(client);
+}
+
+#[tokio::test]
+async fn lead_merge_needs_explicit_permission_and_active_main_work() {
+    let hub = fixture();
+    let a = install_lead(&hub);
+    let gh = FakeGh::new(CHECKS_PASSED);
+    hub.agents().update(hub.store(), a.id, |a| a.merge_pr = false).unwrap();
+    blocked(&hub, &gh, 2, lead_args(), "grant").await;
+    hub.agents().update(hub.store(), a.id, |a| a.merge_pr = true).unwrap();
+    hub.edit_session_for_test(2, |s| s.delegated_by = Some(a.id));
+    blocked(&hub, &gh, 2, lead_args(), "spawned").await;
+    hub.edit_session_for_test(2, |s| { s.delegated_by = None; s.state = AgentState::Idle; });
+    blocked(&hub, &gh, 2, lead_args(), "active working").await;
+    hub.edit_session_for_test(2, |s| { s.state = AgentState::Working; s.background = 1; });
+    blocked(&hub, &gh, 2, lead_args(), "background").await;
+    assert!(gh.calls().is_empty());
+}
+
+#[tokio::test]
+async fn lead_merge_unattended_keys_cannot_start_an_unattributed_turn_on_any_cli() {
+    for kind in [SessionKind::Claude, SessionKind::Codex, SessionKind::Antigravity] {
+        let hub = fixture();
+        let a = install_lead(&hub);
+        crate::agy_switch::set(&hub, true, true).unwrap();
+        hub.agents().update(hub.store(), a.id, |a| a.kind = kind).unwrap();
+        hub.edit_session_for_test(2, |s| { s.kind = kind; s.state = AgentState::Idle; });
+        let st = crate::mcp::McpState::new(crate::mcp::backend::HubBackend(hub.clone()));
+        for (sender, why) in [(None, "require owner input"), (Some(4), "cannot verify the sender")] {
+            let err = crate::rpc::dispatch(&hub, &crate::devices::Principal::Local, "session.input",
+                json!({"id":2,"from_session":sender,"data":"merge\r"})).await.unwrap_err();
+            assert!(err.0.contains(why), "{}", err.0);
+        }
+        for origin in [Origin::Schedule, Origin::Lead, Origin::Webhook, Origin::Addon(crate::addon::Identity::parse("addon:demo").unwrap())] {
+            hub.agents().set_prov(3, Some(agents::Prov { origin, hop: 1, msg_id: None })).unwrap();
+            let r = crate::rpc::dispatch(&hub, &crate::devices::Principal::Local, "session.input",
+                json!({"id":2,"from_session":3,"data":"merge\r"})).await;
+            let Err(e) = r else { panic!("raw input reached {kind:?}") };
+            assert!(e.0.contains(&format!("origin={}", origin.as_str())), "{}", e.0);
+            assert!(hub.agents().prov(2).is_none());
+            let out = crate::mcp::tools::call_tool(&st, 2, "merge_pr", &lead_args()).await.unwrap();
+            assert!(out.is_error && out.text.contains("active working"), "{}", out.text);
+        }
+    }
+}
+
+#[tokio::test]
+async fn lead_merge_change_requests_survive_reposting_withdrawal_and_restart() {
+    for repost in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cards.db");
+        {
+            let hub = fixture_on(crate::store::Store::open(&path).unwrap());
+            post(&hub, 3, good()).unwrap();
+            ask_changes(&hub, 1, 1, "Fix the test runner.").await.unwrap();
+            if repost { post(&hub, 3, with(|v| v["head_sha"] = json!(OTHER))).unwrap(); }
+            withdraw(&hub, 3, "Acme/Notes-App", 15068, "Reworking this change").unwrap();
+        }
+        let hub = fixture_on(crate::store::Store::open(&path).unwrap());
+        install_lead(&hub);
+        let gh = FakeGh::new(&CHECKS_PASSED.replace(HEAD, OTHER));
+        gh.set("queue.json", &QUEUE_NONE.replace(HEAD, OTHER));
+        gh.set("merged.json", &merged_view().replace(HEAD, OTHER));
+        blocked(&hub, &gh, 2, lead_args(), "asked for changes").await;
+        assert!(gh.calls().is_empty());
+        let mut args = lead_args();
+        args["head_sha"] = json!(OTHER);
+        let v = lead_merge(&hub, gh.gh.clone(), 2, args).await.unwrap();
+        assert_eq!(v["status"], "merged", "{v}");
+    }
+}
+
+#[tokio::test]
+async fn lead_merge_queue_rechecks_the_exact_target_and_open_state() {
+    for (field, value, why) in [("state", json!("CLOSED"), "open"), ("isDraft", json!(true), "draft"),
+        ("headRefOid", json!(OTHER), "head"), ("baseRefName", json!("release"), "base"),
+        ("url", json!("https://github.com/acme/demo-app/pull/15068"), "URL"), ("state", Value::Null, "couldn't check")] {
+        let hub = fixture();
+        install_lead(&hub);
+        let gh = FakeGh::new(CHECKS_PASSED);
+        let mut q: Value = serde_json::from_str(QUEUE_NONE).unwrap();
+        q["data"]["repository"]["pullRequest"][field] = value;
+        gh.set("queue.json", &q.to_string());
+        blocked(&hub, &gh, 2, lead_args(), why).await;
+        assert!(gh.merges().is_empty());
+        let calls = gh.calls();
+        let query = &calls[1];
+        for field in ["state", "isDraft", "headRefOid", "baseRefName", "url"] { assert!(query.contains(field)); }
+    }
+}
+
+#[tokio::test]
+async fn lead_merge_transport_errors_wait_for_confirmation_and_keep_the_cause() {
+    for delayed in [true, false] {
+        let hub = fixture();
+        install_lead(&hub);
+        let gh = FakeGh::new(CHECKS_PASSED);
+        gh.set("merge.exit", "1");
+        gh.set("merge.err", "Post to GitHub: unexpected EOF");
+        if delayed { gh.set("second.json", &merged_view()); }
+        let v = lead_merge(&hub, gh.gh.clone(), 2, lead_args()).await.unwrap();
+        assert_eq!(gh.merges().len(), 1);
+        if delayed {
+            assert_eq!(v["status"], "merged", "{v}");
+            assert_eq!(v["merge_commit"], MERGE_COMMIT);
+        } else {
+            assert_eq!(v["status"], "unknown", "{v}");
+            assert!(v["detail"].as_str().unwrap().contains("unexpected EOF"));
+            assert_eq!(gh.calls().iter().filter(|c| c.starts_with("pr view")).count(), 4);
+        }
+    }
+}
+
+#[tokio::test]
+async fn lead_merge_readback_names_the_unconfirmed_field() {
+    for (field, value, why) in [("baseRefName", json!("other"), "base"), ("url", json!("https://github.com/acme/other/pull/15068"), "URL"),
+        ("mergeCommit", Value::Null, "merge_commit")] {
+        let hub = fixture();
+        install_lead(&hub);
+        let gh = FakeGh::new(CHECKS_PASSED);
+        let mut back: Value = serde_json::from_str(&merged_view()).unwrap();
+        back[field] = value;
+        gh.set("merged.json", &back.to_string());
+        let v = lead_merge(&hub, gh.gh.clone(), 2, lead_args()).await.unwrap();
+        assert_eq!(v["status"], "unknown", "{v}");
+        assert!(v["detail"].as_str().unwrap().contains(why), "{v}");
+    }
+}
+
+#[tokio::test]
+async fn lead_merge_sanitizes_refusals_without_repairing_invalid_input() {
+    let hub = fixture();
+    install_lead(&hub);
+    let gh = FakeGh::new(CHECKS_PASSED);
+    let mut args = lead_args();
+    for key in ["repo", "base", "reason", "head_sha"] { args[key] = json!("x\r\n\u{202e}bad\t\u{1b}"); }
+    blocked(&hub, &gh, 2, args, "repo").await;
+    let row = &hub.store().lead_pr_merges(None).unwrap()[0];
+    for key in ["repo", "base", "reason", "head_sha"] {
+        assert!(!row[key].as_str().unwrap().chars().any(|c| c.is_control() || c == '\u{202e}'));
+    }
+    assert!(gh.calls().is_empty());
+    gh.set("merge.exit", "1");
+    gh.set("merge.err", "the base branch policy prohibits the merge.\nTry --admin or --auto");
+    let v = lead_merge(&hub, gh.gh.clone(), 2, lead_args()).await.unwrap();
+    assert_eq!(v["status"], "refused");
+    assert!(!v.to_string().contains("--admin") && !v.to_string().contains("--auto"));
+    assert!(v["detail"].as_str().unwrap().contains("policy"));
 }

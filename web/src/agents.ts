@@ -583,6 +583,23 @@ export function restartShownChanged(shown: RestartShown, now: RestartShown | nul
     now.kind !== shown.kind || now.reset_on_next_start !== shown.reset_on_next_start;
 }
 
+/** Only send grants changed here. Saving other edits must never restore a revoked right. */
+export function leadPatch(opened: Pick<Agent, "lead" | "merge_pr">, lead: boolean, merge: boolean) {
+  const patch: { lead?: boolean; merge_pr?: boolean } = {};
+  if (opened.lead !== undefined && lead !== opened.lead) patch.lead = lead;
+  if (lead && opened.merge_pr !== undefined && merge !== opened.merge_pr) patch.merge_pr = merge;
+  return patch;
+}
+
+export function leadDisclosure(accepts: Origin[]): string {
+  const scheduled = accepts.includes("schedule")
+    ? "This includes scheduled messages it accepts from other agents. "
+    : "";
+  return "On scheduled turns it can start sessions and send messages that other agents treat as yours. " +
+    scheduled + "Chains stop after 8 messages. Scheduled work can’t set schedules or reminders. " +
+    "Triggers keep their usual rules. Only you can grant this role.";
+}
+
 /** Older backends also sent lead and switch_kinds for Codex, but refused promotion. */
 export function agentEditOptions(agent: Agent | undefined) {
   return {

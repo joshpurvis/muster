@@ -21,7 +21,7 @@ pub struct ToolOutput {
 
 /// Tool names in the order `tools/list` returns them (deterministic, per spec guidance).
 #[cfg(test)]
-pub const TOOL_NAMES: [&str; 48] = [
+pub const TOOL_NAMES: [&str; 49] = [
     "request_session", "reply_session", "session_messages", "subscribe_channel", "channel_updates",
     "whoami",
     "list_channels",
@@ -43,7 +43,7 @@ pub const TOOL_NAMES: [&str; 48] = [
     "note_list", "note_read", "note_write", "note_append", "note_open",
     "list_schedules", "propose_schedule", "set_reminder", "pause_schedule", "delete_schedule",
     "post_question", "list_questions", "withdraw_question", "record_answer", "update_question_follow_through",
-    "post_pr", "withdraw_pr",
+    "post_pr", "merge_pr", "withdraw_pr",
     "post_card", "update_card", "withdraw_card", "list_cards",
 ];
 
@@ -68,8 +68,8 @@ pub(super) fn tool(name: &str, title: &str, description: &str, schema: Value, re
         "annotations": {
             "title": title,
             "readOnlyHint": read_only,
-            "destructiveHint": false,
-            "openWorldHint": false,
+            "destructiveHint": name == "merge_pr",
+            "openWorldHint": name == "merge_pr",
         },
     })
 }
@@ -481,6 +481,14 @@ fn pr_definitions() -> Vec<Value> {
                 "after_merge":line(500, "What has to happen after the merge and who does it, or \"nothing\"; it comes back to you with the result."),
                 "details":line(2000, "File names, the plan, review notes: shown only when the human opens the details.")
             },"required":["repo","number","head_sha","summary","who_notices","tests","undo","after_merge"],"additionalProperties":false}), false),
+        tool("merge_pr", "Merge a plumbing pull request on GitHub",
+            "Only a Lead agent with the separate owner grant Merge plumbing PRs on an active human-origin turn. Merges directly without a human click. Active PR cards block it. Muster checks the exact head, base, checks and queue live. Only status merged confirms success. For unknown, check GitHub before taking further action. Every attempt is logged.",
+            json!({"type":"object","properties":{
+                "repo":repo, "number":{"type":"integer","minimum":1,"maximum":9007199254740992u64},
+                "head_sha":{"type":"string","pattern":"^[0-9a-f]{40}$"},
+                "base":{"type":"string","minLength":1,"maxLength":255,"description":"Exact target branch on GitHub."},
+                "reason":line(240, "Why this plumbing change can merge, in plain English.")
+            },"required":["repo","number","head_sha","base","reason"],"additionalProperties":false}), false),
         tool("withdraw_pr", "Withdraw a pull request card",
             "Take back the card you posted for a pull request (it is no longer meant for merging, or you will post it again later). Only its poster can, and not while the human is merging it.",
             json!({"type":"object","properties":{"repo":repo,"number":number,"reason":line(500, "Why, in a few words.")},"required":["repo","number","reason"],"additionalProperties":false}), false),
@@ -711,6 +719,13 @@ pub async fn call_tool<B: Backend>(
     name: &str,
     args: &Value,
 ) -> Result<ToolOutput, ()> {
+    // Even malformed attempts go through the durable audit and its per-session rate limit.
+    if name == "merge_pr" {
+        return Ok(match st.backend.merge_pr(caller, args.clone()).await {
+            Ok(v) => ToolOutput { is_error: v["status"] != "merged", text: pretty(&v) },
+            Err(e) => ToolOutput { is_error: true, text: format!("{e:#}") },
+        });
+    }
     let empty = Map::new();
     let map = match args {
         Value::Object(m) => m,

@@ -2694,6 +2694,7 @@ pub struct AgentOpts {
     pub tools_up_front: Option<bool>,
     /// `agent edit --lead on|off` for Claude, Codex and Antigravity agents.
     pub lead: Option<bool>,
+    pub merge_pr: Option<bool>,
     pub claude_mode: Option<String>,
     pub codex_sandbox: Option<String>,
     pub antigravity_mode: Option<String>,
@@ -2754,12 +2755,13 @@ impl AgentOpts {
         if let Some(on) = self.self_handoff {
             set("self_handoff", json!(on));
         }
+        if let Some(on) = self.merge_pr { set("merge_pr", json!(on)); }
         if let Some(on) = self.lead {
             set("lead", json!(on));
         }
         // Granting self handoff, turning on tools up front or making a lead agent inside a Muster
         // session is refused: say whose call it is (`agent.update`).
-        if (self.self_handoff.is_some() || self.tools_up_front.is_some() || self.lead.is_some())
+        if (self.self_handoff.is_some() || self.tools_up_front.is_some() || self.lead.is_some() || self.merge_pr.is_some())
             && let Some(id) = env_session()
         {
             set("from_session", json!(id));
@@ -3187,7 +3189,7 @@ mod tests {
         AgentOpts {
             profile: None, switch: SwitchOpts::default(), provider: None, name: "alpha".into(), kind: None, model: None,
             effort: None, persona: None, accepts: None, autostart: None, sleep_after: None, self_handoff: None,
-            tools_up_front: None, lead, claude_mode: None, codex_sandbox: None, antigravity_mode: None,
+            tools_up_front: None, lead, merge_pr: None, claude_mode: None, codex_sandbox: None, antigravity_mode: None,
         }
     }
 
@@ -3246,6 +3248,10 @@ mod tests {
     /// that asked, so the backend refuses turning it on there).
     #[test]
     fn agent_edit_sends_lead() {
+        let mut opts = agent_opts(None);
+        opts.merge_pr = Some(true);
+        assert_eq!(opts.params(None).unwrap()["merge_pr"], true);
+        assert!(agent_opts(Some(true)).params(None).unwrap().get("merge_pr").is_none());
         assert_eq!(agent_opts(Some(true)).params(None).unwrap()["lead"], true);
         assert_eq!(agent_opts(Some(false)).params(None).unwrap()["lead"], false);
         assert!(agent_opts(None).params(None).unwrap().get("lead").is_none());

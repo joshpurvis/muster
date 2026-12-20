@@ -1018,15 +1018,25 @@ sends only what changed (`schedule.settings.set`). The dialog scrolls in a short
   shows as Custom with its text, and Custom stays chosen (also with its field cleared) until
   another entry is picked. Effort lists the chosen model's levels where they differ from the
   CLI's (an Antigravity agent shows Effort only once a listed model with levels is picked); changing the model puts a listed level it doesn't offer back to Default (a custom one
-  stays). Switching kind puts a model or level the new kind doesn't list back to Default.
-  Edit of a Claude or Antigravity agent shows a **Runs on** choice (Claude | Antigravity) above the
-  persona. Picking the other kind opens a "Switch to …" panel: its next start is a new conversation
-  in that CLI; memory/, tab, schedules, reminders and waiting messages stay (and the lead flag); the
-  persona is written to the new kind's file and the old one is kept beside it; switching to
-  Antigravity clears the Claude-only settings. "At its next start" (default) or "Now" (restarts it
-  only if idle). The Permissions pill shows the mapped mode. **Auto** maps to **Auto** in both directions.
-  Claude's **Your default** also maps to Antigravity's **Auto** (docs/PROTOCOL.md "Switching an agent's kind").
-  Claude-only options hide. Saving sends `kind` (and `now`); the toast says what happened.
+  stays). In a new agent draft, changing CLI keeps compatible choices and resets the rest to Default.
+  In Edit agent, **Runs on** lists Claude, Antigravity and Codex above the persona. The choices
+  come from `switch_kinds`. Older backends can omit the control or offer fewer choices.
+  Choosing another CLI previews its permissions and any different mode on the existing tab.
+  Explicitly picking a mode applies it to both, even if it matches the preview. If another window
+  changes the saved CLI, reopen the editor to review its current settings.
+  Both Codex workspace modes become **Accept edits**. Accept edits and Auto become Codex
+  **Workspace** without network access. See docs/PROTOCOL.md under “Switching an agent's kind”.
+  Switching an existing agent resets model and effort to Default and provider to Subscription.
+  Choose OpenRouter again under More options where supported. For unattended work, the panel
+  explains billing, quiet hours and the 7-day schedule expiry when moving onto or off a Claude
+  subscription, including for agents in Then steps. Selecting the original
+  CLI restores its saved choices. The switch keeps the tab, memory/, schedules, reminders, accepted
+  origins, waiting messages and lead role. Muster backs up the previous persona file before
+  rewriting it, including when both CLIs use AGENTS.md. Leaving Claude clears its profile,
+  tools up front and self handoff. Choose a destination Claude account or grant those options
+  in a separate edit. **At its next start** begins a new conversation on the next
+  launch. **Now** restarts an idle agent immediately. The toast reports the result. Restart from
+  the tab menu also names the pending CLI and asks before starting a fresh conversation.
   Only the owner's click (or terminal) switches. Then persona (monospace textarea, written to `CLAUDE.md` / `AGENTS.md`), accepted origins (Human, Schedule, Webhook (triggered) checkboxes,
   at least one), the Permissions pill opening only the control for the agent's kind, and an
   Autostart toggle (under More options).
@@ -1091,7 +1101,7 @@ sends only what changed (`schedule.settings.set`). The dialog scrolls in a short
   Each message still counts one step and a chain stops after 8. Webhook and add-on turns keep
   the usual rules, and nothing scheduled work reaches can set reminders or schedules.
   Only the owner can turn it on. The change applies immediately. The closed More options line says "Lead agent"
-  when on, and the agent's card shows a "lead" tag. Codex agents have no kind switch.
+  when on, and the agent's card shows a "lead" tag. Switching CLI preserves the lead role.
 - **May start sessions in** (Edit only; after Sleep when idle): one chip per workspace other
   than the one the agent's tab is in, sorted by name, none ticked by default; the workspace's
   folder shows on hover. A tick lets the agent start sessions in that repository through MCP

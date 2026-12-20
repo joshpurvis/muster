@@ -357,9 +357,9 @@ pub fn check_reach(hub: &Hub, recorder: SessionId, t: &Target) -> Result<(), Str
     let (ch, perms, kinds, what) = match t {
         Target::Agent(a, _) => {
             let session = a.session_id.and_then(|s| hub.session(s));
-            let session_ch = session.as_ref().and_then(|s| hub.channel(s.channel_id));
+            let session_ch = session.as_ref().filter(|s| s.state != AgentState::Exited).and_then(|s| hub.channel(s.channel_id));
             let own = a.channel_id.and_then(|c| hub.channel(c));
-            let (ch, p) = agents::reach_profile(a, session_ch.as_ref(), own.as_ref());
+            let (ch, p) = agents::reach_profile(a, session_ch.as_ref(), own.as_ref(), |id| hub.workspace(id));
             (ch, p, agents::reach_kinds(a, session.as_ref()), format!("agent {}'s tab", a.name))
         }
         Target::Session(s, _) => {

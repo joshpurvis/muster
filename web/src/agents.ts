@@ -16,7 +16,9 @@ import type {
   Origin,
   Permissions,
   Provider,
+  Schedule,
   SessionInfo,
+  Then,
 } from "./types.ts";
 import { KIND_LABEL, STATE_LABEL } from "./types.ts";
 import { idleText } from "./cache.ts";
@@ -546,35 +548,67 @@ export function pendingMove(
   };
 }
 
-/** What a busy tab's Restart confirmation showed: the run it would end and the move it named
- * (`null`: none). Confirming acts only if both are still so (`restartShownChanged`). */
+/** A schedule follows its agents' subscription policy, including nested Then steps. */
+export function scheduleNamesAgent(s: Pick<Schedule, "agent_id" | "then">, id: number): boolean {
+  const names = (t?: Then | null): boolean =>
+    !!t && [t.on_success, t.on_failure].some((step) => !!step && (step.agent_id === id || names(step.then)));
+  return s.agent_id === id || names(s.then);
+}
+
+/** The run, pending account move and destination shown in a Restart confirmation. */
 export interface RestartShown {
   pid: number | null;
   move: number | null;
   to: number | null;
+  kind: SessionInfo["kind"];
+  reset_on_next_start: boolean;
 }
 
 export function restartShown(a: Agent | undefined, s: SessionInfo): RestartShown {
   const move = a && a.kind === "claude" && a.handoff ? a.handoff : null;
-  return { pid: s.pid, move: move ? move.at : null, to: move ? a!.account_profile_id ?? null : null };
+  return {
+    pid: s.pid, move: move ? move.at : null, to: move ? a!.account_profile_id ?? null : null,
+    kind: a?.kind ?? s.kind, reset_on_next_start: !!a?.reset_on_next_start,
+  };
 }
 
-/** The run or the move changed since the confirmation was shown (another client restarted it,
- * or a move was saved, replaced or applied): confirming must ask again, not act. */
+export function freshRestart(shown: RestartShown, s: SessionInfo): string | null {
+  return shown.reset_on_next_start || shown.kind !== s.kind
+    ? `It starts a fresh conversation in ${KIND_LABEL[shown.kind]}. Its memory/ notes come along.`
+    : null;
+}
+
 export function restartShownChanged(shown: RestartShown, now: RestartShown | null): boolean {
-  return !now || now.pid !== shown.pid || now.move !== shown.move || now.to !== shown.to;
+  return !now || now.pid !== shown.pid || now.move !== shown.move || now.to !== shown.to ||
+    now.kind !== shown.kind || now.reset_on_next_start !== shown.reset_on_next_start;
 }
 
 /** Older backends also sent lead and switch_kinds for Codex, but refused promotion. */
 export function agentEditOptions(agent: Agent | undefined) {
   return {
     canLead: agent?.lead !== undefined && (agent.can_lead ?? agent.kind !== "codex"),
-    canSwitchKind: !!agent && !!agent.switch_kinds?.includes(agent.kind),
+    canSwitchKind: !!agent && (agent.switch_kinds?.length ?? 0) > 1 && !!agent.switch_kinds?.includes(agent.kind),
   };
 }
 
 /** Preview the destination mode from `agents::switch_permissions` when changing an agent's kind. */
 export function switchPermissions(p: Permissions, from: Agent["kind"], to: Agent["kind"]): Permissions {
+  if (from === "codex" && to === "claude") {
+    const m = { read_only: "plan", workspace_write: "accept_edits", workspace_write_network: "accept_edits", full_access: "bypass" } as const;
+    return { ...p, claude_mode: m[p.codex_sandbox] };
+  }
+  if (from === "codex" && to === "antigravity") {
+    const m = { read_only: "plan", workspace_write: "accept_edits", workspace_write_network: "accept_edits", full_access: "full_access" } as const;
+    return { ...p, antigravity_mode: m[p.codex_sandbox] };
+  }
+  if (from === "claude" && to === "codex") {
+    const m = { plan: "read_only", default: "read_only", accept_edits: "workspace_write", auto: "workspace_write", bypass: "full_access" } as const;
+    return { ...p, codex_sandbox: m[p.claude_mode] };
+  }
+  if (from === "antigravity" && to === "codex") {
+    const m = { plan: "read_only", accept_edits: "workspace_write", auto: "workspace_write", full_access: "full_access" } as const;
+    return { ...p, codex_sandbox: m[p.antigravity_mode] };
+  }
   if (from === "claude" && to === "antigravity") {
     const m = { plan: "plan", default: "auto", accept_edits: "accept_edits", auto: "auto", bypass: "full_access" } as const;
     return { ...p, antigravity_mode: m[p.claude_mode] };
@@ -601,7 +635,7 @@ export function kindSwitchMessage(name: string, ks: AgentKindSwitch): { level: "
           : `${name} isn't idle, so it switches to ${to} at its next start.${kept}`,
       };
     case "replaced":
-      return { level: "warn", text: `Another change to ${name} came first. It runs ${to} from its next start.` };
+      return { level: "warn", text: `Another change to ${name} came first. Check its current settings.` };
     case "failed":
       return { level: "warn", text: `${name} didn't restart: ${ks.error ?? "unknown error"}. It switches to ${to} at its next start.` };
     default:

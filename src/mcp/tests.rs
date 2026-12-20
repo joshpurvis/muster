@@ -2139,12 +2139,13 @@ fn with_agents(m: &Mock) {
             account_profile_id: None,
             id: 2,
             name: "agents".into(),
-            path: "/data/agents".into(),
+            path: crate::paths::agents_dir().to_string_lossy().into_owned(),
             is_git: false,
             created_at: 0,
         },
     );
     let mut ch = channel(20, "ada");
+    ch.owns_worktree = false;
     ch.workspace_id = 2;
     d.channels.insert(20, ch);
     for (id, kind, tok, name) in [
@@ -2599,6 +2600,7 @@ async fn ask_agent_guards() {
     {
         let mut d = m.d.lock();
         let mut wide = channel(21, "ada-own");
+        wide.owns_worktree = false;
         wide.workspace_id = 2;
         wide.permissions.claude_mode = ClaudeMode::Bypass;
         d.channels.insert(21, wide);

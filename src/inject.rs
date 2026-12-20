@@ -979,7 +979,7 @@ fn return_unsent(hub: &Arc<Hub>) {
     for item in items {
         match item.source {
             crate::agents::Source::Chain(crate::agents::Prov { msg_id: Some(_), .. }) => crate::spend::not_submitted(hub, &item.source,
-                "the agent was started fresh before this message was typed; send it again if it still matters".into()),
+                "the agent was started fresh before this message was typed. Its CLI or permissions may have changed. Send it again if it still matters".into()),
             _ => unrecorded += 1,
         }
     }

@@ -2699,7 +2699,11 @@ mod tests {
         // The writer's own tab runs with full access; the recorder's channel is the default.
         let wide_id = 2;
         assert!(hub.channel(wide_id).is_some_and(|c| c.permissions.codex_sandbox == CodexSandbox::FullAccess));
-        hub.agents().update(hub.store(), writer.id, |a| a.channel_id = Some(wide_id)).unwrap();
+        // Its next start reuses the wide tab in the repo, even while the session is exited.
+        hub.agents().update(hub.store(), writer.id, |a| {
+            a.channel_id = Some(wide_id);
+            a.working_location = agents::WorkingLocation::Main { workspace_id: 1 };
+        }).unwrap();
         hub.move_session(3, wide_id).unwrap();
         let rec: Record = serde_json::from_value(json!({"number": 1, "words": "Q1 a", "pick": "a"})).unwrap();
         let e = record(&hub, 4, rec).await.unwrap_err().to_string();

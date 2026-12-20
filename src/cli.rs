@@ -2855,12 +2855,12 @@ pub fn agent_edit(d: &Discovery, overwrite_hand_edits: bool, o: AgentOpts) -> an
     Ok(())
 }
 
-/// What `agent.update`'s `kind_switch` says happened to a switch between Claude and Antigravity,
-/// in a line.
+/// What `agent.update`'s `kind_switch` says happened to a CLI switch, in one line.
 pub fn kind_switch_line(name: &str, ks: &Value) -> Option<String> {
     let to = match ks["to"].as_str()? {
         "antigravity" => "Antigravity",
         "claude" => "Claude",
+        "codex" => "Codex",
         other => other,
     };
     let what = match ks["outcome"].as_str() {
@@ -2869,7 +2869,7 @@ pub fn kind_switch_line(name: &str, ks: &Value) -> Option<String> {
             Some(why) => format!("{name} can't restart now ({why}), so it switches to {to} at its next start."),
             None => format!("{name} isn't idle, so it switches to {to} at its next start."),
         },
-        Some("replaced") => format!("Another change to {name} came first; it is {to} from its next start."),
+        Some("replaced") => format!("Another change to {name} came first. Check its current CLI before restarting."),
         Some("failed") => format!("{name} didn't restart: {}. It switches to {to} at its next start.",
             ks["error"].as_str().unwrap_or("unknown error")),
         _ if ks["now"] == true || ks["running"] == false => format!("{name} isn't running, so it starts as {to} next \

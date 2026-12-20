@@ -1898,7 +1898,23 @@ impl Store {
 
     /// The fields `agent.update` changes (`agents::update`).
     pub fn update_agent_config(&self, b: &crate::agents::Agent) -> anyhow::Result<()> {
-        self.conn.lock().execute(
+        self.update_agent_config_with_tab(b, None)
+    }
+
+    pub(crate) fn update_agent_config_with_tab(&self, b: &crate::agents::Agent,
+        tab: Option<(ChannelId, Permissions)>) -> anyhow::Result<()> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        if let Some((id, permissions)) = tab {
+            anyhow::ensure!(tx.execute("UPDATE channels SET permissions = ?2 WHERE id = ?1 AND archived = 0",
+                params![id, perms_json(&permissions)])? == 1, "agent tab {id} changed while saving");
+        }
+        let switched = tx.execute("UPDATE agents SET resume_id = NULL WHERE id = ?1 AND kind != ?2",
+            params![b.id, b.kind.as_str()])?;
+        if switched != 0 {
+            confirm_codex_agent_thread(&tx, b.id, None)?;
+        }
+        let updated = tx.execute(
             "UPDATE agents SET model = ?2, effort = ?3, persona = ?4, permissions = ?5, accepts_origins = ?6,
                     autostart = CASE WHEN asleep_at IS NULL THEN ?7 ELSE 0 END,
                     asleep_autostart = CASE WHEN asleep_at IS NULL THEN NULL ELSE ?7 END,
@@ -1926,6 +1942,8 @@ impl Store {
                 serde_json::to_string(&b.spawn_workspaces)?
             ],
         )?;
+        anyhow::ensure!(updated == 1, "agent {} disappeared while saving", b.name);
+        tx.commit()?;
         Ok(())
     }
 
@@ -2243,7 +2261,7 @@ impl Store {
 
     /// Agent `agent`'s quiet messages still waiting (never shown, expired or refused) whose send
     /// was checked against a permission mode at least `width` wide (`quiet::width`), oldest
-    /// first: what a switch to Antigravity may hand over as waking messages. A final-message
+    /// first: what a switch to Antigravity or Codex may hand over as waking messages. A final-message
     /// carrier and an end-of-chain note must never start a turn.
     pub fn waiting_quiet_for_agent(&self, agent: i64, width: i64) -> anyhow::Result<Vec<crate::agents::AgentMessage>> {
         let conn = self.conn.lock();
@@ -2259,11 +2277,11 @@ impl Store {
     }
 
     /// Quiet message `id` is given up at `at` (marked expired), if it still waits. Whether it did.
-    pub fn expire_agent_quiet(&self, id: i64, at: i64) -> anyhow::Result<bool> {
+    pub fn expire_agent_quiet(&self, id: i64, at: i64, width: i64) -> anyhow::Result<bool> {
         Ok(self.conn.lock().execute(
             "UPDATE agent_messages SET expired_at = ?2 WHERE id = ?1 AND quiet = 1 AND shown_at IS NULL
-             AND expired_at IS NULL AND refused IS NULL",
-            params![id, at],
+             AND expired_at IS NULL AND refused IS NULL AND width >= ?3 AND created_at >= ?4",
+            params![id, at, width, crate::quiet::after(at)],
         )? == 1)
     }
 
@@ -3805,9 +3823,14 @@ impl Store {
     /// Session `id` runs `kind` from its next start, on Claude profile `profile` (a named agent's tab
     /// after its agent switched kind: `agents::follow_kind`).
     pub fn set_session_kind(&self, id: SessionId, kind: SessionKind, profile: Option<i64>) -> anyhow::Result<()> {
-        anyhow::ensure!(self.conn.lock().execute(
-            "UPDATE sessions SET kind = ?2, account_profile_id = ?3 WHERE id = ?1", params![id, kind.as_str(), profile])? == 1,
-            "no such session: {id}");
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        anyhow::ensure!(tx.execute(
+            "UPDATE sessions SET kind = ?2, account_profile_id = ?3, extra_args = '[]' WHERE id = ?1",
+            params![id, kind.as_str(), profile])? == 1, "no such session: {id}");
+        save_codex_thread(&tx, id, None)?;
+        tx.execute("DELETE FROM runtime_state WHERE key=?1", [format!("hook-session:{id}")])?;
+        tx.commit()?;
         Ok(())
     }
 

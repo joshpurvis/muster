@@ -862,7 +862,7 @@ mod tests {
     /// Sessions 1-3 Claude, 4 Codex; agents alpha (1), beta (2), gamma (Codex, 4); 3 is a plain tab.
     fn hub() -> (Arc<Hub>, Agent, Agent, Agent) {
         let store = crate::store::Store::open_memory().unwrap();
-        let ws = store.insert_workspace("repo", "/w/repo", false, 0).unwrap();
+        let ws = store.insert_workspace("agents", &crate::paths::agents_dir().to_string_lossy(), false, 0).unwrap();
         let mut ch = crate::mcp::guard::test_channel(0);
         ch.workspace_id = ws;
         store.insert_channel(&ch).unwrap();
@@ -881,7 +881,7 @@ mod tests {
         let hub = Hub::new(cfg, store).unwrap();
         let make = |name: &str, kind: SessionKind, sid: SessionId| {
             let a = new_agent(&hub, name, kind);
-            hub.agents().link_session(hub.store(), a.id, Some(sid)).unwrap();
+            hub.agents().update(hub.store(), a.id, |a| { a.session_id = Some(sid); a.channel_id = Some(1); }).unwrap();
             hub.agents().by_id(a.id).unwrap()
         };
         let (a, b, g) = (make("alpha", SessionKind::Claude, 1), make("beta", SessionKind::Claude, 2), make("gamma", SessionKind::Codex, 4));

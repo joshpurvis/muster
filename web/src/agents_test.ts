@@ -1,6 +1,8 @@
 import {
   pendingMove,
   restartShown,
+  freshRestart,
+  scheduleNamesAgent,
   restartShownChanged,
   saveNotesBlocked,
   sessionBusy,
@@ -575,7 +577,7 @@ Deno.test("a busy tab's Restart confirmation asks again when its run or move cha
   const moving = agent({ account_profile_id: 2, handoff: { from: 1, at: 5 }, session_id: 7 });
   const run = { ...session("working"), pid: 100 };
   const shown = restartShown(moving, run);
-  assertEquals(shown, { pid: 100, move: 5, to: 2 });
+  assertEquals(shown, { pid: 100, move: 5, to: 2, kind: "claude", reset_on_next_start: false });
   assertEquals(restartShownChanged(shown, restartShown(moving, run)), false, "nothing changed");
   assertEquals(restartShownChanged(shown, restartShown({ ...moving, account_profile_id: 1, handoff: { from: 1, at: 9 } }, run)), true, "move replaced");
   assertEquals(restartShownChanged(shown, restartShown({ ...moving, handoff: null }, run)), true, "move applied or undone");
@@ -583,11 +585,38 @@ Deno.test("a busy tab's Restart confirmation asks again when its run or move cha
   assertEquals(restartShownChanged(shown, null), true, "the tab is gone");
   // No move shown: a move saved since is a change too.
   const plain = restartShown(agent({ session_id: 7 }), run);
-  assertEquals(plain, { pid: 100, move: null, to: null });
+  assertEquals(plain, { pid: 100, move: null, to: null, kind: "claude", reset_on_next_start: false });
   assertEquals(restartShownChanged(plain, restartShown(moving, run)), true);
 });
 
-Deno.test("Codex can lead without being able to switch kind", () => {
+Deno.test("Restart previews a pending CLI and asks again on a replacement or round-trip reset", () => {
+  const run = session("idle");
+  const saved = restartShown(agent(), run);
+  const switching = restartShown(agent({ kind: "codex", reset_on_next_start: true }), run);
+  const back = restartShown(agent({ reset_on_next_start: true }), run);
+  assertEquals(freshRestart(saved, run), null);
+  assertEquals(freshRestart(switching, run)?.includes("fresh conversation in Codex"), true);
+  assertEquals(freshRestart(back, run)?.includes("fresh conversation in Claude"), true);
+  assertEquals(restartShownChanged(switching, back), true);
+  assertEquals(restartShownChanged(saved, back), true);
+});
+
+Deno.test("subscription notices include agents named only in nested schedule steps", () => {
+  const step = { notify: false, agent: "ada", agent_id: 3, prompt: "report", then: null };
+  const s = { agent_id: 1, then: { on_failure: null, on_success: {
+    ...step, agent_id: 2, then: { on_failure: step, on_success: null },
+  } } };
+  assertEquals([1, 2, 3, 4].map((id) => scheduleNamesAgent(s, id)), [true, true, true, false]);
+});
+
+Deno.test("all agent kinds can switch when advertised, independently of lead", () => {
+  const switch_kinds: Agent["kind"][] = ["claude", "antigravity", "codex"];
+  for (const kind of switch_kinds) {
+    const a = agent({ kind, lead: true, can_lead: true, switch_kinds });
+    assertEquals(agentEditOptions(a), { canLead: true, canSwitchKind: true });
+    assertEquals(agentEditOptions({ ...a, switch_kinds: [kind] }).canSwitchKind, false);
+  }
+  // An older backend supports Codex leads without switching.
   for (const lead of [false, true]) {
     const worker = agent({ kind: "codex", lead, can_lead: true, switch_kinds: [] });
     assertEquals(agentEditOptions(worker), { canLead: true, canSwitchKind: false });
@@ -615,12 +644,35 @@ Deno.test("kind switch maps defaults and explicit modes as the backend does", ()
     switchPermissions({ ...base, antigravity_mode: a }, "antigravity", "claude").claude_mode;
   assertEquals([toClaude("plan"), toClaude("accept_edits"), toClaude("auto"), toClaude("full_access")],
     ["plan", "accept_edits", "auto", "bypass"]);
+  for (const [x, c, a] of [
+    ["read_only", "plan", "plan"],
+    ["workspace_write", "accept_edits", "accept_edits"],
+    ["workspace_write_network", "accept_edits", "accept_edits"],
+    ["full_access", "bypass", "full_access"],
+  ] as const) {
+    const p = { ...base, codex_sandbox: x };
+    assertEquals(switchPermissions(p, "codex", "claude"), { ...p, claude_mode: c });
+    assertEquals(switchPermissions(p, "codex", "antigravity"), { ...p, antigravity_mode: a });
+    assertEquals(switchPermissions(p, "codex", "codex"), p);
+  }
+  for (const [c, a, x] of [
+    ["plan", "plan", "read_only"],
+    ["default", "plan", "read_only"],
+    ["accept_edits", "accept_edits", "workspace_write"],
+    ["auto", "auto", "workspace_write"],
+    ["bypass", "full_access", "full_access"],
+  ] as const) {
+    const p = { ...base, claude_mode: c, antigravity_mode: a };
+    for (const kind of ["claude", "antigravity"] as const) {
+      assertEquals(switchPermissions(p, kind, "codex"), { ...p, codex_sandbox: x });
+    }
+  }
 });
 
 Deno.test("kind switch: the toast says when it switches and where the old persona went", () => {
-  const ks = { from: "claude" as const, to: "antigravity" as const, now: false, running: true, kept_aside: ["CLAUDE.md.before-antigravity"] };
+  const ks = { from: "claude" as const, to: "antigravity" as const, now: false, running: true, kept_aside: ["CLAUDE.md.before-claude"] };
   const later = kindSwitchMessage("alpha", { ...ks, outcome: "next_start" });
-  check(later.text.includes("switches to Antigravity at its next start") && later.text.includes("CLAUDE.md.before-antigravity"), later.text);
+  check(later.text.includes("switches to Antigravity at its next start") && later.text.includes("CLAUDE.md.before-claude"), later.text);
   assertEquals(kindSwitchMessage("alpha", { ...ks, now: true, outcome: "restarted" }).level, "success");
   const busy = kindSwitchMessage("alpha", { ...ks, now: true, outcome: "busy", why: "unsent text is in the input box" });
   check(busy.level === "warn" && busy.text.includes("(unsent text is in the input box)"), busy.text);

@@ -793,7 +793,10 @@ pub fn blocker(agent: &Agent, info: Option<&SessionInfo>, f: &Facts, why: Why) -
     let Some(info) = info.filter(|i| f.live && i.state != AgentState::Exited) else {
         return Some("it isn't running".into());
     };
-    if agent.resume_id.is_none() {
+    let fresh = agent.reset_on_next_start && info.kind != agent.kind
+        && matches!(why, Why::Manual | Why::Idle);
+    let moving = why == Why::Move && (agent.handoff.is_some() || agent.reset_on_next_start);
+    if agent.resume_id.is_none() && !fresh && !moving {
         return Some("its conversation isn't saved yet (it needs a finished turn first), so it couldn't pick it up again".into());
     }
     let state = match info.state {
@@ -965,13 +968,7 @@ pub(crate) async fn sleep_held(hub: &Arc<Hub>, name: &str, why: Why, _held: &cra
         return Err(NotNow(format!("{} can't sleep now: {}", a.name, typed_reason(why))).into());
     }
     let (info, f) = facts(hub, &a);
-    // A move or a kind switch applied now begins a new conversation anyway: no saved one is
-    // needed (only then).
-    let checked = match why {
-        Why::Move if (a.handoff.is_some() || a.reset_on_next_start) && a.resume_id.is_none() => Agent { resume_id: Some(String::new()), ..a.clone() },
-        _ => a.clone(),
-    };
-    if let Some(no) = blocker(&checked, info.as_ref(), &f, why) {
+    if let Some(no) = blocker(&a, info.as_ref(), &f, why) {
         return Err(NotNow(format!("{} can't sleep now: {no}", a.name)).into());
     }
     let info = info.expect("blocker checked the session");
@@ -1705,7 +1702,7 @@ fn wake_record(hub: &Hub, a: &Agent) {
 }
 
 /// Check idle sessions for completions once per sweep, then sleep agents whose timer ran out.
-async fn sweep(hub: &Arc<Hub>) {
+pub(crate) async fn sweep(hub: &Arc<Hub>) {
     let now = now_ms();
     let quiet_ms = check_every().as_millis() as i64;
     for info in hub.sessions() {

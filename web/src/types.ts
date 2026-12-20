@@ -331,14 +331,14 @@ export interface AgentHandoff {
 }
 
 /** What `agent.update` did with a move to another account (src/agents.rs `switch_account`). */
-/** What `agent.update` did with a switch between Claude and Antigravity (`kind_switch`). */
+/** What `agent.update` did with a CLI switch (`kind_switch`). */
 export interface AgentKindSwitch {
   from: Agent["kind"];
   to: Agent["kind"];
   now: boolean;
   running: boolean;
   outcome: "next_start" | "restarted" | "busy" | "replaced" | "failed";
-  /** Persona files moved aside, e.g. CLAUDE.md.before-antigravity. */
+  /** Persona files moved aside, e.g. CLAUDE.md.before-claude. */
   kept_aside: string[];
   error?: string;
   why?: string;
@@ -404,7 +404,7 @@ export interface Agent {
    * docs/MCP.md "Starting sessions in another workspace"). Only the window adds one. Absent from
    * an older backend. */
   spawn_workspaces?: WorkspaceId[];
-  /** The kinds Edit agent can switch it between (Claude and Antigravity; empty for Codex).
+  /** The kinds Edit agent can switch it between (older backends send an empty list for Codex).
    * Absent from an older backend, which can't switch. */
   switch_kinds?: Agent["kind"][];
   /** Why its last wake failed, while it is still asleep (it stays asleep; the next message or

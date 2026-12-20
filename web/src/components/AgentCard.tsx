@@ -79,7 +79,8 @@ export function agentMenuItems(a: Agent): MenuItem[] {
   const live = A.agentLive(a);
   const s = a.session_id !== null ? sessions.value.get(a.session_id) : undefined;
   const asleep = agentStatus(a, s).asleep;
-  const cold = asleep && wakeCold(s, cacheNow());
+  const switching = s && s.kind !== a.kind && a.reset_on_next_start;
+  const cold = asleep && !switching && wakeCold(s, cacheNow());
   return [
     { label: "Edit…", run: () => A.editAgent(a.name) },
     { label: "Memory…", run: () => A.editAgent(a.name, "memory") },
@@ -98,8 +99,8 @@ export function agentMenuItems(a: Agent): MenuItem[] {
       hint: a.kind === "claude" ? "new conversation" : undefined,
       run: () => A.openAgent(a.name, true),
     },
-    // Sleep needs a saved conversation to wake into; the daemon says why otherwise.
-    ...(asleep ? [] : [{ label: "Sleep", disabled: !live || !a.resumable, run: () => A.sleepAgent(a) }]),
+    // A pending CLI switch wakes into a fresh conversation without needing a resume ID.
+    ...(asleep ? [] : [{ label: "Sleep", disabled: !live || (!a.resumable && !switching), run: () => A.sleepAgent(a) }]),
     { label: "Stop", disabled: !live, run: () => A.stopAgent(a) },
     { label: "Autostart", checked: a.autostart, run: () => A.setAgentAutostart(a, !a.autostart) },
     "sep",

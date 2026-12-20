@@ -948,16 +948,15 @@ async fn dispatch_inner(hub: &Arc<Hub>, who: &Principal, method: &str, params: V
                 return Err(RpcError(format!("no such session: {}", p.id)));
             };
             let mode = p.mode.unwrap_or_default();
-            match caller(hub, p.from_session)? {
+            let caller = caller(hub, p.from_session)?;
+            check_input_destination(hub, who, via, &target, &caller).await?;
+            match caller {
                 // An agent's CLI send is its send_message: same guards, same provenance.
                 Caller::Agent(s) => {
                     let args = json!({"session_id": p.id, "text": p.text, "interrupt": mode == SendMode::Interrupt});
                     mcp_json(crate::mcp::call_as(hub, s, "send_message", args).await)
                 }
                 Caller::Shell(s) => {
-                    // From inside a Muster session: never into Antigravity while
-                    // `antigravity-messaging` is off (src/agy_switch.rs), before any wake.
-                    crate::agy_switch::check(hub, target.kind).map_err(RpcError)?;
                     let source = shell_source(hub, s);
                     if let crate::agents::Source::Chain(prov) = source {
                         crate::mcp::guard::check_session_route(target.kind, prov.origin, prov.hop, None).map_err(RpcError)?;
@@ -970,8 +969,6 @@ async fn dispatch_inner(hub: &Arc<Hub>, who: &Principal, method: &str, params: V
                     to_value(inject::send(hub, id, p.text, mode, format!("session:{s}"), source).await?)
                 }
                 Caller::Human => {
-                    // Into Antigravity while the setting is off: only the owner's, shown, before any wake.
-                    human_into_antigravity(hub, who, via, target.kind).await?;
                     let (id, _delivering) = crate::sleep::for_send(hub, p.id).await?;
                     to_value(inject::send(hub, id, p.text, mode, who.label(), crate::agents::Source::Human).await?)
                 }
@@ -1192,10 +1189,7 @@ async fn dispatch_inner(hub: &Arc<Hub>, who: &Principal, method: &str, params: V
             // into Antigravity while `antigravity-messaging` is off (src/agy_switch.rs); keys that
             // name no session, only when the call is shown to be the owner's.
             if let Some(target) = hub.session(p.id) {
-                match caller {
-                    Caller::Human => human_into_antigravity(hub, who, via, target.kind).await?,
-                    _ => crate::agy_switch::check(hub, target.kind).map_err(RpcError)?,
-                }
+                check_input_destination(hub, who, via, &target, &caller).await?;
             }
             let chain = match caller {
                 // Keys stay on the turn's own origin, a lead's too: a lead's lifted origin is for
@@ -2410,6 +2404,18 @@ async fn owner_proof(hub: &Arc<Hub>, who: &Principal, via: Via) -> Result<(), St
         Ok(Link::Http(peer)) => owner_terminal(hub, who, peer, &Value::Null).await,
         Ok(Link::Ws { conn, link }) => from_window(hub, who, conn, &link, None).await,
         Err(_) => Err("Muster can't tell which program it comes from".into()),
+    }
+}
+
+/// Both prompts and raw keys can wake a tab into a different CLI.
+async fn check_input_destination(hub: &Arc<Hub>, who: &Principal, via: Via, target: &SessionInfo, caller: &Caller)
+    -> Result<(), RpcError> {
+    let blocked = crate::agy_switch::check(hub, target.kind).is_err()
+        || hub.agents().by_session(target.id).is_some_and(|a| crate::agy_switch::check(hub, a.kind).is_err());
+    if !blocked { return Ok(()) }
+    match caller {
+        Caller::Human => human_into_antigravity(hub, who, via, SessionKind::Antigravity).await,
+        _ => Err(RpcError(crate::agy_switch::REFUSAL.into())),
     }
 }
 
@@ -4488,7 +4494,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn codex_lead_is_owner_only_and_never_grants_a_kind_switch() {
+    async fn codex_lead_is_owner_only_and_independent_of_kind_switching() {
         let (hub, _st) = fixture();
         let a = crate::agents::create(&hub, NewAgent {
             working_location: None,
@@ -4497,7 +4503,7 @@ mod tests {
         }).unwrap();
         assert!(!a.lead);
         let initial = crate::agents::agent_json(&a, None);
-        assert_eq!(initial["switch_kinds"], json!([]));
+        assert_eq!(initial["switch_kinds"], json!(["claude", "antigravity", "codex"]));
         assert_eq!(initial["can_lead"], true);
         hub.agents().link_session(hub.store(), a.id, Some(3)).unwrap();
         let file = hub.agents().home_dir_for(&a.name).join("AGENTS.md");
@@ -4522,11 +4528,11 @@ mod tests {
         }
         let enabled = window(edit(true)).await.map_err(|e| e.0).unwrap();
         assert_eq!(enabled["lead"], true);
-        assert_eq!(enabled["switch_kinds"], json!([]));
+        assert_eq!(enabled["switch_kinds"], json!(["claude", "antigravity", "codex"]));
         assert_eq!(std::fs::read_to_string(&file).unwrap(), format!("{base}{}", crate::agents::LEAD_SECTION));
         for kind in ["claude", "antigravity"] {
-            let e = window(json!({"name": a.name, "kind": kind})).await.unwrap_err();
-            assert!(e.0.contains("only between Claude and Antigravity"), "{}", e.0);
+            let e = cli(json!({"name": a.name, "kind": kind, "from_session": 3})).await.unwrap_err();
+            assert!(e.contains("only the human"), "{e}");
         }
         let saved = hub.store().load_agents().unwrap().pop().unwrap();
         assert!(saved.lead);
@@ -4554,7 +4560,7 @@ mod tests {
         // The owner may narrow to human-only and enable lead in the same CLI edit.
         let r = cli(json!({"name": a.name, "accepts": ["human"], "lead": true})).await.unwrap();
         assert_eq!(r["lead"], true);
-        assert_eq!(r["switch_kinds"], json!([]));
+        assert_eq!(r["switch_kinds"], json!(["claude", "antigravity", "codex"]));
         assert_eq!(cli(edit(false)).await.unwrap()["lead"], false);
         assert_eq!(cli(edit(true)).await.unwrap()["lead"], true);
         assert_eq!(window(edit(false)).await.map_err(|e| e.0).unwrap()["lead"], false);
@@ -4596,9 +4602,208 @@ mod tests {
         assert!(spawn_prov(&hub, Some(2), Some(SessionKind::Claude)).is_err());
     }
 
-    /// Switching a named agent between Claude and Antigravity: only the human, only those two
-    /// kinds; it keeps its id, tab, lead flag and schedules, starts a new conversation, clears what
-    /// the new CLI can't use, maps its modes, writes the new persona file and keeps the old one.
+    #[tokio::test]
+    async fn failed_switch_restores_persona_and_tab() {
+        let (hub, _st) = fixture();
+        let a = crate::agents::create(&hub, serde_json::from_value(json!({
+            "name":"rollback-worker", "kind":"codex"
+        })).unwrap()).unwrap();
+        hub.agents().update(hub.store(), a.id, |a| a.channel_id = Some(1)).unwrap();
+        let tab = hub.channel(1).unwrap().permissions;
+        let home = hub.agents().home_dir_for(&a.name);
+        let original = std::fs::read(home.join("AGENTS.md")).unwrap();
+        hub.store().hold_connection_for_test().execute_batch(
+            "CREATE TRIGGER reject_config BEFORE UPDATE OF kind ON agents
+               BEGIN SELECT RAISE(ABORT, 'config failed'); END;").unwrap();
+        for kind in ["antigravity", "claude"] {
+            let req = json!({"name":a.name, "kind":kind,
+                "permissions":{"claude_mode":"plan","antigravity_mode":"plan"}});
+            let e = dispatch_via(&hub, &Principal::Local, "agent.update", req, Via::Window).await.unwrap_err();
+            assert!(e.0.contains("config failed"), "{}", e.0);
+            assert_eq!(std::fs::read(home.join("AGENTS.md")).unwrap(), original);
+            assert!(!home.join("CLAUDE.md").exists());
+            assert_eq!(hub.channel(1).unwrap().permissions, tab);
+            assert_eq!(hub.store().load_channels().unwrap()[0].permissions, tab);
+            assert_eq!(hub.agents().by_id(a.id).unwrap().kind, SessionKind::Codex);
+            assert_eq!(hub.store().load_agents().unwrap()[0].kind, SessionKind::Codex);
+        }
+    }
+
+    #[tokio::test]
+    async fn deferred_round_trip_ignores_old_codex_hooks_and_stale_restart_confirmations() {
+        let (hub, _st) = fixture();
+        let a = crate::agents::create(&hub, serde_json::from_value(json!({
+            "name":"roundtrip-worker","kind":"codex"
+        })).unwrap()).unwrap();
+        hub.agents().link_session(hub.store(), a.id, Some(3)).unwrap();
+        let s = hub.session(3).unwrap();
+        for kind in ["antigravity", "codex"] {
+            dispatch_via(&hub, &Principal::Local, "agent.update", json!({"name":a.name,"kind":kind}), Via::Window)
+                .await.map_err(|e| e.0).unwrap();
+            hub.agents().on_hook(hub.store(), &s, "notify", &json!({"thread-id":"late-thread"})).unwrap();
+            assert_eq!(hub.agents().get(&a.name).unwrap().resume_id, None);
+            assert_eq!(hub.store().confirmed_codex_agent_thread(a.id).unwrap(), None);
+            let expect = json!({"pid":s.pid,"kind":"codex","reset_on_next_start":false});
+            let e = call(&hub,"session.restart",json!({"id":3,"expect":expect})).await.unwrap_err();
+            assert!(e.contains(crate::agents::RESTART_CHANGED), "{e}");
+        }
+    }
+
+    #[tokio::test]
+    async fn asleep_codex_switching_to_antigravity_checks_proof_before_wake() {
+        use crate::agy_switch::REFUSAL;
+        let (hub, _st) = fixture();
+        let a = crate::agents::create(&hub, serde_json::from_value(json!({
+            "name":"sleeping-worker", "kind":"codex"
+        })).unwrap()).unwrap();
+        hub.agents().link_session(hub.store(), a.id, Some(3)).unwrap();
+        hub.agents().set_asleep(hub.store(), a.id, Some(now_ms()), None).unwrap();
+        dispatch_via(&hub, &Principal::Local, "agent.update", json!({"name":a.name,"kind":"antigravity"}), Via::Window)
+            .await.map_err(|e| e.0).unwrap();
+        for (method, p) in [("session.send", json!({"id":3,"text":"hello"})), ("session.input", json!({"id":3,"data":"hello"}))] {
+            for from in [Value::Null, json!(1), json!(2)] {
+                let mut params = p.clone();
+                params["from_session"] = from;
+                let e = call(&hub, method, params).await.unwrap_err();
+                assert!(e.contains(REFUSAL), "{method}: {e}");
+                assert!(hub.agents().sleep.is_asleep(3));
+                assert_eq!(hub.session(3).unwrap().kind, SessionKind::Codex);
+            }
+        }
+        let s = hub.session(3).unwrap();
+        OWNER_TERMINAL.scope(true, check_input_destination(&hub, &Principal::Local, Via::Outside, &s, &Caller::Human))
+            .await.map_err(|e| e.0).unwrap();
+    }
+
+    #[tokio::test]
+    async fn codex_switches_preserve_identity_and_rewrite_the_persona_in_both_directions() {
+        use crate::agents::{agent_args, follow_kind, persona_file, persona_text_for};
+        use crate::model::SessionKind::{Antigravity, Claude, Codex};
+        let (hub, _st) = fixture();
+        let a = crate::agents::create(&hub, serde_json::from_value(json!({
+            "name":"rpc-switch-worker", "kind":"codex", "model":"gpt-6.2-sol", "effort":"high",
+            "persona":"Review changes.\n\n## Messages\n\nKeep answers short."
+        })).unwrap()).unwrap();
+        let home = hub.agents().home_dir_for(&a.name);
+        std::fs::write(home.join("memory/note.md"), "keep").unwrap();
+        let window = |v| dispatch_via(&hub, &Principal::Local, "agent.update", v, Via::Window);
+        window(json!({"name": a.name, "lead": true})).await.map_err(|e| e.0).unwrap();
+        for dest in [Antigravity, Codex, Claude, Codex] {
+            let before = hub.agents().get(&a.name).unwrap();
+            let from = before.kind;
+            let old = persona_file(from);
+            let original = std::fs::read_to_string(home.join(old)).unwrap();
+            hub.agents().update(hub.store(), a.id, |b| {
+                b.session_id = Some(3);
+                b.channel_id = Some(1);
+                b.resume_id = Some("old-conversation".into());
+            }).unwrap();
+            hub.set_session_extra_args(3, agent_args(from, Some("old-model"), None, Some("old-conversation")).unwrap()).unwrap();
+            if from == Codex {
+                hub.store().confirm_codex_agent_thread_for_test(a.id, "old-conversation");
+                hub.store().set_codex_thread(3, Some(&crate::store::CodexThread {
+                    generation: 1, thread: "old-conversation".into(),
+                })).unwrap();
+            }
+            let r = window(json!({"name":a.name, "kind":dest, "now":true})).await.map_err(|e| e.0).unwrap();
+            assert_eq!(r["kind_switch"]["outcome"], "next_start", "stopped tab: {r}");
+            assert_eq!(r["resumable"], false);
+            let backup = r["kind_switch"]["kept_aside"][0].as_str().unwrap();
+            assert!(backup.starts_with(&format!("{old}.before-{}", from.as_str())), "{backup}");
+            assert_eq!(std::fs::read_to_string(home.join(backup)).unwrap(), original);
+            let after = hub.store().load_agents().unwrap().pop().unwrap();
+            assert_eq!((after.id, after.kind, after.channel_id, after.session_id), (a.id, dest, Some(1), Some(3)));
+            assert_eq!(after.name, a.name);
+            assert_eq!(after.accepts_origins, a.accepts_origins);
+            assert_eq!(after.persona, a.persona);
+            assert!(after.lead && after.reset_on_next_start && after.resume_id.is_none());
+            assert!(after.model.is_none() && after.effort.is_none() && after.handoff.is_none());
+            assert_eq!(hub.store().confirmed_codex_agent_thread(a.id).unwrap(), None);
+            let file = std::fs::read_to_string(home.join(persona_file(dest))).unwrap();
+            assert_eq!(file, persona_text_for(&after));
+            assert!(file.contains(&format!("persistent muster agent ({})", dest.as_str())));
+            assert!(file.contains("## Lead agent") && file.contains("## Messages"));
+            assert_eq!(std::fs::read_to_string(home.join("memory/note.md")).unwrap(), "keep");
+            let old_session = hub.session(3).unwrap();
+            assert_eq!(old_session.kind, from);
+            if from == Codex {
+                hub.agents().on_hook(hub.store(), &old_session, "notify", &json!({"thread-id":"late-thread"})).unwrap();
+                assert_eq!(hub.agents().get(&a.name).unwrap().resume_id, None);
+            }
+            follow_kind(&hub, 3).unwrap();
+            assert_eq!(hub.session(3).unwrap().kind, dest);
+            let tab = hub.store().load_sessions().unwrap().into_iter().find(|s| s.info.id == 3).unwrap();
+            assert_eq!(tab.info.kind, dest);
+            assert!(tab.extra_args.is_empty());
+            assert_eq!(hub.store().codex_thread(3).unwrap(), None);
+        }
+
+        // An edited file shared by Codex and Antigravity still needs explicit consent.
+        let file = home.join("AGENTS.md");
+        std::fs::write(&file, "my notes").unwrap();
+        let mut req = json!({"name":a.name, "kind":"antigravity"});
+        assert!(window(req.clone()).await.unwrap_err().0.contains("hand edits"));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "my notes");
+        req["overwrite_hand_edits"] = json!(true);
+        let r = window(req).await.map_err(|e| e.0).unwrap();
+        let backup = r["kind_switch"]["kept_aside"][0].as_str().unwrap();
+        assert_eq!(std::fs::read_to_string(home.join(backup)).unwrap(), "my notes");
+    }
+
+    #[tokio::test]
+    async fn switching_resets_openrouter_unless_explicitly_selected_with_a_valid_model() {
+        let (hub, _st) = fixture_keyed(crate::openrouter::ApiKey::new("sk-or-rpc-fixture-secret"));
+        agent(&hub, "rpc-provider-switch");
+        let edit = |v| dispatch_via(&hub, &Principal::Local, "agent.update", v, Via::Window);
+        let name = "rpc-provider-switch";
+        edit(json!({"name":name, "provider":"openrouter", "tools_up_front":true, "self_handoff":true}))
+            .await.map_err(|e| e.0).unwrap();
+        let r = edit(json!({"name":name, "kind":"codex"})).await.map_err(|e| e.0).unwrap();
+        assert_eq!(r["provider"], "subscription");
+        assert_eq!(r["tools_up_front"], false);
+        assert_eq!(r["self_handoff"], false);
+        edit(json!({"name":name, "kind":"claude", "provider":"openrouter"})).await.map_err(|e| e.0).unwrap();
+        let mut req = json!({"name":name, "kind":"codex", "provider":"openrouter"});
+        assert!(edit(req.clone()).await.unwrap_err().0.contains("needs a model"));
+        req["model"] = json!("openai/gpt-6.1-sol");
+        let r = edit(req).await.map_err(|e| e.0).unwrap();
+        assert_eq!(r["provider"], "openrouter");
+        assert_eq!(r["model"], "openai/gpt-6.1-sol");
+        let r = edit(json!({"name":name, "kind":"claude"})).await.map_err(|e| e.0).unwrap();
+        assert_eq!(r["provider"], "subscription");
+        assert_eq!(r["model"], Value::Null);
+    }
+
+    #[tokio::test]
+    async fn switching_unattended_work_across_claude_subscription_requires_the_window() {
+        let (hub, _st) = fixture();
+        let a = crate::agents::create(&hub, serde_json::from_value(json!({
+            "name":"rpc-scheduled-worker", "kind":"codex"
+        })).unwrap()).unwrap();
+        let cli = |v| OWNER_TERMINAL.scope(true, call(&hub, "agent.update", v));
+        let window = |v| dispatch_via(&hub, &Principal::Local, "agent.update", v, Via::Window);
+        for accepts in [json!(["schedule"]), json!(["webhook"]), json!(["schedule","webhook"])] {
+            let e = cli(json!({"name":a.name, "kind":"claude", "accepts":accepts})).await.unwrap_err();
+            assert!(e.contains("Muster's window"), "{e}");
+            assert_eq!(hub.agents().get(&a.name).unwrap().kind, SessionKind::Codex);
+        }
+        cli(json!({"name":a.name, "kind":"antigravity"})).await.unwrap();
+        cli(json!({"name":a.name, "kind":"codex"})).await.unwrap();
+        let r = window(json!({"name":a.name, "kind":"claude", "lead":true})).await.map_err(|e| e.0).unwrap();
+        assert_eq!(r["lead"], true);
+        assert!(cli(json!({"name":a.name, "kind":"codex"})).await.unwrap_err().contains("Muster's window"));
+        let r = cli(json!({"name":a.name, "kind":"codex", "accepts":["human"]})).await.unwrap();
+        assert_eq!(r["lead"], true);
+
+        // A schedule still names the agent even if the edit also removes Schedule.
+        let name = "rpc-scheduled-switch";
+        paused_schedule(&hub, name);
+        window(json!({"name":name, "kind":"codex"})).await.map_err(|e| e.0).unwrap();
+        let e = cli(json!({"name":name, "kind":"claude", "accepts":["human"]})).await.unwrap_err();
+        assert!(e.contains("Muster's window"), "{e}");
+    }
+
+    /// Keep the original Claude and Antigravity switch behavior, including hand-edit backups.
     #[tokio::test]
     async fn the_owner_switches_an_agent_between_claude_and_antigravity() {
         let (hub, _st) = fixture();
@@ -4613,21 +4818,21 @@ mod tests {
             "permissions": {"claude_mode": "bypass", "codex_sandbox": "workspace_write"}})).await.unwrap();
         std::fs::write(home.join("CLAUDE.md"), "edited by hand\n").unwrap();
         let to = json!({"name": "rpc-kai", "kind": "antigravity", "overwrite_hand_edits": true, "model": "gemini-4-neon-high"});
-        // Not from a script, an agent, or for Codex.
+        // Not from a script or an agent.
         let e = call(&hub, "agent.update", to.clone()).await.unwrap_err();
         assert!(e.contains("only the human") && e.contains("--kind antigravity"), "{e}");
         let mut from = to.clone();
         from["from_session"] = json!(2);
         assert!(window(from).await.unwrap_err().contains("only the human"));
-        let e = window(json!({"name": "rpc-kai", "kind": "codex"})).await.unwrap_err();
-        assert!(e.contains("only between Claude and Antigravity"), "{e}");
+        let e = window(json!({"name": "rpc-kai", "kind": "codex", "from_session": 2})).await.unwrap_err();
+        assert!(e.contains("only the human"), "{e}");
         // A switch can't keep what only Claude has.
         let e = window(json!({"name": "rpc-kai", "kind": "antigravity", "tools_up_front": true})).await.unwrap_err();
         assert!(e.contains("Claude agents only"), "{e}");
         assert_eq!(hub.agents().get("rpc-kai").unwrap().kind, SessionKind::Claude, "nothing changed");
         let r = window(to).await.unwrap();
         assert_eq!((r["kind"].as_str(), r["model"].as_str(), r["lead"].as_bool()), (Some("antigravity"), Some("gemini-4-neon-high"), Some(true)));
-        assert_eq!(r["switch_kinds"], json!(["claude", "antigravity"]));
+        assert_eq!(r["switch_kinds"], json!(["claude", "antigravity", "codex"]));
         assert_eq!(r["kind_switch"]["outcome"], "next_start", "{r}");
         let kept = r["kind_switch"]["kept_aside"][0].as_str().unwrap();
         assert!(kept.strip_prefix("CLAUDE.md.before-edit-").unwrap().parse::<i64>().is_ok());
@@ -4652,7 +4857,7 @@ mod tests {
         let r = window(json!({"name": "rpc-kai", "kind": "claude"})).await.unwrap();
         assert_eq!((r["kind"].as_str(), r["model"].as_str()), (Some("claude"), None));
         assert_eq!(hub.agents().get("rpc-kai").unwrap().permissions.claude_mode, crate::model::ClaudeMode::Bypass);
-        assert!(home.join("CLAUDE.md").exists() && home.join("AGENTS.md.before-claude").exists() && !home.join("AGENTS.md").exists());
+        assert!(home.join("CLAUDE.md").exists() && home.join("AGENTS.md.before-antigravity").exists() && !home.join("AGENTS.md").exists());
     }
 
     /// `start_fresh` (MCP; `muster start-fresh` calls it): refused, and recorded, unless the agent

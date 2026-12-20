@@ -17,6 +17,7 @@ import {
   openRouter,
   overlay,
   prefs,
+  schedules,
   sessions,
   setPref,
   toast,
@@ -47,6 +48,7 @@ import {
   pendingMove,
   saveNotesBlocked,
   agentEditOptions,
+  scheduleNamesAgent,
   kindSwitchMessage,
   switchMessage,
   switchPermissions,
@@ -77,7 +79,7 @@ import type {
 import { DEFAULT_PERMISSIONS, KIND_LABEL, storedPermissions } from "../types.ts";
 import { Kbd, Spinner } from "./common.tsx";
 import { contextMenu } from "./Menu.tsx";
-import { PermissionsPanel, PermissionsPill } from "./Permissions.tsx";
+import { kindSummary, PermissionsPanel, PermissionsPill } from "./Permissions.tsx";
 import { ProfilePill, ProfileUsage } from "./AccountProfiles.tsx";
 import { atLimit, profileName, sameChoice, shownChoice } from "../account_profiles.ts";
 import { MoreOptions, PillSelect } from "./DialogKit.tsx";
@@ -655,13 +657,17 @@ export function AgentDialog(
   /** "May start sessions in" as the dialog opened: Save sends only the ticks changed here, applied to
    * the list as it is then, so a workspace taken away meanwhile (another window) doesn't come back. */
   const openedStartIn = useRef(d.spawnWorkspaces);
+  const openedKind = useRef(agent?.kind);
+  const [kindTouched, setKindTouched] = useState(false);
+  const [permTouched, setPermTouched] = useState(false);
+  const staleKind = editing && openedKind.current !== agent?.kind;
   /** Model / Effort show Custom… until another entry is picked (`choiceOf`). */
   const [custom, setCustom] = useState({ model: false, effort: false });
   const [nameTouched, setNameTouched] = useState(false);
   const [conversation, setConversation] = useState<"" | "keep" | "reset">("");
   /** A move to another account: when it applies, Save notes first, and why. */
   const [moveNow, setMoveNow] = useState(false);
-  /** A switch between Claude and Antigravity: restart it now (if idle) or at its next start. */
+  /** A CLI switch: restart it now (if idle) or at its next start. */
   const [kindNow, setKindNow] = useState(false);
   // Off by default: asking starts a turn, and HANDOFF.md and memory/ carry it over anyway.
   const [saveNotes, setSaveNotes] = useState(false);
@@ -729,18 +735,29 @@ export function AgentDialog(
   const orModels = orList?.models ?? [];
   /** The backend can run agents on OpenRouter (null: an older backend, no Provider choice). */
   const or = openRouter.value;
-  /** A model or effort the new kind doesn't list goes back to Default (the kind already chosen:
-   * nothing changes). */
+  /** New drafts keep compatible choices. Editing an existing agent resets both. */
   const setKind = (k: Agent["kind"]) => {
     if (k === d.kind) return;
+    if (agent) {
+      setKindTouched(true);
+      setPermTouched(false);
+      // A switch starts on the destination's defaults. Returning to the original CLI
+      // restores its saved settings, including custom models and OpenRouter.
+      const saved = fromAgent(agent);
+      const back = k === agent.kind;
+      set({
+        kind: k,
+        provider: back ? saved.provider : "subscription",
+        model: back ? saved.model : "",
+        effort: back ? saved.effort : "",
+        permissions: switchPermissions(saved.permissions, agent.kind, k),
+      });
+      setCustom({ model: false, effort: false });
+      return;
+    }
     const provider = k === "antigravity" ? "subscription" : d.provider;
     const model = keepForKind(d.model, listedModels(provider, k, catalog, orModels));
-    // Editing: the modes the switch gives it (`switchPermissions`), from the agent's own, so the
-    // Permissions pill shows what it will run with (switching back restores them).
-    const permissions = agent
-      ? k === agent.kind ? storedPermissions(agent.permissions) : switchPermissions(storedPermissions(agent.permissions), agent.kind, k)
-      : d.permissions;
-    set({ kind: k, provider, model, effort: keepForKind(d.effort, effortsFor(catalog, k, model)), permissions });
+    set({ kind: k, provider, model, effort: keepForKind(d.effort, effortsFor(catalog, k, model)) });
     setCustom({ model: false, effort: false });
   };
   /** Switching provider keeps the model only when the other list has it (an OpenRouter id means
@@ -776,7 +793,19 @@ export function AgentDialog(
   /** Moving a Claude agent to another account (docs/ACCOUNT_PROFILES.md). */
   const profileChoice = agent && !profileTouched ? agent.account_profile_id ?? "default" : d.account_profile;
   // Default and the profile it means (one at ~/.claude) are one account: no move between them.
-  const moving = !!agent && agent.kind === "claude"
+  const switching = !!agent && kindTouched && !staleKind && d.kind !== agent.kind;
+  const onSubscription = d.kind === "claude" && d.provider === "subscription";
+  const policyChanges = agent && !staleKind && (agent.kind === "claude" && agent.provider !== "openrouter") !== onSubscription &&
+    (d.accepts.some((o) => o === "schedule" || o === "webhook") || schedules.value.some((s) => scheduleNamesAgent(s, agent.id)));
+  const policyNote = policyChanges && (
+    <span class="field-hint">
+      {onSubscription
+        ? "Unattended work will use the Claude subscription. Its schedules expire after 7 days and quiet hours default to on."
+        : "Unattended work leaves the Claude subscription. The 7-day schedule expiry and default quiet hours no longer apply. Expired schedules may run again."}
+      {" "}Check billing and schedule settings before saving.
+    </span>
+  );
+  const moving = !switching && !!agent && agent.kind === "claude"
     && !sameChoice(shownChoice(accountProfiles.value, profileChoice), shownChoice(accountProfiles.value, agent.account_profile_id));
   const agentSession = agent?.session_id != null ? sessions.value.get(agent.session_id) : undefined;
   // Where its conversation is: with an earlier move still pending, the account it moves from.
@@ -795,15 +824,20 @@ export function AgentDialog(
     )
     : null;
   // A move already waiting for its next start (none while another account is picked here).
-  const waiting = agent && !moving ? pendingMove(agent, agentSession, accountProfiles.value) : null;
+  const waiting = agent && !moving && !switching ? pendingMove(agent, agentSession, accountProfiles.value) : null;
   const locationValid = d.working_location.mode === "home" || workspaces.value.some(w => w.is_git && w.id === (d.working_location as { workspace_id: number }).workspace_id);
-  const canSave = locationValid && (!locationChanged || moving || conversation !== "") && !busy && !nErr && d.accepts.length > 0 && !orBlocked && sleepMin !== null;
+  const canSave = !staleKind && locationValid && (!locationChanged || moving || switching || conversation !== "") && !busy && !nErr && d.accepts.length > 0 && !orBlocked && sleepMin !== null;
   const checkoutHint = d.working_location.mode === "worktree"
     ? "Keeps a separate branch and working files for this agent. The worktree is reused on subsequent starts."
     : "Shares files, branch and uncommitted changes with anyone using this checkout.";
   const { canLead, canSwitchKind } = agentEditOptions(agent);
-  /** The Kind choice differs from what it runs now. */
-  const switching = !!agent && d.kind !== agent.kind;
+  // The tab can have its own permissions. Show a differing tab mode until the owner
+  // explicitly sets the destination mode for both.
+  const tabPermissions = channels.value.find((c) => c.id === agent?.channel_id && !c.archived)?.permissions;
+  const field = d.kind === "codex" ? "codex_sandbox" : d.kind === "claude" ? "claude_mode" : "antigravity_mode";
+  const tabMode = switching && tabPermissions && !permTouched
+    ? switchPermissions(storedPermissions(tabPermissions), agent.kind, d.kind)
+    : null;
   /** Self handoff: an existing Claude agent (staying Claude) on a backend that knows it. */
   const canSelfHandoff = !!agent && agent.kind === "claude" && d.kind === "claude" && agent.self_handoff !== undefined;
   /** Message tools up front: an existing Claude agent (staying Claude) on a backend that knows it. */
@@ -840,7 +874,7 @@ export function AgentDialog(
     set({ accepts: ORIGINS.map((x) => x.o).filter((x) => (x === o ? on : d.accepts.includes(x))) });
 
   const save = async () => {
-    if (!canSave) return;
+    if (!canSave || (editing && agents.value.find((a) => a.name === name)?.kind !== openedKind.current)) return;
     setBusy(true);
     setErr(null);
     try {
@@ -872,11 +906,11 @@ export function AgentDialog(
       const patch: Record<string, unknown> = {};
       if (locationChanged) {
         patch.working_location = d.working_location;
-        patch.reset_conversation = conversation === "reset";
+        patch.reset_conversation = switching || conversation === "reset";
       }
-      if (d.provider !== before.provider) patch.provider = d.provider;
-      if (d.model.trim() !== before.model) patch.model = d.model.trim();
-      if (d.effort.trim() !== before.effort) patch.effort = d.effort.trim();
+      if (d.provider !== (switching ? "subscription" : before.provider)) patch.provider = d.provider;
+      if (d.model.trim() !== (switching ? "" : before.model)) patch.model = d.model.trim();
+      if (d.effort.trim() !== (switching ? "" : before.effort)) patch.effort = d.effort.trim();
       if (d.persona !== before.persona) patch.persona = d.persona;
       if (d.autostart !== before.autostart) patch.autostart = d.autostart;
       if ((agent.sleep_after_min ?? 0) !== sleepMin) patch.sleep_after_min = sleepMin;
@@ -898,11 +932,10 @@ export function AgentDialog(
         patch.now = kindNow;
       }
       if (d.accepts.join() !== before.accepts.join()) patch.accepts = d.accepts;
-      // A switch maps the modes itself, on the record and on its tab (`agents::switch_permissions`):
-      // sent only when changed by hand from what the switch gives, so a tab narrowed on its own
-      // isn't widened back to the record's modes.
-      const unedited = switching ? switchPermissions(before.permissions, agent.kind, d.kind) : before.permissions;
-      if (JSON.stringify(d.permissions) !== JSON.stringify(unedited)) {
+      // A deliberate choice applies to both profiles, even when it matches the record's mapping.
+      if (switching) {
+        if (permTouched) patch.permissions = { [field]: d.permissions[field] };
+      } else if (JSON.stringify(d.permissions) !== JSON.stringify(before.permissions)) {
         patch.permissions = d.permissions;
       }
       if (moving) {
@@ -1064,7 +1097,10 @@ export function AgentDialog(
             </div>
           )}
           {!agent && d.name && nErr && <span class="field-hint field-bad" id={`${id}-name-err`}>{nErr}</span>}
-          {canSwitchKind && agent && (
+          {staleKind && (
+            <span class="field-hint field-bad" role="alert">This agent’s CLI changed elsewhere. Reopen Edit agent to see its current settings.</span>
+          )}
+          {canSwitchKind && agent && !staleKind && (
             <div class="kind-row">
               <span class="field-label" id={`${id}-kind`}>Runs on</span>
               <div class="seg seg-kind" role="radiogroup" aria-labelledby={`${id}-kind`}>
@@ -1088,12 +1124,25 @@ export function AgentDialog(
             <div class="field pill-panel move-panel kind-panel" role="group" aria-labelledby={`${id}-switch`}>
               <span class="field-label" id={`${id}-switch`}>Switch to {KIND_LABEL[d.kind]}</span>
               <span class="field-hint move-explain">
-                Its next start is a new conversation in {KIND_LABEL[d.kind]}. Its memory/ notes, tab, schedules,
-                reminders and waiting messages stay{agent.lead ? ", and it stays a lead agent" : ""}. Its persona is
-                written to {d.kind === "claude" ? "CLAUDE.md" : "AGENTS.md"}; the old{" "}
-                {agent.kind === "claude" ? "CLAUDE.md" : "AGENTS.md"} is kept beside it.
-                {d.kind === "antigravity" && " Claude-only settings (account, OpenRouter, tools up front, starting itself fresh) are cleared."}
+                {agent.name} starts a new conversation in {KIND_LABEL[d.kind]} and keeps its tab, memory/ notes,
+                schedules, reminders and waiting messages{agent.lead && d.lead ? ", plus its lead role" : ""}.{" "}
+                {agent.kind !== "claude" && d.kind !== "claude"
+                  ? "Muster backs up AGENTS.md before updating it for the new CLI."
+                  : `Muster backs up ${agent.kind === "claude" ? "CLAUDE.md" : "AGENTS.md"} and writes the persona to ${d.kind === "claude" ? "CLAUDE.md" : "AGENTS.md"}.`}
+                {agent.kind === "claude" && " The Claude profile, tools up front and self handoff are cleared."}
               </span>
+              <span class="field-hint">
+                Permissions: {kindSummary(d.permissions, d.kind)}
+                {tabMode && tabMode[field] !== d.permissions[field] && ` · Existing tab uses ${kindSummary(tabMode, d.kind)}`}
+              </span>
+              {agent.provider === "openrouter" && d.provider !== "openrouter" && (
+                <span class="field-hint">
+                  Provider resets to Subscription. {d.kind === "antigravity"
+                    ? "Antigravity doesn’t support OpenRouter."
+                    : "To keep OpenRouter, choose it again under More options."}
+                </span>
+              )}
+              {policyNote}
               <div class="seg" role="radiogroup" aria-label="When it switches">
                 {([false, true] as const).map((now) => (
                   <button
@@ -1156,7 +1205,7 @@ export function AgentDialog(
                 setCustom((c) => ({ ...c, effort: on }));
               }}
             />}
-            {d.kind === "claude" && (
+            {d.kind === "claude" && !switching && (
               <ProfilePill
                 value={profileChoice}
                 onChange={(choice) => {
@@ -1261,7 +1310,7 @@ export function AgentDialog(
               Codex on OpenRouter needs a model with its vendor, e.g. openai/gpt-6.1-sol.
             </span>
           )}
-          {d.kind === "claude" && (!editing || usage) && (
+          {d.kind === "claude" && !switching && (!editing || usage) && (
             <ProfileUsage
               value={profileChoice}
               table={usage}
@@ -1276,7 +1325,7 @@ export function AgentDialog(
             <PermissionsPanel
               id={`${id}-perms`}
               value={d.permissions}
-              onChange={(p) => set({ permissions: p })}
+              onChange={(p) => { setPermTouched(true); set({ permissions: p }); }}
               only={d.kind}
               note="The profile of the agent's own tab. Only you can change it; it applies from the agent's next start."
             />
@@ -1374,7 +1423,7 @@ export function AgentDialog(
               )}
             </div>
           )}
-          {locationChanged && !moving && (
+          {locationChanged && !moving && !switching && (
             <div class="field pill-panel">
               <label class="field-label" for="agent-location-conversation">Conversation at next start</label>
               <span class="select-wrap">
@@ -1423,6 +1472,7 @@ export function AgentDialog(
               <IconShieldAlert size={13} /> {UNATTENDED_WARNING}
             </span>
           )}
+          {!switching && policyNote}
           {d.accepts.length === 0 && <span class="field-hint field-bad">Pick at least one.</span>}
           {d.provider === "openrouter" && or && (
             <span class="perm-warn or-warn" role="note">

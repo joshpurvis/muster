@@ -3443,6 +3443,23 @@ impl Hub {
         self.update_channel(id, true, |c| c.permissions = change(c.permissions))
     }
 
+    /// Lock in the same order as a launch (hub, registry, store). Publish only after
+    /// SQLite has committed both the agent and its mapped tab permissions.
+    pub(crate) fn save_agent_config(&self, next: &crate::agents::Agent, update_tab: bool,
+        map: impl FnOnce(Permissions) -> Permissions) -> anyhow::Result<crate::agents::Agent> {
+        let mut g = self.inner.lock();
+        let tab = next.channel_id.and_then(|id| g.channels.get_mut(&id)).filter(|c| update_tab && !c.archived);
+        let patch = tab.as_ref().map(|c| (c.id, map(c.permissions)));
+        let saved = self.agents.set_config(&self.store, next, patch)?;
+        if let (Some(c), Some((_, p))) = (tab, patch) {
+            c.permissions = p;
+            let updated = c.clone();
+            drop(g);
+            self.emit(ServerEvent::ChannelUpserted(updated));
+        }
+        Ok(saved)
+    }
+
     pub fn set_layout(&self, id: ChannelId, layout: serde_json::Value) -> anyhow::Result<()> {
         let layout = if layout.is_null() { None } else { Some(layout) };
         self.update_channel(id, false, |c| c.layout = layout).map(|_| ())
@@ -4068,6 +4085,9 @@ impl Hub {
             return Ok(None);
         }
         if let Some(agent) = self.agents.by_session(id) {
+            if agent.kind != SessionKind::Codex || agent.reset_on_next_start {
+                return Ok(None);
+            }
             return Ok(agent.resume_id.filter(|t| crate::agents::valid_resume_id(t)));
         }
         let Some(saved) = e.codex_thread.clone() else { return Ok(None) };
@@ -4248,6 +4268,7 @@ impl Hub {
         anyhow::ensure!(e.pty.as_ref().is_none_or(|p| !p.is_alive()), "session {id} is still running");
         self.store.set_session_kind(id, kind, profile)?;
         e.info.kind = kind;
+        e.extra_args.clear();
         e.info.account_profile_id = profile;
         e.conversation = None;
         e.conversation_sure = false;
@@ -4280,7 +4301,7 @@ impl Hub {
         let info = self.session(id).ok_or_else(|| anyhow::anyhow!("no such session: {id}"))?;
         // A named agent's tab that switches kind on this start (`agents::follow_kind`) starts on
         // the agent's account, not the old kind's: a disabled Claude profile can't keep it from
-        // switching to Antigravity.
+        // switching to Antigravity or Codex.
         let profile = match self.agents.by_session(id) {
             Some(a) if a.kind != info.kind => a.account_profile_id.filter(|_| a.kind == SessionKind::Claude),
             _ => info.account_profile_id,
@@ -7888,6 +7909,262 @@ mod tests {
         e.conversation = resume.clone();
         e.conversation_sure = resume.is_some();
         resume
+    }
+
+    #[tokio::test]
+    async fn an_archived_tab_drops_stale_launch_state_when_it_follows_the_new_kind() {
+        let hub = codex_fixture(&["-m", "old-model"], false);
+        let a = crate::agents::create(&hub, serde_json::from_value(serde_json::json!({
+            "name":"archived-worker", "kind":"codex",
+        })).unwrap()).unwrap();
+        hub.agents.update(&hub.store, a.id, |b| {
+            b.session_id = Some(3);
+            b.channel_id = Some(3);
+        }).unwrap();
+        hub.edit_session_for_test(3, |s| { s.state = AgentState::Exited; s.channel_id = 3; });
+        let thread = crate::store::CodexThread { thread: "stale".into(), generation: 1 };
+        hub.store.set_codex_thread(3, Some(&thread)).unwrap();
+        hub.inner.lock().sessions.get_mut(&3).unwrap().codex_thread = Some(thread);
+        let mut req: crate::agents::AgentUpdate = serde_json::from_value(serde_json::json!({
+            "name":a.name, "kind":"antigravity", "model":"gemini-4-neon-high",
+        })).unwrap();
+        req.by_owner = true;
+        crate::agents::update_full(&hub, req, true).unwrap();
+        crate::agents::follow_kind(&hub, 3).unwrap();
+        assert!(hub.channel(3).unwrap().archived);
+        assert_eq!(hub.store.codex_thread(3).unwrap(), None);
+        let g = hub.inner.lock();
+        let tab = &g.sessions[&3];
+        assert_eq!(tab.info.kind, SessionKind::Antigravity);
+        assert!(tab.codex_thread.is_none() && tab.extra_args.is_empty());
+        drop(g);
+        hub.prepare_restart_args(3).unwrap();
+        assert_eq!(hub.inner.lock().sessions[&3].extra_args, ["--model", "gemini-4-neon-high"]);
+    }
+
+    #[tokio::test]
+    async fn quiet_handover_to_codex_never_infers_network_and_keeps_capped_messages() {
+        use crate::agents::{self, Origin, Outgoing, Route};
+        use crate::terminal::testing::{live, serving_host};
+        use crate::mcp::guard::AGENT_DAILY_PROMPT_CAP;
+        for mode in [CodexSandbox::WorkspaceWrite, CodexSandbox::WorkspaceWriteNetwork] {
+            let (host, dir, _) = serving_host("quiet-codex");
+            let hub = agent_fixture_with(Some(host.clone()));
+            let a = hub.agents.get("ada").unwrap();
+            let route = Route { origin: Origin::Human, hop: 1, reply_to: None };
+            let mut ids = Vec::new();
+            for (text, width) in [("auto", crate::quiet::width(ClaudeMode::Auto)), ("legacy", 3),
+                ("bypass", crate::quiet::width(ClaudeMode::Bypass))] {
+                let out = Outgoing { agent: a.name.clone(), agent_id: Some(a.id), text: text.into(),
+                    from: "sender".into(), from_session: None, route };
+                ids.push(agents::quiet_checked(&hub, out, Some(width)).await.unwrap().msg_id);
+            }
+            // Fill the daily allowance. The old message must still be waiting on refusal.
+            for _ in ids.len()..AGENT_DAILY_PROMPT_CAP {
+                hub.store.insert_agent_message(&agents::message_record(&a, "sender", None, route, "earlier")).unwrap();
+            }
+            hub.set_session_kind(2, SessionKind::Codex, None).unwrap();
+            hub.install_terminal_for_test(2, live(&host, 2, 7, &dir));
+            hub.set_state_for_test(2, AgentState::Working);
+            hub.agents.update(&hub.store, a.id, |a| {
+                a.kind = SessionKind::Codex;
+                a.permissions.codex_sandbox = CodexSandbox::WorkspaceWrite;
+            }).unwrap();
+            hub.update_channel(1, false, |c| c.permissions.codex_sandbox = mode).unwrap();
+            let mut events = hub.subscribe();
+            agents::hand_over_quiet(&hub, &hub.agents.by_id(a.id).unwrap());
+            // The widest message is last, so its notice finishes the pass.
+            let expected = if mode == CodexSandbox::WorkspaceWrite { &ids[..] } else { &ids[2..] };
+            for id in expected {
+                let notice = tokio::time::timeout(Duration::from_secs(3), async {
+                    loop {
+                        if let ServerEvent::Notice { text, .. } = events.recv().await.unwrap()
+                            && text.contains("handed over") { break text }
+                    }
+                }).await.unwrap();
+                assert!(notice.starts_with(&format!("Message {id} to ada could not be handed over to Codex")) && notice.contains("cap "), "{notice}");
+            }
+            let waiting = hub.store.waiting_quiet_for_agent(a.id, 0).unwrap();
+            assert_eq!(waiting.iter().map(|m| m.id).collect::<Vec<_>>(), ids);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_switched_agent_cannot_use_archived_permissions_to_accept_an_mcp_message() {
+        let hub = fixture(None);
+        let st = Arc::new(crate::mcp::McpState::new(crate::mcp::backend::HubBackend(hub.clone())));
+        hub.set_mcp(Arc::downgrade(&st));
+        let a = crate::agents::create(&hub, serde_json::from_value(serde_json::json!({
+            "name":"archive-target","kind":"claude","permissions":{"claude_mode":"bypass","codex_sandbox":"read_only"}
+        })).unwrap()).unwrap();
+        hub.agents.update(&hub.store, a.id, |b| b.channel_id = Some(3)).unwrap();
+        hub.update_channel(3, false, |c| c.permissions.codex_sandbox = CodexSandbox::ReadOnly).unwrap();
+        let mut req: crate::agents::AgentUpdate = serde_json::from_value(serde_json::json!({
+            "name":a.name,"kind":"codex"
+        })).unwrap();
+        req.by_owner = true;
+        crate::agents::update_full(&hub, req, false).unwrap();
+        let r = crate::mcp::tools::call_tool(&st, 2, "tell_agent",
+            &serde_json::json!({"agent":a.name,"text":"hello","wake":true})).await.unwrap();
+        assert!(r.is_error && r.text.contains("do more than your channel"), "{}", r.text);
+        assert!(hub.agents.by_id(a.id).unwrap().session_id.is_none());
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum SwitchPath { Now, Manual, Idle, Replaced, Restart }
+
+    #[tokio::test]
+    async fn switch_kind_now_waits_for_idle_then_starts_codex_in_the_same_tab() {
+        exercise_switch(SwitchPath::Now).await;
+        exercise_switch(SwitchPath::Replaced).await;
+    }
+
+    #[tokio::test]
+    async fn deferred_switch_sleeps_manually_or_on_idle_and_wakes_fresh() {
+        exercise_switch(SwitchPath::Manual).await;
+        exercise_switch(SwitchPath::Idle).await;
+    }
+
+    #[tokio::test]
+    async fn ordinary_restart_after_switch_carries_only_the_human_prompt() {
+        exercise_switch(SwitchPath::Restart).await;
+    }
+
+    /// Exercise the real stop/restart paths against a simulated host.
+    async fn exercise_switch(path: SwitchPath) {
+        use crate::agents::{AgentUpdate, create, switch_kind_now, update_full};
+        use crate::terminal::testing::{fake_host, live};
+        use muster_terminal_protocol::{Command, Request, Response, TerminalStatus, wire::{self, Frame}};
+        use serde_json::json;
+
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        let (host, dir, server) = fake_host("switch-now", move |listener| {
+            let mut stop = Some(stop);
+            let mut subscriptions = Vec::new();
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let request: Request = wire::read(&mut stream).unwrap().decode().unwrap();
+                let response = match request.command {
+                    Command::Inventory => Response::Inventory(vec![]),
+                    Command::Events | Command::InputStream => {
+                        wire::write(&mut stream, &Frame::json(&Response::Attached).unwrap()).unwrap();
+                        subscriptions.push(stream);
+                        continue;
+                    }
+                    Command::Screen { .. } => Response::Screen(crate::adapters::tui::testutil::snap(
+                        include_str!("adapters/fixtures/claude_idle_done.txt"))),
+                    Command::Status { run } => Response::Status(TerminalStatus {
+                        run, pid: None, alive: false, drained: true, has_processes: false, exit_code: Some(0),
+                        title: None, cols: 80, rows: 24, output_seq: 0, last_output_at: 0,
+                        application_cursor: false, log_persisted: true, cwd: "/".into(),
+                    }),
+                    Command::Terminate { run, .. } => {
+                        stop.take().unwrap().send(run).unwrap();
+                        if path == SwitchPath::Replaced {
+                            wire::write(&mut stream, &Frame::json(&Response::Ok).unwrap()).unwrap();
+                            return Vec::new();
+                        }
+                        Response::Ok
+                    }
+                    Command::Spawn(spec) => {
+                        let status = TerminalStatus { run: spec.run, pid: Some(1), alive: true, drained: false,
+                            has_processes: true, exit_code: None, title: None, cols: spec.cols, rows: spec.rows,
+                            output_seq: 0, last_output_at: 0, application_cursor: false, log_persisted: true, cwd: spec.cwd };
+                        wire::write(&mut stream, &Frame::json(&Response::Status(status)).unwrap()).unwrap();
+                        return spec.args;
+                    }
+                    _ => panic!("unexpected terminal request"),
+                };
+                wire::write(&mut stream, &Frame::json(&response).unwrap()).unwrap();
+            }
+            unreachable!()
+        });
+        let hub = fixture(Some(host.clone()));
+        let a = create(&hub, serde_json::from_value(json!({
+            "name":format!("switch-{path:?}"), "sleep_after_min":5,
+        })).unwrap()).unwrap();
+        let ws = hub.add_workspace(paths::agents_dir().to_string_lossy().into_owned(), Some("agents".into())).await.unwrap();
+        hub.update_channel(1, false, |c| c.workspace_id = ws.id).unwrap();
+        hub.agents.update(&hub.store, a.id, |a| {
+            a.channel_id = Some(1);
+            a.session_id = Some(2);
+            a.resume_id = Some("old-conversation".into());
+        }).unwrap();
+        hub.install_terminal_for_test(2, live(&host, 2, 7, &dir));
+        hub.set_session_extra_args(2, vec!["--resume".into(), "old-conversation".into()]).unwrap();
+        hub.set_state_for_test(2, AgentState::Working);
+        let switch = || {
+            let mut req: AgentUpdate = serde_json::from_value(json!({
+                "name":a.name, "kind":"codex", "now":true, "model":"gpt-6.2-sol", "effort":"high"
+            })).unwrap();
+            req.by_owner = true;
+            update_full(&hub, req, true).unwrap().kind_switch.unwrap()
+        };
+        assert_eq!(switch_kind_now(&hub, switch()).await["outcome"], "busy");
+        assert_eq!(hub.session(2).unwrap().kind, SessionKind::Claude);
+        hub.agents.on_hook(&hub.store, &hub.session(2).unwrap(), "SessionStart", &json!({"session_id":"late"})).unwrap();
+        assert_eq!(hub.agents.by_id(a.id).unwrap().resume_id, None);
+        let mut notices = hub.subscribe();
+        if path == SwitchPath::Restart {
+            use crate::agents::{Source, Origin, Prov};
+            for (text, source) in [("keep me", Source::Human),
+                ("return me", Source::Chain(Prov { origin: Origin::Human, hop: 1, msg_id: None }))] {
+                crate::inject::send(&hub, 2, text.into(), crate::inject::SendMode::Queue, "sender".into(), source).await.unwrap();
+            }
+        } else {
+            hub.edit_session_for_test(2, |s| { s.state = AgentState::Idle; s.state_since = 1; s.last_turn_at = None; });
+        }
+        let exit = async {
+            let run = stopped.await.unwrap();
+            assert_eq!((run.id, run.generation), (2, 7));
+            if path == SwitchPath::Replaced {
+                let mut req: AgentUpdate = serde_json::from_value(json!({"name":a.name,"kind":"antigravity"})).unwrap();
+                req.by_owner = true;
+                update_full(&hub, req, false).unwrap();
+            }
+            crate::terminal::testing::mark_exited(&hub.pty(2).unwrap());
+            hub.pty_exited(2, 7, 0);
+            hub.set_pty(2, hub.inner.lock().sessions.get_mut(&2).unwrap(), None);
+        };
+        let restart = async {
+            match path {
+                SwitchPath::Restart => {
+                    crate::agents::restart_session(&hub, 2, None).await.unwrap();
+                    assert!(crate::inject::waits_prompt(&hub, 2, "keep me"));
+                    assert!(!crate::inject::waits_prompt(&hub, 2, "return me"));
+                    assert!(std::iter::from_fn(|| notices.try_recv().ok()).any(|e|
+                        matches!(e, ServerEvent::Notice { text, .. } if text.contains("did not keep 1"))));
+                }
+                SwitchPath::Manual | SwitchPath::Idle => {
+                    if path == SwitchPath::Manual {
+                        crate::sleep::sleep(&hub, &a.name, crate::sleep::Why::Manual).await.unwrap();
+                    } else {
+                        crate::sleep::sweep(&hub).await;
+                    }
+                    let saved = hub.store.load_agents().unwrap().pop().unwrap();
+                    assert!(saved.asleep_at.is_some() && saved.reset_on_next_start && saved.resume_id.is_none());
+                    crate::agents::wake_if_asleep(&hub, a.id).await.unwrap().unwrap();
+                    assert!(!hub.agents.by_id(a.id).unwrap().reset_on_next_start);
+                }
+                SwitchPath::Now | SwitchPath::Replaced => {
+                    let result = switch_kind_now(&hub, switch()).await;
+                    let expected = if path == SwitchPath::Now { "restarted" } else { "replaced" };
+                    assert_eq!(result["outcome"], expected, "{result}");
+                }
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(8), async { tokio::join!(restart, exit) }).await.unwrap();
+        if path == SwitchPath::Replaced {
+            assert_eq!(hub.agents.by_id(a.id).unwrap().kind, SessionKind::Antigravity);
+            assert!(hub.live_session_ids().is_empty());
+            assert!(server.join().unwrap().is_empty());
+            return;
+        }
+        let s = hub.session(2).unwrap();
+        assert_eq!((s.kind, s.channel_id), (SessionKind::Codex, 1));
+        let args = server.join().unwrap();
+        assert!(args.contains(&"gpt-6.2-sol".to_string()) && args.contains(&"model_reasoning_effort=high".to_string()));
+        assert!(!args.iter().any(|s| s.contains("resume") || s == "old-conversation"));
     }
 
     fn turn_done(thread: &str) -> serde_json::Value {

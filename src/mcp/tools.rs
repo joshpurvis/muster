@@ -1803,9 +1803,9 @@ fn agent_send<B: Backend>(st: &McpState<B>, caller: SessionId, name: &str, text:
     }
     // The widest profile the message could reach: the agent session's current tab and the agent's
     // own tab (what its next restart gets), else the profile its tab will get.
-    let session_ch = session.as_ref().and_then(|s| st.backend.channel(s.channel_id));
+    let session_ch = session.as_ref().filter(|s| s.state != AgentState::Exited).and_then(|s| st.backend.channel(s.channel_id));
     let own_ch = agent.channel_id.and_then(|c| st.backend.channel(c));
-    let (_, perms) = crate::agents::reach_profile(&agent, session_ch.as_ref(), own_ch.as_ref());
+    let (_, perms) = crate::agents::reach_profile(&agent, session_ch.as_ref(), own_ch.as_ref(), |id| st.backend.workspace(id));
     // Checked for the kind it is saved as and, after a switch not yet applied, the kind its tab
     // still runs (`agents::reach_kinds`): the message may reach either.
     for kind in crate::agents::reach_kinds(&agent, session.as_ref()) {

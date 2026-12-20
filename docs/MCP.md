@@ -907,9 +907,9 @@ lifted, and what isn't:
 - what reaches a lead is unchanged: its accepted origins decide what it takes.
 
 An Antigravity lead works the same way: it calls these tools through `call_mcp_tool` (its persona
-says how), and its lead section is the same text. An agent switched from Claude to Antigravity, or
-back, stays a lead (see "Switching an agent's kind" in docs/PROTOCOL.md).
-A Codex lead keeps its sandbox and cannot switch kinds. No MCP tool grants the role. Anyone may
+says how), and its lead section is the same text. A lead keeps its role when the human switches it among Claude,
+Antigravity and Codex (see “Switching an agent's kind” in docs/PROTOCOL.md).
+No MCP tool grants the role. Anyone may
 turn it off, which is saved even when the persona file can't be rewritten. A lead's persona file
 includes a "Lead agent" section.
 

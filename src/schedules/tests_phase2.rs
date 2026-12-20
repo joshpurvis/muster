@@ -360,6 +360,13 @@ fn chain_steps_are_checked_and_bounded_by_the_hop_limit() {
     // A Claude subscription agent in a step brings the 7-day expiry.
     let c = f.create(json!({"agent": "worker", "prompt": "p", "when": cron, "then": {"on_success": {"agent": "cleo", "prompt": "q"}}})).unwrap();
     assert!(schedule_json(&f.hub, &c)["expires_at"].is_i64());
+    // A CLI change in a secondary step must refresh the schedule in every window.
+    let mut events = f.hub.subscribe();
+    let id = f.hub.agents().get("cleo").unwrap().id;
+    f.hub.agents().update(f.hub.store(), id, |a| a.kind = crate::model::SessionKind::Codex).unwrap();
+    agent_changed(&f.hub, id);
+    assert!(matches!(events.try_recv().unwrap(), ServerEvent::ScheduleUpserted(v)
+        if v["id"] == c.id && v["expires_at"].is_null()));
 }
 
 #[tokio::test]

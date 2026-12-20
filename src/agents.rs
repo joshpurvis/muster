@@ -335,9 +335,9 @@ pub fn can_lead(kind: SessionKind) -> bool {
     matches!(kind, SessionKind::Claude | SessionKind::Antigravity | SessionKind::Codex)
 }
 
-/// Kind switching is independent of the lead role. Codex threads cannot switch.
+/// Kind switching is independent of the lead role. Each destination starts fresh.
 fn can_switch_kind(kind: SessionKind) -> bool {
-    matches!(kind, SessionKind::Claude | SessionKind::Antigravity)
+    matches!(kind, SessionKind::Claude | SessionKind::Antigravity | SessionKind::Codex)
 }
 
 /// May this agent pass scheduled work on as `Origin::Lead`?
@@ -1479,8 +1479,8 @@ impl Registry {
     }
 
     /// `agent.update`: the configuration fields of `next` (kind, model, effort, persona, profile,
-    /// accepted origins, autostart); the runtime fields stay as they are now.
-    fn set_config(&self, store: &Store, next: &Agent) -> anyhow::Result<Agent> {
+    /// accepted origins, autostart). A kind switch also invalidates the current resume ID.
+    pub(crate) fn set_config(&self, store: &Store, next: &Agent, tab: Option<(ChannelId, Permissions)>) -> anyhow::Result<Agent> {
         let mut g = self.inner.lock();
         let b = g.agents.get_mut(&next.id).ok_or_else(|| anyhow::anyhow!("agent {} was removed", next.name))?;
         let mut a = b.clone();
@@ -1500,8 +1500,11 @@ impl Registry {
         a.tools_up_front = next.tools_up_front;
         a.lead = next.lead;
         a.spawn_workspaces = next.spawn_workspaces.clone();
-        a.kind = next.kind;
-        store.update_agent_config(&a)?;
+        if a.kind != next.kind {
+            a.resume_id = None;
+            a.kind = next.kind;
+        }
+        store.update_agent_config_with_tab(&a, tab)?;
         *b = a.clone();
         Ok(a)
     }
@@ -1935,7 +1938,7 @@ impl Registry {
                 Some((_, runtime)) => runtime.thread.clone(),
                 None => resume_id_from_hook(info.kind, event, payload).map(Some),
             };
-            if let Some(resume_id) = change.filter(|_| !fenced)
+            if let Some(resume_id) = change.filter(|_| !fenced && !agent.reset_on_next_start && agent.kind == info.kind)
                 && agent.resume_id != resume_id
             {
                 agent.resume_id = resume_id;
@@ -2150,14 +2153,13 @@ impl AgentPermissionsPatch {
 }
 
 /// `agent.update` / `muster agent edit`: an absent field stays as it is; an empty model or
-/// effort clears it. The name doesn't change (it names the home dir). The kind changes only
-/// between Claude and Antigravity, and only by the human (`kind`).
+/// effort clears it. The name doesn't change (it names the home dir). Only the human can change the CLI (`kind`).
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AgentUpdate {
     #[serde(default)]
     pub overwrite_hand_edits: bool,
-    /// Switch it to this kind (Claude <-> Antigravity; `check_kind_switch`). It keeps its id, name,
+    /// Switch it to this kind (`check_kind_switch`). It keeps its id, name,
     /// tab, home with memory/, schedules, reminders, triggers, waiting messages and lead flag; its
     /// next start is a new conversation in the new CLI, settings only the old one understands are
     /// cleared (`switch_kind`), and its persona file is written for the new CLI (`rewrite_persona`).
@@ -2344,18 +2346,16 @@ fn check_spawn_workspaces(hub: &Hub, a: &Agent, mut list: Vec<WorkspaceId>, wind
     Ok(list)
 }
 
-/// May this `agent.update` switch `a` to `to`? Only between Claude and Antigravity (a Codex agent
-/// takes scheduled and triggered work by default, and its thread can't follow), and only by the
-/// human (`by_owner`, as for `check_lead`): it changes which model runs the agent, on whose terms.
+/// Only the owner may change the CLI that runs this agent.
 fn check_kind_switch(a: &Agent, to: SessionKind, by_owner: bool) -> anyhow::Result<()> {
     anyhow::ensure!(
         can_switch_kind(a.kind) && can_switch_kind(to),
-        "an agent switches only between Claude and Antigravity: {} uses {}. Make a new agent for {}",
+        "only Claude, Antigravity and Codex agents can switch: {} uses {}, requested {}",
         a.name, a.kind.label(), to.label()
     );
     anyhow::ensure!(
         by_owner,
-        "only the human can switch {name} to {to}: in Edit agent (Kind) in Muster's window, or with `muster agent edit \
+        "only the human can switch {name} to {to}: in Edit agent (Runs on) in Muster's window, or with `muster agent edit \
          {name} --kind {kind}` in a terminal outside Muster. This call came from inside a Muster session (an agent, or a \
          shell tab), from a script, or from a program Muster can't identify, so it may be an agent's",
         name = a.name, to = to.label(), kind = to.as_str()
@@ -2363,10 +2363,10 @@ fn check_kind_switch(a: &Agent, to: SessionKind, by_owner: bool) -> anyhow::Resu
     Ok(())
 }
 
-/// Auto maps to auto in both directions. Claude's account default also maps to Antigravity auto.
-/// A switch translates only the destination mode.
+/// Translate only the destination field. Codex has no account default, so use read-only
+/// for Claude's unknown default. Never infer network access from an editing mode.
 pub fn switch_permissions(p: Permissions, from: SessionKind, to: SessionKind) -> Permissions {
-    use crate::model::{AntigravityMode as A, ClaudeMode as C};
+    use crate::model::{AntigravityMode as A, ClaudeMode as C, CodexSandbox as X};
     match (from, to) {
         (SessionKind::Claude, SessionKind::Antigravity) => Permissions {
             antigravity_mode: match p.claude_mode {
@@ -2386,19 +2386,50 @@ pub fn switch_permissions(p: Permissions, from: SessionKind, to: SessionKind) ->
             },
             ..p
         },
+        (SessionKind::Codex, SessionKind::Claude) => Permissions {
+            claude_mode: match p.codex_sandbox {
+                X::ReadOnly => C::Plan,
+                X::WorkspaceWrite | X::WorkspaceWriteNetwork => C::AcceptEdits,
+                X::FullAccess => C::Bypass,
+            },
+            ..p
+        },
+        (SessionKind::Codex, SessionKind::Antigravity) => Permissions {
+            antigravity_mode: match p.codex_sandbox {
+                X::ReadOnly => A::Plan,
+                X::WorkspaceWrite | X::WorkspaceWriteNetwork => A::AcceptEdits,
+                X::FullAccess => A::FullAccess,
+            },
+            ..p
+        },
+        (SessionKind::Claude, SessionKind::Codex) => Permissions {
+            codex_sandbox: match p.claude_mode {
+                C::Plan | C::Default => X::ReadOnly,
+                C::AcceptEdits | C::Auto => X::WorkspaceWrite,
+                C::Bypass => X::FullAccess,
+            },
+            ..p
+        },
+        (SessionKind::Antigravity, SessionKind::Codex) => Permissions {
+            codex_sandbox: match p.antigravity_mode {
+                A::Plan => X::ReadOnly,
+                A::AcceptEdits | A::Auto => X::WorkspaceWrite,
+                A::FullAccess => X::FullAccess,
+            },
+            ..p
+        },
         _ => p,
     }
 }
 
 /// What a switch to `to` clears in `next` (the record being edited): its conversation (the old
 /// CLI's id means nothing to the new one: the next start is a new conversation), the model and
-/// effort (the old CLI's names; the call's own, if any, are applied after), a pending account
-/// move, and for Antigravity what only Claude has: the account profile, OpenRouter, loading
-/// message tools up front and the self handoff right. Its permission modes follow
-/// (`switch_permissions`); the switch preserves its lead flag.
+/// effort, provider and pending account move. Explicit destination options apply afterwards.
 fn switch_kind(next: &mut Agent, to: SessionKind) {
     let from = next.kind;
     next.kind = to;
+    next.resume_id = None;
+    next.provider = Provider::Subscription;
     next.reset_on_next_start = true;
     next.model = None;
     next.effort = None;
@@ -2406,7 +2437,6 @@ fn switch_kind(next: &mut Agent, to: SessionKind) {
     next.permissions = switch_permissions(next.permissions, from, to);
     if to != SessionKind::Claude {
         next.account_profile_id = None;
-        next.provider = Provider::Subscription;
         next.tools_up_front = false;
         next.self_handoff = false;
     }
@@ -2579,6 +2609,7 @@ fn rewrite_persona(cur: &Agent, next: &Agent, overwrite: bool, revoke: bool)
     ensure_home(home)?;
     let from = home.join(persona_file(cur.kind));
     let to = home.join(persona_file(next.kind));
+    // Codex and Antigravity share AGENTS.md. Check it once against the source CLI’s template.
     let mut files = vec![(&from, persona_text_for(cur))];
     if to != from {
         files.push((&to, String::new()));
@@ -2605,17 +2636,46 @@ fn rewrite_persona(cur: &Agent, next: &Agent, overwrite: bool, revoke: bool)
     }
     if from == to && backups.is_empty() && lstat(&to)?.is_some() { return Ok((vec![], None)) }
     let mut kept = Vec::new();
+    let switching = cur.kind != next.kind;
     for (path, edited) in backups {
-        let suffix = if edited { "edit" } else if from == to { "update" } else { next.kind.as_str() };
-        kept.push(keep_persona(path, suffix, edited || from == to)?);
+        let suffix = if edited { "edit" } else if switching { cur.kind.as_str() } else { "update" };
+        kept.push(keep_persona(path, suffix, edited || !switching)?);
     }
     // Atomic replacement detaches the active name from the inode kept by each backup.
     paths::write_private(&to, rendered.as_bytes())?;
     if to != from && lstat(&from)?.is_some() {
         std::fs::remove_file(&from)?;
     }
-    let note = (to == from && !kept.is_empty()).then(|| format!("Kept the previous file as {}.", kept.join(", ")));
+    let note = (!switching && !kept.is_empty()).then(|| format!("Kept the previous file as {}.", kept.join(", ")));
     Ok((kept, note))
+}
+
+/// Undo only this rewrite. The backups are hard links to the original files, including
+/// a hand-edited destination. Don't replace a new owner edit made during the save.
+fn restore_persona(cur: &Agent, next: &Agent, kept: &[String]) -> anyhow::Result<()> {
+    let home = Path::new(&cur.home_dir);
+    let dest = persona_file(next.kind);
+    let path = home.join(dest);
+    refuse_symlink(&path)?;
+    anyhow::ensure!(std::fs::read(&path)? == persona_text_for(next).as_bytes(),
+        "{} changed while saving, keeping the backups", path.display());
+    for file in [persona_file(cur.kind), dest] {
+        let backup = kept.iter().find(|name| name.starts_with(&format!("{file}.before-")));
+        if let Some(name) = backup {
+            let saved = home.join(name);
+            refuse_symlink(&saved)?;
+            if file == dest {
+                std::fs::rename(saved, &path)?;
+            } else {
+                std::fs::hard_link(&saved, home.join(file))?;
+                std::fs::remove_file(saved)?;
+            }
+        } else if file == dest {
+            std::fs::remove_file(&path)?;
+        }
+        if file == dest { break }
+    }
+    Ok(())
 }
 
 /// `agent.update`. Model, effort and permissions apply from the agent's next start; the persona
@@ -2760,7 +2820,7 @@ pub fn update_full(hub: &Hub, req: AgentUpdate, outside: bool) -> anyhow::Result
     if let Some(list) = req.spawn_workspaces {
         next.spawn_workspaces = check_spawn_workspaces(hub, &cur, list, req.by_owner && !outside)?;
     }
-    // Checked against the kind it has after this edit: a switch to Antigravity can't keep or
+    // Checked against the kind it has after this edit: a switch away from Claude can't keep or
     // grant what only Claude has.
     if next.kind != SessionKind::Claude {
         anyhow::ensure!(!next.tools_up_front, "loading message tools up front is for Claude agents only: {} uses {}",
@@ -2780,7 +2840,9 @@ pub fn update_full(hub: &Hub, req: AgentUpdate, outside: bool) -> anyhow::Result
             self_handoff: cur.self_handoff && next.self_handoff,
             ..cur.clone()
         };
-    let (kept_aside, persona_note) = if changed || req.overwrite_hand_edits {
+    let rewrite = changed || req.overwrite_hand_edits;
+    let created = rewrite && !Path::new(&cur.home_dir).join(persona_file(next.kind)).exists();
+    let (kept_aside, persona_note) = if rewrite {
         match rewrite_persona(&cur, &next, req.overwrite_hand_edits, only_revokes) {
             Err(e) if only_revokes => (vec![], Some(format!("Right revoked. Could not rewrite the persona file: {e:#}"))),
             result => result?,
@@ -2788,30 +2850,29 @@ pub fn update_full(hub: &Hub, req: AgentUpdate, outside: bool) -> anyhow::Result
     } else {
         (vec![], None)
     };
-    // With a switch, the call's permissions apply after the tab's mapped modes (below), so they
-    // are never skipped as matching the tab's modes before the switch.
-    let channel_patch = req.permissions.and_then(|patch| {
-        let c = next.channel_id.and_then(|id| hub.channel(id))?;
-        (!c.archived && (next.kind != cur.kind || patch.onto(c.permissions) != c.permissions)).then_some((c.id, patch))
-    });
+    let update_tab = switching.is_some() || req.permissions.is_some();
     // `now` alone changes nothing in the record: written back, it could restore a move a start
     // cleared meanwhile.
-    if channel_patch.is_none() && next == cur {
+    if !update_tab && next == cur {
         let save_notes = req.save_notes.unwrap_or(false);
         let switch = waiting.map(|h| Switch { name: cur.name.clone(), from: h.from, to: cur.account_profile_id, at: h.at, now: true, save_notes });
         return Ok(UpdateResult { agent: cur, switch, kind_switch: pending, persona_note });
     }
-    // Its own tab's modes follow a switch as the record's did (`switch_permissions`), before the
-    // new kind is saved: a start (or a daemon restart) between the two never finds the new kind
-    // on the old tab's modes for it. Only the new kind's field changes, so the old kind's run is
-    // untouched. The call's own permissions, if any, follow below.
-    if next.kind != cur.kind
-        && let Some(c) = next.channel_id.and_then(|id| hub.channel(id)).filter(|c| !c.archived)
-    {
-        let (from, to) = (cur.kind, next.kind);
-        hub.change_permissions(c.id, |current| switch_permissions(current, from, to))?;
-    }
-    let next = hub.agents().set_config(hub.store(), &next)?;
+    let saved = hub.save_agent_config(&next, update_tab, |p| {
+        let mapped = switch_permissions(p, cur.kind, next.kind);
+        req.permissions.map_or(mapped, |patch| patch.onto(mapped))
+    });
+    let next = match saved {
+        Ok(a) => a,
+        Err(e) => {
+            if (!kept_aside.is_empty() || (created && persona_note.is_none()))
+                && let Err(undo) = restore_persona(&cur, &next, &kept_aside)
+            {
+                anyhow::bail!("{e:#}. Could not restore the persona: {undo:#}. Backups: {kept_aside:?}");
+            }
+            return Err(e);
+        }
+    };
     let kind_switch = (next.kind != cur.kind).then(|| KindSwitch {
         name: next.name.clone(), from: cur.kind, to: next.kind, now: req.now, kept_aside,
     }).or(pending);
@@ -2828,9 +2889,6 @@ pub fn update_full(hub: &Hub, req: AgentUpdate, outside: bool) -> anyhow::Result
         (None, Some(h)) => Some(Switch { name: next.name.clone(), from: h.from, to: cur.account_profile_id, at: h.at, now: true, save_notes }),
         (None, None) => None,
     };
-    if let Some((id, patch)) = channel_patch {
-        hub.change_permissions(id, |current| patch.onto(current))?;
-    }
     publish(hub, &next);
     if next.provider != cur.provider || next.accepts_origins != cur.accepts_origins || next.kind != cur.kind {
         crate::schedules::agent_changed(hub, next.id);
@@ -2840,8 +2898,8 @@ pub fn update_full(hub: &Hub, req: AgentUpdate, outside: bool) -> anyhow::Result
 
 /// Does changing `cur` to `next` widen unattended work, which takes a click in Muster's window?
 /// `Some(what to do instead)` when it lets the agent take scheduled or triggered work it didn't,
-/// or changes the provider of a Claude agent that takes such work or is named in a schedule (its
-/// own or a "Then…" step): leaving the subscription drops its schedules' 7-day expiry (an
+/// or changes the Claude provider or subscription status for an agent named in a schedule (its
+/// own or a "Then…" step) or accepting such work. Leaving the subscription drops its 7-day expiry (an
 /// expired one would run again) and their quiet-hours default; joining it puts that work on the
 /// subscription, which the Schedule opt-in's warning is about. Model, effort, persona,
 /// permissions, autostart and the account profile don't change whether or when unattended work
@@ -2865,14 +2923,16 @@ pub fn widens_unattended(hub: &Hub, cur: &Agent, next: &Agent) -> Option<String>
             cur.name
         ));
     }
-    if next.provider != cur.provider
-        && cur.kind == SessionKind::Claude
+    // Compare saved settings, even while a previous run still uses the subscription.
+    let claude_subscription = |a: &Agent| a.kind == SessionKind::Claude && a.provider == Provider::Subscription;
+    if (claude_subscription(cur) != claude_subscription(next)
+        || (cur.kind == SessionKind::Claude && next.provider != cur.provider))
         && (next.accepts_origins.iter().any(unattended) || crate::schedules::names_agent(hub, cur.id))
     {
         return Some(format!(
-            "changing the provider of {}, which takes scheduled or triggered work or is named in a schedule, takes a click in \
-             Muster's window (Edit agent, in the agent's menu in the sidebar): it changes whether its schedules stop after 7 days and what \
-             pays for them. From here, first take away its Schedule and Webhook and remove the schedules that name it",
+            "changing the provider of {} or switching its CLI takes a click in Muster's window under Edit agent. \
+             It accepts scheduled or triggered work or is named in a schedule. This change can affect billing, \
+             quiet hours and the 7-day expiry of schedules",
             cur.name
         ));
     }
@@ -2910,24 +2970,35 @@ pub fn no_agent(hub: &Hub, name: &str) -> anyhow::Error {
     )
 }
 
-/// The permission profile a message to `agent` would reach: the widest of its session's current
-/// tab and its own tab (the profile its next restart gets), else the profile its tab will get.
-pub fn reach_profile(agent: &Agent, session_channel: Option<&Channel>, own: Option<&Channel>) -> (Option<ChannelId>, Permissions) {
-    let mut p: Option<(Option<ChannelId>, Permissions)> = None;
-    for c in [session_channel, own].into_iter().flatten() {
-        p = Some(match p {
-            None => (Some(c.id), c.permissions),
-            Some((id, q)) => (
-                id,
-                Permissions {
-                    codex_sandbox: q.codex_sandbox.max(c.permissions.codex_sandbox),
-                    claude_mode: q.claude_mode.max(c.permissions.claude_mode),
-                    antigravity_mode: q.antigravity_mode.max(c.permissions.antigravity_mode),
-                },
-            ),
-        });
-    }
-    p.unwrap_or((None, agent.permissions))
+fn reusable_tab(c: &Channel, workspace: WorkspaceId, worktree: bool) -> bool {
+    !c.archived && c.workspace_id == workspace && c.owns_worktree == worktree
+}
+
+/// Check both the current run and the tab prepare_channel will reuse or create.
+/// A stale channel binding must never mask the permissions of a replacement tab.
+pub fn reach_profile(agent: &Agent, session_channel: Option<&Channel>, own: Option<&Channel>,
+    workspace: impl FnOnce(WorkspaceId) -> Option<Workspace>) -> (Option<ChannelId>, Permissions) {
+    let next = own.filter(|c| !c.archived).filter(|c| {
+        let id = match agent.working_location.workspace_id() {
+            Some(id) => id,
+            None => {
+                let Some(ws) = workspace(c.workspace_id) else { return false };
+                let home = paths::agents_dir();
+                if Path::new(&ws.path) != home && home.canonicalize().ok().as_deref() != Some(Path::new(&ws.path)) {
+                    return false;
+                }
+                ws.id
+            }
+        };
+        reusable_tab(c, id, matches!(agent.working_location, WorkingLocation::Worktree { .. }))
+    });
+    let p = next.map_or(agent.permissions, |c| c.permissions);
+    let Some(c) = session_channel.filter(|c| !c.archived) else { return (next.map(|c| c.id), p) };
+    (Some(c.id), Permissions {
+        codex_sandbox: p.codex_sandbox.max(c.permissions.codex_sandbox),
+        claude_mode: p.claude_mode.max(c.permissions.claude_mode),
+        antigravity_mode: p.antigravity_mode.max(c.permissions.antigravity_mode),
+    })
 }
 
 /// The kinds a message to `agent` may reach, for its permission checks: the kind it is saved as
@@ -3109,7 +3180,7 @@ async fn start_once(hub: &Arc<Hub>, name: &str, fresh: bool, window: Option<Wind
         }
     }
     // Its tab counts the messages waiting for its next turn, those sent before this start too
-    // (src/quiet.rs); an Antigravity agent gets any left from when it ran Claude.
+    // (src/quiet.rs). Other CLIs get eligible messages left from when it ran Claude.
     if let Ok(s) = &r {
         crate::quiet::refresh(hub, s.session.id);
         if s.started {
@@ -3181,7 +3252,7 @@ async fn prepare_channel(hub: &Arc<Hub>, agent: &Agent, window: Option<WindowId>
     };
     let worktree = matches!(agent.working_location, WorkingLocation::Worktree { .. });
     let own = agent.channel_id.and_then(|id| hub.channel(id)).filter(|c|
-        !c.archived && c.workspace_id == workspace_id && c.owns_worktree == worktree);
+        reusable_tab(c, workspace_id, worktree));
     let channel = match own {
         Some(c) => c,
         None => hub.create_channel(CreateChannel {
@@ -3290,6 +3361,10 @@ pub struct RestartExpect {
     #[serde(default)]
     pub handoff_at: Option<i64>,
     #[serde(default)]
+    pub kind: Option<SessionKind>,
+    #[serde(default)]
+    pub reset_on_next_start: Option<bool>,
+    #[serde(default)]
     pub idle: bool,
     /// The run's `state_since` when shown: a turn that ended and another that began since (same
     /// run) is a change too.
@@ -3304,14 +3379,17 @@ fn check_restart_expect(hub: &Hub, id: SessionId, agent: Option<&Agent>, e: &Res
     let s = hub.session(id).ok_or_else(|| anyhow::anyhow!("no such session: {id}"))?;
     let mid_turn = matches!(s.state, AgentState::Working | AgentState::NeedsApproval | AgentState::AskingQuestion | AgentState::Stuck);
     let handoff = agent.and_then(|a| a.handoff.as_ref()).map(|h| h.at);
-    anyhow::ensure!(s.pid == e.pid && handoff == e.handoff_at && !(e.idle && mid_turn) && e.since.is_none_or(|t| t == s.state_since),
+    anyhow::ensure!(s.pid == e.pid && handoff == e.handoff_at
+        && e.kind.is_none_or(|kind| kind == agent.map_or(s.kind, |a| a.kind))
+        && e.reset_on_next_start.is_none_or(|reset| reset == agent.is_some_and(|a| a.reset_on_next_start))
+        && !(e.idle && mid_turn) && e.since.is_none_or(|t| t == s.state_since),
         "{RESTART_CHANGED}: look again");
     Ok(())
 }
 
 /// `session.restart` of session `id`: a named agent's tab restarts under the start lock, like
 /// any start of it, so a sleep that checked the old run can't stop the new one (src/sleep.rs).
-/// With `expect`, only if the run, its move and its turn are still as shown.
+/// With `expect`, only if the run, its move, destination, reset and turn are still as shown.
 pub async fn restart_session(hub: &Arc<Hub>, id: SessionId, expect: Option<&RestartExpect>) -> anyhow::Result<SessionInfo> {
     if hub.agents().by_session(id).is_none() {
         if let Some(e) = expect {
@@ -3346,7 +3424,11 @@ pub async fn restart_session(hub: &Arc<Hub>, id: SessionId, expect: Option<&Rest
     prepare_handoff(hub, &agent)?;
     prepare_persona(&home, &agent)?;
     follow_account(hub, &agent, id)?;
-    let session = hub.restart_session_at(id, Some((channel.id, cwd))).await?;
+    let switching = hub.session(id).is_some_and(|s| s.kind != agent.kind && s.state != AgentState::Exited);
+    if switching { crate::inject::carry_over(hub, id)?; }
+    let restarted = hub.restart_session_at(id, Some((channel.id, cwd))).await;
+    if switching { crate::inject::after_restart(hub, id); }
+    let session = restarted?;
     hub.agents().update(hub.store(), agent.id, |a| a.channel_id = Some(channel.id))?;
     if let Some(h) = &agent.handoff {
         handed_off(hub, agent.id, h.at);
@@ -3677,8 +3759,13 @@ async fn restart_switched(hub: &Arc<Hub>, ks: &KindSwitch) -> anyhow::Result<(&'
         }
         return Ok(("busy", Some(no.reason().to_string())));
     }
+    // Config edits don't take the start lock. The stop may have awaited a different edit.
+    if !hub.agents().by_id(a.id).is_some_and(|saved| saved.kind == ks.to) {
+        return Ok(("replaced", None));
+    }
     let s = start_locked(hub, &ks.name, false, None, None).await
-        .map_err(|e| e.context(format!("it is asleep, and starts as {} when it next wakes", ks.to.label())))?;
+        .map_err(|e| e.context("it is asleep and will retry at its next wake"))?;
+    if s.session.kind != ks.to { return Ok(("replaced", None)); }
     publish(hub, &s.agent);
     Ok(("restarted", None))
 }
@@ -3693,30 +3780,48 @@ fn quiet_width_for_antigravity(mode: AntigravityMode) -> i64 {
     })
 }
 
-/// Messages that waited for a Claude agent's next turn (wake=false, src/quiet.rs) can't reach it
-/// once it runs Antigravity, which has no hook to take them. At each start of an Antigravity
-/// agent, any still waiting are sent again as ordinary messages (typed in, starting a turn),
-/// from the same sender on the same route, through every check a message gets (`deliver`); the
-/// waiting one is marked expired first, so none is sent twice, and waits again when the send
-/// fails. Only what its sender could still send it now: a message checked against a narrower
-/// mode than its Antigravity tab now gives, or from an origin it no longer accepts, keeps
-/// waiting. In the background: the start lock is held by the
-/// start that calls it.
-fn hand_over_quiet(hub: &Arc<Hub>, agent: &Agent) {
-    if agent.kind != SessionKind::Antigravity {
+/// Stored width 3 means Auto or legacy Bypass. Neither is a network grant.
+fn quiet_width_for_codex(mode: CodexSandbox) -> i64 {
+    crate::quiet::width(match mode {
+        CodexSandbox::ReadOnly => ClaudeMode::Plan,
+        CodexSandbox::WorkspaceWrite => ClaudeMode::AcceptEdits,
+        CodexSandbox::WorkspaceWriteNetwork | CodexSandbox::FullAccess => ClaudeMode::Bypass,
+    })
+}
+
+fn handover_width(hub: &Hub, agent: &Agent) -> Option<i64> {
+    let session = agent.session_id.and_then(|s| hub.session(s));
+    let live = session.filter(|s| s.state != AgentState::Exited).and_then(|s| hub.channel(s.channel_id));
+    let own = agent.channel_id.and_then(|c| hub.channel(c));
+    let (_, p) = reach_profile(agent, live.as_ref(), own.as_ref(), |id| hub.workspace(id));
+    match agent.kind {
+        SessionKind::Antigravity => Some(quiet_width_for_antigravity(p.antigravity_mode)),
+        SessionKind::Codex => Some(quiet_width_for_codex(p.codex_sandbox)),
+        _ => None,
+    }
+}
+
+/// Only Claude can take wake=false through a hook. On a switch, recheck eligible messages
+/// against the destination's permissions and origins before delivering as ordinary messages.
+/// Expire each original before sending to avoid duplicates, restoring it on transient failure.
+pub(crate) fn hand_over_quiet(hub: &Arc<Hub>, agent: &Agent) {
+    if !matches!(agent.kind, SessionKind::Antigravity | SessionKind::Codex) {
         return;
     }
-    let (id, name) = (agent.id, agent.name.clone());
+    let (id, name, kind) = (agent.id, agent.name.clone(), agent.kind);
     let hub = hub.clone();
     tokio::spawn(async move {
-        let Some(agent) = hub.agents().by_id(id) else { return };
-        let tab = agent.channel_id.and_then(|c| hub.channel(c)).map_or(agent.permissions, |c| c.permissions);
-        let width = quiet_width_for_antigravity(tab.antigravity_mode);
+        let Some(agent) = hub.agents().by_id(id).filter(|a| a.kind == kind) else { return };
+        let Some(width) = handover_width(&hub, &agent) else { return };
         let waiting = match hub.store().waiting_quiet_for_agent(id, width) {
             Ok(w) => w,
             Err(e) => return tracing::warn!(agent = name, "reading its waiting messages: {e:#}"),
         };
         for m in waiting {
+            // A previous delivery may have waited for the terminal or the start lock.
+            let held = hub.agents().start_lock.lock().await;
+            let Some(agent) = hub.agents().by_id(id).filter(|a| a.kind == kind) else { break };
+            let Some(width) = handover_width(&hub, &agent) else { break };
             let route = Route { origin: m.origin, hop: m.hop, reply_to: m.reply_to };
             if let Err(why) = guard::check_agent_delivery(
                 &name, &agent.accepts_origins, m.origin, m.hop, Default::default(), hub.store().hop_sender(route).as_deref(),
@@ -3724,7 +3829,7 @@ fn hand_over_quiet(hub: &Arc<Hub>, agent: &Agent) {
                 tracing::info!(agent = name, msg = m.id, "a waiting message stays waiting: {why}");
                 continue;
             }
-            match hub.store().expire_agent_quiet(m.id, now_ms()) {
+            match hub.store().expire_agent_quiet(m.id, now_ms(), width) {
                 Ok(true) => {}
                 Ok(false) => continue,
                 Err(e) => {
@@ -3741,9 +3846,12 @@ fn hand_over_quiet(hub: &Arc<Hub>, agent: &Agent) {
                 from_session: m.from_session,
                 route: Route { origin: m.origin, hop: m.hop, reply_to: m.reply_to },
             };
-            if let Err(e) = deliver(&hub, out).await {
-                // A policy refusal is recorded as its own message, like any refused send.
-                if e.downcast_ref::<Refused>().is_some() {
+            if let Err(e) = deliver_checked(&hub, out, Some(&held), None, None, Some((kind, width))).await {
+                // A pending send may already have reached the terminal. With automated
+                // Antigravity messages off the refusal is final. Temporary caps can retry.
+                if e.is::<crate::inject::DeliveryPending>()
+                    || e.downcast_ref::<Refused>().is_some_and(|r| r.0 == crate::agy_switch::REFUSAL)
+                {
                     continue;
                 }
                 // Not lost: it waits again, for the agent's next start to try once more.
@@ -3752,8 +3860,8 @@ fn hand_over_quiet(hub: &Arc<Hub>, agent: &Agent) {
                 }
                 publish_message(&hub, m.id);
                 hub.notice("warn", format!(
-                    "Message {} to {name} waited for its next turn, and {name} now runs Antigravity, which can't take such \
-                     messages; sending it again failed ({e:#}), so it waits for {name}'s next start", m.id));
+                    "Message {} to {name} could not be handed over to {} ({e:#}). It will wait for the next start.",
+                    m.id, kind.label()));
             }
         }
         crate::quiet::refresh_agent(&hub, id);
@@ -4074,10 +4182,21 @@ pub async fn deliver(hub: &Arc<Hub>, out: Outgoing) -> anyhow::Result<Delivery> 
 /// under that hold.
 pub(crate) async fn deliver_inner(
     hub: &Arc<Hub>,
+    out: Outgoing,
+    held: Option<&StartHeld<'_>>,
+    letter: Option<crate::relay::LetterId>,
+    card: Option<&crate::card_writer::Source>,
+) -> anyhow::Result<Delivery> {
+    deliver_checked(hub, out, held, letter, card, None).await
+}
+
+async fn deliver_checked(
+    hub: &Arc<Hub>,
     mut out: Outgoing,
     held: Option<&StartHeld<'_>>,
     letter: Option<crate::relay::LetterId>,
     card: Option<&crate::card_writer::Source>,
+    handover: Option<(SessionKind, i64)>,
 ) -> anyhow::Result<Delivery> {
     // Plain text only, whoever built it (a schedule's prompt quotes stored replies): no control
     // character, such as the end of a bracketed paste, reaches the agent's input.
@@ -4123,6 +4242,15 @@ pub(crate) async fn deliver_inner(
         crate::sleep::note_woke(hub, &bs, at, &format!("a message from {} arrived", out.from), false);
     }
     let sid = bs.session.id;
+    if let Some((kind, width)) = handover {
+        let a = hub.agents().by_id(bs.agent.id).ok_or_else(|| anyhow::anyhow!("agent removed"))?;
+        anyhow::ensure!(a.kind == kind && bs.session.kind == kind && a.session_id == Some(sid)
+            && handover_width(hub, &a).is_some_and(|now| now <= width),
+            "the destination changed before delivery");
+        guard::check_agent_delivery(&a.name, &a.accepts_origins, out.route.origin, out.route.hop,
+            Default::default(), hub.store().hop_sender(out.route).as_deref()).map_err(anyhow::Error::msg)?;
+        crate::agy_switch::check_agent(hub, &a).map_err(anyhow::Error::msg)?;
+    }
     let mut msg = message_record(&bs.agent, &out.from, out.from_session, out.route, &out.text);
     msg.to_session = Some(sid);
     let now = msg.created_at;
@@ -4262,9 +4390,10 @@ pub(crate) async fn quiet_carrier(hub: &Hub, out: Outgoing, width: Option<i64>, 
     let ucap = unattended_cap(hub, out.route);
     let waiting_after = crate::quiet::after(now);
     let width = width.unwrap_or_else(|| {
-        let session_ch = a.session_id.and_then(|s| hub.session(s)).and_then(|s| hub.channel(s.channel_id));
+        let session_ch = a.session_id.and_then(|s| hub.session(s)).filter(|s| s.state != AgentState::Exited)
+            .and_then(|s| hub.channel(s.channel_id));
         let own_ch = a.channel_id.and_then(|c| hub.channel(c));
-        crate::quiet::width(reach_profile(&a, session_ch.as_ref(), own_ch.as_ref()).1.claude_mode)
+        crate::quiet::width(reach_profile(&a, session_ch.as_ref(), own_ch.as_ref(), |id| hub.workspace(id)).1.claude_mode)
     });
     let keep = crate::quiet::Keep { carrier, after: waiting_after, max: crate::quiet::WAITING_MAX, width };
     let id = match hub.store().insert_agent_message_capped_waiting(
@@ -4561,8 +4690,8 @@ pub fn agent_json(b: &Agent, session: Option<&SessionInfo>) -> Value {
         "can_lead": can_lead(b.kind),
         // Workspaces besides its own it may start sessions in (Edit agent, "May start sessions in").
         "spawn_workspaces": b.spawn_workspaces,
-        // The kinds Edit agent can switch it to and from (`AgentUpdate::kind`); empty for Codex.
-        "switch_kinds": if can_switch_kind(b.kind) { json!(["claude", "antigravity"]) } else { json!([]) },
+        // The kinds Edit agent can switch it to and from (`AgentUpdate::kind`).
+        "switch_kinds": if can_switch_kind(b.kind) { json!(["claude", "antigravity", "codex"]) } else { json!([]) },
     })
 }
 
@@ -5296,6 +5425,29 @@ mod tests {
             assert_eq!(switch_permissions(p(C::Plan, a), SessionKind::Antigravity, SessionKind::Claude), p(c, a));
         }
         assert_eq!(switch_permissions(p(C::Default, A::Plan), SessionKind::Claude, SessionKind::Antigravity), p(C::Default, A::Auto));
+        use crate::model::{CodexSandbox as X, SessionKind::{Claude, Antigravity, Codex}};
+        for (x, c, a) in [
+            (X::ReadOnly, C::Plan, A::Plan),
+            (X::WorkspaceWrite, C::AcceptEdits, A::AcceptEdits),
+            (X::WorkspaceWriteNetwork, C::AcceptEdits, A::AcceptEdits),
+            (X::FullAccess, C::Bypass, A::FullAccess),
+        ] {
+            let src = Permissions { codex_sandbox: x, ..p(C::Auto, A::Auto) };
+            assert_eq!(switch_permissions(src, Codex, Claude), Permissions { claude_mode: c, ..src });
+            assert_eq!(switch_permissions(src, Codex, Antigravity), Permissions { antigravity_mode: a, ..src });
+        }
+        for (c, a, x) in [
+            (C::Plan, A::Plan, X::ReadOnly),
+            (C::Default, A::Plan, X::ReadOnly),
+            (C::AcceptEdits, A::AcceptEdits, X::WorkspaceWrite),
+            (C::Auto, A::Auto, X::WorkspaceWrite),
+            (C::Bypass, A::FullAccess, X::FullAccess),
+        ] {
+            let src = Permissions { codex_sandbox: X::WorkspaceWriteNetwork, ..p(c, a) };
+            for from in [Claude, Antigravity] {
+                assert_eq!(switch_permissions(src, from, Codex), Permissions { codex_sandbox: x, ..src });
+            }
+        }
         let same = p(C::Plan, A::FullAccess);
         assert_eq!(switch_permissions(same, SessionKind::Claude, SessionKind::Claude), same);
     }
@@ -5871,14 +6023,19 @@ mod tests {
 
     #[test]
     fn reach_profile_takes_the_widest_tab() {
-        let b = agent(SessionKind::Claude);
+        let b = Agent { working_location: WorkingLocation::Main { workspace_id: 1 }, ..agent(SessionKind::Claude) };
         let mut a = crate::mcp::guard::test_channel(1);
         let mut c = crate::mcp::guard::test_channel(2);
-        assert_eq!(reach_profile(&b, None, None), (None, Permissions::default()));
+        assert_eq!(reach_profile(&b, None, None, |_| None), (None, Permissions::default()));
         a.permissions.claude_mode = ClaudeMode::Plan;
         c.permissions.claude_mode = ClaudeMode::Bypass;
-        assert_eq!(reach_profile(&b, Some(&a), Some(&c)).1.claude_mode, ClaudeMode::Bypass);
-        assert_eq!(reach_profile(&b, Some(&a), None), (Some(1), a.permissions));
+        assert_eq!(reach_profile(&b, Some(&a), Some(&c), |_| None).1.claude_mode, ClaudeMode::Bypass);
+        assert_eq!(reach_profile(&b, Some(&a), None, |_| None), (Some(1), b.permissions));
+        c.workspace_id = 2;
+        assert_eq!(reach_profile(&b, None, Some(&c), |_| None), (None, b.permissions));
+        c.workspace_id = 1;
+        c.owns_worktree = true;
+        assert_eq!(reach_profile(&b, None, Some(&c), |_| None), (None, b.permissions));
     }
 
     #[test]

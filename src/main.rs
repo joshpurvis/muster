@@ -614,14 +614,14 @@ enum AgentCmd {
         /// Without --now a running agent keeps its current account until it next starts.
         #[arg(long, value_name = "PROFILE")]
         profile: Option<String>,
-        /// Switch this agent between Claude and Antigravity. It keeps its name, tab, memory/,
-        /// schedules, reminders, waiting messages and lead flag; its next start is a new
-        /// conversation in the new CLI, its persona file is written for that CLI (the old one is
-        /// kept beside it as `<file>.before-<kind>`), and what the new CLI can't use is cleared
-        /// (model and effort unless given here, account profile, OpenRouter, tools up front, self
-        /// handoff). A running agent keeps its current CLI until it next starts; add --now to
-        /// restart it at once if it is idle. Only the human switches (refused inside a Muster tab).
-        #[arg(long, value_name = "KIND", value_parser = ["claude", "antigravity"])]
+        /// Switch this agent among Claude, Antigravity and Codex. It keeps its name, tab,
+        /// memory/, schedules, reminders, waiting messages and lead flag. Muster rewrites the
+        /// persona and keeps the old file as `<file>.before-<old kind>`. Unless specified,
+        /// model and effort reset to defaults and the provider resets to subscription.
+        /// Its next start begins a new conversation. Add --now to restart an idle agent.
+        /// Only the human can switch, from outside Muster sessions. Use the window to switch
+        /// onto or off a Claude subscription with scheduled or triggered work.
+        #[arg(long, value_name = "KIND", value_parser = ["claude", "antigravity", "codex"])]
         kind: Option<String>,
         /// Restart it now on the new account (with --profile) or in the new CLI (with --kind) if it
         /// is idle (nothing running, nothing queued); a busy agent changes at its next start.
@@ -2252,6 +2252,10 @@ mod tests {
         assert!(parse(&["new", ".", "--kind", "antigravity"]).is_ok());
         assert!(parse(&["agent", "new", "alpha", "--kind", "antigravity", "--antigravity-mode", "accept-edits"]).is_ok());
         assert!(parse(&["bot", "ls"]).is_err());
+        for kind in ["claude", "antigravity", "codex"] {
+            assert!(parse(&["agent", "edit", "worker", "--kind", kind, "--now"]).is_ok());
+        }
+        assert!(parse(&["agent", "edit", "worker", "--kind", "shell"]).is_err());
         // `muster new --kind`, with `--agent` still accepted.
         for flag in ["--kind", "--agent"] {
             match parse(&["new", ".", flag, "codex"]).unwrap() {

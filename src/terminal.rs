@@ -910,6 +910,11 @@ pub(crate) mod testing {
         (service, directory, received)
     }
 
+    /// Complete a simulated stop without waiting for the next inventory poll.
+    pub(crate) fn mark_exited(terminal: &Terminal) {
+        terminal.status.lock().alive = false;
+    }
+
     /// A live run's handle, as adopted from the host.
     pub(crate) fn live(service: &TerminalService, id: u32, generation: u64, directory: &Path) -> Arc<Terminal> {
         service.adopt(TerminalStatus { run: RunId { id, generation },

@@ -14,9 +14,9 @@ import { iconNames } from "../src/panels/kit/icons.ts";
 // Not part of the production bundle.
 
 import { DEFAULT_CACHE_TTL, ttlFor } from "../src/cache.ts";
-import type { ActionCard, Note, NoteAuthor, NoteSummary, Pr, Panel, PanelResource } from "../src/types.ts";
+import type { ActionCard, Permissions, Note, NoteAuthor, NoteSummary, Pr, Panel, PanelResource } from "../src/types.ts";
 import { isPreviewUrl } from "../src/panels/preview.ts";
-import { hiddenCharsOrSpaces, memoryFileNameError } from "../src/agents.ts";
+import { hiddenCharsOrSpaces, memoryFileNameError, switchPermissions } from "../src/agents.ts";
 import { servePanelHtml } from "./build_panels.ts";
 import { scheduleMock } from "./mock_schedules.ts";
 import { questionMock, sampleQuestions } from "./mock_questions.ts";
@@ -157,6 +157,7 @@ interface Session {
   id: number;
   channel_id: number;
   kind: Kind;
+  account_profile_id?: number | null;
   /** What the run bills to (a named agent's provider when it started). */
   provider?: "subscription" | "openrouter";
   name: string;
@@ -221,7 +222,7 @@ function endSession(s: Session) {
   const c = channels.find((x) => x.id === s.channel_id);
   ended.unshift({
     id: s.id, channel_id: s.channel_id, channel_name: c?.name ?? "", channel_archived: !c || !!c.archived,
-    kind: s.kind, name: s.name, title: s.title, cwd: s.cwd, account_profile_id: (s as any).account_profile_id ?? null,
+    kind: s.kind, name: s.name, title: s.title, cwd: s.cwd, account_profile_id: s.account_profile_id ?? null,
     agent: agentList.find((a) => a.session_id === s.id)?.name ?? null,
     conversation: s.kind === "shell" ? null : crypto.randomUUID(), exit_code: (s as any).exit_code ?? null,
     created_at: (s as any).created_at ?? now(), ended_at: now(),
@@ -612,7 +613,7 @@ interface MockAgent {
   model: string | null;
   effort: string | null;
   persona: string;
-  permissions: { codex_sandbox: string; claude_mode: string; antigravity_mode: string };
+  permissions: Permissions;
   accepts_origins: string[];
   autostart: boolean;
   home_dir: string;
@@ -919,7 +920,7 @@ function agentJson(a: MockAgent) {
   return {
     ...a, state: s?.state ?? null, detail: s?.state_detail ?? null,
     can_lead: true,
-    switch_kinds: a.kind === "codex" ? [] : ["claude", "antigravity"],
+    switch_kinds: ["claude", "antigravity", "codex"],
   };
 }
 
@@ -1488,10 +1489,26 @@ async function agentMethod(method: string, p: any): Promise<unknown> {
       return agentJson(a);
     }
     case "agent.update": {
-      const a = agentNamed(p.name);
-      const provider = p.provider === undefined ? a.provider : p.provider === "openrouter" ? "openrouter" : "subscription";
-      const model = "model" in p ? String(p.model).trim() || null : a.model;
-      checkProvider(a.kind, provider, model, provider !== a.provider);
+      // Stage both records until the whole edit has passed validation.
+      const original = agentNamed(p.name);
+      const a = { ...original };
+      const kind = p.kind ?? a.kind;
+      if (!agentJson(a).switch_kinds.includes(kind)) throw new Error("Unknown agent kind");
+      const tab = channels.find((c) => c.id === a.channel_id && !c.archived);
+      let permissions = tab?.permissions;
+      const switching = kind !== a.kind;
+      const s = a.session_id !== null ? sessions.get(a.session_id) : undefined;
+      const live = !!s && s.state !== "exited";
+      const pending = live && p.now && p.kind === a.kind && s.kind !== a.kind;
+      if (p.account_profile !== undefined && (switching || a.kind !== "claude")) {
+        throw new Error("Change a Claude account in a separate edit");
+      }
+      if ((p.self_handoff || p.tools_up_front) && (switching || kind !== "claude")) {
+        throw new Error("Grant Claude options in a separate edit");
+      }
+      const provider = p.provider ?? (switching ? "subscription" : a.provider);
+      const model = "model" in p ? String(p.model).trim() || null : switching ? null : a.model;
+      checkProvider(kind, provider, model, provider !== a.provider || switching);
       a.provider = provider;
       for (const k of ["model", "effort"] as const) if (k in p) a[k] = String(p[k]).trim() || null;
       if ("persona" in p) a.persona = p.persona;
@@ -1501,28 +1518,28 @@ async function agentMethod(method: string, p: any): Promise<unknown> {
         a.self_handoff = !!p.self_handoff;
       }
       if ("tools_up_front" in p) a.tools_up_front = !!p.tools_up_front;
-      // A switch between Claude and Antigravity (src/agents.rs `switch_kind`, loosely).
       let ks: Record<string, unknown> | undefined;
-      if ("kind" in p && p.kind !== a.kind) {
-        const ok = (k: string) => k === "claude" || k === "antigravity";
-        if (!ok(a.kind) || !ok(p.kind)) throw new Error(`an agent switches only between Claude and Antigravity: ${a.name} uses ${a.kind}`);
+      if (switching) {
         const from = a.kind;
-        a.kind = p.kind;
+        a.kind = kind;
+        a.resumable = false;
+        a.permissions = switchPermissions(a.permissions, from, kind);
+        if (permissions) permissions = switchPermissions(permissions, from, kind);
         a.reset_on_next_start = true;
         a.handoff = null;
         if (!("model" in p)) a.model = null;
         if (!("effort" in p)) a.effort = null;
         if (a.kind !== "claude") {
           a.account_profile_id = null;
-          a.provider = "subscription";
           a.tools_up_front = false;
           a.self_handoff = false;
         }
-        const s = a.session_id !== null ? sessions.get(a.session_id) : undefined;
-        const live = !!s && s.state !== "exited";
-        const persona = (k: string) => k === "claude" ? "CLAUDE.md" : "AGENTS.md";
+      }
+      if (switching || pending) {
+        const from = switching ? original.kind : s!.kind;
+        const persona = from === "claude" ? "CLAUDE.md" : "AGENTS.md";
         ks = {
-          from, to: a.kind, now: !!p.now, running: live, kept_aside: [`${persona(from)}.before-${a.kind}`],
+          from, to: a.kind, now: !!p.now, running: live, kept_aside: switching ? [`${persona}.before-${from}`] : [],
           outcome: p.now && live ? (s.state === "idle" && s.queued === 0 ? "restarted" : "busy") : "next_start",
         };
       }
@@ -1534,7 +1551,10 @@ async function agentMethod(method: string, p: any): Promise<unknown> {
         a.spawn_workspaces = list;
       }
       if ("lead" in p) a.lead = !!p.lead;
-      if ("permissions" in p) a.permissions = { ...a.permissions, ...p.permissions };
+      if ("permissions" in p) {
+        a.permissions = { ...a.permissions, ...p.permissions };
+        if (permissions) permissions = { ...permissions, ...p.permissions };
+      }
       if ("accepts" in p) {
         if (!Array.isArray(p.accepts) || !p.accepts.length || p.accepts.some((o: string) => !["human", "schedule", "webhook"].includes(o))) {
           throw new Error("accepts needs at least one origin (human, schedule, webhook)");
@@ -1546,19 +1566,17 @@ async function agentMethod(method: string, p: any): Promise<unknown> {
       let sw: Record<string, unknown> | undefined;
       const moving = to !== undefined && to !== (a.account_profile_id ?? null);
       // `now` alone applies the move waiting for its next start (Restart now).
-      if (!moving && p.now && !a.handoff) throw new Error(`${a.name} has no move waiting`);
+      if (!ks && !moving && p.now && !a.handoff) throw new Error(`${a.name} has no move waiting`);
       if (!moving && p.now && p.handoff_at != null && a.handoff && a.handoff.at !== p.handoff_at) {
         throw new Error(`the move of ${a.name} changed since this was shown; look again`);
       }
-      if (moving || (p.now && a.handoff)) {
+      if (moving || (!ks && p.now && a.handoff)) {
         if (a.kind !== "claude") throw new Error("account_profile is only supported for Claude agents");
         if (moving) {
           a.handoff = { from: a.handoff?.from ?? a.account_profile_id ?? null, at: now(), reason: p.handoff_reason };
           a.account_profile_id = to;
           a.reset_on_next_start = true;
         }
-        const s = a.session_id !== null ? sessions.get(a.session_id) : undefined;
-        const live = !!s && s.state !== "exited";
         // Notes only when asked (`save_notes`, off by default).
         const notes = p.save_notes === true && live && s.state === "idle" && s.queued === 0;
         const restarted = !notes && p.now && live && s.state === "idle" && s.queued === 0;
@@ -1579,8 +1597,14 @@ async function agentMethod(method: string, p: any): Promise<unknown> {
           setTimeout(() => run.state === "starting" && setState(run, "idle"), 1500);
         }
       }
-      broadcast("agent_upserted", agentJson(a));
-      return { ...agentJson(a), ...(sw ? { switch: sw } : {}), ...(ks ? { kind_switch: ks } : {}) };
+      Object.assign(original, a);
+      if (tab && permissions && permissions !== tab.permissions) {
+        tab.permissions = permissions;
+        broadcast("channel_upserted", tab);
+      }
+      broadcast("agent_upserted", agentJson(original));
+      if (ks?.outcome === "restarted") await handle("session.restart", { id: a.session_id });
+      return { ...agentJson(original), ...(sw ? { switch: sw } : {}), ...(ks ? { kind_switch: ks } : {}) };
     }
     case "agent.remove": {
       const a = agentNamed(p.name);
@@ -1625,6 +1649,7 @@ async function agentMethod(method: string, p: any): Promise<unknown> {
       s.provider = a.provider;
       broadcast("session_upserted", s);
       a.session_id = s.id;
+      a.reset_on_next_start = false;
       broadcast("agent_upserted", agentJson(a));
       return { agent: agentJson(a), session: s, started: true };
     }
@@ -2459,11 +2484,28 @@ async function handle(method: string, p: any, ws?: WebSocket): Promise<unknown> 
     case "session.restart": {
       const s = sessions.get(p.id);
       if (!s) throw new Error("no such session");
+      const agent = agentList.find((a) => a.session_id === s.id);
+      const e = p.expect;
+      if (e && (e.pid !== s.pid || e.handoff_at !== (agent?.handoff?.at ?? null) ||
+        (e.kind !== undefined && e.kind !== (agent?.kind ?? s.kind)) ||
+        (e.reset_on_next_start !== undefined && e.reset_on_next_start !== !!agent?.reset_on_next_start) ||
+        (e.since !== undefined && e.since !== s.state_since))) {
+        throw new Error("it changed since this was shown: look again");
+      }
       kill(s.id);
       scrollback.set(s.id, []);
       await new Promise((r) => setTimeout(r, 200));
       s.state = "starting";
       s.state_since = now();
+      if (agent) {
+        s.kind = agent.kind;
+        s.provider = agent.provider;
+        s.account_profile_id = agent.account_profile_id ?? null;
+        if (agent.reset_on_next_start) agent.resumable = false;
+        agent.handoff = null;
+        agent.reset_on_next_start = false;
+        broadcast("agent_upserted", agentJson(agent));
+      }
       // A new conversation: nothing cached to lose (src/hub.rs start_process; no --resume here).
       s.last_turn_at = null;
       s.cache_cold_at = null;

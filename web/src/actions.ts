@@ -95,7 +95,7 @@ import { type Item, channelFor, discussion } from "./cards_model.ts";
 import { flushAllDrafts, flushDraft, knowNote, notes, persistAllDrafts, unsavedNotes } from "./notes.ts";
 import { approvalParams, type HelloResult, type Note } from "./types.ts";
 import { inheritedProfile } from "./account_profiles.ts";
-import { isAsleep, pendingMove, providerPendingNote, restartShown, restartShownChanged, switchMessage, upsertMessage } from "./agents.ts";
+import { freshRestart, isAsleep, pendingMove, providerPendingNote, restartShown, restartShownChanged, switchMessage, upsertMessage } from "./agents.ts";
 import type { MenuItem } from "./components/Menu.tsx";
 import { isProposal, nextWhen } from "./schedules.ts";
 import { restartExpect, restartOutcome, restartWait } from "./updates.ts";
@@ -1116,7 +1116,7 @@ export function closeTaskRemoveWorktree(c: Channel) {
 export function restartSession(
   sid: SessionId,
   focus = true,
-  expect?: { pid: number | null; handoff_at: number | null; idle: boolean; since: number },
+  expect?: { pid: number | null; handoff_at: number | null; idle: boolean; since: number; kind?: SessionInfo["kind"]; reset_on_next_start?: boolean },
   changed?: () => void,
 ) {
   rpc.call("session.restart", expect ? { id: sid, expect } : { id: sid }).then(() => {
@@ -1166,24 +1166,28 @@ export function restartOrInterruptAsk(sid: SessionId, what: "restart" | "interru
     restartOrInterruptAsk(sid, what, true);
   };
   // What the owner saw, for the backend to check (a turn that began, a move saved since).
-  const expect = { pid: shown.pid, handoff_at: shown.move, idle: !busy, since: s.state_since };
+  const fresh = what === "restart" && !move ? freshRestart(shown, s) : null;
+  const expect = {
+    pid: shown.pid, handoff_at: shown.move, idle: !busy, since: s.state_since,
+    // Older daemons reject unknown expectation fields.
+    ...(owner?.switch_kinds?.includes("codex") ? { kind: shown.kind, reset_on_next_start: shown.reset_on_next_start } : {}),
+  };
   if (what === "restart" && move?.off) {
     // It can't start there: say so rather than offer a restart the backend refuses.
     return toast("warn", `${owner!.name} can't restart: ${move.why}`, 8000);
   }
-  if (!again && !busy) {
+  if (!again && !busy && !fresh) {
     return what === "restart" ? restartSession(sid, true, expect, askAgain) : interruptSession(sid);
   }
   overlay.value = {
     kind: "confirm",
     // A new dialog each time it asks again (its focus starts on Cancel, not on Restart).
     key: again ? `restart-again-${Date.now()}` : undefined,
-    title: again ? "Look again before restarting" : `${KIND_LABEL[s.kind]} is working`,
-    // Claude and Codex both reopen their conversation (Codex: once it has a finished turn).
-    body: (again ? "Its run, its turn or its account move changed before the restart. " : "") + (what === "restart"
-      ? move
-        ? `Restart it? ${busy ? "Its current turn is lost, and it" : "It"} moves to ${move.to}: a new conversation there (its memory/ notes come along).`
-        : `Restart it? ${busy ? "Its current turn is lost; it" : "It"} reopens the same conversation.`
+    title: again ? "Look again before restarting" : busy ? `${KIND_LABEL[s.kind]} is working` : "Start a fresh conversation?",
+    body: (again ? "Its run or settings changed before the restart. " : "") + (what === "restart"
+      ? `Restart it? ${busy ? "Its current turn is lost. " : ""}` + (move
+        ? `It moves to ${move.to} and starts a new conversation there. Its memory/ notes come along.`
+        : fresh ?? "It reopens the same conversation.")
       : "Stop its current turn?"),
     confirmLabel: what === "restart" ? "Restart" : "Interrupt",
     danger: true,

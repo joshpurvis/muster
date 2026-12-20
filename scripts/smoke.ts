@@ -1218,7 +1218,7 @@ done
   ok((await Deno.readTextFile(`${DATA}/agents/ada/CLAUDE.md`)).includes("Reviews diffs."), "persona written to CLAUDE.md");
   const cody = await c.call("agent.create", { name: "cody", kind: "codex" });
   ok(cody.accepts_origins.join() === "human,schedule,webhook" && await exists(`${DATA}/agents/cody/AGENTS.md`), "a codex agent accepts every origin, AGENTS.md");
-  ok(cody.lead === false && cody.switch_kinds.length === 0, "Codex starts without lead or kind switching");
+  ok(cody.lead === false && cody.switch_kinds.join() === "claude,antigravity,codex", "Codex starts without lead and supports switching");
   const leadArgs = ["agent", "edit", "cody", "--lead"];
   const denied = await cli([...leadArgs, "on"], { ...ENV, MUSTER_SESSION_ID: "3" });
   ok(!denied.success && dec.decode(denied.stderr).includes("only the human"), "a session cannot grant Codex lead");
@@ -1230,7 +1230,7 @@ done
     const result = await cli([...leadArgs, value], ENV);
     ok(result.success, `owner's CLI sets Codex --lead ${value}: ${dec.decode(result.stderr)}`);
     const saved = (await c.call("agent.list")).find((a: Json) => a.id === cody.id);
-    ok(saved.lead === (value === "on") && saved.switch_kinds.length === 0, "lead changes without kind switching");
+    ok(saved.lead === (value === "on") && saved.switch_kinds.join() === cody.switch_kinds.join(), "lead changes preserve switch options");
   }
   await c.call("agent.create", { name: "ADA" }).then(
     () => ok(false, "agent names are unique case-insensitively"),

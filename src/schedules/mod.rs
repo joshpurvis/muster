@@ -1914,7 +1914,9 @@ pub fn remove_for_agent(hub: &Hub, agent_id: i64) {
 
 /// An agent's record changed (its provider: whether its schedules expire): tell clients.
 pub fn agent_changed(hub: &Hub, agent_id: i64) {
-    for s in hub.schedules.list().into_iter().filter(|s| s.agent_id == agent_id) {
+    for s in hub.schedules.list().into_iter().filter(|s|
+        s.agent_id == agent_id || step_agents(s.then.as_ref()).contains(&agent_id))
+    {
         publish(hub, &s);
     }
     hub.schedules.wake.notify_one();

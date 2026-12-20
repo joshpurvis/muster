@@ -290,8 +290,25 @@ pub fn extract_headers(h: &HeaderMap) -> ReqHeaders {
 
 tokio::task_local! {
     /// The TCP peer of the `/mcp` request being handled, for tools that check which program
-    /// called them (`start_fresh`: only the caller session's own processes).
+    /// called them (`start_fresh` and `merge_pr`).
     pub static PEER: Option<std::net::SocketAddr>;
+}
+
+/// A session token may be readable by other processes of the same user. Sensitive
+/// tools also require evidence that the TCP connection belongs to the calling run.
+pub(crate) fn own_processes(peer: Option<std::net::SocketAddr>, port: u16, pid: Option<u32>) -> Result<(), String> {
+    let (Some(peer), Some(pid)) = (peer, pid) else {
+        return Err("Muster can't tell which program made this call, so it can't be sure it is your own".into());
+    };
+    let server = std::net::SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), port);
+    let roots = std::collections::HashSet::from([pid]);
+    // A non-isolated terminal host can put every session in one cgroup distinct
+    // from the daemon's. Only a visible holder in the caller's process tree proves ownership.
+    match crate::server::connection_holder_seen(peer, server, &roots, &[]) {
+        crate::server::Holder::Inside(_) => Ok(()),
+        crate::server::Holder::Outside => Err("this call doesn't come from your own session's processes".into()),
+        crate::server::Holder::Unknown(why) => Err(format!("Muster can't tell which program made this call ({why})")),
+    }
 }
 
 async fn handle_post<B: Backend>(

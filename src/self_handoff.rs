@@ -26,7 +26,7 @@
 //!   agent's tab (`channel.timeline`, data `self_handoff`); a finished or failed one is a notice too.
 //! - Codex agents: not supported yet (granting and asking are refused).
 //!
-//! - Only the caller session's own processes may ask (`own_processes`): a session's token sits in
+//! - Only the caller session's own processes may ask (`mcp::own_processes`): a session's token sits in
 //!   files other programs of the user can read.
 //! - `/clear` and the prompt are queued together, the prompt held at the head of the queue until
 //!   Claude's new conversation starts, so nothing queued meanwhile goes first
@@ -278,32 +278,14 @@ fn record(hub: &Hub, channel: Option<ChannelId>, session: Option<SessionId>, lev
     hub.log_event(channel, session, EventKind::System, json!({ "text": text, "level": level, "self_handoff": d }));
 }
 
-/// Is the `/mcp` request being handled made by session `s`'s own processes (`mcp::PEER`)? A
-/// session's token sits in a file other agents of the same user could read: this keeps one
-/// from resetting another with it. Ok when the call didn't come over HTTP (in-process).
-fn own_processes(hub: &Hub, s: &SessionInfo) -> Result<(), String> {
-    let Ok(peer) = crate::mcp::PEER.try_with(|p| *p) else { return Ok(()) };
-    let (Some(peer), Some(pid)) = (peer, s.pid) else {
-        return Err("Muster can't tell which program made this call, so it can't be sure it is your own".into());
-    };
-    let server = std::net::SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), hub.port());
-    let roots = std::collections::HashSet::from([pid]);
-    let cgroups = crate::server::session_cgroups(std::iter::once(pid));
-    match crate::server::connection_holder_seen(peer, server, &roots, &cgroups) {
-        crate::server::Holder::Inside(_) => Ok(()),
-        crate::server::Holder::Outside => Err("this call doesn't come from your own session's processes: only an agent \
-            itself can ask for its fresh start, from its own terminal".into()),
-        crate::server::Holder::Unknown(why) => Err(format!("Muster can't tell which program made this call ({why})")),
-    }
-}
-
 /// `start_fresh` from session `caller`: check it, and on success start the handoff in the
 /// background (it waits for the turn that asked to end). What the tool answers.
 pub fn request(hub: &Arc<Hub>, caller: SessionId, file: &str) -> anyhow::Result<Value> {
     let session = hub.session(caller).ok_or_else(|| anyhow::anyhow!("calling session no longer exists"))?;
     let agent = hub.agents().by_session(caller);
     let now = now_ms();
-    let own = own_processes(hub, &session);
+    let own = crate::mcp::PEER.try_with(|peer| crate::mcp::own_processes(*peer, hub.port(), session.pid))
+        .unwrap_or(Ok(())); // In-process calls have no HTTP peer.
     let checked = {
         let mut pending = hub.agents().self_handoff.pending.lock();
         let waiting = agent.as_ref().is_some_and(|a| pending.contains_key(&a.id));
@@ -620,7 +602,7 @@ mod tests {
             asleep_at: None,
             self_handoff: true,
             self_handoff_at: None,
-            tools_up_front: false, lead: false, spawn_workspaces: Vec::new(),
+            tools_up_front: false, lead: false, merge_pr: false, spawn_workspaces: Vec::new(),
         }
     }
 

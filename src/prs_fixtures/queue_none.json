@@ -1,1 +1,1 @@
-{"data":{"repository":{"pullRequest":{"isMergeQueueEnabled":false,"isInMergeQueue":false}}}}
+{"data":{"repository":{"pullRequest":{"isMergeQueueEnabled":false,"isInMergeQueue":false,"state":"OPEN","isDraft":false,"headRefOid":"48dfa61af872fdf6d21c1e80ced33fdd50948ace","baseRefName":"trunk","url":"https://github.com/acme/notes-app/pull/15068"}}}}

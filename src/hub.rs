@@ -308,6 +308,8 @@ struct SessEntry {
     pty: Option<Arc<PtySession>>,
     /// Generation of the process being started / running.
     generation: u64,
+    /// Main prompt/stop boundaries even when the displayed state stays Working.
+    turn_seq: u64,
     /// Exit reported before the PTY was installed (process died instantly).
     early_exit: Option<i32>,
     last_hook_at: i64,
@@ -522,6 +524,8 @@ pub struct Hub {
     tx: broadcast::Sender<ServerEvent>,
     inner: Mutex<Inner>,
     pub(crate) detector: Mutex<crate::detect::Progress>,
+    /// Mutually exclusive lead merges and card posts. Never hold the mutex across GitHub I/O.
+    pub(crate) pr_claims: Mutex<HashSet<(String, u64)>>,
     generation_floor: u64,
     terminal_records: Mutex<BTreeMap<SessionId, StoredTerminal>>,
     retire_signalled: Mutex<BTreeSet<RunId>>,
@@ -960,6 +964,7 @@ impl Hub {
             inner.sessions.insert(
                 info.id,
                 SessEntry {
+                    turn_seq: 0,
                     info,
                     extra_args,
                     token,
@@ -1051,6 +1056,7 @@ impl Hub {
             mcp: Mutex::new(None),
             state_seq,
             detector: Mutex::new(crate::detect::Progress::load(&store)),
+            pr_claims: Mutex::default(),
             store,
             tx,
             inner: Mutex::new(inner),
@@ -1628,6 +1634,14 @@ impl Hub {
         }
         self.inner.lock().tokens.get(token).copied()
     }
+    /// Identity and generation of a running terminal, excluding pending launches.
+    pub(crate) fn live_session_run(&self, id: SessionId) -> Option<(SessionInfo, u64, u64)> {
+        let g = self.inner.lock();
+        let entry = g.sessions.get(&id)?;
+        (entry.info.state != AgentState::Exited && !entry.unverified_working && entry.pty.as_ref()?.is_alive())
+            .then(|| (entry.info.clone(), entry.generation, entry.turn_seq))
+    }
+
     /// Live (running) session ids.
     pub fn live_session_ids(&self) -> Vec<SessionId> {
         self.inner
@@ -2276,6 +2290,11 @@ impl Hub {
         let Some(entry) = g.sessions.get_mut(&id) else { return };
         entry.generation = terminal.generation;
         self.set_pty(id, entry, Some(terminal));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn register_hook_for_test(&self, token: &str, id: SessionId) {
+        self.inner.lock().tokens.insert(token.into(), id);
     }
 
     #[cfg(test)]
@@ -3602,6 +3621,7 @@ impl Hub {
             g.sessions.insert(
                 id,
                 SessEntry {
+                    turn_seq: 0,
                     info,
                     extra_args: stored.extra_args,
                     token: None,
@@ -5176,6 +5196,12 @@ impl Hub {
             let fx = self.agents.on_hook_session_checkpoint(&self.store, &entry.info, event, &payload,
                 cursor, Some((&info, &runtime)), callback.as_ref(), arrival)?;
             if fx.duplicate { return Ok(()) }
+            if !change.child && !crate::quiet::subagent_hook(&payload)
+                && (matches!(event, "UserPromptSubmit" | "SessionStart" | "SessionEnd" | "Stop" | "StopFailure")
+                    || runtime.conversation != entry.conversation)
+            {
+                entry.turn_seq += 1;
+            }
             let changed = info.state_seq != entry.info.state_seq || info.subagents != entry.info.subagents
                 || info.background != entry.info.background
                 || info.last_turn_at != entry.info.last_turn_at;
@@ -6088,7 +6114,7 @@ mod tests {
                     session_id: Some(2),
                     resume_id: None,
                     created_at: 0,
-                    autostart: false, sleep_after_min: None, asleep_at: None, self_handoff: false, self_handoff_at: None, tools_up_front: false, lead: false, spawn_workspaces: Vec::new(),
+                    autostart: false, sleep_after_min: None, asleep_at: None, self_handoff: false, self_handoff_at: None, tools_up_front: false, lead: false, merge_pr: false, spawn_workspaces: Vec::new(),
                 })
                 .unwrap();
         })
@@ -6942,7 +6968,7 @@ mod tests {
                 account_profile_id: None, provider: Provider::OpenRouter, id: 0, name: "ada".into(),
                 kind: SessionKind::Claude, model: None, effort: None, persona: String::new(), home_dir: "/x".into(), working_location: Default::default(), reset_on_next_start: false, handoff: None,
                 permissions: Permissions::default(), accepts_origins: crate::agents::default_accepts(SessionKind::Claude),
-                channel_id: Some(1), session_id: Some(2), resume_id: None, created_at: 0, autostart: false, sleep_after_min: None, asleep_at: None, self_handoff: false, self_handoff_at: None, tools_up_front: false, lead: false, spawn_workspaces: Vec::new(),
+                channel_id: Some(1), session_id: Some(2), resume_id: None, created_at: 0, autostart: false, sleep_after_min: None, asleep_at: None, self_handoff: false, self_handoff_at: None, tools_up_front: false, lead: false, merge_pr: false, spawn_workspaces: Vec::new(),
             }).unwrap();
             store.save_terminal(2, record).unwrap();
         };
@@ -7887,7 +7913,7 @@ mod tests {
                     kind: SessionKind::Codex, model: None, effort: None, persona: String::new(),
                     home_dir: "/x".into(), working_location: Default::default(), reset_on_next_start: false, handoff: None, permissions: Permissions::default(),
                     accepts_origins: crate::agents::default_accepts(SessionKind::Codex),
-                    channel_id: Some(1), session_id: Some(3), resume_id: None, created_at: 0, autostart: false, sleep_after_min: None, asleep_at: None, self_handoff: false, self_handoff_at: None, tools_up_front: false, lead: false, spawn_workspaces: Vec::new(),
+                    channel_id: Some(1), session_id: Some(3), resume_id: None, created_at: 0, autostart: false, sleep_after_min: None, asleep_at: None, self_handoff: false, self_handoff_at: None, tools_up_front: false, lead: false, merge_pr: false, spawn_workspaces: Vec::new(),
                 }).unwrap();
             }
         });
@@ -8435,7 +8461,7 @@ mod tests {
             kind: SessionKind::Codex, model: None, effort: None, persona: String::new(),
             home_dir: "/x".into(), working_location: Default::default(), reset_on_next_start: false, handoff: None, permissions: Permissions::default(),
             accepts_origins: crate::agents::default_accepts(SessionKind::Codex),
-            channel_id: None, session_id: None, resume_id: resume.map(Into::into), created_at: 0, autostart: false, sleep_after_min: None, asleep_at: None, self_handoff: false, self_handoff_at: None, tools_up_front: false, lead: false, spawn_workspaces: Vec::new(),
+            channel_id: None, session_id: None, resume_id: resume.map(Into::into), created_at: 0, autostart: false, sleep_after_min: None, asleep_at: None, self_handoff: false, self_handoff_at: None, tools_up_front: false, lead: false, merge_pr: false, spawn_workspaces: Vec::new(),
         };
         let legacy = store.insert_agent(&agent("old", Some("th-title"))).unwrap();
         let confirmed = store.insert_agent(&agent("new", Some("th-1"))).unwrap();

@@ -33,6 +33,9 @@ pub trait Backend: Send + Sync + 'static {
     fn pr_tool(&self, _caller: SessionId, _name: &str, _args: serde_json::Value) -> anyhow::Result<serde_json::Value> {
         anyhow::bail!("pull request cards unavailable in this backend")
     }
+    fn merge_pr(&self, _caller: SessionId, _args: serde_json::Value) -> impl Future<Output = anyhow::Result<serde_json::Value>> + Send {
+        async { anyhow::bail!("lead merges unavailable in this backend") }
+    }
     /// Persistent application guard state; absent in pure protocol fixtures.
     fn guard_store(&self) -> Option<crate::store::Store> { None }
     fn session_by_token(&self, token: &str) -> Option<SessionId>;
@@ -163,6 +166,9 @@ impl Backend for HubBackend {
     }
     fn pr_tool(&self, caller: SessionId, name: &str, args: serde_json::Value) -> anyhow::Result<serde_json::Value> {
         crate::prs::tool(&self.0, caller, name, args)
+    }
+    async fn merge_pr(&self, caller: SessionId, args: serde_json::Value) -> anyhow::Result<serde_json::Value> {
+        crate::prs::lead_merge(&self.0, crate::prs::gh(&self.0), caller, args).await
     }
     fn guard_store(&self) -> Option<crate::store::Store> { Some(self.0.store().clone()) }
     fn antigravity_messaging(&self) -> bool {

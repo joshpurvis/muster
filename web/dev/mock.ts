@@ -629,6 +629,7 @@ interface MockAgent {
   /** Muster's message tools load up front in its sessions (src/mcp/tools.rs `UP_FRONT`). */
   tools_up_front: boolean;
   lead: boolean;
+  merge_pr: boolean;
   /** Workspaces besides its own it may start sessions in (src/agents.rs `Agent::spawn_workspaces`). */
   spawn_workspaces: number[];
 }
@@ -791,6 +792,7 @@ function newAgent(p: any): MockAgent {
     self_handoff_at: null,
     tools_up_front: false,
     lead: false,
+    merge_pr: false,
     spawn_workspaces: [],
   };
   agentList.push(a);
@@ -1551,6 +1553,8 @@ async function agentMethod(method: string, p: any): Promise<unknown> {
         a.spawn_workspaces = list;
       }
       if ("lead" in p) a.lead = !!p.lead;
+      if (p.merge_pr && !a.lead) throw new Error("Merge plumbing PRs requires a Lead agent");
+      a.merge_pr = a.lead && (p.merge_pr ?? a.merge_pr);
       if ("permissions" in p) {
         a.permissions = { ...a.permissions, ...p.permissions };
         if (permissions) permissions = { ...permissions, ...p.permissions };

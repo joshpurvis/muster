@@ -236,6 +236,8 @@ pub struct Agent {
     /// like the human's by accept lists (`sending_prov`). Off by default for every kind.
     /// Only the human can turn it on (`check_lead`).
     pub lead: bool,
+    /// Separate owner grant for direct GitHub merges, effective only while a lead.
+    pub merge_pr: bool,
     /// Workspaces besides its own that this agent may start sessions in (MCP `spawn_session` with
     /// `new_channel.workspace`, or a `channel_id` there), and reach the sessions it started there
     /// (`mcp::tools::started_there`). Empty by default; a workspace is added only by a click in
@@ -340,7 +342,7 @@ fn can_switch_kind(kind: SessionKind) -> bool {
     matches!(kind, SessionKind::Claude | SessionKind::Antigravity | SessionKind::Codex)
 }
 
-/// May this agent pass scheduled work on as `Origin::Lead`?
+/// Has the human granted this agent the lead role?
 pub fn is_lead(a: &Agent) -> bool {
     a.lead && can_lead(a.kind)
 }
@@ -405,6 +407,7 @@ pub fn persona_text_for(a: &Agent) -> String {
     }
     if is_lead(a) {
         t.push_str(LEAD_SECTION);
+        if a.merge_pr { t.push_str(MERGE_PR_SECTION); }
     }
     t
 }
@@ -419,6 +422,11 @@ pub const LEAD_SECTION: &str = "\n## Lead agent\n\n\
      Each message still counts one hop, and a chain ends after 8. Work a trigger started \
      (origin=webhook) keeps the usual rules, and no scheduled work, yours or what it reaches, can set \
      reminders or schedules.\n";
+
+pub const MERGE_PR_SECTION: &str = "\n## Merge plumbing PRs\n\n\
+     Only on human-origin turns may you use `merge_pr` for plumbing PRs without an active card. \
+     Give the exact pushed commit, target branch and a short reason. If the result is unknown, \
+     check GitHub before retrying.\n";
 
 /// How a Claude or Codex agent answers a Muster message and follows up later.
 const ANSWER_FINAL_MESSAGE: &str = "Answer in your final message for this turn. A waiting ask returns it. Otherwise a Claude sender \
@@ -1499,6 +1507,7 @@ impl Registry {
         a.self_handoff = next.self_handoff;
         a.tools_up_front = next.tools_up_front;
         a.lead = next.lead;
+        a.merge_pr = next.merge_pr;
         a.spawn_workspaces = next.spawn_workspaces.clone();
         if a.kind != next.kind {
             a.resume_id = None;
@@ -2126,7 +2135,7 @@ pub fn create(hub: &Hub, req: NewAgent) -> anyhow::Result<Agent> {
             asleep_at: None,
             self_handoff: false,
             self_handoff_at: None,
-            tools_up_front: false, lead: false, spawn_workspaces: Vec::new(),
+            tools_up_front: false, lead: false, merge_pr: false, spawn_workspaces: Vec::new(),
         },
     )?;
     publish(hub, &a);
@@ -2224,6 +2233,8 @@ pub struct AgentUpdate {
     /// scheduled or triggered work. Turning it off works from anywhere.
     #[serde(default)]
     pub lead: Option<bool>,
+    #[serde(default)]
+    pub merge_pr: Option<bool>,
     /// The whole list of workspaces it may start sessions in (`Agent::spawn_workspaces`). Adding
     /// one takes a click in Muster's window; a shorter list works from anywhere.
     #[serde(default)]
@@ -2428,6 +2439,10 @@ pub fn switch_permissions(p: Permissions, from: SessionKind, to: SessionKind) ->
 fn switch_kind(next: &mut Agent, to: SessionKind) {
     let from = next.kind;
     next.kind = to;
+    if !can_lead(to) {
+        next.lead = false;
+        next.merge_pr = false;
+    }
     next.resume_id = None;
     next.provider = Provider::Subscription;
     next.reset_on_next_start = true;
@@ -2486,6 +2501,9 @@ fn historical_section(heading: &str, body: &str, current: &str, kind: SessionKin
         "Memory" => body == OLD_MEMORY_INSTRUCTION,
         "Schedules" => kind != SessionKind::Antigravity && body == current.replace("Muster's sidebar", "the Agents panel"),
         "Links" => body == current.replace(" in your replies,", ",").replace(" in Muster's terminal", ""),
+        // The first development build appended these words to the lead section itself.
+        "Lead agent" if body == format!("{current} Only on human-origin turns may you use `merge_pr` for plumbing PRs \
+            without an active card. Give the exact pushed commit, target branch and a short reason.") => true,
         "Lead agent" if kind == SessionKind::Claude => {
             let old = current.replace("message other agents", "message Claude agents");
             body == old || body == old.replace(", with wake=true: a message that waits for a later turn is refused there", "")
@@ -2817,6 +2835,12 @@ pub fn update_full(hub: &Hub, req: AgentUpdate, outside: bool) -> anyhow::Result
         }
         next.lead = on;
     }
+    if let Some(on) = req.merge_pr {
+        anyhow::ensure!(!on || req.by_owner, "only the human can grant Merge plumbing PRs in Edit agent or with --merge-pr on outside Muster");
+        anyhow::ensure!(!on || is_lead(&next), "Merge plumbing PRs requires a Lead agent");
+        next.merge_pr = on;
+    }
+    if !is_lead(&next) { next.merge_pr = false; }
     if let Some(list) = req.spawn_workspaces {
         next.spawn_workspaces = check_spawn_workspaces(hub, &cur, list, req.by_owner && !outside)?;
     }
@@ -2833,10 +2857,12 @@ pub fn update_full(hub: &Hub, req: AgentUpdate, outside: bool) -> anyhow::Result
     }
     // The persona file tells a promoted agent about its fresh start or its lead role, so it
     // follows the right.
-    let changed = next.kind != cur.kind || persona_supplied || next.self_handoff != cur.self_handoff || next.lead != cur.lead;
-    let only_revokes = (cur.lead && !next.lead || cur.self_handoff && !next.self_handoff)
+    let changed = next.kind != cur.kind || persona_supplied || next.self_handoff != cur.self_handoff || next.lead != cur.lead
+        || next.merge_pr != cur.merge_pr;
+    let only_revokes = (cur.lead && !next.lead || cur.merge_pr && !next.merge_pr || cur.self_handoff && !next.self_handoff)
         && next == Agent {
             lead: cur.lead && next.lead,
+            merge_pr: cur.merge_pr && next.merge_pr,
             self_handoff: cur.self_handoff && next.self_handoff,
             ..cur.clone()
         };
@@ -2909,6 +2935,9 @@ pub fn widens_unattended(hub: &Hub, cur: &Agent, next: &Agent) -> Option<String>
     let unattended = |o: &Origin| matches!(o, Origin::Schedule | Origin::Webhook);
     // check_lead already requires the owner. With either tick still on, only the window
     // shows the accepted origins alongside the authority the owner is granting.
+    if !cur.merge_pr && next.merge_pr && next.accepts_origins.iter().any(unattended) {
+        return Some(format!("{} accepts scheduled or triggered work. Grant Merge plumbing PRs in Muster's window under Edit agent → More options.", next.name));
+    }
     if !cur.lead && next.lead && next.accepts_origins.iter().any(unattended) {
         return Some(format!(
             "{} accepts scheduled or triggered work. To make it a lead agent, review Schedule and Webhook in \
@@ -4687,6 +4716,7 @@ pub fn agent_json(b: &Agent, session: Option<&SessionInfo>) -> Value {
         "self_handoff_at": b.self_handoff_at,
         "tools_up_front": b.tools_up_front,
         "lead": b.lead,
+        "merge_pr": b.merge_pr,
         "can_lead": can_lead(b.kind),
         // Workspaces besides its own it may start sessions in (Edit agent, "May start sessions in").
         "spawn_workspaces": b.spawn_workspaces,
@@ -5491,9 +5521,26 @@ mod tests {
             assert!(!base.contains("## Lead agent"));
             a.lead = true;
             assert!(is_lead(&a), "{kind:?}");
-            assert_eq!(persona_text_for(&a), format!("{base}{LEAD_SECTION}"));
+            let old = format!("{base}{LEAD_SECTION}");
+            assert_eq!(persona_text_for(&a), old);
+            assert!(only_generated_changes(&old, &old, &a.persona, kind));
+            let preview = format!("{} Only on human-origin turns may you use `merge_pr` for plumbing PRs \
+                without an active card. Give the exact pushed commit, target branch and a short reason.", old.trim_end());
+            assert!(only_generated_changes(&preview, &old, &a.persona, kind));
+            a.merge_pr = true;
+            let granted = persona_text_for(&a);
+            assert_eq!(granted, format!("{old}{MERGE_PR_SECTION}"));
+            assert!(only_generated_changes(&old, &granted, &a.persona, kind));
+            assert!(only_generated_changes(&granted, &granted, &a.persona, kind));
+            assert!(!only_generated_changes(&format!("{granted}Extra instructions"), &granted, &a.persona, kind));
+            let mut switched = a.clone();
+            switch_kind(&mut switched, SessionKind::Shell);
+            assert!(!switched.lead && !switched.merge_pr);
+            a.lead = false;
+            assert_eq!(persona_text_for(&a), base);
         }
         assert!(!can_lead(SessionKind::Shell));
+        assert!(!LEAD_SECTION.contains("merge_pr"));
         assert!(!LEAD_SECTION.contains("Claude"), "nothing in it is Claude's alone");
     }
 
@@ -5570,7 +5617,7 @@ mod tests {
             session_id: Some(9),
             resume_id: None,
             created_at: 0,
-            autostart: false, sleep_after_min: None, asleep_at: None, self_handoff: false, self_handoff_at: None, tools_up_front: false, lead: false, spawn_workspaces: Vec::new(),
+            autostart: false, sleep_after_min: None, asleep_at: None, self_handoff: false, self_handoff_at: None, tools_up_front: false, lead: false, merge_pr: false, spawn_workspaces: Vec::new(),
         }
     }
 

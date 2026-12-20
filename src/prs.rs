@@ -2,6 +2,8 @@
 //! merge"): an agent posts a card for a pull request it wants merged; the human merges it with a
 //! click in Muster's window, and Muster's own code (never a model) does the merge.
 //!
+//! - `lead_merge` shares the GitHub engine with card clicks for human-origin lead work.
+//!   It cannot merge through a card and records every attempt in a separate audit.
 //! - `post_pr` checks the card (every problem listed at once), copies its pictures into Muster's
 //!   data directory (a rebuild in the agent's folder can't swap them later), and stores it. It
 //!   doesn't call GitHub: posting stays fast and works offline. Posting the same pull request again
@@ -21,6 +23,9 @@
 //!   the card's `outbox`, stored first, then delivered as an answer to a question is
 //!   (src/relay.rs): to the posting agent by name, else its session, else its lead; a restart
 //!   finishes it.
+
+mod lead;
+pub use lead::{LeadAttempt, lead_merge};
 
 use crate::questions::{Cell, Costs, Focus, matrix_optional, matrix_text, require_changes};
 use std::sync::Arc;
@@ -749,6 +754,7 @@ pub fn post(hub: &Hub, caller: SessionId, args: Value) -> anyhow::Result<Value> 
     let new: NewPr = serde_json::from_value(args.clone()).map_err(|e| anyhow::anyhow!("{e}"))?;
     let c = check(new).map_err(|problems| anyhow::anyhow!(
         "Muster refused the card. Fix all of these and post it again:\n- {}", problems.join("\n- ")))?;
+    let _claim = PrClaim::take(hub, &c.repo, c.number)?;
     let rewrite = crate::card_writer::prepare(hub, args)?;
     let route = agents::outgoing(hub.agents().prov(caller));
     let now = now_ms();
@@ -1259,7 +1265,7 @@ fn same_pr(url: &str, repo: &str, number: u64) -> bool {
 }
 
 /// gh's words as the poster gets them: the first line, without gh's suggestions of other flags
-/// (`--admin`, `--auto`: only the human's click merges). The card keeps them whole for the human.
+/// (`--admin`, `--auto`: never used for a card). The card keeps them whole for the human.
 fn said_to_poster(said: &str) -> String {
     let first = said.lines().map(str::trim).find(|l| !l.is_empty() && !l.contains("--admin") && !l.contains("--auto")).unwrap_or("");
     clip(first, 300)
@@ -1375,109 +1381,137 @@ pub fn merge(hub: &Arc<Hub>, gh: Arc<Gh>, id: i64, sha: &str, base: &str, post: 
     Ok(view(&pr))
 }
 
+/// Hold the key, not a lock, for the lifetime of a post or lead merge. A human merge
+/// already has an open card, which excludes a lead merge until its result is recorded.
+struct PrClaim<'a>(&'a Hub, (String, u64));
+
+impl<'a> PrClaim<'a> {
+    fn take(hub: &'a Hub, repo: &str, number: u64) -> anyhow::Result<Self> {
+        let key = (repo.to_ascii_lowercase(), number);
+        anyhow::ensure!(hub.pr_claims.lock().insert(key.clone()), "a merge or card post for {repo} #{number} is already in progress");
+        Ok(Self(hub, key))
+    }
+}
+
+impl Drop for PrClaim<'_> {
+    fn drop(&mut self) { self.0.pr_claims.lock().remove(&self.1); }
+}
+
+enum MergeOutcome {
+    Merged(Read),
+    Failed(Ending, String, Option<String>, Option<Read>),
+}
+
+/// Both paths share every GitHub check, the sole write and result verification. The
+/// caller must claim the PR before entry and confirm its authority at the write boundary.
+async fn checked_merge(gh: &Arc<Gh>, repo: &str, number: u64, sha: &str, base: &str,
+    before_write: impl FnOnce(Read, Verdict) -> anyhow::Result<()> + Send + 'static) -> anyhow::Result<MergeOutcome> {
+    use MergeOutcome::{Merged, Failed};
+    let read = match read_gh(gh, repo, number).await {
+        Err(e) => return Ok(Failed(Ending::Refused, "Muster couldn't read the pull request on GitHub".into(), Some(e.text), None)),
+        Ok(read) => read,
+    };
+    let v = verdict(&read, sha);
+    let blocked = if let Some(reason) = v.reason.clone() {
+        Some((reason, None))
+    } else if !same_pr(&read.url, repo, number) {
+        Some((format!("GitHub knows it by another name now ({}); post the card again with that name", read.url), None))
+    } else if read.base != base {
+        Some((format!("its base branch changed to {} since you looked (you saw {})", read.base, base), None))
+    } else {
+        // 2. A pull request that merges through a merge queue: gh would queue it or turn on
+        // auto-merge (GitHub then merges it later, its own way), not merge it now.
+        let (g, target) = (gh.clone(), repo.to_string());
+        let unread = "Muster couldn't check on GitHub whether it merges through a merge queue".to_string();
+        match tokio::task::spawn_blocking(move || g.queue(&target, number)).await {
+            Ok(Ok(q)) => {
+                let reason = if q.is_merge_queue_enabled || q.is_in_merge_queue {
+                    Some("it merges through a merge queue on GitHub, which Muster doesn't use: merge it there")
+                } else if q.state != "OPEN" { Some("the pull request is no longer open") }
+                else if q.is_draft { Some("the pull request is now a draft") }
+                else if q.head_ref_oid != sha { Some("the head commit changed during the queue check") }
+                else if q.base_ref_name != base { Some("the base branch changed during the queue check") }
+                else if !same_pr(&q.url, repo, number) { Some("the PR URL changed during the queue check") }
+                else { None };
+                reason.map(|r| (r.to_string(), None))
+            }
+            Ok(Err(e)) => Some((unread, Some(gh_words(&e)))),
+            Err(e) => Some((unread, Some(e.to_string()))),
+        }
+    };
+    if let Some((reason, said)) = blocked {
+        return Ok(Failed(Ending::Refused, reason, said, Some(read)));
+    }
+    // 3. Recheck authority inside the blocking worker, after any wait for a thread.
+    let (g, target, s) = (gh.clone(), repo.to_string(), sha.to_string());
+    let out = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+        before_write(read, v)?;
+        Ok(g.merge(&target, number, &s))
+    }).await.unwrap_or_else(|e| Ok(Err((GhError::Other(format!("the merge call stopped: {e}")), true))))?;
+    // 4. Read it back (GitHub may take a moment to show it merged).
+    let mut back = read_gh(gh, repo, number).await;
+    for _ in 1..RESULT_READS {
+        if matches!(out, Err((_, false))) || matches!(&back, Ok(r) if r.state == "MERGED" && r.head_sha == sha) { break }
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        back = read_gh(gh, repo, number).await;
+    }
+    Ok(match back {
+        Ok(r) if r.state == "MERGED" && r.head_sha == sha => Merged(r),
+        Ok(r) => match out {
+            Err((e, false)) => {
+                let reason = match verdict(&r, sha).reason {
+                    Some(why) if r.state != "MERGED" => why,
+                    _ => "GitHub refused the merge".to_string(),
+                };
+                Failed(Ending::Refused, reason, Some(gh_words(&e)), Some(r))
+            }
+            other => {
+                let said = other.err().map(|(e, _)| gh_words(&e));
+                let reason = if r.state == "MERGED" { "GitHub reports a different merged head" }
+                    else if said.is_some() { "gh did not confirm the outcome. Inspect GitHub before retrying" }
+                    else { "GitHub accepted the merge but hasn't merged it (it may have queued it or turned on auto-merge)" };
+                Failed(Ending::Unknown, reason.into(), said, Some(r))
+            }
+        },
+        Err(e) => {
+            let said = Some(out.err().map(|(o, _)| gh_words(&o)).unwrap_or(e.text));
+            Failed(Ending::Unknown, "Muster couldn't read the result back from GitHub; Check again shows whether it merged".into(), said, None)
+        }
+    })
+}
+
 /// The merge itself: read, check (the four rules, the base the human saw, no merge queue), `gh
 /// pr merge`, read back. The card is Merging throughout.
 async fn run_merge(hub: &Arc<Hub>, gh: &Arc<Gh>, id: i64) -> anyhow::Result<Pr> {
     let pr = hub.store().pr(id)?.context("the card is gone")?;
     let tried = pr.merge.clone().context("the card has no merge under way")?;
     let sha = tried.sha.clone();
-    let finish = |hub: &Arc<Hub>, edit: Box<dyn FnOnce(&mut Pr) + Send>| -> anyhow::Result<Pr> {
-        let (pr, ()) = hub.store().update_pr(id, |p| {
-            if p.status == Status::Merging { edit(p) }
+    let owner = hub.clone();
+    let outcome = checked_merge(gh, &pr.repo, pr.number, &sha, &tried.base, move |read, v| {
+        let (stored, ()) = owner.store().update_pr(id, |p| {
+            anyhow::ensure!(p.status == Status::Merging, "the card is no longer being merged");
+            p.github = Some(read);
+            p.verdict = Some(v);
+            if let Some(m) = p.merge.as_mut() { m.sent_at = Some(now_ms()); }
             Ok(())
         })?;
-        publish(hub, &pr);
-        Ok(pr)
-    };
-    let refuse = |reason: String, said: Option<String>, read: Option<Read>| -> Box<dyn FnOnce(&mut Pr) + Send> {
-        Box::new(move |p| refused(p, Ending::Refused, reason, said, read))
-    };
-    // 1. Read it again: every rule must pass now, whatever the tab showed.
-    let read = match read_gh(gh, &pr.repo, pr.number).await {
-        Err(e) => {
-            let pr = finish(hub, refuse("Muster couldn't read the pull request on GitHub".into(), Some(e.text), None))?;
-            send_notes(hub, id).await;
-            return Ok(pr);
+        publish(&owner, &stored);
+        Ok(())
+    }).await?;
+    let (pr, ()) = hub.store().update_pr(id, |p| {
+        if p.status == Status::Merging {
+            match outcome {
+                MergeOutcome::Merged(r) => {
+                    let commit = r.merge_commit.clone();
+                    p.github = Some(r);
+                    merged(p, commit);
+                }
+                MergeOutcome::Failed(ending, reason, said, read) => refused(p, ending, reason, said, read),
+            }
         }
-        Ok(read) => read,
-    };
-    let v = verdict(&read, &sha);
-    let blocked = if let Some(reason) = v.reason.clone() {
-        Some((reason, None))
-    } else if !same_pr(&read.url, &pr.repo, pr.number) {
-        Some((format!("GitHub knows it by another name now ({}); post the card again with that name", read.url), None))
-    } else if read.base != tried.base {
-        Some((format!("its base branch changed to {} since you looked (you saw {})", read.base, tried.base), None))
-    } else {
-        // 2. A pull request that merges through a merge queue: gh would queue it or turn on
-        // auto-merge (GitHub then merges it later, its own way), not merge it now.
-        let (g, repo, number) = (gh.clone(), pr.repo.clone(), pr.number);
-        let unread = "Muster couldn't check on GitHub whether it merges through a merge queue".to_string();
-        match tokio::task::spawn_blocking(move || g.queue(&repo, number)).await {
-            Ok(Ok((false, false))) => None,
-            Ok(Ok(_)) => Some(("it merges through a merge queue on GitHub, which Muster doesn't use: merge it there".to_string(), None)),
-            Ok(Err(e)) => Some((unread, Some(gh_words(&e)))),
-            Err(e) => Some((unread, Some(e.to_string()))),
-        }
-    };
-    if let Some((reason, said)) = blocked {
-        let pr = finish(hub, refuse(reason, said, Some(read)))?;
-        send_notes(hub, id).await;
-        return Ok(pr);
-    }
-    let (stored, ()) = hub.store().update_pr(id, |p| {
-        anyhow::ensure!(p.status == Status::Merging, "the card is no longer being merged");
-        p.github = Some(read);
-        p.verdict = Some(v);
-        if let Some(m) = p.merge.as_mut() { m.sent_at = Some(now_ms()); }
         Ok(())
     })?;
-    publish(hub, &stored);
-    // 3. The one write.
-    let (g, repo, number, s) = (gh.clone(), stored.repo.clone(), stored.number, sha.clone());
-    let out = tokio::task::spawn_blocking(move || g.merge(&repo, number, &s)).await
-        .unwrap_or_else(|e| Err((GhError::Other(format!("the merge call stopped: {e}")), true)));
-    // 4. Read it back (GitHub may take a moment to show it merged).
-    let mut back = read_gh(gh, &stored.repo, stored.number).await;
-    for _ in 1..RESULT_READS {
-        if matches!(out, Err((_, false))) || matches!(&back, Ok(r) if r.state == "MERGED") { break }
-        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-        back = read_gh(gh, &stored.repo, stored.number).await;
-    }
-    let pr = match back {
-        Ok(r) if r.state == "MERGED" && r.head_sha == sha => {
-            let commit = r.merge_commit.clone();
-            finish(hub, Box::new(move |p| {
-                p.github = Some(r);
-                merged(p, commit);
-            }))?
-        }
-        Ok(r) => match out {
-            // gh said no, and GitHub shows it unmerged: a refusal, in GitHub's words.
-            Err((e, false)) => {
-                let reason = match verdict(&r, &sha).reason {
-                    Some(why) if r.state != "MERGED" => why,
-                    _ => "GitHub refused the merge".to_string(),
-                };
-                finish(hub, refuse(reason, Some(gh_words(&e)), Some(r)))?
-            }
-            // gh timed out, or said yes and GitHub still shows it open: it may merge later.
-            other => {
-                let said = other.err().map(|(e, _)| gh_words(&e));
-                let reason = if said.is_some() { "gh didn't answer in time" } else {
-                    "GitHub accepted the merge but hasn't merged it (it may have queued it or turned on auto-merge)"
-                }.to_string();
-                finish(hub, Box::new(move |p| refused(p, Ending::Unknown, reason, said, Some(r))))?
-            }
-        },
-        Err(e) => {
-            // gh may have merged it: the next read of the card (Check again) finds out, and a
-            // merge of this commit counts as this card's (`apply_read`).
-            let said = Some(out.err().map(|(o, _)| gh_words(&o)).unwrap_or(e.text));
-            finish(hub, Box::new(move |p| refused(p, Ending::Unknown,
-                "Muster couldn't read the result back from GitHub; Check again shows whether it merged".into(), said, None)))?
-        }
-    };
+    publish(hub, &pr);
     send_notes(hub, id).await;
     Ok(hub.store().pr(id)?.unwrap_or(pr))
 }

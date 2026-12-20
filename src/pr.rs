@@ -555,6 +555,19 @@ fn pr_args_ok(repo: &str, number: u64) -> Result<(), GhError> {
     Ok(())
 }
 
+/// The last GitHub snapshot before a merge. Missing fields must fail closed.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QueueRead {
+    pub is_merge_queue_enabled: bool,
+    pub is_in_merge_queue: bool,
+    pub state: String,
+    pub is_draft: bool,
+    pub head_ref_oid: String,
+    pub base_ref_name: String,
+    pub url: String,
+}
+
 impl Gh {
     pub fn new(program: impl Into<OsString>, cwd: PathBuf) -> Gh {
         Gh { program: program.into(), cwd, view_timeout: VIEW_TIMEOUT, merge_timeout: MERGE_TIMEOUT }
@@ -564,18 +577,27 @@ impl Gh {
         self.run_timed(what, args, timeout).map_err(|(e, _)| e)
     }
 
-    /// [`Gh::run`]; the error's flag: gh was killed at the timeout (it may have done its work).
+    /// [`Gh::run`]; the error's flag: the write may have reached GitHub.
     fn run_timed(&self, what: &str, args: Vec<String>, timeout: Duration) -> Result<Vec<u8>, (GhError, bool)> {
         let c = capture_in(&self.program, &args, Some(&self.cwd), None, timeout, MAX_VIEW_OUTPUT).map_err(|e|
-            (if e.kind() == std::io::ErrorKind::NotFound { GhError::Missing } else { GhError::Other(format!("running gh: {e}")) }, false))?;
+            if e.kind() == std::io::ErrorKind::NotFound { (GhError::Missing, false) }
+            else { (GhError::Other(format!("running gh: {e}")), e.kind() != std::io::ErrorKind::PermissionDenied) })?;
         if c.timed_out { return Err((GhError::Other(format!("{what}: gh took longer than {} s", timeout.as_secs())), true)) }
-        if c.overflow { return Err((GhError::Other(format!("{what}: gh's reply is larger than {} MiB", MAX_VIEW_OUTPUT >> 20)), false)) }
+        if c.overflow { return Err((GhError::Other(format!("{what}: gh's reply is larger than {} MiB", MAX_VIEW_OUTPUT >> 20)), true)) }
         if c.code == Some(0) { return Ok(c.stdout) }
-        Err((match classify(what, None, c.code, &String::from_utf8_lossy(&c.stderr)) {
+        // A nonzero exit alone cannot prove GitHub rejected a write. Only a
+        // definite refusal or a local pre-submission failure shortens verification.
+        let stderr = String::from_utf8_lossy(&c.stderr);
+        let refused = c.code == Some(4) || (c.code == Some(1) && [
+            "the base branch policy prohibits the merge", "is not mergeable:",
+            "Head branch was modified", "Pull Request is still a draft",
+            "Pull request is in draft state", "Pull request is closed",
+        ].iter().any(|message| stderr.contains(message)));
+        Err((match classify(what, None, c.code, &stderr) {
             GhErr::Missing => GhError::Missing,
             GhErr::Auth(d) => GhError::NotSignedIn(d),
             GhErr::RateLimited(d, _) | GhErr::NotFound(d) | GhErr::Failed(d) | GhErr::TooLarge(d) => GhError::Other(d),
-        }, false))
+        }, !refused))
     }
 
     /// `gh pr view <number> --repo=<repo> --json=VIEW_FIELDS`: GitHub's own JSON, unchanged.
@@ -591,8 +613,8 @@ impl Gh {
 
     /// Whether pull request `repo` #`number` merges through a merge queue (`isMergeQueueEnabled`,
     /// what gh itself asks before a merge: there `gh pr merge` queues it or turns on auto-merge
-    /// instead of merging), and whether it is in one now. A reply without both is an error.
-    pub fn queue(&self, repo: &str, number: u64) -> Result<(bool, bool), GhError> {
+    /// instead of merging), together with the target and state at the same instant.
+    pub fn queue(&self, repo: &str, number: u64) -> Result<QueueRead, GhError> {
         pr_args_ok(repo, number)?;
         let (owner, name) = split_repo(repo).expect("checked");
         let what = format!("reading whether {repo} #{number} merges through a merge queue");
@@ -600,19 +622,17 @@ impl Gh {
             "-f".into(), format!("owner={owner}"), "-f".into(), format!("name={name}"), "-F".into(), format!("number={number}")],
             self.view_timeout)?;
         let v: Value = serde_json::from_slice(&out).map_err(|e| GhError::Other(format!("{what}: gh's reply is not JSON: {e}")))?;
-        let pr = v.pointer("/data/repository/pullRequest");
-        match (pr.and_then(|p| p.get("isMergeQueueEnabled")).and_then(Value::as_bool),
-            pr.and_then(|p| p.get("isInMergeQueue")).and_then(Value::as_bool)) {
-            (Some(enabled), Some(queued)) => Ok((enabled, queued)),
-            _ => Err(GhError::Other(format!("{what}: GitHub's reply doesn't say"))),
-        }
+        let unread = || GhError::Other(format!("{what}: GitHub's reply doesn't say"));
+        if v.get("errors").is_some_and(|e| !e.is_null()) { return Err(unread()) }
+        let pr = v.pointer("/data/repository/pullRequest").ok_or_else(unread)?;
+        serde_json::from_value(pr.clone()).map_err(|_| unread())
     }
 
     /// The one write: `gh pr merge <number> --repo=<repo> --merge --match-head-commit=<sha>`. A
     /// merge commit (never squash or rebase), the branch kept (no `--delete-branch`), never
     /// `--auto` or `--admin`; GitHub itself refuses if the head is no longer `sha`. Ok means gh
-    /// exited 0, not that it merged: the caller reads the pull request again. The error's flag: gh
-    /// was killed at the timeout, so it may have merged.
+    /// exited 0, not that it merged: the caller reads the pull request again. The error's flag means
+    /// the outcome is uncertain and needs the full readback window.
     pub fn merge(&self, repo: &str, number: u64, sha: &str) -> Result<(), (GhError, bool)> {
         pr_args_ok(repo, number).map_err(|e| (e, false))?;
         if !sha_ok(sha) { return Err((GhError::Other(format!("not a commit id: {sha:?}")), false)) }
@@ -628,7 +648,7 @@ pub fn merge_args(repo: &str, number: u64, sha: &str) -> Vec<String> {
 
 /// `Gh::queue`'s question (variables, never text in the query).
 const QUEUE_Q: &str = "query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) { \
-    pullRequest(number: $number) { isMergeQueueEnabled isInMergeQueue } } }";
+    pullRequest(number: $number) { isMergeQueueEnabled isInMergeQueue state isDraft headRefOid baseRefName url } } }";
 
 fn s<'a>(v: &'a Value, k: &str) -> &'a str { v.get(k).and_then(Value::as_str).unwrap_or("") }
 fn n(v: &Value, k: &str) -> u64 { v.get(k).and_then(Value::as_u64).unwrap_or(0) }

@@ -398,6 +398,8 @@ export interface Agent {
   tools_up_front?: boolean;
   /** A lead agent (Claude, Codex or Antigravity): what it sends from scheduled work goes as origin "lead", taken like the human's (docs/MCP.md "Lead agents"). Absent from an older backend. */
   lead?: boolean;
+  /** Owner grant for direct plumbing merges. Absent on older backends. */
+  merge_pr?: boolean;
   /** Whether this backend supports the lead role for this kind. Older backends exclude Codex. */
   can_lead?: boolean;
   /** Workspaces besides its own it may start sessions in (Edit agent, "May start sessions in";

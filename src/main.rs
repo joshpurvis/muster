@@ -692,6 +692,11 @@ enum AgentCmd {
         /// Muster's window. Otherwise use a terminal outside Muster. Anyone may turn it off.
         #[arg(long, value_name = "on|off", value_parser = ["on", "off"])]
         lead: Option<String>,
+        /// Allow this Lead agent to merge plumbing PRs on human-origin turns without a click
+        /// in any repo your gh login can merge in. Active PR cards block it. Off by default.
+        /// Only the owner can enable it. Use Edit agent if Schedule or Webhook is ticked.
+        #[arg(long, value_name = "on|off", value_parser = ["on", "off"])]
+        merge_pr: Option<String>,
         #[command(flatten)]
         perms: AgentPerms,
     },
@@ -941,6 +946,7 @@ fn agent_cmd(d: &Discovery, cmd: Cmd) -> anyhow::Result<()> {
                     self_handoff: None,
                     tools_up_front: None,
                     lead: None,
+                    merge_pr: None,
                     claude_mode: perms.claude_mode,
                     codex_sandbox: perms.codex_sandbox,
                     antigravity_mode: perms.antigravity_mode,
@@ -966,6 +972,7 @@ fn agent_cmd(d: &Discovery, cmd: Cmd) -> anyhow::Result<()> {
                 self_handoff,
                 tools_up_front,
                 lead,
+                merge_pr,
                 perms,
             } => cli::agent_edit(
                 d,
@@ -985,6 +992,7 @@ fn agent_cmd(d: &Discovery, cmd: Cmd) -> anyhow::Result<()> {
                     self_handoff: self_handoff.map(|a| a == "on"),
                     tools_up_front: tools_up_front.map(|a| a == "on"),
                     lead: lead.map(|a| a == "on"),
+                    merge_pr: merge_pr.map(|a| a == "on"),
                     claude_mode: perms.claude_mode,
                     codex_sandbox: perms.codex_sandbox,
                     antigravity_mode: perms.antigravity_mode,
@@ -2268,6 +2276,8 @@ mod tests {
     #[test]
     fn agent_lead_is_an_explicit_edit_only() {
         for value in ["on", "off"] {
+            let merge = parse(&["agent", "edit", "worker", "--merge-pr", value]).unwrap();
+            assert!(matches!(merge, Cmd::Agent { action: AgentCmd::Edit { merge_pr: Some(v), .. } } if v == value));
             let cmd = parse(&["agent", "edit", "worker", "--lead", value]).unwrap();
             assert!(matches!(cmd, Cmd::Agent { action: AgentCmd::Edit { lead: Some(v), .. } } if v == value));
         }

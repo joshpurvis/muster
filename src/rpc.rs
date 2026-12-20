@@ -305,6 +305,13 @@ async fn dispatch_inner(hub: &Arc<Hub>, who: &Principal, method: &str, params: V
         // Pull requests for the human to merge (docs/PROTOCOL.md "Pull requests to merge"): reads
         // here (the human's client reads every card; devices have no `pr.*`), plus `pr.refresh`,
         // which reads GitHub again. Posting and withdrawing are MCP tools only.
+        "pr.merges" => {
+            require_local(who, method)?;
+            #[derive(Deserialize)] #[serde(deny_unknown_fields)]
+            struct P { before: Option<i64> }
+            let p: P = parse(params)?;
+            Ok(json!({"merges": hub.store().lead_pr_merges(p.before)?}))
+        }
         "pr.list" => {
             require_local(who, method)?;
             Ok(crate::prs::list(hub)?)
@@ -1182,14 +1189,16 @@ async fn dispatch_inner(hub: &Arc<Hub>, who: &Principal, method: &str, params: V
                 from_session: Option<SessionId>,
             }
             let p: P = parse(params)?;
-            // Keys typed for an agent on a non-human chain can't drive a Claude agent, and never
-            // count as the human's input; keys from the human (or a human-rooted shell) do.
+            // Raw keys carry no provenance. Protect lead sessions on every CLI.
             let caller = caller(hub, p.from_session)?;
             // Keys from inside a Muster session (`muster keys` there) are automated input: never
             // into Antigravity while `antigravity-messaging` is off (src/agy_switch.rs); keys that
             // name no session, only when the call is shown to be the owner's.
             if let Some(target) = hub.session(p.id) {
                 check_input_destination(hub, who, via, &target, &caller).await?;
+                if hub.agents().by_session(p.id).is_some_and(|a| a.lead || a.merge_pr) {
+                    check_lead_keys(hub, who, via, target.kind, p.from_session).await?;
+                }
             }
             let chain = match caller {
                 // Keys stay on the turn's own origin, a lead's too: a lead's lifted origin is for
@@ -1203,15 +1212,8 @@ async fn dispatch_inner(hub: &Arc<Hub>, who: &Principal, method: &str, params: V
             let admitted = match chain {
                 Some(r) => {
                     let target = hub.session(p.id).ok_or_else(|| RpcError(format!("no such session: {}", p.id)))?;
-                    // Raw keys carry no route into the turn they start, so a Claude session takes
-                    // them only from the human's own chain: never from scheduled work, a lead's
-                    // passed-on work (`lead`) included.
-                    if target.kind == SessionKind::Claude && r.origin != crate::agents::Origin::Human {
-                        return Err(RpcError(format!(
-                            "you are handling an origin={} message, and keys typed into a Claude session must come from work the human started; \
-                             send a message instead (muster send, or ask_agent for an agent)",
-                            r.origin.as_str()
-                        )));
+                    if target.kind == SessionKind::Claude || hub.agents().by_session(p.id).is_some_and(|a| a.lead || a.merge_pr) {
+                        require_human_keys(target.kind, r.origin)?;
                     }
                     crate::mcp::guard::check_session_route(target.kind, r.origin, r.hop, hub.store().hop_sender(r).as_deref()).map_err(RpcError)?;
                     // Keys can start a turn as well as a prompt can: an OpenRouter session's
@@ -1364,7 +1366,7 @@ async fn dispatch_inner(hub: &Arc<Hub>, who: &Principal, method: &str, params: V
         }
         "agent.update" => {
             require_local(who, method)?;
-            // `muster agent edit --self-handoff`, `--tools-up-front`, `--lead` or `--kind` inside a session names it
+            // `muster agent edit --self-handoff`, `--tools-up-front`, `--lead`, `--merge-pr` or `--kind` inside a session names it
             // (never a request field).
             let mut params = params;
             let from_session = params.as_object_mut().and_then(|o| o.remove("from_session")).filter(|v| !v.is_null());
@@ -2162,7 +2164,7 @@ fn require_local(who: &Principal, method: &str) -> Result<(), RpcError> {
 /// is the human. Limit: an agent that drops the variable and calls the API with the client
 /// token directly is the human as far as the daemon can tell (docs/PROTOCOL.md "Limits"),
 /// except into an Antigravity session while `antigravity-messaging` is off, where the
-/// connection must show it (`human_into_antigravity`).
+/// connection must show it (`human_into_antigravity`), and for keys to leads (`check_lead_keys`).
 enum Caller {
     Human,
     Shell(SessionId),
@@ -2407,6 +2409,38 @@ async fn owner_proof(hub: &Arc<Hub>, who: &Principal, via: Via) -> Result<(), St
     }
 }
 
+fn require_human_keys(kind: SessionKind, origin: crate::agents::Origin) -> Result<(), RpcError> {
+    if origin == crate::agents::Origin::Human { return Ok(()) }
+    let destination = if kind == SessionKind::Claude { "a Claude session" } else { "a Lead agent session" };
+    Err(RpcError(format!(
+        "you are handling an origin={} message, and keys typed into {destination} must come from work the human started; \
+         send a message instead (muster send, or ask_agent for an agent)",
+        origin.as_str()
+    )))
+}
+
+/// Raw keys have no envelope on the receiving turn. A sender cannot escape
+/// unattended provenance by omitting from_session or naming another session.
+async fn check_lead_keys(hub: &Arc<Hub>, who: &Principal, via: Via, kind: SessionKind, from: Option<SessionId>) -> Result<(), RpcError> {
+    let Some(id) = from else {
+        if matches!(who, Principal::Device { .. }) { return Ok(()) }
+        return owner_proof(hub, who, via).await.map_err(|why| RpcError(format!("keys for a Lead agent require owner input: {why}")));
+    };
+    if let Some(p) = hub.agents().prov(id) { require_human_keys(kind, p.origin)?; }
+    let peer = match LINK.try_with(Link::clone) {
+        Ok(Link::Http(peer)) => peer,
+        Ok(Link::Ws { link, .. }) => link.peer,
+        Err(_) => None,
+    };
+    let pid = hub.session(id).and_then(|s| s.pid);
+    let port = hub.port();
+    tokio::task::spawn_blocking(move || crate::mcp::own_processes(peer, port, pid)).await
+        .map_err(|e| RpcError(format!("checking the sender of keys: {e}")))?
+        .map_err(|why| RpcError(format!("cannot verify the sender of keys to a Lead agent: {why}")))?;
+    if hub.session(id).and_then(|s| s.pid) != pid { return Err(RpcError("the sender of keys restarted".into())) }
+    Ok(())
+}
+
 /// Both prompts and raw keys can wake a tab into a different CLI.
 async fn check_input_destination(hub: &Arc<Hub>, who: &Principal, via: Via, target: &SessionInfo, caller: &Caller)
     -> Result<(), RpcError> {
@@ -2441,7 +2475,7 @@ async fn human_into_antigravity(hub: &Arc<Hub>, who: &Principal, via: Via, kind:
 /// kind named, also to apply a waiting switch now), alone or together?
 fn grants_owner_switch(method: &str, params: &Value) -> bool {
     method == "agent.update"
-        && (["self_handoff", "tools_up_front", "lead", "save_notes"].iter().any(|k| params.get(*k) == Some(&Value::Bool(true)))
+        && (["self_handoff", "tools_up_front", "lead", "merge_pr", "save_notes"].iter().any(|k| params.get(*k) == Some(&Value::Bool(true)))
             || params.get("kind").is_some_and(Value::is_string))
 }
 
@@ -3420,6 +3454,21 @@ mod tests {
         let info = hub.session(2).unwrap();
         hub.agents().on_hook(hub.store(), &info, "UserPromptSubmit", &json!({"prompt": "new task"})).unwrap();
         assert_eq!(hub.agents().prov(2), None);
+    }
+
+    #[tokio::test]
+    async fn lead_keys_require_the_owner_or_the_human_origin_senders_own_connection() {
+        let (link, _sockets) = window_link();
+        let (hub, _st) = fixture_on_port(link.server.unwrap().port());
+        let keys = |from| check_lead_keys(&hub, &Principal::Local, Via::Outside, SessionKind::Codex, from);
+        LINK.scope(Link::Http(link.peer), async {
+            assert!(keys(None).await.is_ok());
+            hub.set_pid_for_test(3, Some(std::process::id()));
+            assert!(keys(Some(3)).await.is_ok());
+            assert!(keys(Some(1)).await.is_err());
+            hub.agents().set_prov(3, Some(SCHED)).unwrap();
+            assert!(keys(Some(3)).await.is_err());
+        }).await;
     }
 
     /// A lead agent's CLI: `muster new` from its scheduled turn starts a Claude session (as
@@ -4440,6 +4489,38 @@ mod tests {
         let r = call(&hub, "agent.update", json!({"name": "rpc-wanda", "spawn_workspaces": []})).await.unwrap();
         assert_eq!(r["spawn_workspaces"], json!([]));
         assert!(hub.store().load_agents().unwrap()[0].spawn_workspaces.is_empty(), "saved");
+    }
+
+    #[tokio::test]
+    async fn lead_merge_is_a_separate_owner_grant_and_demoting_revokes_it() {
+        let (hub, _st) = fixture();
+        agent(&hub, "maintainer");
+        let grant = json!({"name":"maintainer", "merge_pr":true});
+        assert!(grants_owner_switch("agent.update", &grant));
+        let cli = |params| OWNER_TERMINAL.scope(true, call(&hub, "agent.update", params));
+        let window = |params| dispatch_via(&hub, &Principal::Local, "agent.update", params, Via::Window);
+        assert!(cli(grant.clone()).await.unwrap_err().contains("requires a Lead"));
+        let lead = cli(json!({"name":"maintainer", "lead":true})).await.unwrap();
+        assert_eq!(lead["merge_pr"], false);
+        assert!(call(&hub, "agent.update", grant.clone()).await.unwrap_err().contains("only the human"));
+        let mut from = grant.clone();
+        from["from_session"] = json!(2);
+        assert!(window(from).await.is_err());
+        let file = hub.agents().home_dir_for("maintainer").join("CLAUDE.md");
+        let before = std::fs::read_to_string(&file).unwrap();
+        assert_eq!(cli(grant.clone()).await.unwrap()["merge_pr"], true);
+        assert!(hub.store().load_agents().unwrap()[0].merge_pr);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), format!("{before}{}", crate::agents::MERGE_PR_SECTION));
+        let off = call(&hub, "agent.update", json!({"name":"maintainer","merge_pr":false})).await.unwrap();
+        assert_eq!((off["lead"].as_bool(), off["merge_pr"].as_bool()), (Some(true), Some(false)));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), before);
+        assert!(window(json!({"name":"maintainer","accepts":["human","schedule"]})).await.is_ok());
+        assert!(cli(grant.clone()).await.unwrap_err().contains("window"));
+        assert!(window(grant).await.is_ok());
+        assert!(hub.store().load_agents().unwrap()[0].merge_pr);
+        call(&hub, "agent.update", json!({"name":"maintainer","lead":false})).await.unwrap();
+        assert!(!hub.store().load_agents().unwrap()[0].merge_pr);
+        assert!(!std::fs::read_to_string(&file).unwrap().contains("merge_pr"));
     }
 
     /// The lead role: only the human turns it on (the window, or `muster agent edit NAME --lead on`

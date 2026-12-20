@@ -1096,12 +1096,18 @@ sends only what changed (`schedule.settings.set`). The dialog scrolls in a short
   a reminder or a schedule started, what it sends and the sessions it starts go as
   origin `lead`, which agents take like the owner's (`lead`, docs/MCP.md "Lead agents").
   If Schedule or Webhook is ticked above, enabling the role requires a click in this window.
-  Both are ticked by default for Codex. With Schedule ticked, the hint adds
-  “It also accepts scheduled messages from other agents (Schedule is ticked above); in those turns, too, what it sends counts as yours.”
+  Both are ticked by default for Codex. With Schedule ticked, the hint explains that this also
+  covers scheduled messages from other agents.
   Each message still counts one step and a chain stops after 8. Webhook and add-on turns keep
   the usual rules, and nothing scheduled work reaches can set reminders or schedules.
-  Only the owner can turn it on. The change applies immediately. The closed More options line says "Lead agent"
-  when on, and the agent's card shows a "lead" tag. Switching CLI preserves the lead role.
+  Only the owner can turn it on. The change applies immediately. The agent's card shows
+  a "lead" tag. Switching among supported CLIs preserves the lead role.
+- **Merge plumbing PRs** appears under Lead agent when the role is on. Only the owner can
+  grant it. It starts off, including for existing leads. On an active human-origin turn the
+  agent can then merge without your click in any repository where your `gh` login can merge.
+  An active PR card blocks this. Asking for changes blocks that commit even after withdrawal
+  or reposting. Turning off Lead agent clears both grants. The closed More options line
+  summarizes the grants. Inspect attempts through `pr.merges` (docs/PROTOCOL.md).
 - **May start sessions in** (Edit only; after Sleep when idle): one chip per workspace other
   than the one the agent's tab is in, sorted by name, none ticked by default; the workspace's
   folder shows on hover. A tick lets the agent start sessions in that repository through MCP

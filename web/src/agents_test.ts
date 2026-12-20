@@ -42,6 +42,8 @@ import {
   upsertMessage,
   vendorGroups,
   agentEditOptions,
+  leadDisclosure,
+  leadPatch,
   kindSwitchMessage,
   switchPermissions,
 } from "./agents.ts";
@@ -607,6 +609,26 @@ Deno.test("subscription notices include agents named only in nested schedule ste
     ...step, agent_id: 2, then: { on_failure: step, on_success: null },
   } } };
   assertEquals([1, 2, 3, 4].map((id) => scheduleNamesAgent(s, id)), [true, true, true, false]);
+});
+
+Deno.test("Lead disclosure separates direct PR merges from scheduled messaging", () => {
+  for (const schedule of [false, true]) {
+    const text = leadDisclosure(schedule ? ["human", "schedule", "webhook"] : ["human"]);
+    assertEquals(text.includes("merge_pr"), false);
+    assertEquals(text.includes("other agents treat as yours"), true);
+    assertEquals(text.includes("accepts from other agents"), schedule);
+  }
+});
+
+Deno.test("direct merges need an explicit change on a lead and support from the backend", () => {
+  const disabled = { lead: false, merge_pr: false };
+  const enabled = { lead: true, merge_pr: true };
+  assertEquals(leadPatch(disabled, true, false), { lead: true });
+  assertEquals(leadPatch(disabled, true, true), enabled);
+  assertEquals(leadPatch(enabled, false, true), { lead: false });
+  assertEquals(leadPatch(enabled, true, false), { merge_pr: false });
+  assertEquals(leadPatch(enabled, true, true), {});
+  assertEquals(leadPatch({ lead: true }, true, true), {});
 });
 
 Deno.test("all agent kinds can switch when advertised, independently of lead", () => {

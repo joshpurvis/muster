@@ -1580,8 +1580,11 @@ guard list and no `muster-guards` entry; the hook file is still written for `mus
 **MCP card guards.** Independently of client hooks and Antigravity's launch snapshot, the
 daemon rereads the same settings for each `post_question`, `post_pr`, `post_card` and
 `update_card` call from any MCP client. Matching commands run in the caller's channel folder
-with `tool_name` set to `mcp__muster__<tool>` and the submitted arguments as `tool_input`
-(only the supplied patch for an update). Only the optional card writer sets
+with `CLAUDE_PROJECT_DIR` set to that folder and a limited environment for paths, locale,
+user and terminal settings. The hook receives `tool_name` set to `mcp__muster__<tool>` and
+an object as `tool_input` (only the supplied patch for an update). In string values, CR and
+CRLF become newlines and other control characters except newline and tab are removed.
+Only the optional card writer sets
 `muster_card_writer: true`. Both `deny` and `ask` return a tool error with the reasons before
 any store write or publication. A client hook can also run the same command locally.
 

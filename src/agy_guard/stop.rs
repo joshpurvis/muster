@@ -200,7 +200,7 @@ pub(super) fn decide(payload: &[u8], config: Config, dir: &Path) -> Result<Value
         "hook_event_name": "Stop", "session_id": p.conversation_id, "cwd": p.cwd,
         "stop_hook_active": p.continuation_active, "transcript_path": file.path()
     }))?;
-    let answers = run_guards(config.stop.iter().collect(), &input, &p.cwd, answer);
+    let answers = run_guards(config.stop.iter().collect(), &input, &p.cwd, super::GuardMode::Hook(answer));
     // The follow-up hook still sees the active flag. Even an unconditional blocker gets one retry.
     if !p.continuation_active && !continued && answers.iter().any(|a| a.0 == Decision::Deny) {
         Ok(json!({"decision": "continue", "reason": super::combine(&answers)["reason"]}))

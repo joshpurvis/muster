@@ -17,13 +17,18 @@ use crate::model::*;
 pub struct ToolOutput {
     pub text: String,
     pub is_error: bool,
-    /// The owner refused the input before it could be stored, including in the audit log.
-    pub(super) guard_refused: bool,
+    pub(super) audit: AuditMode,
+}
+
+pub(super) enum AuditMode {
+    Normal,
+    RedactArgs,
+    GuardRefused,
 }
 
 impl ToolOutput {
     fn new(text: String, is_error: bool) -> Self {
-        Self { text, is_error, guard_refused: false }
+        Self { text, is_error, audit: AuditMode::Normal }
     }
 }
 
@@ -724,20 +729,40 @@ pub(super) fn card_write(name: &str) -> bool {
     matches!(name, "post_question" | "post_pr" | "post_card" | "update_card")
 }
 
-/// Check the original arguments before even the post limiter writes to the store.
-async fn guard_card<B: Backend>(st: &McpState<B>, caller: SessionId, name: &str, args: &Value) -> Result<(), String> {
-    let me = caller_session(st, caller)?;
-    let cwd = st.backend.channel(me.channel_id).ok_or("calling channel no longer exists")?.cwd;
-    let name = name.to_owned();
-    let args = args.clone();
-    let problems = tokio::task::spawn_blocking(move || {
-        crate::agy_guard::mcp_card_problems(std::path::Path::new(&cwd), &name, &args)
-    }).await.map_err(|e| format!("could not check card guards: {e}"))?;
-    if problems.is_empty() {
-        Ok(())
-    } else {
-        Err(format!("Card refused by owner guards:\n- {}", problems.join("\n- ")))
+fn clean_card_input(value: &mut Value) {
+    match value {
+        Value::String(s) => *s = clean_text(s),
+        Value::Array(items) => items.iter_mut().for_each(clean_card_input),
+        Value::Object(fields) => fields.values_mut().for_each(clean_card_input),
+        _ => {}
     }
+}
+
+/// Only guard decisions may suppress the audit. Setup errors leave a redacted event.
+async fn guard_card<B: Backend>(
+    st: &McpState<B>, caller: SessionId, name: &str, map: &Map<String, Value>,
+) -> Result<Vec<String>, String> {
+    let me = caller_session(st, caller)?;
+    if me.kind == SessionKind::Shell {
+        return Err("only agent sessions post cards".into());
+    }
+    let cwd = st.backend.channel(me.channel_id).ok_or("calling channel no longer exists")?.cwd;
+    let permit = st.card_guard_slots.clone().try_acquire_owned()
+        .map_err(|_| "card guards are busy, try again shortly")?;
+    st.card_guard_attempts.lock().check_and_record(
+        caller, now_ms(), st.limits.post_per_window, st.limits.send_window_ms,
+    ).map_err(|wait| format!("card guard rate limit reached, try again in {wait}s"))?;
+    let name = name.to_owned();
+    let mut args = Value::Object(map.clone());
+    tokio::task::spawn_blocking(move || {
+        // Disconnecting the client must not release the slot while the guards still run.
+        let _permit = permit;
+        clean_card_input(&mut args);
+        crate::agy_guard::mcp_card_problems(std::path::Path::new(&cwd), &name, &args)
+    }).await.map_err(|error| {
+        tracing::warn!(caller, %error, "MCP card guard task failed");
+        "could not check card guards".to_string()
+    })
 }
 
 /// Err(()) = unknown tool (a protocol error per spec).
@@ -760,9 +785,16 @@ pub async fn call_tool<B: Backend>(
         Value::Null => &empty,
         _ => return Ok(ToolOutput::new("arguments must be an object".into(), true)),
     };
-    if card_write(name) && let Err(text) = guard_card(st, caller, name, args).await {
-        tracing::info!(caller, tool = name, "card guard refused MCP call");
-        return Ok(ToolOutput { text, is_error: true, guard_refused: true });
+    if card_write(name) {
+        match guard_card(st, caller, name, map).await {
+            Ok(problems) if problems.is_empty() => {}
+            Ok(problems) => {
+                tracing::info!(caller, tool = name, "card guard refused MCP call");
+                let text = format!("Card refused by owner guards:\n- {}", problems.join("\n- "));
+                return Ok(ToolOutput { text, is_error: true, audit: AuditMode::GuardRefused });
+            }
+            Err(text) => return Ok(ToolOutput { text, is_error: true, audit: AuditMode::RedactArgs }),
+        }
     }
     let a = Args(map);
     let res = match name {

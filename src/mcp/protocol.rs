@@ -500,15 +500,25 @@ struct Audit<'a, B: Backend> {
 
 impl<B: Backend> Audit<'_, B> {
     fn finish(&mut self, out: &Result<tools::ToolOutput, ()>) {
-        if out.as_ref().is_ok_and(|o| o.guard_refused) {
-            self.done = true;
-        } else {
-            self.write(matches!(out, Ok(o) if !o.is_error), false);
+        if let Ok(o) = out {
+            match o.audit {
+                tools::AuditMode::GuardRefused => {
+                    self.done = true;
+                    return;
+                }
+                tools::AuditMode::RedactArgs => self.args = Value::Null,
+                tools::AuditMode::Normal => {}
+            }
         }
+        self.write(matches!(out, Ok(o) if !o.is_error), false);
     }
 
     fn write(&mut self, ok: bool, cancelled: bool) {
         self.done = true;
+        // Malformed calls and disconnected clients may never have passed the guards.
+        if tools::card_write(&self.tool) && (cancelled || !self.args.is_object()) {
+            self.args = Value::Null;
+        }
         let channel = self.st.backend.session(self.caller).map(|s| s.channel_id);
         let mut data = json!({
             "session_id": self.caller,
@@ -528,10 +538,6 @@ impl<B: Backend> Audit<'_, B> {
 impl<B: Backend> Drop for Audit<'_, B> {
     fn drop(&mut self) {
         if !self.done {
-            // A client can disconnect while the owner's guards are still checking the input.
-            if tools::card_write(&self.tool) {
-                self.args = Value::Null;
-            }
             self.write(false, true);
         }
     }

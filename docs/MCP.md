@@ -1303,10 +1303,17 @@ For every MCP client, Muster checks `post_question`, `post_pr`, `post_card` and 
 before saving or showing a card in **Needs you**. On each call the daemon rereads matching
 `PreToolUse` command hooks from `~/.claude/settings.json` or the file named by
 `MUSTER_ANTIGRAVITY_GUARDS`. File edits apply on the next call. Set the variable to `off`
-on the daemon to disable these checks.
+on the daemon to disable these checks. A missing default file means there are no checks.
+An explicit path must be readable. Invalid settings, failed commands and timeouts refuse
+the submission.
+
+The daemon checks up to four submissions at once. Each session can attempt 30 checks per
+minute by default, including retries after a refusal. This limit is in memory and separate
+from the post quota. Busy or throttled calls return an error so the caller can retry.
 
 A denial or an `ask` returns `isError: true` with the guard reasons. The rejected call uses
-no post quota and leaves the store unchanged, including the `mcp_call` log.
+no post quota and leaves the store unchanged, including the `mcp_call` log. Calls that fail
+before the checks can run, including malformed arguments, leave an event with `args: null`.
 
 ### Optional card writing
 

@@ -25,6 +25,7 @@ const ENV = {
   MUSTER_SESSION_ID: "", MUSTER_CHANNEL_ID: "", MUSTER_RUN: "",
   PATH: `${BASE}/bin:/usr/bin:/bin`, MUSTER_CODEX_HOOKS: "0",
   MUSTER_ANTIGRAVITY_SETTINGS: "1", MUSTER_ANTIGRAVITY_MCP: "1",
+  MUSTER_ANTIGRAVITY_GUARDS: "off",
   // No desktop notifications from the test daemon (schedule alerts would reach the real desktop).
   MUSTER_NO_NOTIFY: "1",
 };

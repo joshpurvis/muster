@@ -409,6 +409,8 @@ async fn mcp_card_guards() {
                 .args(["--exact", std::thread::current().name().unwrap()])
                 .env("MUSTER_TEST_CARD_ROOT", dir.path())
                 .env("MUSTER_ANTIGRAVITY_GUARDS", source)
+                .env("MUSTER_TEST_DAEMON_SECRET", "private")
+                .env("DENO_DIR", dir.path().join("deno"))
                 .output().unwrap();
             assert!(output.status.success(), "{output:?}");
         }
@@ -458,6 +460,41 @@ async fn mcp_card_guards() {
     let seen = cwd.join("input.json");
     let deny = "cat > input.json; echo 'Check the wording' >&2; exit 2";
     let off = std::env::var("MUSTER_ANTIGRAVITY_GUARDS").unwrap() == "off";
+    if !off {
+        let before = changes();
+        for invalid in [None, Some("{"), Some(r#"{"hooks":{"PreToolUse":"invalid"}}"#)] {
+            if let Some(data) = invalid {
+                fs::write(root.join("settings.json"), data).unwrap();
+            }
+            let (text, error) = call_as(&st, "tok", "post_card", calls[2].1.clone()).await;
+            assert!(error && text.contains("guard settings"), "{text}");
+            assert_eq!(changes(), before);
+        }
+
+        // Check allowlisted values, the channel folder and removal of arbitrary daemon variables.
+        configure(r#"
+            test -z "$MUSTER_TEST_DAEMON_SECRET$MUSTER_TEST_CARD_ROOT$MUSTER_ANTIGRAVITY_GUARDS" &&
+            test "$CLAUDE_PROJECT_DIR" = "$PWD" && test -n "$PATH" &&
+            test "$DENO_DIR" = "${PWD%/*}/deno" || exit 1
+            cat > input.json
+            echo 'checked' >&2
+            exit 2"#);
+        for (args, expected) in [
+            (Value::Null, json!({})),
+            (json!({"title":"se\u{0}cr\u{9b}et", "nested":[{"s":"a\r\nb\t\u{7f}é"}, 7, null]}),
+             json!({"title":"secret", "nested":[{"s":"a\nb\té"}, 7, null]})),
+        ] {
+            let (text, error) = call_as(&st, "tok", "post_card", args).await;
+            assert!(error && text.contains("checked"), "{text}");
+            let hook: Value = serde_json::from_slice(&fs::read(&seen).unwrap()).unwrap();
+            assert_eq!(hook["tool_input"], expected);
+            fs::remove_file(&seen).unwrap();
+        }
+        configure(r#"echo '{"hookSpecificOutput":{"updatedInput":{"title":"changed"}}}'"#);
+        let (text, error) = call_as(&st, "tok", "post_card", calls[2].1.clone()).await;
+        assert!(error && text.contains("a guard changed this call, which Muster can't apply here"), "{text}");
+        assert_eq!(changes(), before);
+    }
     for (name, args) in calls {
         configure(deny);
         if !off {
@@ -496,6 +533,49 @@ async fn mcp_card_guards() {
         assert!(error && text.contains("Confirm first"), "{text}");
         assert_eq!(changes(), before);
     }
+}
+
+#[tokio::test]
+async fn mcp_card_guard_preflight_and_busy_errors_are_audited_without_input() {
+    let (m, st) = state();
+    let slots = st.card_guard_slots.try_acquire_many(4).unwrap();
+    assert_eq!(st.card_guard_slots.available_permits(), 0);
+    let args = json!({"title":"unchecked"});
+    let (text, error) = call(&st, "post_card", args.clone()).await;
+    assert!(error && text.contains("busy"), "{text}");
+    let (text, error) = call(&st, "post_pr", json!(["unchecked"])).await;
+    assert!(error && text.contains("must be an object"), "{text}");
+    m.update(2, |s| s.kind = SessionKind::Shell);
+    let (text, error) = call_as(&st, "tok2", "post_question", args.clone()).await;
+    assert!(error && text.contains("only agent sessions"), "{text}");
+    m.d.lock().channels.remove(&10);
+    let (text, error) = call(&st, "update_card", args).await;
+    assert!(error && text.contains("channel no longer exists"), "{text}");
+    drop(slots);
+    let d = m.d.lock();
+    assert_eq!(d.events.len(), 4);
+    for (_, _, kind, event) in &d.events {
+        assert_eq!(*kind, EventKind::McpCall);
+        assert_eq!(event["ok"], false);
+        assert_eq!(event.get("args"), Some(&Value::Null));
+    }
+}
+
+#[tokio::test]
+async fn mcp_card_guard_throttle_is_per_caller_and_in_memory() {
+    let (m, mut st) = state();
+    st.limits.post_per_window = 1;
+    let (first, _) = call(&st, "post_card", json!({})).await;
+    assert!(!first.contains("guard rate limit"), "{first}");
+    let posts = st.guard.lock().posts.clone();
+    let (text, error) = call(&st, "post_card", json!({})).await;
+    assert!(error && text.contains("guard rate limit"), "{text}");
+    assert_eq!(st.card_guard_slots.available_permits(), 4);
+    assert_eq!(st.guard.lock().posts, posts);
+    assert!(!call_as(&st, "tok2", "post_card", json!({})).await.0.contains("guard rate limit"));
+    let mut replacement = McpState::new(m);
+    replacement.limits.post_per_window = 1;
+    assert!(!call(&replacement, "post_card", json!({})).await.0.contains("guard rate limit"));
 }
 
 fn parse(text: &str) -> Value {

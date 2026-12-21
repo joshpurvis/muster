@@ -91,6 +91,8 @@ pub fn load(cwd: &Path) -> Config {
     let file = match std::env::var("MUSTER_ANTIGRAVITY_GUARDS") {
         Ok(v) if matches!(v.trim().to_ascii_lowercase().as_str(), "" | "0" | "off" | "false" | "no") => return Config::default(),
         Ok(v) => PathBuf::from(v.trim()),
+        // Unit tests may opt in with a fixture file, but never inherit the owner's hooks.
+        Err(_) if cfg!(test) => return Config::default(),
         Err(_) => crate::paths::home_dir().join(".claude/settings.json"),
     };
     let settings = crate::adapters::antigravity::read_json(&file).unwrap_or_default();
@@ -357,10 +359,29 @@ pub fn decide(payload: &[u8], config: Option<Config>) -> Value {
 }
 
 pub(crate) fn card_problems(config: &Config, tool: &str, fields: &Value) -> Vec<String> {
-    let guards = config.guards.iter().filter(|g| matches(&g.matcher, tool)).collect();
-    // The owner's hook can select its full wording checks for this daemon-generated payload.
-    let input = json!({"hook_event_name": "PreToolUse", "muster_card_writer": true,
+    check_card(config, tool, fields, true)
+}
+
+/// Direct calls carry the asking agent's fields, including only the patch for update_card.
+pub(crate) fn mcp_card_problems(cwd: &Path, name: &str, args: &Value) -> Vec<String> {
+    check_card(&load(cwd), &format!("mcp__muster__{name}"), args, false)
+}
+
+fn check_card(config: &Config, tool: &str, fields: &Value, writer: bool) -> Vec<String> {
+    let guards: Vec<_> = config.guards.iter().filter(|g| matches(&g.matcher, tool)).collect();
+    if guards.is_empty() {
+        return Vec::new();
+    }
+    // A removed worktree must not cause a direct call's hooks to run in the daemon's folder.
+    if !writer && !Path::new(&config.cwd).is_dir() {
+        return vec!["cannot check card guards because the channel folder is unavailable".into()];
+    }
+    let mut input = json!({"hook_event_name": "PreToolUse",
         "cwd": config.cwd, "permission_mode": "default", "tool_name": tool, "tool_input": fields});
+    // Only the writer asks the owner's hook for its full wording checks.
+    if writer {
+        input["muster_card_writer"] = json!(true);
+    }
     run_guards(guards, &serde_json::to_vec(&input).unwrap(), Path::new(&config.cwd), answer)
         .into_iter().filter_map(|(decision, reason)| (decision != Decision::Allow)
             .then(|| reason.unwrap_or_else(|| format!("card guard returned {decision:?}")).chars().take(MAX_REASON).collect())).collect()

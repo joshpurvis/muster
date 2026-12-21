@@ -17,6 +17,14 @@ use crate::model::*;
 pub struct ToolOutput {
     pub text: String,
     pub is_error: bool,
+    /// The owner refused the input before it could be stored, including in the audit log.
+    pub(super) guard_refused: bool,
+}
+
+impl ToolOutput {
+    fn new(text: String, is_error: bool) -> Self {
+        Self { text, is_error, guard_refused: false }
+    }
 }
 
 /// Tool names in the order `tools/list` returns them (deterministic, per spec guidance).
@@ -712,6 +720,26 @@ pub fn truncate_args(v: &Value) -> Value {
 
 // ----- dispatch -----
 
+pub(super) fn card_write(name: &str) -> bool {
+    matches!(name, "post_question" | "post_pr" | "post_card" | "update_card")
+}
+
+/// Check the original arguments before even the post limiter writes to the store.
+async fn guard_card<B: Backend>(st: &McpState<B>, caller: SessionId, name: &str, args: &Value) -> Result<(), String> {
+    let me = caller_session(st, caller)?;
+    let cwd = st.backend.channel(me.channel_id).ok_or("calling channel no longer exists")?.cwd;
+    let name = name.to_owned();
+    let args = args.clone();
+    let problems = tokio::task::spawn_blocking(move || {
+        crate::agy_guard::mcp_card_problems(std::path::Path::new(&cwd), &name, &args)
+    }).await.map_err(|e| format!("could not check card guards: {e}"))?;
+    if problems.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("Card refused by owner guards:\n- {}", problems.join("\n- ")))
+    }
+}
+
 /// Err(()) = unknown tool (a protocol error per spec).
 pub async fn call_tool<B: Backend>(
     st: &McpState<B>,
@@ -722,21 +750,20 @@ pub async fn call_tool<B: Backend>(
     // Even malformed attempts go through the durable audit and its per-session rate limit.
     if name == "merge_pr" {
         return Ok(match st.backend.merge_pr(caller, args.clone()).await {
-            Ok(v) => ToolOutput { is_error: v["status"] != "merged", text: pretty(&v) },
-            Err(e) => ToolOutput { is_error: true, text: format!("{e:#}") },
+            Ok(v) => ToolOutput::new(pretty(&v), v["status"] != "merged"),
+            Err(e) => ToolOutput::new(format!("{e:#}"), true),
         });
     }
     let empty = Map::new();
     let map = match args {
         Value::Object(m) => m,
         Value::Null => &empty,
-        _ => {
-            return Ok(ToolOutput {
-                text: "arguments must be an object".into(),
-                is_error: true,
-            });
-        }
+        _ => return Ok(ToolOutput::new("arguments must be an object".into(), true)),
     };
+    if card_write(name) && let Err(text) = guard_card(st, caller, name, args).await {
+        tracing::info!(caller, tool = name, "card guard refused MCP call");
+        return Ok(ToolOutput { text, is_error: true, guard_refused: true });
+    }
     let a = Args(map);
     let res = match name {
         "request_session" | "reply_session" | "session_messages" | "subscribe_channel" | "channel_updates" => super::communication::call(st, caller, name, args).await,
@@ -767,14 +794,8 @@ pub async fn call_tool<B: Backend>(
         _ => return Err(()),
     };
     Ok(match res {
-        Ok(text) => ToolOutput {
-            text,
-            is_error: false,
-        },
-        Err(text) => ToolOutput {
-            text,
-            is_error: true,
-        },
+        Ok(text) => ToolOutput::new(text, false),
+        Err(text) => ToolOutput::new(text, true),
     })
 }
 

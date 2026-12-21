@@ -149,6 +149,25 @@ fn guards_run_unchanged_on_claude_codes_input() {
 }
 
 #[test]
+fn card_writer_marks_rewrites_and_collects_every_refusal() {
+    let dir = tempfile::tempdir().unwrap();
+    let tool = "mcp__muster__post_pr";
+    let config = Config {
+        cwd: dir.path().to_string_lossy().into(),
+        guards: vec![
+            guard(tool, "cat > rewrite.json; echo 'Check wording' >&2; exit 2"),
+            guard(tool, "echo '{\"hookSpecificOutput\":{\"permissionDecision\":\"ask\",\"permissionDecisionReason\":\"Confirm example\"}}'"),
+        ],
+        ..Default::default()
+    };
+    let fields = json!({"summary":"Updated the receipt."});
+    assert_eq!(card_problems(&config, tool, &fields), ["Check wording", "Confirm example"]);
+    let input: Value = serde_json::from_slice(&std::fs::read(dir.path().join("rewrite.json")).unwrap()).unwrap();
+    assert_eq!(input["muster_card_writer"], true);
+    assert_eq!(input["tool_input"], fields);
+}
+
+#[test]
 fn a_guard_past_its_timeout_lets_the_call_go_in_time() {
     let dir = tmp();
     let config = Config {

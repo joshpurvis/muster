@@ -1297,6 +1297,17 @@ The same from an agent's shell: `muster schedule propose …` and `muster schedu
 its session run `propose_schedule` and `set_reminder` as that agent, and `muster schedule pause`
 and `muster schedule rm` run `pause_schedule` and `delete_schedule` (docs/CLI.md "Schedules").
 
+### Owner checks on card submissions
+
+For every MCP client, Muster checks `post_question`, `post_pr`, `post_card` and `update_card`
+before saving or showing a card in **Needs you**. On each call the daemon rereads matching
+`PreToolUse` command hooks from `~/.claude/settings.json` or the file named by
+`MUSTER_ANTIGRAVITY_GUARDS`. File edits apply on the next call. Set the variable to `off`
+on the daemon to disable these checks.
+
+A denial or an `ask` returns `isError: true` with the guard reasons. The rejected call uses
+no post quota and leaves the store unchanged, including the `mcp_call` log.
+
 ### Optional card writing
 
 The owner can run `muster config card-writer <agent-name>` in a terminal outside Muster. Read
@@ -1476,7 +1487,7 @@ All comparison text accepts the same `[label](url)` card links as `context`.
 
 `post_question`, `withdraw_question`, `record_answer` and `update_question_follow_through` share the post rate limit (30 per minute
 with note writes, panel updates and posts). Once the answer is stored, each attempt to deliver it
-uses the send limit (20 messages a minute with `send_message` and `ask_agent`). Every call is audited (`mcp_call`).
+uses the send limit (20 messages a minute with `send_message` and `ask_agent`).
 
 **Who reads.** A session sees the questions it asked, those of sessions it started, those asked
 in its own workspace and in one whose output a sharing rule lets it read; a named agent (a lead
@@ -1629,7 +1640,6 @@ A PR with `changes` opens as a Matrix. Send `changes` with `costs` or `worked_ex
 All comparison text accepts `[label](url)` card links. Cards without comparison rows keep the original layout.
 
 Posting and withdrawing share the post rate limit with `post_question` and the note and panel writes.
-Every call is audited (`mcp_call`).
 
 **Direct plumbing merges.** With explicit owner permission a named Lead can merge without
 another click in any repository where the owner's `gh` login can merge. The agent explains
@@ -1802,7 +1812,7 @@ Default `states`: `idle, needs_approval, asking_question, error, stuck, exited`,
 | Quiet messages | At most **20** waiting per receiver; expired unshown after **7 days**; Claude receivers only. Every check of the waking path applies first (see "Quiet messages"). |
 | Schedules | An agent proposes; only the human approves (no tool approves, resumes or edits a schedule). One-off reminders for the caller itself, 5 minutes to 24 hours ahead, need no approval. Neither while handling scheduled or triggered work. Limits: see "Schedules" above. |
 | Permission prompts | There is **no approve tool**. `send_message` with `interrupt: true` is refused while the target is `needs_approval`. Plain sends are queued and delivered only once the agent is ready. A marked extension point (`guard::AGENTS_MAY_APPROVE`, see `src/mcp/guard.rs`) exists for a future human-enabled setting. |
-| Audit | Every `tools/call` (including refused ones, unknown tools, and calls without a name) logs an `mcp_call` event in the caller's channel: `{session_id, tool, args, ok}`, plus `cancelled: true` if the client disconnected mid-call. Strings in args over 500 bytes are shortened; args over 4 KB total are replaced by a truncated string. Protocol-level rejections (bad auth, bad headers) are not tool calls and aren't logged. |
+| Audit | Except for [owner card guard refusals](#owner-checks-on-card-submissions), every `tools/call` (including other refusals, unknown tools, and calls without a name) logs an `mcp_call` event in the caller's channel: `{session_id, tool, args, ok}`, plus `cancelled: true` if the client disconnected mid-call. Cancelled card submissions have `args: null`. Strings in args over 500 bytes are shortened; args over 4 KB total are replaced by a truncated string. Protocol-level rejections (bad auth, bad headers) are not tool calls and aren't logged. |
 
 ### Reach: shell commands and other workspaces
 

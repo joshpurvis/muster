@@ -489,8 +489,7 @@ async fn handle_legacy<B: Backend>(
     Reply::json(200, result_obj(id, result))
 }
 
-/// Writes the McpCall audit event exactly once: on `finish`, or on drop if the request was
-/// cancelled mid-call (client disconnected during a long wait_for_state, for example).
+/// Log completed and cancelled calls once. Owner guard refusals stay out of the store.
 struct Audit<'a, B: Backend> {
     st: &'a McpState<B>,
     caller: SessionId,
@@ -500,6 +499,14 @@ struct Audit<'a, B: Backend> {
 }
 
 impl<B: Backend> Audit<'_, B> {
+    fn finish(&mut self, out: &Result<tools::ToolOutput, ()>) {
+        if out.as_ref().is_ok_and(|o| o.guard_refused) {
+            self.done = true;
+        } else {
+            self.write(matches!(out, Ok(o) if !o.is_error), false);
+        }
+    }
+
     fn write(&mut self, ok: bool, cancelled: bool) {
         self.done = true;
         let channel = self.st.backend.session(self.caller).map(|s| s.channel_id);
@@ -521,6 +528,10 @@ impl<B: Backend> Audit<'_, B> {
 impl<B: Backend> Drop for Audit<'_, B> {
     fn drop(&mut self) {
         if !self.done {
+            // A client can disconnect while the owner's guards are still checking the input.
+            if tools::card_write(&self.tool) {
+                self.args = Value::Null;
+            }
             self.write(false, true);
         }
     }
@@ -545,7 +556,7 @@ pub async fn call_audited<B: Backend>(
         args,
         done: false,
     };
-    audit.write(matches!(&out, Ok(o) if !o.is_error), false);
+    audit.finish(&out);
     out
 }
 
@@ -569,7 +580,7 @@ async fn call<B: Backend>(
         return Err((INVALID_PARAMS, "tools/call requires params.name".into()));
     };
     let out = tools::call_tool(st, caller, name, &audit.args).await;
-    audit.write(matches!(&out, Ok(o) if !o.is_error), false);
+    audit.finish(&out);
     match out {
         Ok(o) => Ok(json!({"content": [{"type": "text", "text": o.text}], "isError": o.is_error})),
         Err(()) => Err((INVALID_PARAMS, format!("Unknown tool: {name}"))),

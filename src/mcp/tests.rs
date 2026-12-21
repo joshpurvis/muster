@@ -351,14 +351,14 @@ fn auth(tok: &str) -> ReqHeaders {
     }
 }
 
-async fn post_bytes(st: &McpState<Arc<Mock>>, h: &ReqHeaders, body: &[u8]) -> Reply {
+async fn post_bytes<B: Backend>(st: &McpState<B>, h: &ReqHeaders, body: &[u8]) -> Reply {
     match protocol::parse_post(st, h, body) {
         Ok((caller, post)) => protocol::dispatch_post(st, h, caller, post).await,
         Err(reply) => reply,
     }
 }
 
-async fn post(st: &McpState<Arc<Mock>>, h: &ReqHeaders, body: Value) -> Reply {
+async fn post<B: Backend>(st: &McpState<B>, h: &ReqHeaders, body: Value) -> Reply {
     post_bytes(st, h, body.to_string().as_bytes()).await
 }
 
@@ -374,7 +374,7 @@ async fn legacy(st: &McpState<Arc<Mock>>, method: &str, params: Value) -> Value 
 }
 
 /// Call a tool as `tok`; returns (text, is_error).
-async fn call_as(st: &McpState<Arc<Mock>>, tok: &str, name: &str, args: Value) -> (String, bool) {
+async fn call_as<B: Backend>(st: &McpState<B>, tok: &str, name: &str, args: Value) -> (String, bool) {
     let r = post(
         st,
         &auth(tok),
@@ -393,6 +393,109 @@ async fn call_as(st: &McpState<Arc<Mock>>, tok: &str, name: &str, args: Value) -
 
 async fn call(st: &McpState<Arc<Mock>>, name: &str, args: Value) -> (String, bool) {
     call_as(st, "tok1", name, args).await
+}
+
+#[tokio::test]
+async fn mcp_card_guards() {
+    use crate::hub::{Hub, HubConfig};
+    use crate::store::{Store, StoredSession};
+    use std::fs;
+
+    // Each child gets its own guard override without changing the parallel test process.
+    let Some(root) = std::env::var_os("MUSTER_TEST_CARD_ROOT") else {
+        let dir = tempfile::tempdir().unwrap();
+        for source in [dir.path().join("settings.json"), "off".into()] {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap()])
+                .env("MUSTER_TEST_CARD_ROOT", dir.path())
+                .env("MUSTER_ANTIGRAVITY_GUARDS", source)
+                .output().unwrap();
+            assert!(output.status.success(), "{output:?}");
+        }
+        return;
+    };
+    let root = std::path::PathBuf::from(root);
+    let dir = tempfile::tempdir_in(&root).unwrap();
+    let cwd = dir.path();
+    let store = Store::open_memory().unwrap();
+    let mut ch = super::guard::test_channel(0);
+    ch.cwd = cwd.to_str().unwrap().into();
+    ch.workspace_id = store.insert_workspace("Shop", "/demo", false, 0).unwrap();
+    store.insert_channel(&ch).unwrap();
+    let info = session(0, 1, SessionKind::Codex, None);
+    store.insert_session(&StoredSession { info, extra_args: vec![] }).unwrap();
+    let hub = Hub::new(HubConfig {
+        port: 0, client_token: "test".into(), muster_bin: "/bin/true".into(),
+        terminal_host: None, openrouter_key: None,
+    }, store).unwrap();
+    hub.register_hook_for_test("tok", 1);
+    let st = McpState::new(super::backend::HubBackend(hub.clone()));
+    let changes = || hub.store().hold_connection_for_test().total_changes();
+    let configure = |command: &str| {
+        let settings = json!({"hooks":{"PreToolUse":[
+            {"matcher":"mcp__muster__.*", "hooks":[{"type":"command","command":command}]},
+            {"matcher":"Bash", "hooks":[{"command":"exit 2"}]}
+        ]}});
+        fs::write(root.join("settings.json"), settings.to_string()).unwrap();
+    };
+    let calls = [
+        ("post_question", json!({
+            "question":"What should the receipt say?", "kind":"own_words",
+            "context":"The receipt needs a closing line.",
+            "example":"A shopper sees the line below the total.",
+            "if_no_answer":"Keep the current receipt.",
+            "note_to_self":"Update the last line in the receipt template."
+        })),
+        ("post_pr", json!({
+            "repo":"demo/shop", "number":7, "head_sha":"a".repeat(40),
+            "summary":"Receipts now show the tax amount.",
+            "who_notices":"Shoppers at checkout.", "tests":"Checked a sample receipt.",
+            "undo":"Revert this change.", "after_merge":"Rebuild the shop."
+        })),
+        ("post_card", json!({"project":"Shop","title":"Review receipt","summary":"Check the tax amount."})),
+        ("update_card", json!({"id":1,"title":"Check receipt"})),
+    ];
+    let seen = cwd.join("input.json");
+    let deny = "cat > input.json; echo 'Check the wording' >&2; exit 2";
+    let off = std::env::var("MUSTER_ANTIGRAVITY_GUARDS").unwrap() == "off";
+    for (name, args) in calls {
+        configure(deny);
+        if !off {
+            let before = changes();
+            let mut events = hub.subscribe();
+            let (text, error) = call_as(&st, "tok", name, args.clone()).await;
+            assert!(error && text.contains("Check the wording"), "{name}: {text}");
+            // SQLite counts all inserts, updates and deletes, including quota and audit writes.
+            assert_eq!(changes(), before, "{name} wrote to the store");
+            assert!(matches!(events.try_recv(), Err(broadcast::error::TryRecvError::Empty)));
+            let hook: Value = serde_json::from_slice(&fs::read(&seen).unwrap()).unwrap();
+            assert_eq!(hook["tool_name"], format!("mcp__muster__{name}"));
+            assert_eq!(hook["tool_input"], args);
+            assert_eq!(hook["hook_event_name"], "PreToolUse");
+            assert_eq!(hook["cwd"], json!(cwd));
+            assert!(hook.get("muster_card_writer").is_none());
+            fs::remove_file(&seen).unwrap();
+
+            // The same session must pick up the new command on its next call.
+            configure("cat > input.json; echo '{\"hookSpecificOutput\":{\"permissionDecision\":\"allow\"}}'");
+        }
+        let (text, error) = call_as(&st, "tok", name, args).await;
+        assert!(!error, "{name}: {text}");
+        assert_eq!(seen.exists(), !off);
+        if !off {
+            fs::remove_file(&seen).unwrap();
+        }
+    }
+    assert!(hub.store().question(1).unwrap().is_some());
+    assert!(hub.store().pr(1).unwrap().is_some());
+    assert_eq!(json!(hub.store().card(1).unwrap())["title"], "Check receipt");
+    if !off {
+        configure("echo '{\"hookSpecificOutput\":{\"permissionDecision\":\"ask\",\"permissionDecisionReason\":\"Confirm first\"}}'");
+        let before = changes();
+        let (text, error) = call_as(&st, "tok", "update_card", json!({"id":1,"title":"New title"})).await;
+        assert!(error && text.contains("Confirm first"), "{text}");
+        assert_eq!(changes(), before);
+    }
 }
 
 fn parse(text: &str) -> Value {

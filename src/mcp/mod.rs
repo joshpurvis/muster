@@ -86,6 +86,9 @@ pub struct McpState<B> {
     pub backend: B,
     pub limits: guard::Limits,
     pub guard: parking_lot::Mutex<guard::GuardState>,
+    // Bound external checks separately from the durable quota for accepted posts.
+    card_guard_slots: Arc<tokio::sync::Semaphore>,
+    card_guard_attempts: parking_lot::Mutex<guard::RateLimiter>,
     pub communication: parking_lot::Mutex<communication::State>,
     guard_store: Option<crate::store::Store>,
     /// Serializes spawn_session so concurrent calls can't overshoot the spawn limits.
@@ -117,6 +120,8 @@ impl<B: Backend> McpState<B> {
         Ok(Self {
             backend, limits, guard_store,
             guard: parking_lot::Mutex::new(restored),
+            card_guard_slots: Arc::new(tokio::sync::Semaphore::new(4)),
+            card_guard_attempts: Default::default(),
             communication: parking_lot::Mutex::new(communication),
             spawn_lock: Default::default(),
             tool_list_hash: Sha256::digest(definitions).into(),
@@ -214,6 +219,7 @@ pub fn spawn_tracker<B: Backend>(st: &Arc<McpState<B>>) {
                 }
                 ServerEvent::SessionRemoved { id } => {
                     st.session_tool_lists.lock().remove(&id);
+                    st.card_guard_attempts.lock().forget(id);
                     st.edit_guard(|guard| guard.forget(id))
                 }
                 _ => continue,

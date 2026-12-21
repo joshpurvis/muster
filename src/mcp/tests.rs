@@ -351,14 +351,14 @@ fn auth(tok: &str) -> ReqHeaders {
     }
 }
 
-async fn post_bytes(st: &McpState<Arc<Mock>>, h: &ReqHeaders, body: &[u8]) -> Reply {
+async fn post_bytes<B: Backend>(st: &McpState<B>, h: &ReqHeaders, body: &[u8]) -> Reply {
     match protocol::parse_post(st, h, body) {
         Ok((caller, post)) => protocol::dispatch_post(st, h, caller, post).await,
         Err(reply) => reply,
     }
 }
 
-async fn post(st: &McpState<Arc<Mock>>, h: &ReqHeaders, body: Value) -> Reply {
+async fn post<B: Backend>(st: &McpState<B>, h: &ReqHeaders, body: Value) -> Reply {
     post_bytes(st, h, body.to_string().as_bytes()).await
 }
 
@@ -374,7 +374,7 @@ async fn legacy(st: &McpState<Arc<Mock>>, method: &str, params: Value) -> Value 
 }
 
 /// Call a tool as `tok`; returns (text, is_error).
-async fn call_as(st: &McpState<Arc<Mock>>, tok: &str, name: &str, args: Value) -> (String, bool) {
+async fn call_as<B: Backend>(st: &McpState<B>, tok: &str, name: &str, args: Value) -> (String, bool) {
     let r = post(
         st,
         &auth(tok),
@@ -393,6 +393,189 @@ async fn call_as(st: &McpState<Arc<Mock>>, tok: &str, name: &str, args: Value) -
 
 async fn call(st: &McpState<Arc<Mock>>, name: &str, args: Value) -> (String, bool) {
     call_as(st, "tok1", name, args).await
+}
+
+#[tokio::test]
+async fn mcp_card_guards() {
+    use crate::hub::{Hub, HubConfig};
+    use crate::store::{Store, StoredSession};
+    use std::fs;
+
+    // Each child gets its own guard override without changing the parallel test process.
+    let Some(root) = std::env::var_os("MUSTER_TEST_CARD_ROOT") else {
+        let dir = tempfile::tempdir().unwrap();
+        for source in [dir.path().join("settings.json"), "off".into()] {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap()])
+                .env("MUSTER_TEST_CARD_ROOT", dir.path())
+                .env("MUSTER_ANTIGRAVITY_GUARDS", source)
+                .env("MUSTER_TEST_DAEMON_SECRET", "private")
+                .env("DENO_DIR", dir.path().join("deno"))
+                .output().unwrap();
+            assert!(output.status.success(), "{output:?}");
+        }
+        return;
+    };
+    let root = std::path::PathBuf::from(root);
+    let dir = tempfile::tempdir_in(&root).unwrap();
+    let cwd = dir.path();
+    let store = Store::open_memory().unwrap();
+    let mut ch = super::guard::test_channel(0);
+    ch.cwd = cwd.to_str().unwrap().into();
+    ch.workspace_id = store.insert_workspace("Shop", "/demo", false, 0).unwrap();
+    store.insert_channel(&ch).unwrap();
+    let info = session(0, 1, SessionKind::Codex, None);
+    store.insert_session(&StoredSession { info, extra_args: vec![] }).unwrap();
+    let hub = Hub::new(HubConfig {
+        port: 0, client_token: "test".into(), muster_bin: "/bin/true".into(),
+        terminal_host: None, openrouter_key: None,
+    }, store).unwrap();
+    hub.register_hook_for_test("tok", 1);
+    let st = McpState::new(super::backend::HubBackend(hub.clone()));
+    let changes = || hub.store().hold_connection_for_test().total_changes();
+    let configure = |command: &str| {
+        let settings = json!({"hooks":{"PreToolUse":[
+            {"matcher":"mcp__muster__.*", "hooks":[{"type":"command","command":command}]},
+            {"matcher":"Bash", "hooks":[{"command":"exit 2"}]}
+        ]}});
+        fs::write(root.join("settings.json"), settings.to_string()).unwrap();
+    };
+    let calls = [
+        ("post_question", json!({
+            "question":"What should the receipt say?", "kind":"own_words",
+            "context":"The receipt needs a closing line.",
+            "example":"A shopper sees the line below the total.",
+            "if_no_answer":"Keep the current receipt.",
+            "note_to_self":"Update the last line in the receipt template."
+        })),
+        ("post_pr", json!({
+            "repo":"demo/shop", "number":7, "head_sha":"a".repeat(40),
+            "summary":"Receipts now show the tax amount.",
+            "who_notices":"Shoppers at checkout.", "tests":"Checked a sample receipt.",
+            "undo":"Revert this change.", "after_merge":"Rebuild the shop."
+        })),
+        ("post_card", json!({"project":"Shop","title":"Review receipt","summary":"Check the tax amount."})),
+        ("update_card", json!({"id":1,"title":"Check receipt"})),
+    ];
+    let seen = cwd.join("input.json");
+    let deny = "cat > input.json; echo 'Check the wording' >&2; exit 2";
+    let off = std::env::var("MUSTER_ANTIGRAVITY_GUARDS").unwrap() == "off";
+    if !off {
+        let before = changes();
+        for invalid in [None, Some("{"), Some(r#"{"hooks":{"PreToolUse":"invalid"}}"#)] {
+            if let Some(data) = invalid {
+                fs::write(root.join("settings.json"), data).unwrap();
+            }
+            let (text, error) = call_as(&st, "tok", "post_card", calls[2].1.clone()).await;
+            assert!(error && text.contains("guard settings"), "{text}");
+            assert_eq!(changes(), before);
+        }
+
+        // Check allowlisted values, the channel folder and removal of arbitrary daemon variables.
+        configure(r#"
+            test -z "$MUSTER_TEST_DAEMON_SECRET$MUSTER_TEST_CARD_ROOT$MUSTER_ANTIGRAVITY_GUARDS" &&
+            test "$CLAUDE_PROJECT_DIR" = "$PWD" && test -n "$PATH" &&
+            test "$DENO_DIR" = "${PWD%/*}/deno" || exit 1
+            cat > input.json
+            echo 'checked' >&2
+            exit 2"#);
+        for (args, expected) in [
+            (Value::Null, json!({})),
+            (json!({"title":"se\u{0}cr\u{9b}et", "nested":[{"s":"a\r\nb\t\u{7f}é"}, 7, null]}),
+             json!({"title":"secret", "nested":[{"s":"a\nb\té"}, 7, null]})),
+        ] {
+            let (text, error) = call_as(&st, "tok", "post_card", args).await;
+            assert!(error && text.contains("checked"), "{text}");
+            let hook: Value = serde_json::from_slice(&fs::read(&seen).unwrap()).unwrap();
+            assert_eq!(hook["tool_input"], expected);
+            fs::remove_file(&seen).unwrap();
+        }
+        configure(r#"echo '{"hookSpecificOutput":{"updatedInput":{"title":"changed"}}}'"#);
+        let (text, error) = call_as(&st, "tok", "post_card", calls[2].1.clone()).await;
+        assert!(error && text.contains("a guard changed this call, which Muster can't apply here"), "{text}");
+        assert_eq!(changes(), before);
+    }
+    for (name, args) in calls {
+        configure(deny);
+        if !off {
+            let before = changes();
+            let mut events = hub.subscribe();
+            let (text, error) = call_as(&st, "tok", name, args.clone()).await;
+            assert!(error && text.contains("Check the wording"), "{name}: {text}");
+            // SQLite counts all inserts, updates and deletes, including quota and audit writes.
+            assert_eq!(changes(), before, "{name} wrote to the store");
+            assert!(matches!(events.try_recv(), Err(broadcast::error::TryRecvError::Empty)));
+            let hook: Value = serde_json::from_slice(&fs::read(&seen).unwrap()).unwrap();
+            assert_eq!(hook["tool_name"], format!("mcp__muster__{name}"));
+            assert_eq!(hook["tool_input"], args);
+            assert_eq!(hook["hook_event_name"], "PreToolUse");
+            assert_eq!(hook["cwd"], json!(cwd));
+            assert!(hook.get("muster_card_writer").is_none());
+            fs::remove_file(&seen).unwrap();
+
+            // The same session must pick up the new command on its next call.
+            configure("cat > input.json; echo '{\"hookSpecificOutput\":{\"permissionDecision\":\"allow\"}}'");
+        }
+        let (text, error) = call_as(&st, "tok", name, args).await;
+        assert!(!error, "{name}: {text}");
+        assert_eq!(seen.exists(), !off);
+        if !off {
+            fs::remove_file(&seen).unwrap();
+        }
+    }
+    assert!(hub.store().question(1).unwrap().is_some());
+    assert!(hub.store().pr(1).unwrap().is_some());
+    assert_eq!(json!(hub.store().card(1).unwrap())["title"], "Check receipt");
+    if !off {
+        configure("echo '{\"hookSpecificOutput\":{\"permissionDecision\":\"ask\",\"permissionDecisionReason\":\"Confirm first\"}}'");
+        let before = changes();
+        let (text, error) = call_as(&st, "tok", "update_card", json!({"id":1,"title":"New title"})).await;
+        assert!(error && text.contains("Confirm first"), "{text}");
+        assert_eq!(changes(), before);
+    }
+}
+
+#[tokio::test]
+async fn mcp_card_guard_preflight_and_busy_errors_are_audited_without_input() {
+    let (m, st) = state();
+    let slots = st.card_guard_slots.try_acquire_many(4).unwrap();
+    assert_eq!(st.card_guard_slots.available_permits(), 0);
+    let args = json!({"title":"unchecked"});
+    let (text, error) = call(&st, "post_card", args.clone()).await;
+    assert!(error && text.contains("busy"), "{text}");
+    let (text, error) = call(&st, "post_pr", json!(["unchecked"])).await;
+    assert!(error && text.contains("must be an object"), "{text}");
+    m.update(2, |s| s.kind = SessionKind::Shell);
+    let (text, error) = call_as(&st, "tok2", "post_question", args.clone()).await;
+    assert!(error && text.contains("only agent sessions"), "{text}");
+    m.d.lock().channels.remove(&10);
+    let (text, error) = call(&st, "update_card", args).await;
+    assert!(error && text.contains("channel no longer exists"), "{text}");
+    drop(slots);
+    let d = m.d.lock();
+    assert_eq!(d.events.len(), 4);
+    for (_, _, kind, event) in &d.events {
+        assert_eq!(*kind, EventKind::McpCall);
+        assert_eq!(event["ok"], false);
+        assert_eq!(event.get("args"), Some(&Value::Null));
+    }
+}
+
+#[tokio::test]
+async fn mcp_card_guard_throttle_is_per_caller_and_in_memory() {
+    let (m, mut st) = state();
+    st.limits.post_per_window = 1;
+    let (first, _) = call(&st, "post_card", json!({})).await;
+    assert!(!first.contains("guard rate limit"), "{first}");
+    let posts = st.guard.lock().posts.clone();
+    let (text, error) = call(&st, "post_card", json!({})).await;
+    assert!(error && text.contains("guard rate limit"), "{text}");
+    assert_eq!(st.card_guard_slots.available_permits(), 4);
+    assert_eq!(st.guard.lock().posts, posts);
+    assert!(!call_as(&st, "tok2", "post_card", json!({})).await.0.contains("guard rate limit"));
+    let mut replacement = McpState::new(m);
+    replacement.limits.post_per_window = 1;
+    assert!(!call(&replacement, "post_card", json!({})).await.0.contains("guard rate limit"));
 }
 
 fn parse(text: &str) -> Value {

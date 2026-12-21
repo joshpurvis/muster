@@ -17,6 +17,19 @@ use crate::model::*;
 pub struct ToolOutput {
     pub text: String,
     pub is_error: bool,
+    pub(super) audit: AuditMode,
+}
+
+pub(super) enum AuditMode {
+    Normal,
+    RedactArgs,
+    GuardRefused,
+}
+
+impl ToolOutput {
+    fn new(text: String, is_error: bool) -> Self {
+        Self { text, is_error, audit: AuditMode::Normal }
+    }
 }
 
 /// Tool names in the order `tools/list` returns them (deterministic, per spec guidance).
@@ -712,6 +725,46 @@ pub fn truncate_args(v: &Value) -> Value {
 
 // ----- dispatch -----
 
+pub(super) fn card_write(name: &str) -> bool {
+    matches!(name, "post_question" | "post_pr" | "post_card" | "update_card")
+}
+
+fn clean_card_input(value: &mut Value) {
+    match value {
+        Value::String(s) => *s = clean_text(s),
+        Value::Array(items) => items.iter_mut().for_each(clean_card_input),
+        Value::Object(fields) => fields.values_mut().for_each(clean_card_input),
+        _ => {}
+    }
+}
+
+/// Only guard decisions may suppress the audit. Setup errors leave a redacted event.
+async fn guard_card<B: Backend>(
+    st: &McpState<B>, caller: SessionId, name: &str, map: &Map<String, Value>,
+) -> Result<Vec<String>, String> {
+    let me = caller_session(st, caller)?;
+    if me.kind == SessionKind::Shell {
+        return Err("only agent sessions post cards".into());
+    }
+    let cwd = st.backend.channel(me.channel_id).ok_or("calling channel no longer exists")?.cwd;
+    let permit = st.card_guard_slots.clone().try_acquire_owned()
+        .map_err(|_| "card guards are busy, try again shortly")?;
+    st.card_guard_attempts.lock().check_and_record(
+        caller, now_ms(), st.limits.post_per_window, st.limits.send_window_ms,
+    ).map_err(|wait| format!("card guard rate limit reached, try again in {wait}s"))?;
+    let name = name.to_owned();
+    let mut args = Value::Object(map.clone());
+    tokio::task::spawn_blocking(move || {
+        // Disconnecting the client must not release the slot while the guards still run.
+        let _permit = permit;
+        clean_card_input(&mut args);
+        crate::agy_guard::mcp_card_problems(std::path::Path::new(&cwd), &name, &args)
+    }).await.map_err(|error| {
+        tracing::warn!(caller, %error, "MCP card guard task failed");
+        "could not check card guards".to_string()
+    })
+}
+
 /// Err(()) = unknown tool (a protocol error per spec).
 pub async fn call_tool<B: Backend>(
     st: &McpState<B>,
@@ -722,21 +775,27 @@ pub async fn call_tool<B: Backend>(
     // Even malformed attempts go through the durable audit and its per-session rate limit.
     if name == "merge_pr" {
         return Ok(match st.backend.merge_pr(caller, args.clone()).await {
-            Ok(v) => ToolOutput { is_error: v["status"] != "merged", text: pretty(&v) },
-            Err(e) => ToolOutput { is_error: true, text: format!("{e:#}") },
+            Ok(v) => ToolOutput::new(pretty(&v), v["status"] != "merged"),
+            Err(e) => ToolOutput::new(format!("{e:#}"), true),
         });
     }
     let empty = Map::new();
     let map = match args {
         Value::Object(m) => m,
         Value::Null => &empty,
-        _ => {
-            return Ok(ToolOutput {
-                text: "arguments must be an object".into(),
-                is_error: true,
-            });
-        }
+        _ => return Ok(ToolOutput::new("arguments must be an object".into(), true)),
     };
+    if card_write(name) {
+        match guard_card(st, caller, name, map).await {
+            Ok(problems) if problems.is_empty() => {}
+            Ok(problems) => {
+                tracing::info!(caller, tool = name, "card guard refused MCP call");
+                let text = format!("Card refused by owner guards:\n- {}", problems.join("\n- "));
+                return Ok(ToolOutput { text, is_error: true, audit: AuditMode::GuardRefused });
+            }
+            Err(text) => return Ok(ToolOutput { text, is_error: true, audit: AuditMode::RedactArgs }),
+        }
+    }
     let a = Args(map);
     let res = match name {
         "request_session" | "reply_session" | "session_messages" | "subscribe_channel" | "channel_updates" => super::communication::call(st, caller, name, args).await,
@@ -767,14 +826,8 @@ pub async fn call_tool<B: Backend>(
         _ => return Err(()),
     };
     Ok(match res {
-        Ok(text) => ToolOutput {
-            text,
-            is_error: false,
-        },
-        Err(text) => ToolOutput {
-            text,
-            is_error: true,
-        },
+        Ok(text) => ToolOutput::new(text, false),
+        Err(text) => ToolOutput::new(text, true),
     })
 }
 

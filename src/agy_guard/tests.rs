@@ -149,6 +149,63 @@ fn guards_run_unchanged_on_claude_codes_input() {
 }
 
 #[test]
+fn card_writer_marks_rewrites_and_collects_every_refusal() {
+    let dir = tempfile::tempdir().unwrap();
+    let tool = "mcp__muster__post_pr";
+    let config = Config {
+        cwd: dir.path().to_string_lossy().into(),
+        guards: vec![
+            guard(tool, "cat > rewrite.json; echo 'Check wording' >&2; exit 2"),
+            guard(tool, "echo '{\"hookSpecificOutput\":{\"permissionDecision\":\"ask\",\"permissionDecisionReason\":\"Confirm example\"}}'"),
+        ],
+        ..Default::default()
+    };
+    let fields = json!({"summary":"Updated the receipt."});
+    assert_eq!(card_problems(&config, tool, &fields), ["Check wording", "Confirm example"]);
+    let input: Value = serde_json::from_slice(&std::fs::read(dir.path().join("rewrite.json")).unwrap()).unwrap();
+    assert_eq!(input["muster_card_writer"], true);
+    assert_eq!(input["tool_input"], fields);
+}
+
+#[test]
+fn mcp_card_guard_settings_only_allow_missing_defaults() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("settings.json");
+    assert_eq!(mcp_guards(&file, false), Some(vec![]));
+    assert!(mcp_guards(&file, true).is_none());
+    assert!(mcp_guards(dir.path(), false).is_none());
+    std::os::unix::fs::symlink(dir.path().join("missing"), &file).unwrap();
+    assert!(mcp_guards(&file, false).is_none());
+}
+
+#[test]
+fn mcp_card_guards_fail_closed_on_spawn_exit_and_timeout() {
+    let dir = tempfile::tempdir().unwrap();
+    let tool = "mcp__muster__post_card";
+    let mut config = Config {
+        cwd: dir.path().join("removed").to_string_lossy().into_owned(),
+        guards: vec![guard(tool, "exit 0")],
+        ..Default::default()
+    };
+    let errors = check_card(&config, tool, &json!({}), false);
+    assert!(errors[0].contains("could not start"), "{errors:?}");
+    config.cwd = dir.path().to_string_lossy().into_owned();
+    config.guards = vec![
+        guard(tool, "exit 1"),
+        Guard { timeout_s: 1, ..guard(tool, "sleep 30") },
+    ];
+    let errors = check_card(&config, tool, &json!({}), false);
+    assert!(errors[0].contains("failed") && errors[1].contains("timed out"), "{errors:?}");
+}
+
+#[test]
+fn mcp_card_guard_pipe_read_errors_are_reported() {
+    let dir = tempfile::tempdir().unwrap();
+    let pipe = read_pipe(Some(std::fs::File::open(dir.path()).unwrap()));
+    assert!(pipe.recv().unwrap().is_err());
+}
+
+#[test]
 fn a_guard_past_its_timeout_lets_the_call_go_in_time() {
     let dir = tmp();
     let config = Config {

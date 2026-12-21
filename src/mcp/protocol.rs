@@ -489,8 +489,7 @@ async fn handle_legacy<B: Backend>(
     Reply::json(200, result_obj(id, result))
 }
 
-/// Writes the McpCall audit event exactly once: on `finish`, or on drop if the request was
-/// cancelled mid-call (client disconnected during a long wait_for_state, for example).
+/// Log completed and cancelled calls once. Owner guard refusals stay out of the store.
 struct Audit<'a, B: Backend> {
     st: &'a McpState<B>,
     caller: SessionId,
@@ -500,8 +499,26 @@ struct Audit<'a, B: Backend> {
 }
 
 impl<B: Backend> Audit<'_, B> {
+    fn finish(&mut self, out: &Result<tools::ToolOutput, ()>) {
+        if let Ok(o) = out {
+            match o.audit {
+                tools::AuditMode::GuardRefused => {
+                    self.done = true;
+                    return;
+                }
+                tools::AuditMode::RedactArgs => self.args = Value::Null,
+                tools::AuditMode::Normal => {}
+            }
+        }
+        self.write(matches!(out, Ok(o) if !o.is_error), false);
+    }
+
     fn write(&mut self, ok: bool, cancelled: bool) {
         self.done = true;
+        // Malformed calls and disconnected clients may never have passed the guards.
+        if tools::card_write(&self.tool) && (cancelled || !self.args.is_object()) {
+            self.args = Value::Null;
+        }
         let channel = self.st.backend.session(self.caller).map(|s| s.channel_id);
         let mut data = json!({
             "session_id": self.caller,
@@ -545,7 +562,7 @@ pub async fn call_audited<B: Backend>(
         args,
         done: false,
     };
-    audit.write(matches!(&out, Ok(o) if !o.is_error), false);
+    audit.finish(&out);
     out
 }
 
@@ -569,7 +586,7 @@ async fn call<B: Backend>(
         return Err((INVALID_PARAMS, "tools/call requires params.name".into()));
     };
     let out = tools::call_tool(st, caller, name, &audit.args).await;
-    audit.write(matches!(&out, Ok(o) if !o.is_error), false);
+    audit.finish(&out);
     match out {
         Ok(o) => Ok(json!({"content": [{"type": "text", "text": o.text}], "isError": o.is_error})),
         Err(()) => Err((INVALID_PARAMS, format!("Unknown tool: {name}"))),

@@ -1807,7 +1807,11 @@ reason}` or null with `no_suggestion` saying why; it is advice only (docs/ACCOUN
 "Usage display and suggestions"). `hello.account_usage` carries the snapshot (null if unreadable)
 and `account_usage_changed` sends a new one when an observation, a profile or a declaration
 changes. Statuses age with time, so a client showing them re-reads `account_usage.get`
-periodically.
+periodically. A plan change can lower Claude usage without changing the reset. A lower
+percentage in the same window requires API-time growth and a gap greater than
+`stale_after_ms` (30 minutes) between confirmed `observed_at` values. Callback arrival
+time does not establish this gap. This rule applies separately to each window, including
+when combining folders.
 
 `CodexUsage` is `{observed_at (Unix ms), windows[], plan, limit}`, each window `{window_minutes,
 used_percentage, resets_at (Unix s or null), observed_at (Unix ms, absent on older backends)}`.
@@ -1845,8 +1849,11 @@ window first): `{key, tool: "claude" | "codex" | "antigravity", name, window_min
 (a Claude account's profile names joined with " · "). Each point is `{at (Unix ms the reading was
 true), used, resets_at (Unix s or null)}`, oldest first; the first may be from before `since`, so
 a line can enter the chart at its left edge. Across providers, reset times within ten minutes
-identify the same window. History rejects lower readings in that window, earlier windows
-and readings already expired at observation. A null reset cannot replace a running window.
+identify the same window. History rejects earlier windows and readings already expired at
+observation. Within one window, only the confirmed Claude decrease described above can
+lower the percentage. Claude status-line logs from other tools can backfill compatible
+earlier readings. They cannot replace confirmed readings or extend a running window after
+live coverage begins. A null reset cannot replace a running window.
 A later window can start at a lower percentage. Codex history stores no plan identifier,
 so the plan-change exception in `codex_usage.get` applies only to the current snapshot.
 Readings are kept 35 days (docs/ACCOUNT_PROFILES.md, "Usage history").

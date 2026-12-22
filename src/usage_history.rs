@@ -64,6 +64,20 @@ pub enum Change {
 }
 
 impl Point {
+    /// A plan change can reduce Claude's percentage without moving the reset. Require
+    /// a full stale interval between confirmed observation times. Callback arrival,
+    /// cached redraws and tap timestamps cannot establish that gap.
+    pub fn confirmed_claude_change(self, previous: Option<Self>) -> Change {
+        if let Some(old) = previous
+            && self.at.saturating_sub(old.at) > crate::usage::STALE_AFTER_MS
+            && let (Some(a), Some(b)) = (old.resets_at, self.resets_at)
+            && a.abs_diff(b) <= SAME_WINDOW_S && self.used < old.used
+        {
+            return self.change(None);
+        }
+        self.change(previous)
+    }
+
     /// Compare a report at its own timestamp (including historical imports). A running
     /// window can only gain usage. A missing reset can describe an unused pool after
     /// expiry, or an unknown period, so it cannot displace a running window.
@@ -91,7 +105,16 @@ impl Point {
         if previous.is_some_and(|p| self.at <= p.at) {
             return false;
         }
-        match self.change(previous) {
+        self.keep(self.change(previous), previous)
+    }
+
+    pub fn worth_storing_confirmed_claude(self, previous: Option<Self>) -> bool {
+        // A second confirmed advance in the same millisecond replaces the first.
+        self.keep(self.confirmed_claude_change(previous), previous)
+    }
+
+    fn keep(self, change: Change, previous: Option<Self>) -> bool {
+        match change {
             Change::Stale => false,
             Change::Repeat => previous.is_some_and(|p| self.at.abs_diff(p.at) >= HEARTBEAT_MS as u64),
             Change::Advance => true,
@@ -159,8 +182,22 @@ pub struct History {
     pub series: Vec<Series>,
 }
 
-/// A stored row: (tool, account, window_minutes, point).
-pub type Row = (String, String, i64, Point);
+/// A stored row: (tool, account, window_minutes, point, confirmed by Claude API time).
+pub type Row = (String, String, i64, Point, bool);
+
+/// Tap logs can fill the gap before live coverage, but a redraw may carry a
+/// pre-change peak even days later. Check both neighbours in observation order.
+pub fn claude_backfill(p: Point, live: &[Point]) -> bool {
+    let i = live.partition_point(|q| q.at < p.at);
+    if i > 0 {
+        let (Some(prev), Some(reset)) = (live[i - 1].resets_at, p.resets_at) else { return false };
+        if prev > p.at.div_euclid(1000) || reset <= prev.saturating_add(SAME_WINDOW_S as i64) {
+            return false;
+        }
+    }
+    // Leave room for the confirmed point itself, including its heartbeat.
+    live.get(i).is_none_or(|next| next.worth_storing(Some(p)))
+}
 
 /// Group stored rows into series: Claude accounts in the snapshot's order (rows of folders no
 /// account uses now are left out, as the snapshot leaves them out), then Codex, then the
@@ -174,11 +211,20 @@ pub fn build(rows: &[Row], claude: &[crate::usage::HistoryAccount], now: i64, si
         for w in windows {
             // Different Claude folders can belong to one account. Reconcile again after
             // grouping, including their entry points, before taking the last one before since.
-            let mut readings: Vec<Point> = rows.iter().filter(|r| r.2 == w && pick(r)).map(|r| r.3).collect();
-            readings.sort_by_key(|p| p.at);
+            let mut readings: Vec<_> = rows.iter().filter(|r| r.2 == w && pick(r)).collect();
+            readings.sort_by_key(|r| r.3.at);
+            let live: Vec<_> = readings.iter().filter(|r| r.4).map(|r| r.3).collect();
             let mut points: Vec<Point> = Vec::new();
-            for p in readings {
-                let change = p.change(points.last().copied());
+            for &(_, _, _, p, confirmed) in readings {
+                let previous = points.last().copied();
+                let change = if confirmed {
+                    p.confirmed_claude_change(previous)
+                } else {
+                    if tool == "claude" && !claude_backfill(p, &live) {
+                        continue;
+                    }
+                    p.change(previous)
+                };
                 if change == Change::Stale {
                     continue;
                 }
@@ -502,8 +548,25 @@ mod tests {
     }
 
     #[test]
+    fn usage_taps_cannot_establish_a_drop_or_resume_until_a_new_window() {
+        let point = |at, used, reset| s(at, used, Some(reset)).point();
+        let live = [point(100_000, 2.0, 5000)];
+        assert!(!claude_backfill(point(99_999, 32.0, 5000), &live));
+        assert!(!claude_backfill(point(99_999, 2.0, 5000), &live));
+        assert!(claude_backfill(point(99_999, 1.0, 5000), &live));
+        assert!(!claude_backfill(point(4_999_999, 32.0, 5000), &live));
+        assert!(!claude_backfill(point(5_000_001, 32.0, 5001), &live));
+        assert!(claude_backfill(point(5_000_001, 1.0, 23000), &live));
+
+        let late = point(4_999_999, 1.0, 5000);
+        assert_eq!(late.change(Some(live[0])), Change::Stale);
+        assert_eq!(late.confirmed_claude_change(Some(live[0])), Change::Advance);
+        assert_eq!(point(5_000_000, 1.0, 5000).confirmed_claude_change(Some(live[0])), Change::Stale);
+    }
+
+    #[test]
     fn usage_grouping_filters_across_folders_at_the_chart_edge() {
-        let row = |folder: &str, at, used| ("claude".into(), folder.into(), 300, Point { at, used, resets_at: Some(5000) });
+        let row = |folder: &str, at, used| ("claude".into(), folder.into(), 300, Point { at, used, resets_at: Some(5000) }, true);
         let rows = [row("a", 10, 11.0), row("b", 20, 9.0), row("b", 30, 10.0), row("a", 40, 12.0)];
         let group = crate::usage::HistoryAccount { account: "group".into(), name: "A · B".into(),
             folders: vec!["a".into(), "b".into()] };
@@ -515,7 +578,7 @@ mod tests {
     fn usage_reset_jitter_cannot_draw_a_brief_drop_to_zero() {
         // The chart drops to zero at the first reset if it precedes the next point.
         let rows = [(1000, 18.0, 5000), (5_000_500, 19.0, 5001), (5_002_000, 0.0, 23000)]
-            .map(|(at, used, r)| ("codex".into(), "codex".into(), 300, Point { at, used, resets_at: Some(r) }));
+            .map(|(at, used, r)| ("codex".into(), "codex".into(), 300, Point { at, used, resets_at: Some(r) }, false));
         let h = build(&rows, &[], 5_003_000, 0);
         let points = &h.series[0].points;
         assert_eq!(points[0].resets_at, Some(5001));
@@ -526,7 +589,7 @@ mod tests {
     #[test]
     fn rows_group_by_account_in_the_sidebars_order() {
         let p = |at, used| Point { at, used, resets_at: Some(99) };
-        let row = |tool: &str, account: &str, w, pt| (tool.to_string(), account.to_string(), w, pt);
+        let row = |tool: &str, account: &str, w, pt| (tool.to_string(), account.to_string(), w, pt, tool == "claude");
         let rows = vec![
             row("antigravity", "gemini", 10080, p(5, 80.0)),
             row("claude", "dir:/b", 10080, p(3, 30.0)),

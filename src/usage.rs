@@ -181,13 +181,18 @@ pub fn apply(memory: &RunMemory, stored: &BTreeMap<Window, Observation>, run: Ru
         // A later API response can still lag another session. Always advance the
         // run's baseline below, even when its quota would move backwards.
         let old = stored.get(&w).filter(|o| o.observed_at.is_some() || fetched_after.is_none());
-        let change = reading.point(now).change(old.map(|o| o.reading.point(o.observed_at.unwrap_or(o.reported_at))));
+        let previous = old.map(|o| o.reading.point(o.observed_at.unwrap_or(o.reported_at)));
+        let change = match fetched_after {
+            Some(at) => reading.point(at).confirmed_claude_change(previous),
+            None => reading.point(now).change(previous),
+        };
         match (stored.get(&w), fetched_after) {
+            // A callback may have been delayed past its own reset.
+            _ if reading.resets_at <= now.div_euclid(1000) => {}
             _ if change == crate::usage_history::Change::Stale => {}
             // Coalesce: the same numbers from the same run, dated within the renew interval.
             (Some(o), Some(at)) if mine(o) && change == crate::usage_history::Change::Repeat
                 && o.observed_at.is_some_and(|t| (at - t).abs() < RENEW_EVERY_MS) => {}
-            (Some(o), Some(at)) if o.observed_at.is_some_and(|t| t > at) => {}
             (_, Some(at)) => {
                 out.updates.push((w, observation(Some(at))));
                 out.notify = true;
@@ -442,8 +447,13 @@ pub fn snapshot(profiles: &[AccountProfile], observations: &[(String, Window, Ob
                 // A confirmed response outranks an unconfirmed one. Within each
                 // class, compare concurrent folders just like concurrent sessions.
                 let point = |o: &Observation| o.reading.point(o.observed_at.unwrap_or(o.reported_at));
-                if old.2.observed_at.is_some() == new.2.observed_at.is_some()
-                    && point(&new.2).change(Some(point(&old.2))) == crate::usage_history::Change::Stale {
+                let previous = Some(point(&old.2));
+                let change = match (old.2.observed_at, new.2.observed_at) {
+                    (Some(_), Some(_)) => point(&new.2).confirmed_claude_change(previous),
+                    (None, None) => point(&new.2).change(previous),
+                    _ => return new,
+                };
+                if change == crate::usage_history::Change::Stale {
                     old
                 } else {
                     new
@@ -945,6 +955,37 @@ mod tests {
     }
 
     #[test]
+    fn usage_lower_confirmation_requires_a_stale_gap_in_evidence_for_each_window() {
+        let mut a = Account::new();
+        a.feed((1, 1), &baseline(0.0), NOW);
+        a.feed((1, 1), &report(Some(44.0), Some(33.0), Some(10.0)), NOW + 1);
+        let later = NOW + HOUR;
+        // A lost callback arrives well after the cutoff but its evidence is
+        // right on the boundary. Neither window may fall.
+        a.feed((2, 1), &baseline(0.0), NOW + STALE_AFTER_MS);
+        assert!(!a.feed((2, 1), &report(Some(0.0), Some(0.0), Some(10.0)), later));
+        assert!(!a.feed((2, 1), &report(Some(0.0), Some(0.0), Some(10.0)), later + 1));
+        assert_eq!(a.five().observed_at, Some(NOW));
+        // The rejected report still established the next baseline. A small
+        // reset adjustment belongs to the same window, an earlier window doesn't.
+        let mut fresh = report(Some(1.0), Some(1.0), Some(20.0));
+        fresh.windows.get_mut(&Window::FiveHour).unwrap().resets_at -= 601;
+        fresh.windows.get_mut(&Window::SevenDay).unwrap().resets_at -= 1;
+        assert!(a.feed((2, 1), &fresh, later + 2));
+        assert_eq!(a.five().reading.used_percentage, 44.0);
+        assert_eq!(a.stored[&Window::SevenDay].observed_at, Some(later));
+        assert_eq!(a.stored[&Window::SevenDay].reading.used_percentage, 1.0);
+        assert!(a.feed((2, 1), &report(Some(1.0), Some(0.0), Some(30.0)), later + 3));
+        assert_eq!(a.five().reading.used_percentage, 1.0);
+        assert_eq!(a.stored[&Window::SevenDay].reading.used_percentage, 1.0);
+        // Older evidence cannot restore even a higher cached peak.
+        assert!(!a.feed((1, 1), &report(Some(44.0), Some(33.0), Some(20.0)), later + 4));
+        // At receipt the window is expired even though it was live at the baseline.
+        assert!(!a.feed((2, 1), &report(Some(55.0), None, Some(40.0)), RESET * 1000));
+        assert_eq!(a.five().reading.used_percentage, 1.0);
+    }
+
+    #[test]
     fn partial_reports_keep_each_windows_own_time() {
         let mut a = Account::new();
         a.feed((1, 1), &baseline(0.0), NOW - 1000);
@@ -1034,6 +1075,27 @@ mod tests {
         // Nothing known at all.
         let s = snapshot(&profiles, &[], ok, None, NOW);
         assert!(s.no_suggestion.unwrap().contains("unknown is never counted as free"));
+    }
+
+    #[test]
+    fn usage_shared_account_prefers_a_lower_confirmation_after_a_stale_gap() {
+        let profiles = [profile(1, "A", "/a", Some("g")), profile(2, "B", "/b", Some("g"))];
+        let mut o = filed("/b", obs(12.0, 2.0, NOW, 2));
+        let mut old = obs(55.0, 33.0, NOW - 61 * HOUR, 1);
+        old[1].1.reported_at = NOW + 1; // idle redraw
+        old[0].1.observed_at = Some(NOW - 1); // the other window is still current
+        o.extend(filed("/a", old));
+        let s = snapshot(&profiles, &o, |_| Ok(()), None, NOW + 1);
+        for row in &s.rows[1..] {
+            assert_eq!(row.five_hour.used_percentage, Some(55.0));
+            assert_eq!(row.seven_day.used_percentage, Some(2.0));
+            assert_eq!(row.seven_day.status, Status::Current);
+        }
+        assert_eq!(s.rows[1].seven_day.reported_by.as_deref(), Some("B"));
+        o[1].2.observed_at = None;
+        let s = snapshot(&profiles, &o, |_| Ok(()), None, NOW + 1);
+        assert_eq!(s.rows[2].seven_day.used_percentage, Some(33.0));
+        assert_eq!(s.rows[2].seven_day.status, Status::Stale);
     }
 
     #[test]

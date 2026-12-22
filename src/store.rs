@@ -780,6 +780,9 @@ const MIGRATIONS: &[&str] = &[
       WHERE status = 'changes_asked' OR CASE WHEN json_valid(record) THEN json_extract(record, '$.changes') END IS NOT NULL;
     CREATE INDEX prs_merged ON prs(repo, number) WHERE status = 'merged';
     "#,
+    // v44: old history mixed tap redraws with live Claude readings. Only the
+    // saved observations still prove API-time growth (seed_claude_history).
+    "ALTER TABLE usage_history ADD COLUMN claude_confirmed INTEGER NOT NULL DEFAULT 0;",
 ];
 
 /// The first non-blank line of `head`, trimmed, at most 120 characters (a note's preview).
@@ -812,6 +815,9 @@ fn write_point(conn: &Connection, tool: &str, account: &str, minutes: i64, p: Po
 }
 
 fn insert_history(conn: &Connection, s: &Sample) -> anyhow::Result<bool> {
+    if s.tool == "claude" {
+        return insert_confirmed_claude(conn, s);
+    }
     let newest = latest_point(conn, s.tool, &s.account, s.window_minutes, i64::MAX)?;
     if !s.point().worth_storing(newest) {
         return Ok(false);
@@ -820,11 +826,54 @@ fn insert_history(conn: &Connection, s: &Sample) -> anyhow::Result<bool> {
     Ok(true)
 }
 
+fn insert_confirmed_claude(conn: &Connection, s: &Sample) -> anyhow::Result<bool> {
+    let p = s.point();
+    let previous = conn.prepare_cached("SELECT at, used, resets_at FROM usage_history
+        WHERE tool='claude' AND account=?1 AND window_minutes=?2 AND claude_confirmed=1
+        ORDER BY at DESC LIMIT 1")?
+        .query_row(params![s.account, s.window_minutes], history_point).optional()?;
+    if !p.worth_storing_confirmed_claude(previous) {
+        return Ok(false);
+    }
+    // A tap may already have recorded a higher figure or even arrived ahead
+    // of the callback. Recheck the unconfirmed suffix against the new evidence.
+    let mut st = conn.prepare_cached("SELECT at, used, resets_at FROM usage_history
+        WHERE tool='claude' AND account=?1 AND window_minutes=?2 AND at>=?3 AND claude_confirmed=0")?;
+    let from = previous.map_or(i64::MIN, |q| q.at);
+    let taps = st.query_map(params![s.account, s.window_minutes, from], history_point)?
+        .collect::<Result<Vec<_>, _>>()?;
+    for tap in taps {
+        if !crate::usage_history::claude_backfill(tap, &[p]) {
+            conn.prepare_cached("DELETE FROM usage_history WHERE tool='claude' AND account=?1 AND window_minutes=?2 AND at=?3")?
+                .execute(params![s.account, s.window_minutes, tap.at])?;
+        }
+    }
+    conn.prepare_cached("INSERT OR REPLACE INTO usage_history(tool, account, window_minutes, at, used, resets_at, claude_confirmed)
+        VALUES ('claude', ?1, ?2, ?3, ?4, ?5, 1)")?
+        .execute(params![s.account, s.window_minutes, p.at, p.used, p.resets_at])?;
+    Ok(true)
+}
+
+fn seed_claude_history(conn: &Connection) -> anyhow::Result<()> {
+    let mut st = conn.prepare("SELECT account, window, record FROM usage_observations")?;
+    let mut rows = st.query([])?;
+    while let Some(row) = rows.next()? {
+        let account: String = row.get(0)?;
+        if let Some(w) = crate::usage::Window::from_key(&row.get::<_, String>(1)?)
+            && let Ok(o) = serde_json::from_str(&row.get::<_, String>(2)?)
+            && let Some(s) = crate::usage_history::claude_sample(&account, w, &o)
+        {
+            insert_confirmed_claude(conn, &s)?;
+        }
+    }
+    Ok(())
+}
+
 /// Replay the affected suffix in time order. A backfill can itself lag a live reading
 /// or reveal that later rows were stale. Only write the differences, so chart entry
 /// points and the next live insert both use the repaired sequence.
 fn reconcile_history(conn: &Connection, tool: &str, account: &str, minutes: i64,
-    incoming: Vec<Point>) -> anyhow::Result<usize> {
+    incoming: Vec<Point>, live: &[Point]) -> anyhow::Result<usize> {
     // Existing readings take precedence over imports at the same millisecond.
     let mut points: BTreeMap<_, _> = incoming.into_iter().map(|p| (p.at, (p, true))).collect();
     let from = points.keys().next().copied().unwrap_or(i64::MIN);
@@ -839,6 +888,12 @@ fn reconcile_history(conn: &Connection, tool: &str, account: &str, minutes: i64,
     }
     let mut stored = 0;
     for (at, (p, new)) in points {
+        // Never replay a confirmed Claude observation as a tap. A real drop
+        // or even a heartbeat next to a newly imported point must survive.
+        if live.binary_search_by_key(&at, |q| q.at).is_ok() {
+            last = Some(p);
+            continue;
+        }
         let keep = if tool == "antigravity" { p.change(last) == Change::Advance } else { p.worth_storing(last) };
         if keep {
             last = Some(p);
@@ -859,7 +914,7 @@ fn repair_usage(conn: &Connection) -> anyhow::Result<()> {
     let series = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get(2)?)))?
         .collect::<Result<Vec<_>, _>>()?;
     for (tool, account, minutes) in series {
-        reconcile_history(conn, &tool, &account, minutes, Vec::new())?;
+        reconcile_history(conn, &tool, &account, minutes, Vec::new(), &[])?;
     }
 
     // The old snapshot and history were separate writes. Preserve a valid advance
@@ -979,6 +1034,9 @@ impl Store {
             tx.execute_batch(sql).with_context(|| format!("migration v{v}"))?;
             if v == 40 {
                 repair_usage(&tx).context("migration v40")?;
+            }
+            if v == 44 {
+                seed_claude_history(&tx).context("migration v44")?;
             }
             tx.pragma_update(None, "user_version", v)?;
             tx.commit()?;
@@ -3418,7 +3476,10 @@ impl Store {
             tx.execute("INSERT INTO usage_observations(account, window, record) VALUES (?1, ?2, ?3)
                 ON CONFLICT(account, window) DO UPDATE SET record=excluded.record",
                 params![account, w.key(), serde_json::to_string(o)?])?;
-            if let Some(sample) = crate::usage_history::claude_sample(&account, *w, o) {
+            // A redraw may update reported_at alone. It supplies no evidence for history.
+            if let Some(sample) = crate::usage_history::claude_sample(&account, *w, o)
+                && !stored.get(w).is_some_and(|old| old.observed_at == o.observed_at && old.reading == o.reading)
+            {
                 insert_history(&tx, &sample)?;
             }
         }
@@ -3481,8 +3542,8 @@ impl Store {
     }
 
     /// Store readings imported from another tool's logs (`usage_history::read_tap_logs`, already
-    /// thinned): each unless its series already has a reading at that moment. They may be older
-    /// than what Muster recorded itself, so the newest-only rule of live readings doesn't apply.
+    /// thinned). Claude taps may backfill gaps before confirmed coverage. Protect
+    /// those confirmed rows throughout replay, including when a backfill predates them.
     pub fn import_usage_history(&self, samples: &[crate::usage_history::Sample]) -> anyhow::Result<usize> {
         if samples.is_empty() {
             return Ok(0);
@@ -3494,8 +3555,17 @@ impl Store {
             by_series.entry((s.tool, s.account.as_str(), s.window_minutes)).or_insert_with(Vec::new).push(s.point());
         }
         let mut stored = 0;
-        for ((tool, account, minutes), points) in by_series {
-            stored += reconcile_history(&tx, tool, account, minutes, points)?;
+        for ((tool, account, minutes), mut points) in by_series {
+            let mut live = Vec::new();
+            if tool == "claude" {
+                let mut st = tx.prepare("SELECT at, used, resets_at FROM usage_history
+                    WHERE tool='claude' AND account=?1 AND window_minutes=?2 AND claude_confirmed=1 ORDER BY at")?;
+                live = st.query_map(params![account, minutes], history_point)?.collect::<Result<_, _>>()?;
+                points.retain(|p| crate::usage_history::claude_backfill(*p, &live));
+            }
+            if !points.is_empty() {
+                stored += reconcile_history(&tx, tool, account, minutes, points, &live)?;
+            }
         }
         tx.commit()?;
         Ok(stored)
@@ -3507,15 +3577,15 @@ impl Store {
         let conn = self.conn.lock();
         // SQLite takes the other columns of a MAX() aggregate from the row holding the maximum.
         let mut st = conn.prepare(
-            "SELECT tool, account, window_minutes, at, used, resets_at FROM usage_history WHERE at >= ?1
+            "SELECT tool, account, window_minutes, at, used, resets_at, claude_confirmed FROM usage_history WHERE at >= ?1
              UNION ALL
-             SELECT tool, account, window_minutes, MAX(at), used, resets_at FROM usage_history WHERE at < ?1
+             SELECT tool, account, window_minutes, MAX(at), used, resets_at, claude_confirmed FROM usage_history WHERE at < ?1
                 GROUP BY tool, account, window_minutes
              ORDER BY 4",
         )?;
         let rows = st.query_map([since], |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?,
-                crate::usage_history::Point { at: r.get(3)?, used: r.get(4)?, resets_at: r.get(5)? }))
+                crate::usage_history::Point { at: r.get(3)?, used: r.get(4)?, resets_at: r.get(5)? }, r.get(6)?))
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
@@ -4608,8 +4678,100 @@ mod tests {
         store.import_usage_history(&[sample(10, 8.0), sample(30, 9.0), sample(50, 11.0)]).unwrap();
         assert_eq!(store.usage_history(35).unwrap().iter().map(|r| r.3.at).collect::<Vec<_>>(), [20, 40]);
         store.import_usage_history(&[sample(15, 13.0)]).unwrap();
-        assert_eq!(store.usage_history(60).unwrap()[0].3.at, 15);
-        assert_eq!(store.record_usage_history(&[sample(70, 12.5)]).unwrap(), 0);
+        assert_eq!(store.usage_history(60).unwrap()[0].3.at, 40);
+        assert_eq!(store.record_usage_history(&[sample(70, 12.5)]).unwrap(), 1);
+    }
+
+    #[test]
+    fn usage_claude_plan_change_survives_upgrade_tap_replay_and_restart() {
+        use crate::usage::{HistoryAccount, Window, parse_report};
+        use crate::usage_history::{self, ImportState, TapLogs};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("muster.db");
+        let conn = Connection::open(&path).unwrap();
+        for sql in &MIGRATIONS[..43] { conn.execute_batch(sql).unwrap(); }
+        // Pre-upgrade the history had no source. A cached heartbeat has made
+        // the peak look current, but the observation has its real evidence time.
+        conn.execute_batch(r#"
+            PRAGMA user_version=43;
+            INSERT INTO usage_observations VALUES ('dir:/a','seven_day',
+                '{"used_percentage":33,"resets_at":1798200000,"observed_at":1797706355912,
+                  "reported_at":1797928729325,"session_id":1,"generation":1}');
+            INSERT INTO usage_history VALUES
+                ('claude','dir:/a',10080,1797706355912,33,1798200000),
+                ('claude','dir:/a',10080,1797928729000,33,1798200000);
+        "#).unwrap();
+        drop(conn);
+
+        let now = 1_797_928_729_326;
+        let store = Store::open(&path).unwrap();
+        store.start_usage_run(2, 1, Some("/a".into())).unwrap();
+        let send = |at, api, week| {
+            let r = parse_report(&serde_json::json!({"api_duration_ms": api, "rate_limits": {
+                "five_hour": {"used_percentage":12,"resets_at":1797939600},
+                "seven_day": {"used_percentage":week,"resets_at":1798200000}
+            }}), at);
+            store.apply_usage(2, 1, &r, at).unwrap();
+        };
+        send(now, 0, 0);
+        send(now + 1000, 10, 0);
+        send(now + 2000, 20, 1);
+        send(now + 3000, 30, 2);
+        send(now + 60_000, 30, 32); // idle
+        drop(store);
+        let store = Store::open(&path).unwrap();
+        let obs = store.usage_observations().unwrap();
+        let weekly = &obs.iter().find(|o| o.1 == Window::SevenDay).unwrap().2;
+        assert_eq!((weekly.reading.used_percentage, weekly.observed_at), (2.0, Some(now + 2000)));
+        assert_eq!(obs.iter().find(|o| o.1 == Window::FiveHour).unwrap().2.observed_at, Some(now));
+
+        let tap = |at, used| format!(r#"{{"at":{at},"rate_limits":{{"seven_day":{{"used_percentage":{used},"resets_at":1798200000}}}}}}"#);
+        let file = dir.path().join("claude-bar.jsonl");
+        let import = |state: &mut ImportState| {
+            let (samples, mut next) = usage_history::read_tap_logs(&[TapLogs { dir: dir.path().into() }],
+                &[("/a".into(), "dir:/a".into())], Path::new("/a"), state, 0, now + 3_600_000);
+            let count = store.import_usage_history(&usage_history::thin(samples, &mut next.peaks)).unwrap();
+            *state = next;
+            count
+        };
+        // A legitimate earlier backfill forces reconciliation across the drop.
+        let mut state = ImportState::default();
+        std::fs::write(&file, [tap(1797706300, 30), tap(1797928735, 32), tap(1797928740, 0)].join("\n") + "\n").unwrap();
+        assert_eq!(import(&mut state), 1);
+        use std::io::Write;
+        writeln!(std::fs::OpenOptions::new().append(true).open(&file).unwrap(), "{}", tap(1797930735, 33)).unwrap();
+        assert_eq!(import(&mut state), 0);
+        assert_eq!(import(&mut ImportState::default()), 0);
+        assert_eq!(store.usage_observations().unwrap(), obs);
+        let group = [HistoryAccount { name: "A".into(), account: "g".into(), folders: vec!["dir:/a".into()] }];
+        let chart = |since| {
+            let h = usage_history::build(&store.usage_history(since).unwrap(), &group, now + 3_600_000, since);
+            h.series[1].points.iter().map(|p| p.used).collect::<Vec<_>>()
+        };
+        assert_eq!(chart(0), [30.0, 33.0, 0.0, 1.0, 2.0]);
+        assert_eq!(chart(now + 1500), [1.0, 2.0]);
+        assert_eq!(chart(now + 5000), [2.0]);
+    }
+
+    #[test]
+    fn usage_claude_live_supersedes_taps_already_imported_and_protects_shared_chart() {
+        use crate::usage::HistoryAccount;
+        use crate::usage_history::build;
+        let store = Store::open_memory().unwrap();
+        let sample = |account: &str, at, used| Sample { tool: "claude", account: account.into(),
+            window_minutes: 10080, at, used, resets_at: Some(50000) };
+        let at = crate::usage::STALE_AFTER_MS + 100;
+        store.record_usage_history(&[sample("a", 10, 33.0)]).unwrap();
+        store.import_usage_history(&[sample("b", at - 1, 32.0), sample("b", at, 33.0),
+            sample("b", at + 1, 34.0), sample("c", at + 2, 32.0)]).unwrap();
+        assert_eq!(store.record_usage_history(&[sample("b", at, 1.0), sample("b", at, 2.0)]).unwrap(), 2);
+        let rows = store.usage_history(0).unwrap();
+        assert_eq!(rows.iter().filter(|r| r.1 == "b").count(), 1);
+        let group = [HistoryAccount { name: "Shared".into(), account: "g".into(), folders: vec!["a".into(), "b".into(), "c".into()] }];
+        let h = build(&rows, &group, at + 100, 0);
+        assert_eq!(h.series[0].points.iter().map(|p| p.used).collect::<Vec<_>>(), [33.0, 2.0]);
+        let h = build(&store.usage_history(at + 3).unwrap(), &group, at + 100, at + 3);
+        assert_eq!(h.series[0].points, [sample("b", at, 2.0).point()]);
     }
 
     #[test]

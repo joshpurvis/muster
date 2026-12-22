@@ -187,6 +187,14 @@ snapshot by its own timestamps every 30 seconds, so a window that can't reach Mu
 figures stale or reset on time and drops a suggestion older than 2.5 minutes. Accounts nobody used
 in Muster stay unknown: Muster never probes.
 
+Claude can lower the percentage after a subscription change while keeping the same reset
+time. Muster accepts a lower reading in that window only when the run's API time grew
+and the new observation is more than 30 minutes after the previous confirmed observation.
+The gap uses the two observation times, even if the callback arrived much later. This keeps
+concurrent responses from moving current usage backwards. Each window is checked separately.
+The same rule applies when combining folders and drawing history. A callback whose reset has
+already passed is ignored.
+
 **One account, several rows.** A profile on Default's folder is Default (one row, see
 "Default"). The human
 can declare two profiles one account ("Signs in to: the same account as …",
@@ -225,11 +233,17 @@ observation time while keeping their stored reset times. A report with any stale
 or no advances leaves unchanged buckets alone.
 
 For each account and window length, reset times within ten minutes count as one window.
-Usage can rise within it or start lower in a later window. A report from an earlier window,
+Usage can rise within it or start lower in a later window. Claude also allows the confirmed
+decrease after a stale interval described above. A report from an earlier window,
 one already expired when reported, or a null reset during a running window is ignored.
-A null reset after expiry can mark an unused Antigravity pool. All three providers store
-confirmed repeats at most once per window every ten minutes. These checks also apply when
-combining Claude folders. Migration v40 discards pre-upgrade Antigravity repeats because
+A null reset after expiry can mark an unused Antigravity pool. Codex and Antigravity store
+repeats at most once per window every ten minutes. Claude keeps each accepted observation,
+including repeats, because its time and reset determine whether the next reading qualifies.
+Muster reconciles confirmed readings across the account's folders before selecting the
+chart's entry point or thinning unchanged readings to ten-minute intervals. A change in
+reset time remains visible even when the percentage stays flat.
+
+Migration v40 discards pre-upgrade Antigravity repeats because
 idle tabs could have sent them. It repairs existing series in time order and reconciles
 Antigravity's saved quota with the surviving history. The hourly retention pass deletes
 readings older than 35 days.
@@ -246,13 +260,21 @@ Because a folder's login can change, a line goes to the folder whose own log's n
 same `account` (a login id, used only to match lines, never stored or shown); a login no folder
 holds now is skipped. These logs cover sessions Muster didn't start too. Muster reads them on the
 5-minute sampler and on each `usage_history.get`, from where the last read stopped (`runtime_state`
-`usage-import`), keeps the last 35 days, drops stale redraws (a status line redraws its session's
-last numbers, so an idle session logs older, lower figures between fresh ones: usage only grows
-within a window, so a figure below the highest already seen for its window, or one from an earlier
-window, is dropped), drops repeats (a changed figure or one every 10 minutes per
-window), and merges them with the live readings in time order. Existing readings win ties.
-A backfill can expose stale readings later in the same series, so Muster rechecks that part
-of the series before committing the import.
+`usage-import`). Within the last 35 days it keeps advances and ten-minute repeats, dropping
+earlier windows and figures below the imported peak for a window.
+
+Claude tap logs lack the API time needed to distinguish a fresh response from an idle redraw.
+They can fill in earlier history consistent with the first confirmed reading of a window.
+Once live coverage begins, Muster ignores taps for that running window, including higher
+figures from sessions still showing the previous plan. Live readings win ties and can displace
+conflicting taps already imported. After expiry, taps can cover a new window. When combining
+folders, only confirmations accepted for the shared account determine where taps can fill gaps.
+
+Migration v45 moves the confirmations marked by v44 to `claude_confirmations` and seeds
+each folder's latest confirmed observations. Older rows of unknown origin remain backfill.
+Older backends cannot display the separate table during rollback. Their tap replay leaves
+its contents intact, and **Login changed** still clears the folder's confirmations.
+
 The window's pace is the window's average since it started (reset time minus its length), carried
 from now to the reset; it is not shown in the first 5% of a window. Nothing here sends a request
 anywhere.

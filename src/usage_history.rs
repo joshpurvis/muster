@@ -12,9 +12,9 @@
 //!   Claude's bars (which also cover sessions Muster didn't start) and a Codex readings cache,
 //!   read on the same sampler from where the last read stopped.
 //!
-//! Keep advances within a window and genuine resets. Keep confirmed repeats after
-//! [`HEARTBEAT_MS`] so a flat line shows where Muster was watching. Only numbers
-//! and times are recorded.
+//! Keep advances within a window and genuine resets. Claude confirmations are
+//! evidence even on a flat line. Thin their repeats to [`HEARTBEAT_MS`] only
+//! after reconciling the account. Only numbers and times are recorded.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -105,16 +105,7 @@ impl Point {
         if previous.is_some_and(|p| self.at <= p.at) {
             return false;
         }
-        self.keep(self.change(previous), previous)
-    }
-
-    pub fn worth_storing_confirmed_claude(self, previous: Option<Self>) -> bool {
-        // A second confirmed advance in the same millisecond replaces the first.
-        self.keep(self.confirmed_claude_change(previous), previous)
-    }
-
-    fn keep(self, change: Change, previous: Option<Self>) -> bool {
-        match change {
+        match self.change(previous) {
             Change::Stale => false,
             Change::Repeat => previous.is_some_and(|p| self.at.abs_diff(p.at) >= HEARTBEAT_MS as u64),
             Change::Advance => true,
@@ -213,21 +204,34 @@ pub fn build(rows: &[Row], claude: &[crate::usage::HistoryAccount], now: i64, si
             // grouping, including their entry points, before taking the last one before since.
             let mut readings: Vec<_> = rows.iter().filter(|r| r.2 == w && pick(r)).collect();
             readings.sort_by_key(|r| r.3.at);
-            let live: Vec<_> = readings.iter().filter(|r| r.4).map(|r| r.3).collect();
+            // Only accepted confirmations delimit gaps available to taps. A
+            // lagging folder's rejected window must never reopen such a gap.
+            let mut live = Vec::new();
+            if tool == "claude" {
+                readings.retain(|r| {
+                    if !r.4 { return true; }
+                    if r.3.confirmed_claude_change(live.last().copied()) == Change::Stale {
+                        return false;
+                    }
+                    live.push(r.3);
+                    true
+                });
+                readings.retain(|r| r.4 || claude_backfill(r.3, &live));
+            }
+            // The last accepted evidence and the last plotted heartbeat can
+            // have different observation and reset times.
+            let mut previous = None;
             let mut points: Vec<Point> = Vec::new();
             for &(_, _, _, p, confirmed) in readings {
-                let previous = points.last().copied();
                 let change = if confirmed {
                     p.confirmed_claude_change(previous)
                 } else {
-                    if tool == "claude" && !claude_backfill(p, &live) {
-                        continue;
-                    }
                     p.change(previous)
                 };
                 if change == Change::Stale {
                     continue;
                 }
+                previous = Some(p);
                 if let Some(last) = points.last_mut() {
                     // The chart drops to zero at a reset. Don't draw a gap if the
                     // same window was still running just after its estimated end.
@@ -237,7 +241,8 @@ pub fn build(rows: &[Row], claude: &[crate::usage::HistoryAccount], now: i64, si
                     }
                     if p.at < since || last.at == p.at {
                         points.pop();
-                    } else if change == Change::Repeat && p.at.abs_diff(last.at) < HEARTBEAT_MS as u64 {
+                    } else if change == Change::Repeat && p.at.abs_diff(last.at) < HEARTBEAT_MS as u64
+                        && (!confirmed || last.resets_at == p.resets_at) {
                         continue;
                     }
                 }

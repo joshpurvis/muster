@@ -780,9 +780,25 @@ const MIGRATIONS: &[&str] = &[
       WHERE status = 'changes_asked' OR CASE WHEN json_valid(record) THEN json_extract(record, '$.changes') END IS NOT NULL;
     CREATE INDEX prs_merged ON prs(repo, number) WHERE status = 'merged';
     "#,
-    // v44: old history mixed tap redraws with live Claude readings. Only the
-    // saved observations still prove API-time growth (seed_claude_history).
+    // v44: distinguish Claude API confirmations from tap readings.
     "ALTER TABLE usage_history ADD COLUMN claude_confirmed INTEGER NOT NULL DEFAULT 0;",
+    // v45: v43 can still replay and delete rows in usage_history after a
+    // rollback. Keep the evidence outside its replay, including v44's rows.
+    // A login change on either backend must still forget the folder's data.
+    r#"
+    CREATE TABLE claude_confirmations (
+        account TEXT NOT NULL, window_minutes INTEGER NOT NULL, at INTEGER NOT NULL,
+        used REAL NOT NULL, resets_at INTEGER NOT NULL,
+        PRIMARY KEY (account, window_minutes, at)
+    ) WITHOUT ROWID;
+    CREATE INDEX claude_confirmations_at ON claude_confirmations(at);
+    INSERT INTO claude_confirmations
+        SELECT account, window_minutes, at, used, resets_at FROM usage_history
+        WHERE tool='claude' AND claude_confirmed=1;
+    DELETE FROM usage_history WHERE tool='claude' AND claude_confirmed=1;
+    CREATE TRIGGER clear_claude_confirmations AFTER DELETE ON usage_observations
+        BEGIN DELETE FROM claude_confirmations WHERE account=OLD.account; END;
+    "#,
 ];
 
 /// The first non-blank line of `head`, trimmed, at most 120 characters (a note's preview).
@@ -828,28 +844,32 @@ fn insert_history(conn: &Connection, s: &Sample) -> anyhow::Result<bool> {
 
 fn insert_confirmed_claude(conn: &Connection, s: &Sample) -> anyhow::Result<bool> {
     let p = s.point();
-    let previous = conn.prepare_cached("SELECT at, used, resets_at FROM usage_history
-        WHERE tool='claude' AND account=?1 AND window_minutes=?2 AND claude_confirmed=1
+    let previous = conn.prepare_cached("SELECT at, used, resets_at FROM claude_confirmations
+        WHERE account=?1 AND window_minutes=?2
         ORDER BY at DESC LIMIT 1")?
         .query_row(params![s.account, s.window_minutes], history_point).optional()?;
-    if !p.worth_storing_confirmed_claude(previous) {
+    // A confirmed repeat renews freshness and can change the reset time.
+    // Retain both for cross-folder replay, even inside the chart heartbeat.
+    if previous == Some(p) || p.confirmed_claude_change(previous) == Change::Stale {
         return Ok(false);
     }
     // A tap may already have recorded a higher figure or even arrived ahead
     // of the callback. Recheck the unconfirmed suffix against the new evidence.
     let mut st = conn.prepare_cached("SELECT at, used, resets_at FROM usage_history
-        WHERE tool='claude' AND account=?1 AND window_minutes=?2 AND at>=?3 AND claude_confirmed=0")?;
+        WHERE tool='claude' AND account=?1 AND window_minutes=?2 AND at>=?3")?;
     let from = previous.map_or(i64::MIN, |q| q.at);
     let taps = st.query_map(params![s.account, s.window_minutes, from], history_point)?
         .collect::<Result<Vec<_>, _>>()?;
+    let bounds = [previous.unwrap_or(p), p];
+    let bounds = if previous.is_some_and(|q| q.at < p.at) { &bounds[..] } else { &bounds[1..] };
     for tap in taps {
-        if !crate::usage_history::claude_backfill(tap, &[p]) {
+        if !crate::usage_history::claude_backfill(tap, bounds) {
             conn.prepare_cached("DELETE FROM usage_history WHERE tool='claude' AND account=?1 AND window_minutes=?2 AND at=?3")?
                 .execute(params![s.account, s.window_minutes, tap.at])?;
         }
     }
-    conn.prepare_cached("INSERT OR REPLACE INTO usage_history(tool, account, window_minutes, at, used, resets_at, claude_confirmed)
-        VALUES ('claude', ?1, ?2, ?3, ?4, ?5, 1)")?
+    conn.prepare_cached("INSERT OR REPLACE INTO claude_confirmations(account, window_minutes, at, used, resets_at)
+        VALUES (?1, ?2, ?3, ?4, ?5)")?
         .execute(params![s.account, s.window_minutes, p.at, p.used, p.resets_at])?;
     Ok(true)
 }
@@ -873,7 +893,7 @@ fn seed_claude_history(conn: &Connection) -> anyhow::Result<()> {
 /// or reveal that later rows were stale. Only write the differences, so chart entry
 /// points and the next live insert both use the repaired sequence.
 fn reconcile_history(conn: &Connection, tool: &str, account: &str, minutes: i64,
-    incoming: Vec<Point>, live: &[Point]) -> anyhow::Result<usize> {
+    incoming: Vec<Point>) -> anyhow::Result<usize> {
     // Existing readings take precedence over imports at the same millisecond.
     let mut points: BTreeMap<_, _> = incoming.into_iter().map(|p| (p.at, (p, true))).collect();
     let from = points.keys().next().copied().unwrap_or(i64::MIN);
@@ -888,12 +908,6 @@ fn reconcile_history(conn: &Connection, tool: &str, account: &str, minutes: i64,
     }
     let mut stored = 0;
     for (at, (p, new)) in points {
-        // Never replay a confirmed Claude observation as a tap. A real drop
-        // or even a heartbeat next to a newly imported point must survive.
-        if live.binary_search_by_key(&at, |q| q.at).is_ok() {
-            last = Some(p);
-            continue;
-        }
         let keep = if tool == "antigravity" { p.change(last) == Change::Advance } else { p.worth_storing(last) };
         if keep {
             last = Some(p);
@@ -914,7 +928,7 @@ fn repair_usage(conn: &Connection) -> anyhow::Result<()> {
     let series = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get(2)?)))?
         .collect::<Result<Vec<_>, _>>()?;
     for (tool, account, minutes) in series {
-        reconcile_history(conn, &tool, &account, minutes, Vec::new(), &[])?;
+        reconcile_history(conn, &tool, &account, minutes, Vec::new())?;
     }
 
     // The old snapshot and history were separate writes. Preserve a valid advance
@@ -1035,8 +1049,8 @@ impl Store {
             if v == 40 {
                 repair_usage(&tx).context("migration v40")?;
             }
-            if v == 44 {
-                seed_claude_history(&tx).context("migration v44")?;
+            if v == 45 {
+                seed_claude_history(&tx).context("migration v45")?;
             }
             tx.pragma_update(None, "user_version", v)?;
             tx.commit()?;
@@ -3497,6 +3511,7 @@ impl Store {
         let mut conn = self.conn.lock();
         let tx = conn.transaction()?;
         tx.execute("DELETE FROM usage_observations WHERE account=?1", [account])?;
+        tx.execute("DELETE FROM claude_confirmations WHERE account=?1", [account])?;
         tx.execute("DELETE FROM usage_history WHERE tool='claude' AND account=?1", [account])?;
         tx.commit()?;
         Ok(())
@@ -3556,30 +3571,40 @@ impl Store {
         }
         let mut stored = 0;
         for ((tool, account, minutes), mut points) in by_series {
-            let mut live = Vec::new();
             if tool == "claude" {
-                let mut st = tx.prepare("SELECT at, used, resets_at FROM usage_history
-                    WHERE tool='claude' AND account=?1 AND window_minutes=?2 AND claude_confirmed=1 ORDER BY at")?;
-                live = st.query_map(params![account, minutes], history_point)?.collect::<Result<_, _>>()?;
+                // Only the closest confirmation before the batch and those
+                // after it can bound a tap. Most imports just append a line.
+                let from = points.iter().map(|p| p.at).min().unwrap();
+                let mut st = tx.prepare("SELECT at, used, resets_at FROM claude_confirmations
+                    WHERE account=?1 AND window_minutes=?2 AND at >= COALESCE((
+                        SELECT MAX(at) FROM claude_confirmations
+                        WHERE account=?1 AND window_minutes=?2 AND at < ?3), ?3)
+                    ORDER BY at")?;
+                let live = st.query_map(params![account, minutes, from], history_point)?.collect::<Result<Vec<_>, _>>()?;
                 points.retain(|p| crate::usage_history::claude_backfill(*p, &live));
             }
             if !points.is_empty() {
-                stored += reconcile_history(&tx, tool, account, minutes, points, &live)?;
+                stored += reconcile_history(&tx, tool, account, minutes, points)?;
             }
         }
         tx.commit()?;
         Ok(stored)
     }
 
-    /// Every reading from `since` (Unix ms) on, plus each series' newest one before it (where
-    /// its line enters the chart).
+    /// Readings from `since` plus one entry point per series. For Claude only
+    /// the grouped account replay can identify that point: the newest reading
+    /// of a folder may itself be rejected. Give it all retained evidence.
     pub fn usage_history(&self, since: i64) -> anyhow::Result<Vec<crate::usage_history::Row>> {
         let conn = self.conn.lock();
         // SQLite takes the other columns of a MAX() aggregate from the row holding the maximum.
         let mut st = conn.prepare(
-            "SELECT tool, account, window_minutes, at, used, resets_at, claude_confirmed FROM usage_history WHERE at >= ?1
+            "SELECT tool, account, window_minutes, at, used, resets_at, claude_confirmed
+                FROM usage_history WHERE tool='claude' OR at >= ?1
              UNION ALL
-             SELECT tool, account, window_minutes, MAX(at), used, resets_at, claude_confirmed FROM usage_history WHERE at < ?1
+             SELECT 'claude', account, window_minutes, at, used, resets_at, 1 FROM claude_confirmations
+             UNION ALL
+             SELECT tool, account, window_minutes, MAX(at), used, resets_at, claude_confirmed
+                FROM usage_history WHERE tool!='claude' AND at < ?1
                 GROUP BY tool, account, window_minutes
              ORDER BY 4",
         )?;
@@ -3592,7 +3617,12 @@ impl Store {
 
     /// Delete readings older than `before` (Unix ms). Returns how many went.
     pub fn prune_usage_history(&self, before: i64) -> anyhow::Result<usize> {
-        Ok(self.conn.lock().execute("DELETE FROM usage_history WHERE at < ?1", [before])?)
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        let n = tx.execute("DELETE FROM usage_history WHERE at < ?1", [before])?
+            + tx.execute("DELETE FROM claude_confirmations WHERE at < ?1", [before])?;
+        tx.commit()?;
+        Ok(n)
     }
 
     pub fn set_workspace_account_profile(&self, id: WorkspaceId, profile: Option<i64>) -> anyhow::Result<()> {
@@ -4672,14 +4702,133 @@ mod tests {
     #[test]
     fn usage_backfills_merge_with_live_history_before_selecting_the_entry_point() {
         let store = Store::open_memory().unwrap();
-        let sample = |at, used| crate::usage_history::Sample { tool: "claude", account: "dir:/a".into(),
+        let sample = |at, used| Sample { tool: "codex", account: "codex".into(),
             window_minutes: 300, at, used, resets_at: Some(5000) };
         store.record_usage_history(&[sample(20, 11.0), sample(40, 12.0)]).unwrap();
         store.import_usage_history(&[sample(10, 8.0), sample(30, 9.0), sample(50, 11.0)]).unwrap();
         assert_eq!(store.usage_history(35).unwrap().iter().map(|r| r.3.at).collect::<Vec<_>>(), [20, 40]);
         store.import_usage_history(&[sample(15, 13.0)]).unwrap();
-        assert_eq!(store.usage_history(60).unwrap()[0].3.at, 40);
-        assert_eq!(store.record_usage_history(&[sample(70, 12.5)]).unwrap(), 1);
+        assert_eq!(store.usage_history(60).unwrap()[0].3.at, 15);
+        assert_eq!(store.record_usage_history(&[sample(70, 12.5)]).unwrap(), 0);
+    }
+
+    #[test]
+    fn usage_shared_chart_ignores_rejected_neighbors() {
+        use crate::usage::HistoryAccount;
+        let group = [HistoryAccount { name: "Shared".into(), account: "g".into(), folders: vec!["a".into(), "b".into()] }];
+        let chart = |store: &Store, since| {
+            let h = crate::usage_history::build(&store.usage_history(since).unwrap(), &group, 40 * 60_000, since);
+            h.series[0].points.iter().map(|p| p.used).collect::<Vec<_>>()
+        };
+        let sample = |account: &str, min: i64, used, reset| Sample { tool: "claude", account: account.into(),
+            window_minutes: 300, at: min * 60_000, used, resets_at: Some(reset) };
+        let store = Store::open_memory().unwrap();
+        store.record_usage_history(&[sample("a", 0, 2.0, 5000), sample("b", 1, 33.0, 600)]).unwrap();
+        // B's older window expired, but A's accepted one is still running.
+        assert_eq!(store.import_usage_history(&[sample("b", 11, 32.0, 5000)]).unwrap(), 1);
+        for since in [0, 10, 12] {
+            assert_eq!(chart(&store, since * 60_000), [2.0]);
+        }
+    }
+
+    #[test]
+    fn usage_shared_chart_uses_repeats_for_freshness_even_when_not_plotted() {
+        use crate::usage::HistoryAccount;
+        let group = [HistoryAccount { name: "Shared".into(), account: "g".into(), folders: vec!["a".into(), "b".into()] }];
+        let sample = |account: &str, min: i64, used| Sample { tool: "claude", account: account.into(),
+            window_minutes: 300, at: min * 60_000, used, resets_at: Some(5000) };
+        let store = Store::open_memory().unwrap();
+        store.record_usage_history(&[sample("a", 0, 33.0), sample("b", 5, 33.0), sample("a", 31, 1.0)]).unwrap();
+        // B renewed the account five minutes in. Changing the chart range
+        // must not turn the resulting 26-minute gap into a stale interval.
+        for since in [0, 10 * 60_000, 32 * 60_000] {
+            let h = crate::usage_history::build(&store.usage_history(since).unwrap(), &group, 40 * 60_000, since);
+            assert_eq!(h.series[0].points.len(), 1);
+            assert_eq!(h.series[0].points[0].used, 33.0);
+        }
+    }
+
+    #[test]
+    fn usage_claude_reset_drift_uses_the_last_confirmation_in_store_and_chart() {
+        use crate::usage::{HistoryAccount, parse_report};
+        let store = Store::open_memory().unwrap();
+        store.start_usage_run(1, 1, Some("/a".into())).unwrap();
+        let send = |at, api, used, reset| {
+            let r = parse_report(&serde_json::json!({"api_duration_ms": api, "rate_limits": {
+                "seven_day": {"used_percentage":used,"resets_at":reset}
+            }}), at);
+            store.apply_usage(1, 1, &r, at).unwrap();
+        };
+        send(0, 0, 33, 5000);
+        send(60_000, 1, 33, 5000);
+        send(32 * 60_000, 2, 33, 4400); // confirmed at minute 1
+        send(33 * 60_000, 3, 1, 4399); // confirmed at minute 32
+        let obs = &store.usage_observations().unwrap()[0].2;
+        assert_eq!((obs.reading.used_percentage, obs.reading.resets_at), (1.0, 4399));
+        let rows = store.usage_history(0).unwrap();
+        let expected = Point { at: 32 * 60_000, used: 1.0, resets_at: Some(4399) };
+        assert_eq!(rows.last().unwrap().3, expected);
+        let group = [HistoryAccount { name: "A".into(), account: "a".into(), folders: vec!["dir:/a".into()] }];
+        let chart = crate::usage_history::build(&rows, &group, 33 * 60_000, 0);
+        assert_eq!(chart.series[0].points.last(), Some(&expected));
+    }
+
+    #[test]
+    fn usage_claude_confirmations_survive_v43_replay_and_taps_resume_after_expiry() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("muster.db");
+        let store = Store::open(&path).unwrap();
+        let sample = |at, used, reset| Sample { tool: "claude", account: "a".into(),
+            window_minutes: 10080, at, used, resets_at: Some(reset) };
+        let live = [sample(10, 33.0, 5000), sample(2_000_000, 0.0, 5000),
+            sample(2_100_000, 1.0, 5000), sample(2_200_000, 2.0, 5000)];
+        assert_eq!(store.record_usage_history(&live).unwrap(), 4);
+        drop(store);
+        // A v43 process opens the newer schema without migrating and replays
+        // an earlier tap, using only the original six history columns.
+        let old = Connection::open(&path).unwrap();
+        reconcile_history(&old, "claude", "a", 10080, vec![sample(1, 20.0, 5000).point()]).unwrap();
+        drop(old);
+        let store = Store::open(&path).unwrap();
+        let rows = store.usage_history(0).unwrap();
+        assert_eq!(rows.iter().filter(|r| r.4).map(|r| r.3).collect::<Vec<_>>(), live.map(|s| s.point()));
+        assert_eq!(store.import_usage_history(&[sample(3_000_000, 32.0, 5000),
+            sample(5_001_000, 1.0, 10000)]).unwrap(), 1);
+        assert_eq!(store.usage_history(0).unwrap().last().unwrap().3, sample(5_001_000, 1.0, 10000).point());
+        assert_eq!(store.prune_usage_history(5_000_000).unwrap(), 5);
+        assert_eq!(store.usage_history(0).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn usage_v44_confirmations_move_out_of_legacy_replay_and_follow_login_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("muster.db");
+        let conn = Connection::open(&path).unwrap();
+        for sql in &MIGRATIONS[..44] { conn.execute_batch(sql).unwrap(); }
+        conn.execute_batch(r#"
+            PRAGMA user_version=44;
+            INSERT INTO usage_observations VALUES ('a','seven_day',
+                '{"used_percentage":1,"resets_at":5000,"observed_at":2100000,
+                  "reported_at":2101000,"session_id":1,"generation":1}');
+            INSERT INTO usage_history VALUES
+                ('claude','a',10080,1,30,5000,0),
+                ('claude','a',10080,10,33,5000,1),
+                ('claude','a',10080,2000000,0,5000,1),
+                ('claude','a',10080,2100000,1,5000,1);
+        "#).unwrap();
+        drop(conn);
+        let store = Store::open(&path).unwrap();
+        let readings = store.usage_history(0).unwrap();
+        assert_eq!(readings.iter().map(|r| (r.3.used, r.4)).collect::<Vec<_>>(),
+            [(30.0, false), (33.0, true), (0.0, true), (1.0, true)]);
+        drop(store);
+        // Login changed while running an older backend. Its two deletes
+        // must also clear the confirmations it doesn't know about.
+        let old = Connection::open(&path).unwrap();
+        old.execute_batch("DELETE FROM usage_observations WHERE account='a';
+            DELETE FROM usage_history WHERE tool='claude' AND account='a';").unwrap();
+        drop(old);
+        assert!(Store::open(&path).unwrap().usage_history(0).unwrap().is_empty());
     }
 
     #[test]

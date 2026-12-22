@@ -1853,7 +1853,11 @@ identify the same window. History rejects earlier windows and readings already e
 observation. Within one window, only the confirmed Claude decrease described above can
 lower the percentage. Claude status-line logs from other tools can backfill compatible
 earlier readings. They cannot replace confirmed readings or extend a running window after
-live coverage begins. A null reset cannot replace a running window.
+live coverage begins. After expiry they can cover a new window. Only confirmations accepted
+across the account's folders determine those boundaries. Claude repeats count toward freshness
+and reset comparisons even when omitted from the chart. Muster applies the chart range and
+ten-minute spacing for unchanged readings after those comparisons.
+A null reset cannot replace a running window.
 A later window can start at a lower percentage. Codex history stores no plan identifier,
 so the plan-change exception in `codex_usage.get` applies only to the current snapshot.
 Readings are kept 35 days (docs/ACCOUNT_PROFILES.md, "Usage history").

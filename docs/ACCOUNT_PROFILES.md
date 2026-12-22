@@ -236,9 +236,14 @@ For each account and window length, reset times within ten minutes count as one 
 Usage can rise within it or start lower in a later window. Claude also allows the confirmed
 decrease after a stale interval described above. A report from an earlier window,
 one already expired when reported, or a null reset during a running window is ignored.
-A null reset after expiry can mark an unused Antigravity pool. All three providers store
-confirmed repeats at most once per window every ten minutes. These checks also apply when
-combining Claude folders. Migration v40 discards pre-upgrade Antigravity repeats because
+A null reset after expiry can mark an unused Antigravity pool. Codex and Antigravity store
+repeats at most once per window every ten minutes. Claude keeps each accepted observation,
+including repeats, because its time and reset determine whether the next reading qualifies.
+Muster reconciles confirmed readings across the account's folders before selecting the
+chart's entry point or thinning unchanged readings to ten-minute intervals. A change in
+reset time remains visible even when the percentage stays flat.
+
+Migration v40 discards pre-upgrade Antigravity repeats because
 idle tabs could have sent them. It repairs existing series in time order and reconciles
 Antigravity's saved quota with the surviving history. The hourly retention pass deletes
 readings older than 35 days.
@@ -262,9 +267,14 @@ Claude tap logs lack the API time needed to distinguish a fresh response from an
 They can fill in earlier history consistent with the first confirmed reading of a window.
 Once live coverage begins, Muster ignores taps for that running window, including higher
 figures from sessions still showing the previous plan. Live readings win ties and can displace
-conflicting taps already imported. Muster checks again across folders when building the chart.
-Migration v44 marks confirmed Claude readings separately. It recovers each folder's latest
-confirmed observations and treats older rows of unknown origin as backfill.
+conflicting taps already imported. After expiry, taps can cover a new window. When combining
+folders, only confirmations accepted for the shared account determine where taps can fill gaps.
+
+Migration v45 moves the confirmations marked by v44 to `claude_confirmations` and seeds
+each folder's latest confirmed observations. Older rows of unknown origin remain backfill.
+Older backends cannot display the separate table during rollback. Their tap replay leaves
+its contents intact, and **Login changed** still clears the folder's confirmations.
+
 The window's pace is the window's average since it started (reset time minus its length), carried
 from now to the reset; it is not shown in the first 5% of a window. Nothing here sends a request
 anywhere.

@@ -1618,31 +1618,37 @@ async fn load_antigravity_mcp(hub: &Arc<Hub>, id: SessionId, item: &Item, adapte
         }
         true
     }
-    // Before every key: still this run, no turn begun (one reported but not yet read included),
-    // the human hasn't typed since the step was armed, no dialog.
+    // Still this run, no turn begun (one reported but not yet read included), and the human hasn't
+    // typed since the step was armed.
     let still_ours = || {
         hub.drain_antigravity_callbacks(id);
         may_open(hub, id, generation)
     };
-    let clear_to_type = || still_ours() && hub.session(id).is_some_and(|info| {
-        screen().is_some_and(|s| !dialog_blocks_input(adapter, &s, info.state))
-    });
-    if !(screen().is_some_and(|s| item.mcp_screen_ok(&s)) && box_is("") && clear_to_type()) {
-        tracing::info!(session = id, "skipping Antigravity MCP setup: the terminal may be in use");
-        return Ok(true);
-    }
+    // Before each command and its Enter: one fresh look at the screen, with no dialog and `fits`,
+    // and then still ours. In that order: the terminal host takes a moment to answer, and a key or
+    // a turn that arrives meanwhile must count.
+    let clear_to_type = |fits: &dyn Fn(&crate::adapters::ScreenSnapshot) -> bool| {
+        let Some(s) = screen() else { return false };
+        still_ours() && hub.session(id).is_some_and(|info| !dialog_blocks_input(adapter, &s, info.state)) && fits(&s)
+    };
     // Typed, not pasted: agy opens its command menu on the text, and Enter runs the command.
     let loaded = || screen().is_some_and(|s| mcp_panel_loaded(&s));
     let cleared = || box_is("");
     for &command in item.mcp_commands() {
-        if !(box_is("") && clear_to_type()) { return Ok(true) }
+        // On a fresh run the conversation must still be unused before `/clear` too: an answer can
+        // show while the panel was up.
+        if !clear_to_type(&|s| item.mcp_screen_ok(s) && adapter.composer_text(s).as_deref() == Some("")) {
+            tracing::info!(session = id, "skipping Antigravity's {command} at startup: the terminal may be in use");
+            return Ok(true);
+        }
         hub.write_input_generation(id, generation, command.as_bytes())?;
         if !until(&|| box_is(command), Duration::from_secs(3)).await {
             // The human's keys landed beside it: the box is theirs.
             if !still_ours() { return Ok(true) }
             anyhow::bail!("Antigravity did not show `{command}` in its input box; check the terminal");
         }
-        if !clear_to_type() { return Ok(true) }
+        // `/mcp` harms no conversation, and left in the box it would hold the queue as a draft.
+        if !clear_to_type(&|s| command != "/clear" || item.mcp_screen_ok(s)) { return Ok(true) }
         hub.write_input_generation(id, generation, b"\r")?;
         if command == "/mcp" {
             let ok = until(&loaded, Duration::from_secs(15)).await;

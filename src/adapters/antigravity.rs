@@ -313,7 +313,9 @@ pub fn is_startup_screen(screen: &ScreenSnapshot) -> bool {
     }
     let mut banner = false;
     for row in lines[..top].iter().map(|l| l.trim()).filter(|l| !l.is_empty()) {
-        banner |= row.strip_prefix("▄▀▀▄").is_some_and(|rest| rest.trim_start().starts_with("Antigravity CLI "));
+        // At 34 columns the row ends right after the name: no version, and no space either.
+        banner |= row.strip_prefix("▄▀▀▄").and_then(|rest| rest.trim_start().strip_prefix("Antigravity CLI"))
+            .is_some_and(|version| version.is_empty() || version.starts_with(' '));
         if !banner || !row.starts_with(['▄', '▀', '┃']) {
             return false;
         }
@@ -950,6 +952,32 @@ mod tests {
         // agy still signs in: no box at all.
         let signing_in = snap(include_str!("fixtures/antigravity_signing_in.txt"));
         assert!(!is_startup_screen(&signing_in) && AntigravityAdapter.composer_text(&signing_in).is_none());
+    }
+
+    /// The terminal drops the spaces that end a row, so at 34 columns the banner's first row is the
+    /// logo and "Antigravity CLI", with nothing after it.
+    #[test]
+    fn a_narrow_startup_screen_is_still_one() {
+        let startup = include_str!("fixtures/antigravity_startup.txt");
+        let at = |cols: usize| startup.lines().map(|l| l.chars().take(cols).collect::<String>() + "\n").collect::<String>();
+        let is = |text: &str| is_startup_screen(&snap(text));
+        for cols in [33, 34, 35, 58] {
+            assert!(is(&at(cols)), "{cols} columns");
+        }
+        // Too narrow to read the name: not taken for one.
+        assert!(!is(&at(32)));
+        let narrow = at(34);
+        assert!(snap(&narrow).lines[1].ends_with("  Antigravity CLI"));
+        // The box as agy draws it there, with only the status under it.
+        let (above, _) = narrow.split_once("? for shortcuts").unwrap();
+        assert!(is(&format!("{above}       auto · Gemini 4 Neon · high\n")));
+        // The name alone, without the logo before it, is an answer; so is any text by the banner.
+        let (_, input_box) = narrow.split_once("▄▀▀      ▀▀▄\n").unwrap();
+        for answer in ["Antigravity CLI", "  Antigravity CLI", "  Antigravity CLI\n  was idle too early.", "  ▄▀▀▄ is the logo of\n  Antigravity CLI"] {
+            assert!(!is(&format!("{answer}\n{input_box}")), "{answer}");
+            assert!(!is(&narrow.replace(input_box, &format!("\n{answer}\n{input_box}"))), "{answer}");
+        }
+        assert!(!is(&narrow.replace("Antigravity CLI", "Antigravity CLIs")));
     }
 
     #[test]

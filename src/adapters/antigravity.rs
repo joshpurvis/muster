@@ -153,25 +153,31 @@ fn on(var: &str) -> bool {
     )
 }
 
-fn rules_file(setting: Option<std::ffi::OsString>) -> Option<std::path::PathBuf> {
+/// agy already loads ~/.gemini/AGENTS.md as user_global. Only omit a default
+/// snapshot when we can safely read an exact match. Explicit paths always win.
+fn workspace_rules(home: &Path, setting: Option<&std::ffi::OsStr>) -> anyhow::Result<Option<String>> {
     match setting {
-        Some(v) if v == "off" => None,
-        Some(v) => Some(v.into()),
-        None => Some(crate::paths::home_dir().join(".claude/CLAUDE.md")),
+        Some(v) if v == "off" => return Ok(None),
+        Some(v) => return read_rules_file(Path::new(v)),
+        None => {}
     }
+    let Some(rules) = read_rules_file(&home.join(".claude/CLAUDE.md"))? else {
+        return Ok(None);
+    };
+    if matches!(read_rules_file(&home.join(".gemini/AGENTS.md")), Ok(Some(global)) if global == rules) {
+        return Ok(None);
+    }
+    Ok(Some(rules))
 }
 
 // agy 1.5.13 truncates a rules file at 24,000 bytes. Reserve room for the tools note.
 const MAX_RULES: u64 = 24_000 - TOOLS_INSTRUCTION.len() as u64 - 1;
 
-/// The owner's rules for every Antigravity launch, whatever its model: a Gemini agent follows
-/// them as a Claude one does. A file too big for agy refuses the launch with its size and the
-/// fix, so an agent never runs on a silently cut or missing copy.
-fn claude_rules(source: Option<&Path>) -> anyhow::Result<Option<String>> {
+/// A missing file is optional. Reject unsafe or truncated copies.
+fn read_rules_file(path: &Path) -> anyhow::Result<Option<String>> {
     use anyhow::Context;
     use std::io::Read;
     use std::os::unix::fs::OpenOptionsExt;
-    let Some(path) = source else { return Ok(None) };
     let fix = "set MUSTER_ANTIGRAVITY_RULES on the daemon to another file, or to off for none";
     let file = match std::fs::OpenOptions::new().read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path)
@@ -287,7 +293,7 @@ pub fn is_startup_screen(screen: &ScreenSnapshot) -> bool {
     !lines[..top].iter().any(|l| l.starts_with("> ") || l.trim_end() == ">")
 }
 
-fn launch(ctx: &SpawnCtx, settings: bool, mcp: bool, user_settings: &Path, other_servers: &[std::path::PathBuf], guards: &GuardConfig, rules_source: Option<&Path>) -> anyhow::Result<CommandSpec> {
+fn launch(ctx: &SpawnCtx, settings: bool, mcp: bool, user_settings: &Path, other_servers: &[std::path::PathBuf], guards: &GuardConfig, rules: Option<&str>) -> anyhow::Result<CommandSpec> {
     let mut args = Vec::new();
     if settings {
         let file = ctx.session_dir.join("antigravity-settings.json");
@@ -307,9 +313,8 @@ fn launch(ctx: &SpawnCtx, settings: bool, mcp: bool, user_settings: &Path, other
             }
         }
     }
-    let rules = claude_rules(rules_source)?;
     if mcp || rules.is_some() {
-        let workspace = prepare_workspace(ctx, mcp, guards, rules.as_deref())?;
+        let workspace = prepare_workspace(ctx, mcp, guards, rules)?;
         args.push(format!("--add-dir={}", workspace.display()));
     }
     args.extend(mode_args(ctx.permissions.antigravity_mode));
@@ -487,6 +492,8 @@ impl Adapter for AntigravityAdapter {
     }
 
     fn command(&self, ctx: &SpawnCtx) -> anyhow::Result<CommandSpec> {
+        let setting = std::env::var_os("MUSTER_ANTIGRAVITY_RULES");
+        let rules = workspace_rules(&crate::paths::home_dir(), setting.as_deref())?;
         launch(
             ctx,
             on("MUSTER_ANTIGRAVITY_SETTINGS"),
@@ -494,7 +501,7 @@ impl Adapter for AntigravityAdapter {
             &user_settings_file(),
             &other_server_files(&ctx.cwd),
             &crate::agy_guard::load(&ctx.cwd),
-            rules_file(std::env::var_os("MUSTER_ANTIGRAVITY_RULES")).as_deref(),
+            rules.as_deref(),
         )
     }
 
@@ -1142,41 +1149,94 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    fn rules_context(dir: &Path) -> SpawnCtx {
+        SpawnCtx {
+            session_dir: dir.into(), cwd: dir.into(), session_id: 1, muster_bin: "/opt/muster".into(),
+            daemon_url: "http://127.0.0.1:1".into(), session_token: "alpha".into(),
+            permissions: Permissions::default(), initial_prompt: None, extra_args: vec![], resume: None,
+        }
+    }
+
+    fn launch_with(ctx: &SpawnCtx, mcp: bool, setting: Option<&Path>) -> anyhow::Result<CommandSpec> {
+        let home = &ctx.session_dir;
+        let rules = workspace_rules(home, setting.map(Path::as_os_str))?;
+        launch(ctx, false, mcp, &home.join("settings"), &[], &GuardConfig::default(), rules.as_deref())
+    }
+
+    #[test]
+    fn matching_user_global_skips_only_default_rules() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path();
+        let ctx = rules_context(home);
+        std::fs::create_dir(home.join(".claude")).unwrap();
+        std::fs::create_dir(home.join(".gemini")).unwrap();
+        let source = home.join(".claude/CLAUDE.md");
+        let global = home.join(".gemini/AGENTS.md");
+        std::fs::write(&source, "Alpha rule.\n").unwrap();
+        std::fs::write(&global, "Alpha rule.\n").unwrap();
+
+        let rules = home.join("antigravity-workspace/.agents/AGENTS.md");
+        launch_with(&ctx, true, None).unwrap();
+        assert_eq!(std::fs::read_to_string(&rules).unwrap(), TOOLS_INSTRUCTION);
+        let spec = launch_with(&ctx, false, None).unwrap();
+        assert!(!spec.args.iter().any(|arg| arg.starts_with("--add-dir=")));
+        assert!(!home.join("antigravity-rules").exists());
+
+        // Even an explicit path to the default file requests a snapshot.
+        launch_with(&ctx, true, Some(&source)).unwrap();
+        let expected = format!("{TOOLS_INSTRUCTION}\nAlpha rule.\n");
+        assert_eq!(std::fs::read_to_string(&rules).unwrap(), expected);
+
+        // The comparison is byte-for-byte, including the final newline.
+        std::fs::write(&global, "Alpha rule.").unwrap();
+        launch_with(&ctx, true, None).unwrap();
+        assert_eq!(std::fs::read_to_string(&rules).unwrap(), expected);
+    }
+
+    #[test]
+    fn missing_or_symlinked_user_global_keeps_default_rules() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path();
+        let ctx = rules_context(home);
+        std::fs::create_dir(home.join(".claude")).unwrap();
+        std::fs::create_dir(home.join(".gemini")).unwrap();
+        let source = home.join(".claude/CLAUDE.md");
+        std::fs::write(&source, "Alpha rule.").unwrap();
+        let rules = home.join("antigravity-workspace/.agents/AGENTS.md");
+        let expected = format!("{TOOLS_INSTRUCTION}\nAlpha rule.");
+        launch_with(&ctx, true, None).unwrap();
+        assert_eq!(std::fs::read_to_string(&rules).unwrap(), expected);
+        std::os::unix::fs::symlink(&source, home.join(".gemini/AGENTS.md")).unwrap();
+        launch_with(&ctx, true, None).unwrap();
+        assert_eq!(std::fs::read_to_string(&rules).unwrap(), expected);
+    }
+
     #[test]
     fn every_model_snapshots_the_owners_rules_at_launch() {
         let root = tempfile::tempdir().unwrap();
         let dir = root.path();
         let source = dir.join("alpha.md");
-        let mut ctx = SpawnCtx {
-            session_dir: dir.into(), cwd: dir.into(), session_id: 1, muster_bin: "/opt/muster".into(),
-            daemon_url: "http://127.0.0.1:1".into(), session_token: "alpha".into(),
-            permissions: Permissions::default(), initial_prompt: None, extra_args: vec![], resume: None,
-        };
-        let config = GuardConfig::default();
-        let launch_with = |ctx: &SpawnCtx, mcp, file: Option<&Path>| launch(ctx, false, mcp, &dir.join("settings"), &[], &config, file);
+        let mut ctx = rules_context(dir);
         let rules = dir.join("antigravity-workspace/.agents/AGENTS.md");
-        assert!(rules_file(None).unwrap().ends_with(".claude/CLAUDE.md"));
-        let selected = rules_file(Some(source.clone().into_os_string()));
-        let off = rules_file(Some("off".into()));
-        assert!(off.is_none());
+        let selected = Some(source.as_path());
         ctx.extra_args = vec!["--model=claude-alpha".into()];
-        launch_with(&ctx, true, selected.as_deref()).unwrap();
+        launch_with(&ctx, true, selected).unwrap();
         assert_eq!(std::fs::read_to_string(&rules).unwrap(), TOOLS_INSTRUCTION);
         std::fs::write(&source, "Alpha rule.\n").unwrap();
-        launch_with(&ctx, true, selected.as_deref()).unwrap();
+        launch_with(&ctx, true, selected).unwrap();
         assert_eq!(std::fs::read_to_string(&rules).unwrap(), format!("{TOOLS_INSTRUCTION}\nAlpha rule.\n"));
         std::fs::write(&source, "Beta rule.").unwrap();
         assert!(!std::fs::read_to_string(&rules).unwrap().contains("Beta"));
-        let spec = launch_with(&ctx, false, selected.as_deref()).unwrap();
+        let spec = launch_with(&ctx, false, selected).unwrap();
         assert!(!has_mcp_workspace(&spec.args));
         assert_eq!(std::fs::read_to_string(dir.join("antigravity-rules/.agents/AGENTS.md")).unwrap(), "Beta rule.");
         assert!(!dir.join("antigravity-rules/.agents/mcp_config.json").exists());
-        launch_with(&ctx, true, off.as_deref()).unwrap();
+        launch_with(&ctx, true, Some(Path::new("off"))).unwrap();
         assert_eq!(std::fs::read_to_string(&rules).unwrap(), TOOLS_INSTRUCTION);
         // A Gemini model, or none named, gets the same rules as a Claude one.
         for args in [vec!["--model".into(), "gemini-beta".into()], vec![]] {
             ctx.extra_args = args;
-            launch_with(&ctx, true, selected.as_deref()).unwrap();
+            launch_with(&ctx, true, selected).unwrap();
             assert_eq!(std::fs::read_to_string(&rules).unwrap(), format!("{TOOLS_INSTRUCTION}\nBeta rule."));
         }
         ctx.extra_args = vec!["--model".into(), "gemini-beta".into()];

@@ -859,6 +859,10 @@ pub(crate) mod testing {
         pub screen: Mutex<ScreenSnapshot>,
         #[allow(clippy::type_complexity)]
         pub on_input: Mutex<Option<Box<dyn FnMut(&[u8], &mut ScreenSnapshot) + Send>>>,
+        /// Runs on each screen request, once the answer is taken and before it is sent: what
+        /// happens here is newer than the screen the backend gets.
+        #[allow(clippy::type_complexity)]
+        pub on_screen: Mutex<Option<Arc<dyn Fn(&ScreenSnapshot) + Send + Sync>>>,
     }
 
     /// A host that serves a backend: an empty inventory, an idle event stream, and input
@@ -883,6 +887,8 @@ pub(crate) mod testing {
                         Command::Inventory => { let _ = wire::write(&mut stream, &Frame::json(&Response::Inventory(runs.clone())).unwrap()); }
                         Command::Screen { .. } => {
                             let screen = received.screen.lock().clone();
+                            let script = received.on_screen.lock().clone();
+                            if let Some(script) = script { script(&screen) }
                             let _ = wire::write(&mut stream, &Frame::json(&Response::Screen(screen)).unwrap());
                         }
                         Command::Events => {

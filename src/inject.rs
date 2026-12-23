@@ -67,6 +67,11 @@ const REQUEUE_BACKOFF: Duration = Duration::from_millis(1000);
 /// The longest one delivery may take (typing, the checks, verification take seconds). Past it the
 /// attempt is stopped and settled like a failed one, so the queue is never left marked busy.
 const DELIVER_LIMIT: Duration = Duration::from_secs(120);
+/// How long one attempt watches for agy's input box before Antigravity's startup step, and how
+/// often it looks (agy 1.6.1 says it is idle seconds before it draws the box, while it still signs
+/// in). Then the queue's ordinary retries go on.
+const STARTUP_BOX_WAIT: Duration = Duration::from_secs(10);
+const STARTUP_BOX_POLL: Duration = Duration::from_millis(200);
 /// An idle session whose prompts have waited this long, untyped, is a stall: one notice when the
 /// human must act (`Wait::needs_human`), else the queue is kicked again (`watch_stalls`).
 const STALL_AFTER: Duration = Duration::from_secs(120);
@@ -109,6 +114,19 @@ impl Item {
     fn mcp_screen_ok(&self, screen: &crate::adapters::ScreenSnapshot) -> bool {
         self.new_conversation && (self.text == "/mcp" || crate::adapters::antigravity::is_startup_screen(screen))
     }
+}
+
+/// The right of one Antigravity run's startup step (`Item::new_conversation`) to be typed. Gone for
+/// good once a turn began or the human wrote in the run (`cancel_startup`).
+#[derive(Debug, Clone, Copy)]
+struct Opening {
+    generation: u64,
+    /// The human-input sequence (`Hub::human_input_of`) when the run was launched.
+    launched: Option<u64>,
+    /// The same when the step was armed: any key since takes the right away. A resumed run is
+    /// armed from its launch. A fresh one (None until then) is armed when its unused input box is
+    /// first seen (`see_startup_box`): keys before that answered agy's trust or sign-in screens.
+    armed: Option<Option<u64>>,
 }
 
 /// The two prompts of a self handoff, queued together (`enqueue_handoff`).
@@ -311,10 +329,8 @@ pub struct Queues {
     /// In memory only: prompts from other agents or schedules a fresh start did not keep
     /// (`drop_queue`), to be returned to their senders as refused (`return_unsent`).
     returns: Mutex<Vec<Item>>,
-    /// Antigravity startup step: run and human-input sequence. A fresh run arms on its unused
-    /// startup screen (a trust dialog answered earlier is fine). A resumed transcript already
-    /// has turns, so watch for human input from launch. A backend restart drops the step.
-    opening: Mutex<HashMap<SessionId, (u64, Option<Option<u64>>)>>,
+    /// In memory only: each session's Antigravity startup step. A backend restart drops the step.
+    opening: Mutex<HashMap<SessionId, Opening>>,
     /// In memory only: the human-input sequence (`Hub::human_input_of`) when Muster last typed
     /// `last_sent` into each session. While it is unchanged no key of the human's reached the
     /// terminal since, so text that reads as `last_sent` is Muster's, cursor at its end
@@ -1497,7 +1513,7 @@ pub(crate) fn prepare_antigravity_mcp(hub: &Hub, id: SessionId, generation: u64,
     if !crate::adapters::antigravity::has_mcp_workspace(args) { return Ok(()) }
     let resumed = crate::adapters::resumed_in_launch(SessionKind::Antigravity, args).is_some();
     let command = if resumed { "/mcp" } else { "/clear" };
-    let typed = resumed.then(|| hub.human_input_of(id).map(|(seq, _)| seq));
+    let launched = hub.human_input_of(id).map(|(seq, _)| seq);
     let item = Item { generation: Some(generation), text: command.into(), clear_first: false, attempts: 0,
         draft_noticed: false, source: crate::agents::Source::Human, panel: None, handoff: None, new_conversation: true };
     hub.injection.edit(id, |q| {
@@ -1506,21 +1522,85 @@ pub(crate) fn prepare_antigravity_mcp(hub: &Hub, id: SessionId, generation: u64,
         q.items.retain(|i| !i.new_conversation);
         q.items.push_front(item);
     })?;
-    hub.injection.opening.lock().insert(id, (generation, typed));
+    hub.injection.opening.lock().insert(id, Opening { generation, launched, armed: resumed.then_some(launched) });
     Ok(())
 }
 
-/// The MCP startup step of run `generation` may still go: this backend queued it for
-/// this run, and the human hasn't typed in the tab since the step was armed.
-/// `arm`: record that moment now if it isn't yet (the run is ready, on its startup screen).
-fn may_open(hub: &Hub, id: SessionId, generation: Option<u64>, arm: bool) -> bool {
+/// The MCP startup step of run `generation` may still go: this backend queued it for this run, no
+/// turn has begun, and the human hasn't typed in the tab since the step was armed.
+fn may_open(hub: &Hub, id: SessionId, generation: Option<u64>) -> bool {
     let typed = hub.human_input_of(id).map(|(seq, _)| seq);
-    let mut opening = hub.injection.opening.lock();
-    let Some((_, at)) = opening.get_mut(&id).filter(|(run, _)| Some(*run) == generation) else { return false };
-    match at {
-        Some(at) => *at == typed,
-        None if arm => { *at = Some(typed); true }
-        None => false,
+    hub.injection.opening.lock().get(&id)
+        .is_some_and(|o| Some(o.generation) == generation && o.armed == Some(typed))
+}
+
+/// Run `generation` of session `id` is in use (`why`): its startup step is never typed from here
+/// on. Waiting, it leaves the queue now, not when the agent is next idle: after a turn its
+/// `/clear` would wipe the answer. Being typed, it stops before its next key (`may_open`).
+pub(crate) fn cancel_startup(hub: &Hub, id: SessionId, generation: u64, why: &str) {
+    {
+        let mut opening = hub.injection.opening.lock();
+        if opening.get(&id).is_none_or(|o| o.generation != generation) { return }
+        opening.remove(&id);
+    }
+    let dropped = hub.injection.edit(id, |q| {
+        let before = q.items.len();
+        q.items.retain(|i| !(i.new_conversation && i.generation == Some(generation)));
+        q.items.len() != before
+    });
+    match dropped {
+        Ok(true) => {
+            tracing::info!(session = id, generation, "dropped the Antigravity MCP setup: {why}");
+            sync_queued(hub, id);
+        }
+        Ok(false) => {}
+        // Still queued, but without its right: the next attempt drops it untyped.
+        Err(error) => tracing::warn!(session = id, "saving the queue without its Antigravity MCP setup: {error:#}"),
+    }
+}
+
+/// Is run `generation`'s startup step next in session `id`'s queue?
+fn startup_is_next(hub: &Hub, id: SessionId, generation: Option<u64>) -> bool {
+    hub.injection.inner.lock().get(&id).is_some_and(|q| q.generation == generation
+        && q.items.front().is_some_and(|i| i.new_conversation))
+}
+
+/// One look at the terminal for a waiting startup step: is agy's input box there? A fresh run is
+/// armed when it is first seen unused. With text in it from the human it is theirs already, and
+/// the step is cancelled.
+fn see_startup_box(hub: &Hub, id: SessionId, generation: Option<u64>, adapter: &dyn Adapter) -> bool {
+    // A turn already reported, but not yet read, cancels the step.
+    hub.drain_antigravity_callbacks(id);
+    // Before the screen: a key that lands in between then counts as typed after it.
+    let typed = hub.human_input_of(id).map(|(seq, _)| seq);
+    let Some(screen) = hub.screen(id) else { return false };
+    let Some(text) = composer_on_screen(hub, id, adapter, &screen) else { return false };
+    let theirs = {
+        let mut opening = hub.injection.opening.lock();
+        match opening.get_mut(&id).filter(|o| Some(o.generation) == generation) {
+            Some(o) if o.armed.is_none() && crate::adapters::antigravity::is_startup_screen(&screen) => {
+                let empty = text.trim().is_empty();
+                if empty { o.armed = Some(typed); }
+                (!empty && typed != o.launched).then_some(o.generation)
+            }
+            _ => None,
+        }
+    };
+    if let Some(run) = theirs { cancel_startup(hub, id, run, "the human is writing in its input box"); }
+    true
+}
+
+/// Watch for agy's input box while run `generation`'s startup step is next, so it goes in as soon
+/// as the box is there and not a retry later, when the human may have begun to type.
+async fn wait_for_startup_box(hub: &Hub, id: SessionId, generation: Option<u64>) {
+    let Some(info) = hub.session(id) else { return };
+    let adapter = adapter_for(info.kind);
+    let start = tokio::time::Instant::now();
+    while startup_is_next(hub, id, generation) && ready(hub, id) && !hub.is_shutting_down()
+        && !see_startup_box(hub, id, generation, adapter)
+        && start.elapsed() < STARTUP_BOX_WAIT
+    {
+        tokio::time::sleep(STARTUP_BOX_POLL).await;
     }
 }
 
@@ -1538,32 +1618,44 @@ async fn load_antigravity_mcp(hub: &Arc<Hub>, id: SessionId, item: &Item, adapte
         }
         true
     }
-    // Before every key: still this run, no dialog, the human hasn't typed since it was queued.
-    let clear_to_type = || may_open(hub, id, generation, false) && hub.session(id).is_some_and(|info| {
+    // Still this run, no turn begun (one reported but not yet read included), and the human hasn't
+    // typed since the step was armed.
+    let still_ours = || {
         hub.drain_antigravity_callbacks(id);
-        screen().is_some_and(|s| !dialog_blocks_input(adapter, &s, info.state))
-    });
-    if !(screen().is_some_and(|s| item.mcp_screen_ok(&s)) && box_is("") && clear_to_type()) {
-        tracing::info!(session = id, "skipping Antigravity MCP setup: the terminal may be in use");
-        return Ok(true);
-    }
+        may_open(hub, id, generation)
+    };
+    // Before each command and its Enter: one fresh look at the screen, with no dialog and `fits`,
+    // and then still ours. In that order: the terminal host takes a moment to answer, and a key or
+    // a turn that arrives meanwhile must count.
+    let clear_to_type = |fits: &dyn Fn(&crate::adapters::ScreenSnapshot) -> bool| {
+        let Some(s) = screen() else { return false };
+        still_ours() && hub.session(id).is_some_and(|info| !dialog_blocks_input(adapter, &s, info.state)) && fits(&s)
+    };
     // Typed, not pasted: agy opens its command menu on the text, and Enter runs the command.
     let loaded = || screen().is_some_and(|s| mcp_panel_loaded(&s));
     let cleared = || box_is("");
     for &command in item.mcp_commands() {
-        if !(box_is("") && clear_to_type()) { return Ok(true) }
+        // On a fresh run the conversation must still be unused before `/clear` too: an answer can
+        // show while the panel was up.
+        if !clear_to_type(&|s| item.mcp_screen_ok(s) && adapter.composer_text(s).as_deref() == Some("")) {
+            tracing::info!(session = id, "skipping Antigravity's {command} at startup: the terminal may be in use");
+            return Ok(true);
+        }
         hub.write_input_generation(id, generation, command.as_bytes())?;
         if !until(&|| box_is(command), Duration::from_secs(3)).await {
+            // The human's keys landed beside it: the box is theirs.
+            if !still_ours() { return Ok(true) }
             anyhow::bail!("Antigravity did not show `{command}` in its input box; check the terminal");
         }
-        if !clear_to_type() { return Ok(true) }
+        // `/mcp` harms no conversation, and left in the box it would hold the queue as a draft.
+        if !clear_to_type(&|s| command != "/clear" || item.mcp_screen_ok(s)) { return Ok(true) }
         hub.write_input_generation(id, generation, b"\r")?;
         if command == "/mcp" {
             let ok = until(&loaded, Duration::from_secs(15)).await;
             // Closed whether or not the servers showed as loaded (the next prompt needs the input box),
             // but only while the panel is what's on screen.
             let panel = screen().is_some_and(|s| s.lines.iter().any(|l| l.trim() == "MCP Servers"));
-            if !(panel && may_open(hub, id, generation, false)) { return Ok(true) }
+            if !(panel && still_ours()) { return Ok(true) }
             hub.write_input_generation(id, generation, &[0x1b])?;
             if !until(&|| box_is(""), Duration::from_secs(3)).await {
                 anyhow::bail!("Antigravity's MCP panel did not close; check the terminal");
@@ -1613,11 +1705,12 @@ fn kick(hub: Arc<Hub>, id: SessionId) {
     let unfinished = Unfinished::new(&hub, id, generation);
     tokio::spawn(async move {
         tokio::time::sleep(SETTLE).await;
+        wait_for_startup_box(&hub, id, generation).await;
         let is_ready = ready(&hub, id) && !hub.is_shutting_down() && !deferred(&hub, id, generation);
         let screen = hub.screen(id);
-        let opening = hub.injection.inner.lock().get(&id).and_then(|q| q.items.front())
+        let unused = hub.injection.inner.lock().get(&id).and_then(|q| q.items.front())
             .is_some_and(|i| screen.as_ref().is_some_and(|s| i.mcp_screen_ok(s)));
-        let may = opening && is_ready && may_open(&hub, id, generation, true);
+        let may = unused && may_open(&hub, id, generation);
         // Session moves take this lock: a panel batch is checked against its task as it is taken.
         let selected = {
             let _op = hub.panels.operations.lock();
@@ -1629,7 +1722,7 @@ fn kick(hub: Arc<Hub>, id: SessionId) {
                 // Drop startup commands once a human has taken over the terminal.
                 if is_ready && !may && q.items.front().is_some_and(|i| i.new_conversation) {
                     q.items.pop_front();
-                    tracing::info!(session = id, "skipping Antigravity MCP setup: the terminal may be in use");
+                    tracing::info!(session = id, unused, "skipping Antigravity MCP setup: the terminal may be in use");
                 }
                 // A held handoff prompt keeps its place, and everything behind it waits.
                 let item = if is_ready && !q.items.front().is_some_and(held) { q.items.pop_front() } else { None };
@@ -2991,10 +3084,10 @@ mod tests {
         assert_eq!(setup.mcp_commands(), ["/mcp"]);
         assert_eq!(q.items[1].text, "first prompt");
         assert_eq!(waiting(&q), 1);
-        assert!(!may_open(&hub, 1, Some(5), true));
-        assert!(may_open(&hub, 1, Some(6), false));
+        assert!(!may_open(&hub, 1, Some(5)));
+        assert!(may_open(&hub, 1, Some(6)));
         hub.note_human_keys(1, b"x");
-        assert!(!may_open(&hub, 1, Some(6), true));
+        assert!(!may_open(&hub, 1, Some(6)));
     }
 
     /// Without a fresh start an exit drops the queue as before. A fresh start whose new run

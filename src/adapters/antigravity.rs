@@ -285,12 +285,42 @@ pub fn mcp_panel_loaded(screen: &ScreenSnapshot) -> bool {
         && lines.iter().any(|l| l.trim_start_matches([' ', '>']).starts_with("✓ muster  Tools:"))
 }
 
-/// agy's screen before any turn: no submitted prompt ("> ...") above the input box.
+/// This callback says a turn runs or has just begun: the user's prompt, or a status that only a
+/// turn has. A conversation id alone doesn't: agy reports one for an unused conversation too.
+pub fn reports_turn(event: &str, payload: &Value) -> bool {
+    event == "UserPromptSubmit"
+        || AntigravityAdapter.on_hook(event, payload)
+            .is_some_and(|u| matches!(u.state, AgentState::Working | AgentState::NeedsApproval))
+}
+
+/// agy's screen before any turn: its banner at the top, then at most its announcement (`┃` rows),
+/// then the input box. The banner must be seen: a long answer scrolls it and the prompt above the
+/// answer (`> ...`) off the screen, and what is left has no prompt either (23 Dec: Muster's startup
+/// `/clear` wiped an answer the human was reading). Any other text above the box means the
+/// conversation may be in use: an answer, also one that quotes the banner, or a resumed
+/// conversation still loading.
 pub fn is_startup_screen(screen: &ScreenSnapshot) -> bool {
     let lines = &screen.lines;
     let Some(bottom) = tui::rfind(lines, tui::is_solid_rule) else { return false };
-    let Some(top) = tui::rfind(&lines[..bottom], tui::is_solid_rule) else { return false };
-    !lines[..top].iter().any(|l| l.starts_with("> ") || l.trim_end() == ">")
+    let Some((top, bottom, _)) = composer_rules(lines, bottom) else { return false };
+    // agy also draws a rule above each prompt in the transcript, a shorter one. With a border of
+    // the box missing (a frame half drawn, a garbled redraw) that rule is found instead, and the
+    // prompt under it would pass for a draft in the box.
+    let width = |i: usize| lines[i].trim().chars().count();
+    let prompts = lines[top + 1..bottom].iter().filter(|l| l.starts_with('>')).count();
+    if width(top) != width(bottom) || prompts != 1 || !lines[top + 1].starts_with('>') {
+        return false;
+    }
+    let mut banner = false;
+    for row in lines[..top].iter().map(|l| l.trim()).filter(|l| !l.is_empty()) {
+        // At 34 columns the row ends right after the name: no version, and no space either.
+        banner |= row.strip_prefix("▄▀▀▄").and_then(|rest| rest.trim_start().strip_prefix("Antigravity CLI"))
+            .is_some_and(|version| version.is_empty() || version.starts_with(' '));
+        if !banner || !row.starts_with(['▄', '▀', '┃']) {
+            return false;
+        }
+    }
+    banner
 }
 
 fn launch(ctx: &SpawnCtx, settings: bool, mcp: bool, user_settings: &Path, other_servers: &[std::path::PathBuf], guards: &GuardConfig, rules: Option<&str>) -> anyhow::Result<CommandSpec> {
@@ -852,6 +882,7 @@ mod tests {
         assert!(is_startup_screen(&snap(include_str!("fixtures/antigravity_typed_prompt.txt"))));
         assert!(!is_startup_screen(&snap(menu)));
         assert!(!is_startup_screen(&panel));
+        assert!(!is_startup_screen(&snap(garbled)));
         assert!(mcp_panel_loaded(&panel) && !mcp_panel_loaded(&snap(idle)));
         assert!(!mcp_panel_loaded(&snap(&include_str!("fixtures/antigravity_mcp_panel.txt").replace("✓ muster", "✗ muster"))));
         // A prompt Muster typed, as agy 1.5.13 shows it: no "? for shortcuts" under the box.
@@ -890,6 +921,77 @@ mod tests {
                 .approve_bytes(Decision::ApproveAlways, &snap(&persistent_only))
                 .is_none()
         );
+    }
+
+    /// 23 Dec, agy 1.6.1 at 89x52: a long answer had scrolled its own prompt off the screen, so no
+    /// `> ...` was left above the box and it read as a startup screen. Muster's startup `/clear`
+    /// wiped the answer.
+    #[test]
+    fn only_an_unused_conversation_is_a_startup_screen() {
+        let startup = include_str!("fixtures/antigravity_startup.txt");
+        let answer = include_str!("fixtures/antigravity_answer_scrolled.txt");
+        let is = |text: &str| is_startup_screen(&snap(text));
+        assert!(is(startup));
+        assert!(is(&startup.replace("       Gemini Neon (High)", "")), "the model shows a moment later");
+        // The box is there and empty on both: only what is above it tells them apart.
+        for text in [startup, answer] {
+            assert_eq!(AntigravityAdapter.composer_text(&snap(text)).as_deref(), Some(""));
+        }
+        assert!(!is(answer));
+        // The end of an answer that quotes agy's banner, in prose or whole.
+        assert!(!is(&format!("  Antigravity CLI 1.6.1 was idle too early.\n{answer}")));
+        assert!(!is(&format!("  The screen was:\n{startup}")));
+        assert!(!is(&startup.replace("▄▀▀      ▀▀▄\n", "▄▀▀      ▀▀▄\n\n  1. Fix the CSV export first\n")));
+        // A resumed conversation that still loads already has its box.
+        let (_, below) = startup.split_once("▄▀▀      ▀▀▄\n").unwrap();
+        assert!(!is(&format!("\n⣷  Loading conversation...{below}")));
+        // A frame half drawn: the prompt's own rule and the box's top border, not yet its bottom.
+        let (above, _) = startup.split_once("───").unwrap();
+        let half = format!("{above}{}\n> what next?\n\n  Fix the CSV export first.\n{}\n", "─".repeat(60), "─".repeat(89));
+        assert!(!is(&half));
+        // agy still signs in: no box at all.
+        let signing_in = snap(include_str!("fixtures/antigravity_signing_in.txt"));
+        assert!(!is_startup_screen(&signing_in) && AntigravityAdapter.composer_text(&signing_in).is_none());
+    }
+
+    /// The terminal drops the spaces that end a row, so at 34 columns the banner's first row is the
+    /// logo and "Antigravity CLI", with nothing after it.
+    #[test]
+    fn a_narrow_startup_screen_is_still_one() {
+        let startup = include_str!("fixtures/antigravity_startup.txt");
+        let at = |cols: usize| startup.lines().map(|l| l.chars().take(cols).collect::<String>() + "\n").collect::<String>();
+        let is = |text: &str| is_startup_screen(&snap(text));
+        for cols in [33, 34, 35, 58] {
+            assert!(is(&at(cols)), "{cols} columns");
+        }
+        // Too narrow to read the name: not taken for one.
+        assert!(!is(&at(32)));
+        let narrow = at(34);
+        assert!(snap(&narrow).lines[1].ends_with("  Antigravity CLI"));
+        // The box as agy draws it there, with only the status under it.
+        let (above, _) = narrow.split_once("? for shortcuts").unwrap();
+        assert!(is(&format!("{above}       auto · Gemini 4 Neon · high\n")));
+        // The name alone, without the logo before it, is an answer; so is any text by the banner.
+        let (_, input_box) = narrow.split_once("▄▀▀      ▀▀▄\n").unwrap();
+        for answer in ["Antigravity CLI", "  Antigravity CLI", "  Antigravity CLI\n  was idle too early.", "  ▄▀▀▄ is the logo of\n  Antigravity CLI"] {
+            assert!(!is(&format!("{answer}\n{input_box}")), "{answer}");
+            assert!(!is(&narrow.replace(input_box, &format!("\n{answer}\n{input_box}"))), "{answer}");
+        }
+        assert!(!is(&narrow.replace("Antigravity CLI", "Antigravity CLIs")));
+    }
+
+    #[test]
+    fn only_a_turn_is_reported_as_one() {
+        let state = |payload: Value| reports_turn("state", &payload);
+        for turn in ["working", "thinking", "tool_use"] {
+            assert!(state(json!({"agent_state": turn})), "{turn}");
+        }
+        assert!(state(json!({"agent_state": "idle", "tool_confirmation_pending": true})));
+        assert!(reports_turn("UserPromptSubmit", &json!({"prompt": "hello"})));
+        for not in ["idle", "authenticating", "error", "initializing"] {
+            assert!(!state(json!({"agent_state": not, "session_id": "conv-demo"})), "{not}");
+        }
+        assert!(!state(json!({"session_id": "conv-demo"})));
     }
 
     #[test]

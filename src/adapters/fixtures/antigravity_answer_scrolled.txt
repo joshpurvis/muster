@@ -1,0 +1,21 @@
+  1. Fix the CSV export first
+  Two people asked for it this week, and the change is small: the writer already
+  streams rows, it only drops the header when a filter is on.
+  • Where: src/export/writer.ts, the branch that starts a filtered file.
+  • Done when: a filtered export opens in a spreadsheet with its column names.
+
+  2. Then the slow report page
+  The page loads every order to show a total. One grouped query replaces it.
+  • Where: src/reports/totals.ts
+  • Done when: the page answers in under a second with the demo data.
+
+  3. Later: the settings screen
+  Nobody is blocked by it. Keep it for the week after the release.
+
+  I would start with 1. Say "go" and I will write the failing test first.
+
+─────────────────────────────────────────────────────────────────────────────────────────
+>
+─────────────────────────────────────────────────────────────────────────────────────────
+? for shortcuts                                                        Gemini Neon · high
+Gemini 4 Neon (High) · ctx 7% · demo-app

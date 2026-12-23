@@ -11,6 +11,7 @@ import {
   agentBySession,
   agents,
   channelById,
+  canTakeOver,
   channels,
   dismissToast,
   hereIds,
@@ -26,6 +27,7 @@ import {
   sessionsByChannel,
   toasts,
   windowById,
+  windowId,
   windowOfSession,
   windowPrefs,
   windowChannels,
@@ -58,7 +60,7 @@ import { runningText } from "../updates.ts";
 import { agentStatus } from "../agents.ts";
 import { FolderInput } from "./FolderInput.tsx";
 import { labelOf } from "../layout/Pane.tsx";
-import { basename, type JumpCandidate, jumpOrder, rankJump, tabText, windowLabel } from "../model.ts";
+import { basename, type JumpCandidate, jumpOrder, rankJump, tabText, windowChoices, windowLabel } from "../model.ts";
 import { cx, fuzzy, isMac, tildify } from "../util.ts";
 
 const FOCUSABLE =
@@ -287,6 +289,22 @@ function commandEntries(): Entry[] {
       icon: <span class="cmd-icon">›</span>,
       right: c.keys?.[0] ? <Kbd k={c.keys[0]} /> : null,
       run: () => runCommand(c),
+    });
+  }
+  for (const w of windowChoices(windows.value, windowId.value, canTakeOver.value)) {
+    if (w.mine || windowId.value === null) continue;
+    out.push({
+      key: `window:${w.id}`,
+      label: `Switch to ${w.label}`,
+      hay: `Switch to ${w.label}`,
+      needs: false,
+      sub: "Window",
+      icon: <span class="cmd-icon">›</span>,
+      right: <span class="sw-sub">{w.note}</span>,
+      run: () => {
+        overlay.value = null;
+        void A.switchToWindow(w.id);
+      },
     });
   }
   for (const a of addons.value) out.push({ key: `addon:${a.id}`, label: `Show ${a.name}`, hay: `Show ${a.name}`,

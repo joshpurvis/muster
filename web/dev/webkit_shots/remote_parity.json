@@ -1,0 +1,46 @@
+[
+ {
+  "until": "globalThis.__muster?.windowId?.value != null",
+  "settle": 0.5
+ },
+ {
+  "js": "\nconst m = globalThis.__muster, call = (a, b) => m.rpc.call(a, b);\nconst ws = await call('workspace.add', {path: '/tmp', name: 'Northstar'});\nconst make = async (window_id, name) => (await call('channel.create', {workspace_id: ws.id, window_id, name, agent: 'shell'})).id;\nconst mine = m.windowId.value;\nconst here = [];\nfor (const name of ['Checkout total', 'Discount codes', 'Receipt emails', 'Order search', 'Release notes']) here.push(await make(mine, name));\nconst [review, later] = [await call('window.create', {name: 'Review'}), await call('window.create', {})];\nconst there = await make(review.id, 'Returns page');\nawait make(later.id, 'Shipping labels');\nawait call('channel.set_folders', {folders: [\n  {id: 1, name: 'Storefront', collapsed: false, members: [here[0], here[1], there]},\n  {id: 2, name: 'Email', collapsed: true, members: [here[2]]},\n  {id: 3, name: 'Ideas', collapsed: false, members: []},\n]});\n// Another Muster window (a laptop's, say) shows Review.\nconst other = globalThis.other = new WebSocket(location.origin.replace('http', 'ws') + '/ws?token=dev');\nawait new Promise((ok, no) => { other.onopen = ok; other.onerror = no; });\nglobalThis.claim = (id) => other.send(JSON.stringify({id: 1, method: 'window.claim', params: {id, page: 'laptop', force: true}}));\nglobalThis.claim(review.id);\n",
+  "timeout": 30
+ },
+ {
+  "until": "document.querySelectorAll('.folder-head[data-folder]').length === 3 && document.querySelector('.win-chip') && document.querySelectorAll('.channel-row').length >= 4",
+  "settle": 1
+ },
+ {
+  "js": "document.querySelectorAll('.toast-x').forEach((b) => b.click()); document.querySelector('.channel-folder .channel-row .channel-select').click();",
+  "until": "document.querySelector('.pane .xterm')",
+  "settle": 1.2,
+  "shot": "folders"
+ },
+ {
+  "shot": "folders-sidebar",
+  "crop": ".sidebar"
+ },
+ {
+  "js": "document.querySelector('.win-chip').click()",
+  "until": "document.querySelectorAll('.menu .menu-item').length === 5",
+  "settle": 0.4,
+  "shot": "chip-menu"
+ },
+ {
+  "shot": "chip-menu-close",
+  "crop": ".menu",
+  "pad": 40
+ },
+ {
+  "js": "document.querySelector('.menu').dispatchEvent(new KeyboardEvent('keydown', {key: 'Escape', bubbles: true})); globalThis.claim(globalThis.__muster.windowId.value)",
+  "until": "document.querySelector('#displaced-title')",
+  "settle": 0.5,
+  "shot": "standby"
+ },
+ {
+  "shot": "standby-close",
+  "crop": ".displaced",
+  "pad": 24
+ }
+]

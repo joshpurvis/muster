@@ -11,6 +11,7 @@ mod addon;
 mod cache;
 mod card_writer;
 mod cards;
+mod channel_folders;
 mod cli;
 mod client;
 mod codex_usage;
@@ -33,6 +34,7 @@ mod panels;
 mod panel_apps;
 mod panel_kit;
 mod web_preview;
+mod viewer_prefs;
 mod skills;
 mod sleep;
 mod spend;
@@ -1967,6 +1969,28 @@ async fn bind() -> anyhow::Result<tokio::net::TcpListener> {
     Ok(listener)
 }
 
+/// The panel server's listener: `MUSTER_PANEL_PORT` (`requested`) or nothing; without it the port
+/// after the application's, so an SSH tunnel to it survives a reload, else a free one. Never the
+/// application's own port: panels need another origin.
+async fn bind_panel(port: u16, requested: Option<u16>) -> anyhow::Result<tokio::net::TcpListener> {
+    use tokio::net::TcpListener;
+    let listener = match (requested, port.checked_add(1)) {
+        (Some(p), _) => TcpListener::bind(("127.0.0.1", p))
+            .await
+            .with_context(|| format!("binding panel port {p} (MUSTER_PANEL_PORT)"))?,
+        (None, Some(next)) => match TcpListener::bind(("127.0.0.1", next)).await {
+            Ok(listener) => listener,
+            Err(error) => {
+                tracing::info!("panel port {next} unavailable ({error}); using a free one");
+                TcpListener::bind(("127.0.0.1", 0)).await?
+            }
+        },
+        (None, None) => TcpListener::bind(("127.0.0.1", 0)).await?,
+    };
+    anyhow::ensure!(listener.local_addr()?.port() != port, "the panel server can't share the application port {port}");
+    Ok(listener)
+}
+
 fn run_daemon(launch: Option<PathBuf>, lifecycle_locked: bool) -> anyhow::Result<()> {
     // First, while this is the only thread: the key leaves the process environment.
     let openrouter_key = openrouter::take_key_from_env();
@@ -2017,7 +2041,7 @@ async fn daemon_main(openrouter_key: Option<openrouter::ApiKey>, launch: Option<
     let host_pid = terminal_host.client.hello.pid;
     let listener = bind().await?;
     let port = listener.local_addr()?.port();
-    let panel_listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
+    let panel_listener = bind_panel(port, paths::panel_port_override(port)?).await?;
     let panel_port = panel_listener.local_addr()?.port();
     let client_token = load_client_token()?;
     let store = store::Store::open(&paths::db_path())?;
@@ -2232,6 +2256,48 @@ async fn shutdown(hub: &Arc<hub::Hub>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A free port whose next one is free too, both held: `(port, port's holder, next's holder)`.
+    async fn neighbours() -> (u16, tokio::net::TcpListener, tokio::net::TcpListener) {
+        use tokio::net::TcpListener;
+        for _ in 0..200 {
+            let app = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+            let port = app.local_addr().unwrap().port();
+            let Some(next) = port.checked_add(1) else { continue };
+            if let Ok(panel) = TcpListener::bind(("127.0.0.1", next)).await {
+                return (port, app, panel);
+            }
+        }
+        panic!("no two free neighbouring ports");
+    }
+
+    #[tokio::test]
+    async fn the_panel_port_follows_the_application_port_unless_it_is_taken() {
+        let at = |l: &tokio::net::TcpListener| l.local_addr().unwrap();
+        let (port, _app, next) = neighbours().await;
+        // Taken: some other free port, still on loopback.
+        let other = bind_panel(port, None).await.unwrap();
+        assert!(![port, port + 1].contains(&at(&other).port()) && at(&other).ip().is_loopback());
+        // Asked for by name, a taken port is an error that names it.
+        let e = format!("{:#}", bind_panel(port, Some(port + 1)).await.unwrap_err());
+        assert!(e.contains(&format!("panel port {}", port + 1)) && e.contains("MUSTER_PANEL_PORT"), "{e}");
+        drop(next);
+        // Free: port + 1, the same after each restart.
+        for _ in 0..2 {
+            assert_eq!(at(&bind_panel(port, None).await.unwrap()).port(), port + 1);
+        }
+        assert_eq!(at(&bind_panel(port, Some(port + 1)).await.unwrap()).port(), port + 1);
+        // The last port has none after it.
+        assert_ne!(at(&bind_panel(u16::MAX, None).await.unwrap()).port(), u16::MAX);
+    }
+
+    #[tokio::test]
+    async fn the_panel_server_never_takes_the_application_port() {
+        let (port, app, _next) = neighbours().await;
+        drop(app);
+        // Even while it is free to bind.
+        assert!(bind_panel(port, Some(port)).await.unwrap_err().to_string().contains("application port"));
+    }
 
     fn parse(args: &[&str]) -> Result<Cmd, clap::Error> {
         Cli::try_parse_from(std::iter::once("muster").chain(args.iter().copied())).map(|c| c.cmd.expect("a command"))

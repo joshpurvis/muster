@@ -1,6 +1,6 @@
 // App state as signals. Server state is replaced/merged from hello + ServerEvents; this window's
-// channel layouts and sidebar are owned here and saved with window.set_layout; UI prefs
-// persist to localStorage.
+// channel layouts and sidebar are owned here and saved with window.set_layout; the viewer's prefs
+// and the channel folders are the daemon's, shared by every window.
 
 import { addons, addonRevision, type AddonRegistry } from "./addons.ts";
 import { loadedFramePolicy, needsFramePolicyReload } from "./frame_policy.ts";
@@ -26,6 +26,7 @@ import type {
   SessionId,
   SessionInfo,
   TimelineEvent,
+  ViewerPrefs,
   Win,
   WindowId,
   WindowPrefs,
@@ -62,6 +63,9 @@ import {
   changeChannelLayout, followingChannel, loadChannelLayout, reconcileChannels, savedChannel,
   type SidebarState, type TabHome, type WindowLayoutState,
 } from "./layout/channels.ts";
+import { type ChannelFolder, changeFolder, type FolderChange, foldersShown } from "./layout/channelFolders.ts";
+import { FolderSync, type SharedFolders } from "./shared_folders.ts";
+import { type Prefs, readPrefs, type Viewer, ViewerSync } from "./viewer_prefs.ts";
 import {
   confirmAfterFocus,
   confirmAfterUpsert,
@@ -76,6 +80,7 @@ import {
   SessionVersions,
   sessionWindowId,
   upsertWindow,
+  windowLabel,
 } from "./model.ts";
 
 // ---------------- server state ----------------
@@ -108,6 +113,11 @@ export const windows = signal<Win[]>([]);
 export const windowsSupported = signal(false);
 /** The window this client claimed (null until claimed, or without window support). */
 export const windowId = signal<WindowId | null>(null);
+/** Another page took over the window this one showed (`window_taken`). The standby screen shows
+ * (components/Displaced.tsx) until the human picks a window: this page never takes one by itself. */
+export const displaced = signal<Pick<Win, "id" | "name"> | null>(null);
+/** The backend hands over a window another page shows (`window.claim` with `force`). */
+export const canTakeOver = signal(false);
 
 export const channelById = computed(() => new Map(channels.value.map((c) => [c.id, c])));
 export const workspaceById = computed(() => new Map(workspaces.value.map((w) => [w.id, w])));
@@ -422,66 +432,8 @@ export const unread = computed(() => {
 
 // ---------------- prefs ----------------
 
-export interface Prefs {
-  fontSize: number;
-  theme: "system" | "dark" | "light";
-  lastAgent: "claude" | "codex" | "shell" | "antigravity" | "none";
-  /** Jump recency keys ("s:<id>", "f:<path>"), most recent first. */
-  recent: string[];
-  /** Folders new tabs were opened in, most recent first. */
-  recentFolders: string[];
-  statusLine: boolean;
-  /** Pass Alt shortcuts (except Alt+Shift+…) through to a focused terminal. */
-  altToTerminal: boolean;
-  /** Jump / Alt+J focus the other window (window.raise) instead of pulling its tab here. */
-  jumpRaises: boolean;
-  /** The sidebar's message log is expanded. */
-  agentFeed: boolean;
-  /** Failed schedule runs hidden from the sidebar's Needs you box: schedule id → the run hidden. */
-  hiddenRuns: Record<string, number>;
-  /** The sidebar's Usage card shows each account's bars. */
-  usageCard: boolean;
-  /** Accounts left out of the sidebar's Usage card (`AccountBars.hide` keys, ticked off in Usage
-   * details). An account is left out while every one of its keys is here. */
-  usageHidden: string[];
-  /** The Codex model new Codex tabs start with (`--model <slug>`), e.g. `gpt-6.3-astra`; empty:
-   * Codex's own default. Named agents keep their own model. */
-  codexModel: string;
-}
-
-const defaultPrefs: Prefs = {
-  fontSize: 13,
-  theme: "system",
-  lastAgent: "claude",
-  recent: [],
-  recentFolders: [],
-  statusLine: true,
-  altToTerminal: false,
-  jumpRaises: false,
-  agentFeed: true,
-  hiddenRuns: {},
-  usageCard: true,
-  usageHidden: [],
-  codexModel: "",
-};
-
-function loadPrefs(): Prefs {
-  const raw = load<Partial<Prefs>>("prefs", {});
-  const out: Prefs = { ...defaultPrefs };
-  for (const k of Object.keys(defaultPrefs) as (keyof Prefs)[]) {
-    const v = raw?.[k];
-    // Only keep values of the expected type (old builds stored other shapes).
-    if (
-      v !== undefined && typeof v === typeof defaultPrefs[k] &&
-      Array.isArray(v) === Array.isArray(defaultPrefs[k])
-    ) {
-      (out as unknown as Record<string, unknown>)[k] = v;
-    }
-  }
-  return out;
-}
-
-export const prefs = signal<Prefs>(loadPrefs());
+export type { Prefs };
+export const prefs = signal<Prefs>(readPrefs(load<Partial<Prefs>>("prefs", {})));
 const savePrefs = debounce((p: Prefs) => save("prefs", p), 200);
 effect(() => savePrefs(prefs.value));
 
@@ -495,6 +447,47 @@ export function pushRecent(key: string) {
 
 export function pushRecentFolder(path: string) {
   setPref("recentFolders", pushFront(prefs.value.recentFolders, path.replace(/\/+$/, "") || "/", 12));
+}
+
+// The daemon keeps these for every browser this viewer uses (viewer_prefs.ts); localStorage, above,
+// has them for the first paint and for backends that don't.
+const viewer = computed((): Viewer => ({
+  ...prefs.value, coldDismissed: coldDismissed.value, dismissedUpdates: dismissedUpdates.value,
+}));
+const viewerSync = new ViewerSync(viewer.peek());
+
+/** Show the daemon's viewer preferences here. */
+function showViewer(server: ViewerPrefs | undefined) {
+  const next = viewerSync.heard(server, viewer.peek());
+  const { coldDismissed: cold, dismissedUpdates: updates, ...rest } = next;
+  batch(() => {
+    if (JSON.stringify(rest) !== JSON.stringify(prefs.peek())) prefs.value = rest;
+    if (cold !== coldDismissed.peek()) coldDismissed.value = cold;
+    if (updates !== dismissedUpdates.peek()) dismissedUpdates.value = updates;
+  });
+}
+
+const sendViewer = debounce(() => {
+  const change = viewerSync.changes(viewer.peek());
+  // The daemon's `prefs_changed` confirms it. A connection lost meanwhile: the next hello sends it.
+  if (change) {
+    rpc.call("prefs.set", { viewer: change }).catch((e) => {
+      if (!rpc.isOpen) return;
+      viewerSync.refused(change);
+      console.warn("Muster didn't save these preferences:", e);
+    });
+  }
+}, 400);
+effect(() => {
+  viewer.value;
+  sendViewer();
+});
+
+function viewerHello(server: ViewerPrefs | undefined) {
+  const seed = viewerSync.seed(server, viewer.peek());
+  showViewer(server);
+  if (seed) rpc.call("prefs.set", { seed_viewer: seed }).catch(() => {});
+  sendViewer();
 }
 
 // ---------------- overlays, toasts, inline UI ----------------
@@ -657,6 +650,22 @@ export function updateSidebar(change: Partial<SidebarState>) {
   if (s) channelLayout.value = { ...s, sidebar: { ...s.sidebar, ...change } };
 }
 
+/** The folders every window shares; null from backends that leave them in each window's layout. */
+const sharedFolders = signal<ChannelFolder[] | null>(null);
+const folderSync = new FolderSync(
+  ({ folders, revision }) => rpc.call<SharedFolders>("channel.set_folders", { folders, revision }),
+  (folders) => (sharedFolders.value = folders),
+  (e) => toast("error", `Couldn't save the channel folders: ${e instanceof Error ? e.message : e}`),
+);
+export const channelFolders = computed(() => sharedFolders.value ?? channelLayout.value?.sidebar.folders ?? []);
+/** Folders made in this window: they show here while empty, even with no channel in the window. */
+export const foldersMadeHere = signal<ReadonlySet<number>>(new Set());
+
+export function changeFolders(change: FolderChange) {
+  if (sharedFolders.peek()) folderSync.change(change);
+  else updateSidebar({ folders: change(channelFolders.peek()) });
+}
+
 /** Channels whose default window is here, or with a tab here (including panels and notes). */
 export const windowChannels = computed(() => {
   const ids = new Set([
@@ -668,6 +677,12 @@ export const windowChannels = computed(() => {
     (!windowsSupported.value || c.window_id === windowId.value || ids.has(c.id)))
     .sort((a, b) => a.sort_order - b.sort_order || a.id - b.id);
 });
+
+/** The folders the sidebar shows in this window. */
+export const windowFolders = computed(() => sharedFolders.value
+  ? foldersShown(sharedFolders.value, new Set(windowChannels.value.map((c) => c.id)), new Set(channelById.value.keys()),
+    foldersMadeHere.value)
+  : channelFolders.value);
 
 export function tabChannel(tab: number): number | null {
   if (isPinnedTab(tab)) return activeChannelId.value;
@@ -683,10 +698,8 @@ export function tabChannel(tab: number): number | null {
 
 /** Jump, Needs you and schedule links must also reach rows in closed folders. */
 export function revealChannelRow(id: number) {
-  const folders = channelLayout.peek()?.sidebar.folders;
-  if (folders?.some((f) => f.collapsed && f.members.includes(id))) {
-    updateSidebar({ folders: folders.map((f) => f.members.includes(id) ? { ...f, collapsed: false } : f) });
-  }
+  const folder = channelFolders.peek().find((f) => f.collapsed && f.members.includes(id));
+  if (folder) changeFolders(changeFolder(folder.id, { collapsed: false }));
 }
 
 export function selectChannel(id: number) {
@@ -905,6 +918,29 @@ export function saveLayoutNow(): Promise<unknown> {
   return saveLayout(id);
 }
 
+/** This page is without a window from now on, and stops saving its layout: another page has it. Claiming one
+ * again loads that window's layout as the daemon has it then. */
+export function leaveWindow() {
+  clearTimeout(saveTimer);
+  layoutOwner = undefined;
+  batch(() => {
+    windowId.value = null;
+    channelLayout.value = null;
+    closeWindowUi();
+  });
+}
+
+/** Close what belongs to the window shown so far, before this page shows another. */
+export function closeWindowUi() {
+  batch(() => {
+    overlay.value = null;
+    fullscreen.value = null;
+    renaming.value = null;
+    confirmClose.value = null;
+    drawerFocused.value = false;
+  });
+}
+
 // Persist migrated notes' inferred homes. The saved layout already protects their placement if
 // a reload interrupts this backfill. Version checks prevent it from undoing a concurrent move.
 const noteHomeAttempts = new Map<number, string>();
@@ -949,6 +985,8 @@ export function knowWindow(w: Win) {
 export const removedSessionListeners: ((id: SessionId) => void)[] = [];
 /** Called when the window this client holds disappeared (it must claim again). */
 export const windowLostListeners: (() => void)[] = [];
+/** Called when another page took over window `id` from this one. */
+export const windowTakenListeners: ((id: WindowId) => void)[] = [];
 
 /** While a placement is pending, hold the sessions that appeared in this window since `before`. */
 function holdArrivals(before: ReadonlySet<SessionId>) {
@@ -987,6 +1025,7 @@ export function applyHello(h: HelloResult) {
     updateStatus.value = h.updates ?? null;
     lastBackend.value = { pid: h.pid ?? null, host: h.terminal_host?.instance ?? null, build: h.build ?? null };
     windowPrefs.value = h.prefs ?? null;
+    viewerHello(h.prefs?.viewer);
     workspaces.value = [...h.workspaces].sort((a, b) => a.created_at - b.created_at || a.id - b.id);
     accountProfiles.value = h.account_profiles ?? [];
     accountProfilesSupported.value = Array.isArray(h.account_profiles);
@@ -995,6 +1034,9 @@ export function applyHello(h: HelloResult) {
     channels.value = h.channels.filter((c) => !c.archived);
     windowsSupported.value = Array.isArray(h.windows);
     windows.value = [...(h.windows ?? [])].sort((a, b) => a.id - b.id);
+    canTakeOver.value = !!h.capabilities?.window_takeover;
+    if (h.channel_folders) folderSync.hello(h.channel_folders);
+    else sharedFolders.value = null;
     const prev = sessions.value;
     versions.bumpAll();
     sessions.value = new Map(h.sessions.map((s) => [s.id, s]));
@@ -1134,6 +1176,12 @@ export function applyEvent(ev: ServerEvent) {
       windows.value = windows.value.filter((w) => w.id !== ev.data.id);
       if (lostWindow(ev, windowId.value)) { for (const f of windowLostListeners) f(); }
       break;
+    case "window_taken":
+      for (const f of windowTakenListeners) f(ev.data.id);
+      break;
+    case "channel_folders_changed":
+      folderSync.heard(ev.data);
+      break;
     case "session_upserted": {
       versions.bump(ev.data.id);
       upsertSession(ev.data);
@@ -1223,7 +1271,10 @@ export function applyEvent(ev: ServerEvent) {
       updateStatus.value = ev.data;
       break;
     case "prefs_changed":
-      if (newerPrefs(windowPrefs.value, ev.data)) windowPrefs.value = ev.data;
+      if (newerPrefs(windowPrefs.value, ev.data)) {
+        windowPrefs.value = ev.data;
+        showViewer(ev.data.viewer);
+      }
       break;
     case "daemon_stopping":
       // A restart keeps the connection retrying; anything else (a shutdown) stops it.
@@ -1353,5 +1404,7 @@ effect(() => {
 });
 
 effect(() => {
-  document.title = documentTitle(windowsSupported.value ? myWindow.value : null, needsYouHere.value + actionItems.value.length);
+  // Not `muster · <name>`: that is how the daemon finds the window to raise.
+  if (displaced.value) document.title = `${windowLabel(displaced.value)} is open elsewhere`;
+  else document.title = documentTitle(windowsSupported.value ? myWindow.value : null, needsYouHere.value + actionItems.value.length);
 });

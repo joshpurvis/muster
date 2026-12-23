@@ -2,7 +2,7 @@ import { useRef, useState } from "preact/hooks";
 import {
   activeChannelId, agents, agentsSupported, channelLayout, channelsPanelOpen, hereIds, meta, overlay,
   prefs, schedules, schedulesSupported, sessionsByChannel, unread, updateSidebar, windowChannels,
-  workspaceById,
+  windowFolders, workspaceById,
 } from "../state.ts";
 import type { Channel } from "../types.ts";
 import { FolderHeader, moveItems, NewFolder } from "./ChannelFolders.tsx";
@@ -111,7 +111,7 @@ function ChannelsPanel({ now }: { now: number }) {
     create(true);
   };
   const header = () => headerItems(newFolder);
-  const folders = channelLayout.value?.sidebar.folders ?? [];
+  const folders = windowFolders.value;
   const list = windowChannels.value;
   const rows = sidebarRows(list, agentsSupported.value ? agents.value : []);
   const groups = new Map<number, SidebarRow[]>();

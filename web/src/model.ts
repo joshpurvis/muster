@@ -106,6 +106,17 @@ export function windowLabel(w: Pick<Win, "id" | "name">): string {
   return /^\d+$/.test(n) ? `Window ${n}` : n;
 }
 
+/** Every window, as the menus that switch this page's window list them. `takeover`: the backend
+ * hands over a window another page shows; without it, picking one raises that page instead. */
+export function windowChoices(windows: Win[], mine: WindowId | null, takeover: boolean) {
+  return windows.map((w) => ({
+    id: w.id,
+    label: windowLabel(w),
+    mine: w.id === mine,
+    note: w.id === mine ? undefined : !w.open ? "closed" : takeover ? "open elsewhere · take over" : "open elsewhere",
+  }));
+}
+
 /**
  * Did this page lose the window it shows (`mine`) by this event, so it must claim one again?
  * Yes when that window was removed, or is reported held by nobody (another page took it and then

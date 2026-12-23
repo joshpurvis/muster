@@ -28,7 +28,10 @@ import {
   scheduleSettings,
   BUSY_STATES,
   channelById,
+  canTakeOver,
+  closeWindowUi,
   confirmClose,
+  displaced,
   firstSessionOf,
   focusedGroup,
   focusedSession,
@@ -45,6 +48,7 @@ import {
   knowSession,
   knowWindow,
   layout,
+  leaveWindow,
   meta,
   needsYou,
   overlay,
@@ -148,6 +152,7 @@ import {
 } from "./layout/tree.ts";
 import * as terms from "./terms.ts";
 import { copyText } from "./util.ts";
+import { FONT_MAX, FONT_MIN } from "./viewer_prefs.ts";
 import {
   basename,
   midTurn,
@@ -190,11 +195,9 @@ export function rememberWindow(id: number) {
   } catch { /* storage unavailable: the claim still works for this page load */ }
 }
 
-/**
- * Claim this client's window (after every hello: a reconnect re-claims the same one). Without
- * window support every session is a tab here. A failed claim degrades to that too.
- */
 let claiming: Promise<void> | null = null;
+/** Windows another page took over since the claim under way was sent. */
+const takenMeanwhile = new Set<WindowId>();
 
 /** This page load's own id, sent with every claim: after a reconnect the daemon gives this page
  * its window back even while its old connection lingers, but never hands a window another page
@@ -207,37 +210,114 @@ const PAGE_ID = (() => {
   }
 })();
 
+/**
+ * Claim this client's window (after every hello: a reconnect re-claims the same one). Without
+ * window support every session is a tab here. A failed claim degrades to that too. A page whose
+ * window was taken over never claims one by itself: the human picks on the standby screen.
+ */
 export function claimWindow(): Promise<void> {
+  if (displaced.peek()) return Promise.resolve();
   // One claim at a time (a lost-window event during a claim must not start a second one).
-  claiming ??= doClaim().finally(() => (claiming = null));
+  claiming ??= doClaim(windowId.value ?? storedWindow(), false).finally(() => (claiming = null));
   return claiming;
 }
 
-async function doClaim(): Promise<void> {
+/** A claim the human asked for (`id` null: any free window, else a new one), after one under way. */
+async function claimChosen(id: WindowId | null): Promise<void> {
+  while (claiming) await claiming;
+  claiming = doClaim(id, true).finally(() => (claiming = null));
+  await claiming;
+  if (windowId.peek() !== null) focusActiveTerminalSoon();
+}
+
+/** `chosen`: the human asked for `want`, so it is taken from the page that shows it, if any. */
+async function doClaim(want: WindowId | null, chosen: boolean): Promise<void> {
   if (!windowsSupported.value) {
     windowId.value = null;
     return;
   }
-  const want = windowId.value ?? storedWindow();
+  takenMeanwhile.clear();
   try {
-    const w = await rpc.call<Win>("window.claim", want !== null ? { id: want, page: PAGE_ID } : { page: PAGE_ID });
+    const w = await rpc.call<Win>("window.claim", {
+      page: PAGE_ID,
+      ...(want !== null ? { id: want } : {}),
+      ...(want !== null && chosen ? { force: true } : {}),
+    });
     knowWindow(w);
-    // Asked for a window another page shows (this one reconnected after a restart beside a newer
-    // window): the daemon gave this page one of its own instead.
-    if (want !== null && w.id !== want) {
-      const asked = windows.value.find((x) => x.id === want) ?? { id: want, name: String(want) };
-      toast("info", `${windowLabel(asked)} is open in another Muster window, so this one shows ${windowLabel(w)} now.`, 8000);
-    }
-    windowId.value = w.id;
+    // Another page took it before this reply came.
+    if (takenMeanwhile.has(w.id)) return standBy(w.id);
+    batch(() => {
+      if (windowId.value !== w.id) closeWindowUi();
+      displaced.value = null;
+      windowId.value = w.id;
+    });
     rememberWindow(w.id);
     native.tellNativeWindow(w.id);
+    // Asked for a window another page shows (this one reconnected after a restart beside a newer
+    // window, or was opened for it): the daemon gave this page one of its own instead.
+    if (want !== null && w.id !== want) {
+      const asked = windowLabel(windows.value.find((x) => x.id === want) ?? { id: want, name: String(want) });
+      toast("info", `${asked} is open in another Muster window, so this one shows ${windowLabel(w)} now.`, 15000, undefined,
+        canTakeOver.value ? { label: `Take over ${asked}`, run: () => void switchToWindow(want) } : undefined);
+    }
     if (document.hasFocus()) windowFocused();
   } catch (e) {
     // The socket dropped: the next hello claims again.
     if (!rpc.isOpen) return;
+    if (chosen) {
+      toast("error", `Couldn't switch windows: ${errText(e)}`);
+      return;
+    }
     toast("error", `Couldn't claim a window: ${errText(e)}. Showing every tab here.`);
     windowsSupported.value = false;
     windowId.value = null;
+  }
+}
+
+/** Another page took over window `id` (`window_taken`). */
+export function windowTaken(id: WindowId) {
+  takenMeanwhile.add(id);
+  if (windowId.peek() === id) standBy(id);
+}
+
+/** Show the standby screen: this page detaches its terminals (so it can't resize one the
+ * other page shows) and stops saving its layout until the human picks a window. */
+function standBy(id: WindowId) {
+  const { name } = windows.peek().find((w) => w.id === id) ?? { name: String(id) };
+  // Unsaved note typing goes to the daemon, and stays in this browser until it has.
+  persistAllDrafts();
+  void flushAllDrafts();
+  batch(() => {
+    displaced.value = { id, name };
+    leaveWindow();
+  });
+  for (const sid of terms.attachedSids()) terms.detach(sid);
+}
+
+/** Show window `id` in this page. Another page that shows it goes to its standby screen. */
+export async function switchToWindow(id: WindowId): Promise<void> {
+  if (id === windowId.peek()) return;
+  // A backend that can't hand it over: bring that window to the front instead.
+  if (!canTakeOver.peek() && windows.peek().find((w) => w.id === id)?.open) return openClientWindow(id);
+  await settleLayout();
+  await claimChosen(id);
+}
+
+/** The standby screen's buttons: the window this page showed, or another one. */
+export const takeBackWindow = () => claimChosen(displaced.peek()?.id ?? null);
+export const openAnotherWindow = () => claimChosen(null);
+
+/** Open a new, empty window beside this one. */
+export async function newWindow() {
+  try {
+    const w = await rpc.call<Win>("window.create", {});
+    knowWindow(w);
+    // A browser opens its own: `window.show` starts one on the computer Muster runs on, which may
+    // not be this one.
+    if (native.isNative) openClientWindow(w.id);
+    else openClientWindowHere(w.id);
+  } catch (e) {
+    toast("error", `Couldn't open a new window: ${errText(e)}`);
   }
 }
 
@@ -1471,9 +1551,7 @@ export function pasteClipboard(sid: SessionId) {
 // ---------- view ----------
 
 export function setFontSize(px: number) {
-  const v = Math.max(9, Math.min(24, px));
-  setPref("fontSize", v);
-  terms.setFontSize(v);
+  setPref("fontSize", Math.max(FONT_MIN, Math.min(FONT_MAX, px)));
 }
 
 export function cycleTheme() {

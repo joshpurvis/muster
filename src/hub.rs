@@ -2292,6 +2292,10 @@ impl Hub {
         self.set_pty(id, entry, Some(terminal));
     }
 
+    /// The backend is stopping: no queue attempt starts from here on.
+    #[cfg(test)]
+    pub(crate) fn stop_for_test(&self) { self.shutting_down.store(true, Ordering::SeqCst); }
+
     #[cfg(test)]
     pub(crate) fn register_hook_for_test(&self, token: &str, id: SessionId) {
         self.inner.lock().tokens.insert(token.into(), id);
@@ -5064,7 +5068,7 @@ impl Hub {
         let recorded = cursor.and_then(|_| self.terminal_records.lock().iter()
             .find(|(_, record)| !record.retired && record.token == token)
             .map(|(id, record)| (*id, record.spec.run.generation)));
-        let (info, from, fx, payload) = {
+        let (info, from, fx, payload, generation) = {
             let mut g = self.inner.lock();
             let id = if cursor.is_some() {
                 recorded.filter(|(id, generation)| g.sessions.get(id).is_some_and(|entry| entry.generation == *generation))
@@ -5219,9 +5223,12 @@ impl Hub {
             if changed {
                 self.publish_session(&info);
             }
-            (info, from, fx, payload)
+            (info, from, fx, payload, entry.generation)
         };
         let id = info.id;
+        if info.kind == SessionKind::Antigravity && crate::adapters::antigravity::reports_turn(event, &payload) {
+            crate::inject::cancel_startup(self, id, generation, "a turn began");
+        }
         if let Some(m) = fx.replied {
             crate::agents::publish_message(self, m);
             crate::schedules::on_reply(self, m);

@@ -51,7 +51,12 @@ impl Rig {
 }
 
 impl Drop for Rig {
-    fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.directory); }
+    fn drop(&mut self) {
+        // As a real stop does: a failed test drops its runtime with an attempt still waiting, and
+        // each dropped attempt would start the next one on it until the stack runs out.
+        self.hub.stop_for_test();
+        let _ = std::fs::remove_dir_all(&self.directory);
+    }
 }
 
 fn item(text: &str) -> Item {
@@ -369,4 +374,214 @@ fn phone_width_status_only_clipped_hint_allows_paste_until_a_key_arrives() {
     hub.note_human_keys(1, b"x");
     assert!(has_draft(hub, 1));
     assert!(!paste());
+}
+
+// ----- Antigravity's startup step (`prepare_antigravity_mcp`) -----
+
+const SIGNING_IN: &str = include_str!("adapters/fixtures/antigravity_signing_in.txt");
+const STARTUP: &str = include_str!("adapters/fixtures/antigravity_startup.txt");
+/// The end of a long answer: the prompt above it has scrolled off the screen.
+const ANSWER: &str = include_str!("adapters/fixtures/antigravity_answer_scrolled.txt");
+const HOOK_TOKEN: &str = "agy-startup";
+
+impl Rig {
+    /// Run 7 of Antigravity, just launched with Muster's tools (`resume`: reopening a
+    /// conversation), with the backend's own queue loop running. agy says it is idle while it
+    /// still signs in, as 1.6.1 does.
+    fn launched(name: &str, resume: bool) -> Self {
+        let rig = Rig::new(name, SessionKind::Antigravity, SIGNING_IN);
+        rig.hub.edit_session_for_test(1, |s| s.state = AgentState::Starting);
+        rig.hub.register_hook_for_test(HOOK_TOKEN, 1);
+        let mut args = vec!["--add-dir=/session/antigravity-workspace".to_string()];
+        if resume { args.push("--conversation=demo".into()); }
+        prepare_antigravity_mcp(&rig.hub, 1, 7, &args).unwrap();
+        spawn_tasks(rig.hub.clone());
+        rig.state("idle");
+        rig
+    }
+
+    /// A status callback of agy's.
+    fn state(&self, state: &str) {
+        self.hub.handle_hook(HOOK_TOKEN, "state", serde_json::json!({"agent_state": state, "conversation_id": "conv-demo"})).unwrap();
+    }
+
+    fn show(&self, screen: &str) { *self.received.screen.lock() = snap(screen); }
+
+    fn startup_queued(&self) -> bool {
+        self.hub.injection.inner.lock().get(&1).is_some_and(|q| q.items.iter().any(|i| i.new_conversation))
+    }
+
+    /// Answer `/mcp`, Esc and `/clear` as agy does.
+    fn script_startup(&self) {
+        let (above, below) = STARTUP.split_once("? for shortcuts").unwrap();
+        let panel = format!("{above}MCP Servers\n>  ✓ muster  Tools: request_session, reply_session\nKeyboard: esc Exit\n");
+        let below = below.to_string();
+        let above = above.to_string();
+        self.script(move |data, screen| {
+            let in_box = |text: &str| snap(&format!("{}? for shortcuts{below}", above.replace("\n>\n", &format!("\n> {text}\n"))));
+            match data {
+                b"/mcp" => *screen = in_box("/mcp"),
+                b"/clear" => *screen = in_box("/clear"),
+                b"\r" if screen.contains("> /mcp") => *screen = snap(&panel),
+                _ => *screen = snap(STARTUP),
+            }
+        });
+    }
+
+    async fn until(&self, what: &str, done: impl Fn(&Rig) -> bool) {
+        let start = std::time::Instant::now();
+        while !done(self) {
+            assert!(start.elapsed() < Duration::from_secs(10), "timed out: {what}; typed {:?}", self.typed());
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    fn typed(&self) -> Vec<String> {
+        self.inputs().iter().map(|d| String::from_utf8_lossy(d).into_owned()).collect()
+    }
+}
+
+/// Long enough for the queue's next attempts (one a second, each after `SETTLE`).
+const SEVERAL_ATTEMPTS: Duration = Duration::from_millis(2500);
+
+/// agy 1.6.1 reports `idle` while its sign-in screen is still up, so the first attempt finds no
+/// input box. The step waits for it, also when the human pressed keys before (they answered
+/// agy's trust or sign-in questions), then loads the tools and opens a new conversation, once.
+#[tokio::test]
+async fn a_fresh_startup_waits_out_the_sign_in_screen() {
+    let rig = Rig::launched("rig-startup-fresh", false);
+    rig.script_startup();
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert!(rig.startup_queued() && rig.typed().is_empty(), "nothing typed without an input box: {:?}", rig.typed());
+    rig.hub.note_human_keys(1, b"\r");
+    rig.show(STARTUP);
+    rig.until("the startup commands", |r| r.typed().len() >= 5).await;
+    rig.until("the queue to settle", |r| queue_idle(&r.hub, 1)).await;
+    // A later turn, answered at length, brings nothing back.
+    rig.state("working");
+    rig.show(ANSWER);
+    rig.state("idle");
+    tokio::time::sleep(SEVERAL_ATTEMPTS).await;
+    assert_eq!(rig.typed(), ["/mcp", "\r", "\x1b", "/clear", "\r"]);
+}
+
+/// A resumed conversation only has its tools loaded; it is never cleared.
+#[tokio::test]
+async fn a_resumed_startup_waits_for_the_box_and_never_clears() {
+    let rig = Rig::launched("rig-startup-resumed", true);
+    rig.script_startup();
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert!(rig.typed().is_empty());
+    rig.show(STARTUP);
+    rig.until("the startup command", |r| r.typed().len() >= 3).await;
+    rig.until("the queue to settle", |r| queue_idle(&r.hub, 1)).await;
+    assert_eq!(rig.typed(), ["/mcp", "\r", "\x1b"]);
+}
+
+/// 23 Dec, session 421: the step was put off while agy signed in, the human sent a prompt, and when
+/// its long answer was done Muster typed `/mcp` and `/clear` over it. Each sign of a turn alone now
+/// takes the step out of the queue at once, on a fresh and on a resumed run.
+#[tokio::test]
+async fn a_turn_cancels_a_startup_step_put_off_during_sign_in() {
+    let case = |name: &'static str, resume: bool, prompt_hook: bool| async move {
+        let rig = Rig::launched(name, resume);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(rig.startup_queued() && rig.typed().is_empty(), "{name}: put off");
+        if prompt_hook {
+            rig.hub.handle_hook(HOOK_TOKEN, "UserPromptSubmit", serde_json::json!({"prompt": "what next?"})).unwrap();
+        } else {
+            rig.state("working");
+        }
+        assert!(!rig.startup_queued(), "{name}: gone as soon as the turn is reported");
+        rig.state("working");
+        rig.show(ANSWER);
+        rig.state("idle");
+        tokio::time::sleep(SEVERAL_ATTEMPTS).await;
+        assert!(rig.typed().is_empty(), "{name}: typed over the answer: {:?}", rig.typed());
+    };
+    tokio::join!(case("rig-turn-fresh-prompt", false, true), case("rig-turn-fresh-working", false, false),
+        case("rig-turn-resumed-prompt", true, true), case("rig-turn-resumed-working", true, false));
+}
+
+/// The human's own keys are enough, with no callback at all: a draft in the box when it first
+/// shows, or any key after that (on a resumed run, after its launch).
+#[tokio::test]
+async fn the_human_s_keys_cancel_a_startup_step() {
+    let draft = async {
+        let rig = Rig::launched("rig-keys-draft", false);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        rig.hub.note_human_keys(1, b"/next");
+        rig.show(&STARTUP.replace("\n>\n", "\n> /next\n"));
+        rig.until("the step to go", |r| !r.startup_queued()).await;
+        rig.show(ANSWER);
+        tokio::time::sleep(SEVERAL_ATTEMPTS).await;
+        assert!(rig.typed().is_empty(), "{:?}", rig.typed());
+    };
+    let resumed = async {
+        let rig = Rig::launched("rig-keys-resumed", true);
+        rig.hub.note_human_keys(1, b"x");
+        rig.show(ANSWER);
+        rig.until("the step to go", |r| !r.startup_queued()).await;
+        tokio::time::sleep(SEVERAL_ATTEMPTS).await;
+        assert!(rig.typed().is_empty(), "{:?}", rig.typed());
+    };
+    // Seen unused, then a key while `/mcp` is being typed: no Enter follows it.
+    let armed = async {
+        let rig = Rig::launched("rig-keys-armed", false);
+        let hub = Arc::downgrade(&rig.hub);
+        rig.script(move |data, screen| {
+            if data != b"/mcp" { return }
+            if let Some(hub) = hub.upgrade() { hub.note_human_keys(1, b"h") }
+            *screen = snap(&STARTUP.replace("\n>\n", "\n> /mcp\n"));
+        });
+        rig.show(STARTUP);
+        rig.until("the first command", |r| !r.typed().is_empty()).await;
+        tokio::time::sleep(SEVERAL_ATTEMPTS).await;
+        assert_eq!(rig.typed(), ["/mcp"]);
+        assert!(!rig.startup_queued());
+    };
+    tokio::join!(draft, resumed, armed);
+}
+
+/// Neither a callback nor a key seen (the turn came some other way): the screen alone keeps the
+/// step off an answer, since its banner is gone.
+#[tokio::test]
+async fn a_scrolled_answer_alone_keeps_the_startup_step_away() {
+    let rig = Rig::launched("rig-startup-scrolled", false);
+    rig.show(ANSWER);
+    rig.until("the step to go", |r| !r.startup_queued()).await;
+    tokio::time::sleep(SEVERAL_ATTEMPTS).await;
+    assert!(rig.typed().is_empty(), "{:?}", rig.typed());
+}
+
+/// A turn reported while the step is being typed stops it before its next key.
+#[tokio::test]
+async fn a_turn_stops_a_startup_step_being_typed() {
+    let rig = Rig::launched("rig-startup-mid", false);
+    let hub = Arc::downgrade(&rig.hub);
+    rig.script(move |data, screen| {
+        if data != b"/mcp" { return }
+        *screen = snap(&STARTUP.replace("\n>\n", "\n> /mcp\n"));
+        if let Some(hub) = hub.upgrade() {
+            hub.handle_hook(HOOK_TOKEN, "state", serde_json::json!({"agent_state": "working"})).unwrap();
+        }
+    });
+    rig.show(STARTUP);
+    rig.until("the first command", |r| !r.typed().is_empty()).await;
+    tokio::time::sleep(SEVERAL_ATTEMPTS).await;
+    assert_eq!(rig.typed(), ["/mcp"]);
+}
+
+/// A callback of the run before never takes the new run's startup step.
+#[test]
+fn only_its_own_run_cancels_a_startup_step() {
+    let rig = Rig::new("rig-startup-run", SessionKind::Antigravity, SIGNING_IN);
+    prepare_antigravity_mcp(&rig.hub, 1, 7, &["--add-dir=/session/antigravity-workspace".into()]).unwrap();
+    cancel_startup(&rig.hub, 1, 6, "a turn began");
+    assert!(rig.startup_queued());
+    rig.hub.injection.edit(1, |q| q.items.push_back(item("the human's prompt"))).unwrap();
+    cancel_startup(&rig.hub, 1, 7, "a turn began");
+    let q = rig.hub.injection.inner.lock()[&1].clone();
+    assert_eq!(q.items.iter().map(|i| i.text.as_str()).collect::<Vec<_>>(), ["the human's prompt"], "only the step goes");
+    assert!(!may_open(&rig.hub, 1, Some(7)));
 }

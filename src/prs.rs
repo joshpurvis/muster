@@ -423,6 +423,66 @@ fn check_name(c: &Value) -> String {
     clip(&plain(name), 80)
 }
 
+/// Identity key for deduplicating repeated runs of the same check on one commit SHA.
+/// Unnamed or unknown entries return `None` so they are never collapsed into another check.
+fn check_key(c: &Value) -> Option<(&str, &str, &str)> {
+    match s(c, "__typename") {
+        "CheckRun" => {
+            let name = s(c, "name");
+            (!name.is_empty()).then_some(("CheckRun", s(c, "workflowName"), name))
+        }
+        "StatusContext" => {
+            let ctx = s(c, "context");
+            (!ctx.is_empty()).then_some(("StatusContext", "", ctx))
+        }
+        _ => None,
+    }
+}
+
+/// Ordering key to select the newest entry among runs sharing `check_key`.
+/// An active (`Mark::Wait`) entry with no timestamps yet (`QUEUED`) sorts after completed runs so a
+/// newly queued rerun is never hidden behind an older pass; otherwise newer ISO-8601 UTC timestamps
+/// win, breaking ties by later position in GitHub's array.
+fn check_order(c: &Value, idx: usize) -> (bool, &str, &str, usize) {
+    let primary = match s(c, "__typename") {
+        "StatusContext" => s(c, "createdAt"),
+        _ => {
+            let started = s(c, "startedAt");
+            if started.is_empty() { s(c, "completedAt") } else { started }
+        }
+    };
+    let secondary = s(c, "completedAt");
+    let unstarted_wait = primary.is_empty() && secondary.is_empty() && check_mark(c) == Mark::Wait;
+    (unstarted_wait, primary, secondary, idx)
+}
+
+fn latest_checks(entries: &[Value]) -> Vec<&Value> {
+    let mut out: Vec<&Value> = Vec::with_capacity(entries.len());
+    let mut seen: std::collections::HashMap<(&str, &str, &str), (usize, (bool, &str, &str, usize))> =
+        std::collections::HashMap::new();
+    for (idx, c) in entries.iter().enumerate() {
+        let Some(key) = check_key(c) else {
+            out.push(c);
+            continue;
+        };
+        let ord = check_order(c, idx);
+        match seen.entry(key) {
+            std::collections::hash_map::Entry::Vacant(e) => {
+                e.insert((out.len(), ord));
+                out.push(c);
+            }
+            std::collections::hash_map::Entry::Occupied(mut e) => {
+                let (pos, best) = *e.get();
+                if ord > best {
+                    out[pos] = c;
+                    e.insert((pos, ord));
+                }
+            }
+        }
+    }
+    out
+}
+
 fn clip(t: &str, max: usize) -> String {
     match t.char_indices().nth(max) {
         Some((i, _)) => format!("{}…", &t[..i]),
@@ -434,7 +494,9 @@ fn clip(t: &str, max: usize) -> String {
 /// is cleaned to plain text; it is only ever shown.
 pub fn read_view(v: &Value, at: i64) -> Read {
     let mut checks = Checks::default();
-    for c in v.get("statusCheckRollup").and_then(Value::as_array).into_iter().flatten() {
+    let empty = Vec::new();
+    let rollup = v.get("statusCheckRollup").and_then(Value::as_array).unwrap_or(&empty);
+    for c in latest_checks(rollup) {
         checks.total += 1;
         match check_mark(c) {
             Mark::Pass => checks.passed += 1,

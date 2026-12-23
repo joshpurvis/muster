@@ -114,6 +114,70 @@ fn a_check_muster_cant_read_as_passed_counts_as_failed() {
     assert_eq!(verdict(&r, HEAD).commit, Mark::Warn);
 }
 
+#[test]
+fn status_check_rollup_uses_latest_run_per_check() {
+    let view = |rollup: Value| read_view(&json!({
+        "state": "OPEN", "isDraft": false, "headRefOid": HEAD, "baseRefName": "master",
+        "mergeable": "MERGEABLE", "autoMergeRequest": null, "statusCheckRollup": rollup,
+    }), 1);
+
+    // Reruns on the same SHA: older FAILURE and CANCELLED runs are superseded by the latest SUCCESS,
+    // regardless of the order GitHub returns them in.
+    let rerun_pass = json!([
+        {"__typename": "CheckRun", "workflowName": "CI", "name": "verify", "status": "COMPLETED", "conclusion": "FAILURE", "startedAt": "2026-12-23T00:20:45Z", "completedAt": "2026-12-23T00:33:23Z"},
+        {"__typename": "CheckRun", "workflowName": "CI", "name": "verify", "status": "COMPLETED", "conclusion": "CANCELLED", "startedAt": "2026-12-23T04:23:48Z", "completedAt": "2026-12-23T04:23:58Z"},
+        {"__typename": "CheckRun", "workflowName": "CI", "name": "verify", "status": "COMPLETED", "conclusion": "SUCCESS", "startedAt": "2026-12-23T04:45:17Z", "completedAt": "2026-12-23T04:57:27Z"},
+    ]);
+    let r = view(rerun_pass);
+    assert_eq!((r.checks.total, r.checks.passed, r.checks.failed, r.checks.running), (1, 1, 0, 0));
+    assert!(verdict(&r, HEAD).ok, "{:?}", verdict(&r, HEAD));
+
+    // Out-of-order rollup: newer FAILURE beats older SUCCESS.
+    let newer_fail = json!([
+        {"__typename": "CheckRun", "workflowName": "CI", "name": "verify", "status": "COMPLETED", "conclusion": "FAILURE", "startedAt": "2026-12-23T05:00:00Z", "completedAt": "2026-12-23T05:05:00Z"},
+        {"__typename": "CheckRun", "workflowName": "CI", "name": "verify", "status": "COMPLETED", "conclusion": "SUCCESS", "startedAt": "2026-12-23T04:00:00Z", "completedAt": "2026-12-23T04:05:00Z"},
+    ]);
+    let r = view(newer_fail);
+    assert_eq!((r.checks.total, r.checks.passed, r.checks.failed), (1, 0, 1));
+    assert_eq!(verdict(&r, HEAD).reason.as_deref(), Some("1 of 1 check failed"));
+
+    // A fresh QUEUED rerun without timestamps supersedes an older SUCCESS so Muster waits.
+    let queued_rerun = json!([
+        {"__typename": "CheckRun", "workflowName": "CI", "name": "verify", "status": "COMPLETED", "conclusion": "SUCCESS", "startedAt": "2026-12-23T04:00:00Z", "completedAt": "2026-12-23T04:05:00Z"},
+        {"__typename": "CheckRun", "workflowName": "CI", "name": "verify", "status": "QUEUED", "conclusion": "", "startedAt": "", "completedAt": ""},
+    ]);
+    let r = view(queued_rerun);
+    assert_eq!((r.checks.total, r.checks.passed, r.checks.running), (1, 0, 1));
+    assert_eq!(verdict(&r, HEAD).checks, Mark::Wait);
+
+    // Distinct workflowName with the same job name stays separate (fail-closed).
+    let two_workflows = json!([
+        {"__typename": "CheckRun", "workflowName": "CI", "name": "verify", "status": "COMPLETED", "conclusion": "SUCCESS", "startedAt": "2026-12-23T04:45:17Z"},
+        {"__typename": "CheckRun", "workflowName": "Security", "name": "verify", "status": "COMPLETED", "conclusion": "FAILURE", "startedAt": "2026-12-23T04:40:00Z"},
+    ]);
+    let r = view(two_workflows);
+    assert_eq!((r.checks.total, r.checks.passed, r.checks.failed), (2, 1, 1));
+    assert_eq!(verdict(&r, HEAD).reason.as_deref(), Some("1 of 2 checks failed"));
+
+    // StatusContext deduplicates by context using createdAt.
+    let status_rerun = json!([
+        {"__typename": "StatusContext", "context": "ci/deploy", "state": "FAILURE", "createdAt": "2026-12-23T01:00:00Z"},
+        {"__typename": "StatusContext", "context": "ci/deploy", "state": "SUCCESS", "createdAt": "2026-12-23T02:00:00Z"},
+    ]);
+    let r = view(status_rerun);
+    assert_eq!((r.checks.total, r.checks.passed, r.checks.failed), (1, 1, 0));
+    assert!(verdict(&r, HEAD).ok);
+
+    // Unnamed or unknown entries are never collapsed.
+    let unnamed = json!([
+        {"__typename": "CheckRun", "workflowName": "CI", "name": "", "status": "COMPLETED", "conclusion": "FAILURE"},
+        {"__typename": "CheckRun", "workflowName": "CI", "name": "", "status": "COMPLETED", "conclusion": "SUCCESS"},
+        {"__typename": "SomethingNew", "name": "x"},
+    ]);
+    let r = view(unnamed);
+    assert_eq!((r.checks.total, r.checks.passed, r.checks.failed), (3, 1, 2));
+}
+
 // ----- the hub -----
 
 /// Sessions 1 shell, 2 claude, 3 codex, 4 claude started by 2, all in channel 1.

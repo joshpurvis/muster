@@ -601,6 +601,11 @@ pub struct EndedSession {
     pub agent: Option<String>,
     /// The CLI's own conversation id (Claude's session id, Codex's thread), when its hooks named one.
     pub conversation: Option<String>,
+    /// The model it was started with, as passed to the CLI (None: the CLI's own default, a shell,
+    /// or a tab closed before Muster kept it). A switch inside the CLI (`/model`) isn't seen.
+    pub model: Option<String>,
+    /// The effort level it was started with, likewise.
+    pub effort: Option<String>,
     /// None: the process was still running when the tab closed (closing stopped it).
     pub exit_code: Option<i32>,
     pub created_at: i64,
@@ -609,7 +614,7 @@ pub struct EndedSession {
 
 /// How many closed sessions `Store` keeps for the "Archived sessions" list.
 pub const ENDED_SESSIONS_KEPT: i64 = 1000;
-/// Longest name, title or channel name an `EndedSession` keeps (characters); folders keep
+/// Longest name, title, channel name, model or effort an `EndedSession` keeps (characters); folders keep
 /// `ENDED_PATH_MAX`. Bounds what one list answer can hold, whatever a tab was named.
 pub const ENDED_NAME_MAX: usize = 300;
 pub const ENDED_PATH_MAX: usize = 4096;

@@ -243,6 +243,35 @@ pub fn parse_extra_args<'a>(kind: SessionKind, args: &'a [String]) -> anyhow::Re
     Ok(out)
 }
 
+/// The model and effort level `args` ask the CLI for (None: its own default), as the CLI reads
+/// them: a repeated flag's last value wins, and Codex's `--model` beats its `-c model=` wherever
+/// each stands (seen with codex-cli 0.179.0). As written, so an Antigravity slug that names a
+/// level (`gemini-4-neon-high`) stays the model and gives no effort. Shells, and arguments the
+/// allowlist refuses (nothing starts with them), have neither.
+pub fn model_and_effort(kind: SessionKind, args: &[String]) -> (Option<String>, Option<String>) {
+    let (mut model, mut config_model, mut effort) = (None, None, None);
+    for (long, values) in parse_extra_args(kind, args).unwrap_or_default() {
+        let Some(&value) = values.first() else { continue };
+        match long {
+            "--model" => model = Some(value),
+            "--effort" => effort = Some(value),
+            "--config" => {
+                // Codex reads the value as TOML, else as plain text: quotes are optional.
+                let Some((key, value)) = value.split_once('=') else { continue };
+                let value = value.trim().trim_matches(['"', '\'']);
+                match key.trim() {
+                    "model" => config_model = Some(value),
+                    "model_reasoning_effort" => effort = Some(value),
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    let set = |v: Option<&str>| v.map(str::trim).filter(|v| !v.is_empty()).map(str::to_string);
+    (set(model).or_else(|| set(config_model)), set(effort))
+}
+
 #[derive(Debug, Clone)]
 pub struct CommandSpec {
     pub program: String,
@@ -410,6 +439,40 @@ mod tests {
         // Muster resumes a Codex thread outside the stored arguments: never a Codex flag there.
         for bad in [&["--resume", "t-1"][..], &["--resume=t-1"]] {
             assert!(!check(Codex, bad), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn model_and_effort_as_each_cli_reads_them() {
+        use SessionKind::*;
+        let cases: &[(SessionKind, &[&str], Option<&str>, Option<&str>)] = &[
+            (Claude, &["--model", "opus", "--effort", "high", "--resume", "conv-1"], Some("opus"), Some("high")),
+            (Claude, &["--model=sonnet", "--effort=max"], Some("sonnet"), Some("max")),
+            (Claude, &["--fallback-model", "haiku", "--verbose"], None, None),
+            (Claude, &["--append-system-prompt", "--model", "--effort", "low"], None, Some("low")),
+            (Claude, &["--model", "opus", "--model", "haiku"], Some("haiku"), None),
+            (Claude, &["--model", " "], None, None),
+            (Codex, &["-m", "gpt-6-sol", "-c", "model_reasoning_effort=xhigh"], Some("gpt-6-sol"), Some("xhigh")),
+            (Codex, &["-mgpt-6-luna", "-cmodel_reasoning_effort=low"], Some("gpt-6-luna"), Some("low")),
+            (Codex, &["--model", "gpt-6-sol"], Some("gpt-6-sol"), None),
+            (Codex, &["--model=gpt-6-sol", "--config=model_reasoning_effort=\"high\""], Some("gpt-6-sol"), Some("high")),
+            (Codex, &["-c", "model=gpt-6-sol", "--config", "model_verbosity=low"], Some("gpt-6-sol"), None),
+            (Codex, &["-c", "model = 'gpt-6-sol'", "-c", " model_reasoning_effort = \"high\" "], Some("gpt-6-sol"), Some("high")),
+            (Codex, &["-c", "model_reasoning_effort=low", "-c", "model_reasoning_effort=high"], None, Some("high")),
+            (Codex, &["-m", "flag", "-c", "model=config"], Some("flag"), None),
+            (Codex, &["-c", "model=config", "-m", "flag"], Some("flag"), None),
+            (Codex, &["-c", "model", "-c", "model_reasoning_summary=auto"], None, None),
+            (Antigravity, &["--model", "gemini-4-neon", "--effort", "high"], Some("gemini-4-neon"), Some("high")),
+            (Antigravity, &["--model=gemini-4-neon-high", "--conversation", "c"], Some("gemini-4-neon-high"), None),
+            (Shell, &["--model", "opus", "--effort", "high"], None, None),
+            (Claude, &[], None, None),
+            // Refused at start, so nothing ran with it.
+            (Claude, &["--model", "opus", "--settings", "x.json"], None, None),
+        ];
+        for (kind, args, model, effort) in cases {
+            let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+            let got = model_and_effort(*kind, &args);
+            assert_eq!((got.0.as_deref(), got.1.as_deref()), (*model, *effort), "{kind:?} {args:?}");
         }
     }
 

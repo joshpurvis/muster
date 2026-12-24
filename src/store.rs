@@ -799,6 +799,12 @@ const MIGRATIONS: &[&str] = &[
     CREATE TRIGGER clear_claude_confirmations AFTER DELETE ON usage_observations
         BEGIN DELETE FROM claude_confirmations WHERE account=OLD.account; END;
     "#,
+    // v46: the model and effort level a closed tab was started with (`EndedSession`). NULL for
+    // tabs closed before this, and for those an older backend closes.
+    r#"
+    ALTER TABLE ended_sessions ADD COLUMN model TEXT;
+    ALTER TABLE ended_sessions ADD COLUMN effort TEXT;
+    "#,
 ];
 
 /// The first non-blank line of `head`, trimmed, at most 120 characters (a note's preview).
@@ -4071,10 +4077,11 @@ impl Store {
                 .or_else(|| e.conversation.clone());
             transaction.execute(
                 "INSERT OR REPLACE INTO ended_sessions(id, channel_id, channel_name, kind, name, title, cwd,
-                    account_profile_id, agent, conversation, exit_code, created_at, ended_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                    account_profile_id, agent, conversation, exit_code, created_at, ended_at, model, effort)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
                 params![e.id, e.channel_id, e.channel_name, e.kind.as_str(), e.name, e.title, e.cwd,
-                    e.account_profile_id, e.agent, conversation, e.exit_code, e.created_at, e.ended_at],
+                    e.account_profile_id, e.agent, conversation, e.exit_code, e.created_at, e.ended_at,
+                    e.model, e.effort],
             )?;
             transaction.execute(
                 "DELETE FROM ended_sessions WHERE id IN (
@@ -4334,7 +4341,8 @@ impl Store {
         let conn = self.conn.lock();
         let mut q = conn.prepare(
             "SELECT e.id, e.channel_id, substr(COALESCE(c.name, e.channel_name), 1, ?2), COALESCE(c.archived, 1), e.kind, e.name,
-                e.title, e.cwd, e.account_profile_id, e.agent, e.conversation, e.exit_code, e.created_at, e.ended_at
+                e.title, e.cwd, e.account_profile_id, e.agent, e.conversation, e.exit_code, e.created_at, e.ended_at,
+                e.model, e.effort
              FROM ended_sessions e LEFT JOIN channels c ON c.id = e.channel_id
              ORDER BY e.ended_at DESC, e.id DESC LIMIT ?1",
         )?;
@@ -4355,6 +4363,8 @@ impl Store {
                 exit_code: r.get(11)?,
                 created_at: r.get(12)?,
                 ended_at: r.get(13)?,
+                model: r.get(14)?,
+                effort: r.get(15)?,
             }))
         })?;
         let mut out = Vec::new();
@@ -4979,7 +4989,7 @@ mod tests {
         EndedSession {
             id, channel_id, channel_name: "old name".into(), channel_archived: false, kind: SessionKind::Claude,
             name: format!("s{id}"), title: Some("a title".into()), cwd: "/tmp/demo".into(), account_profile_id: Some(3),
-            agent: None, conversation: None, exit_code: None, created_at: at - 10, ended_at: at,
+            agent: None, conversation: None, model: None, effort: None, exit_code: None, created_at: at - 10, ended_at: at,
         }
     }
 
@@ -5014,6 +5024,37 @@ mod tests {
         let e = &store.ended_sessions(10).unwrap()[0];
         assert_eq!((e.channel_name.as_str(), e.channel_archived), ("old name", true));
         assert_eq!(store.ended_session_count().unwrap(), 1);
+    }
+
+    #[test]
+    fn tabs_closed_before_v46_have_no_model_and_later_ones_keep_theirs() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("muster.db");
+        // What a backend before v46 writes, also after this one has upgraded the database.
+        let older = |conn: &Connection, id: i64| conn.execute(
+            "INSERT INTO ended_sessions(id, channel_id, channel_name, kind, name, title, cwd,
+                account_profile_id, agent, conversation, exit_code, created_at, ended_at)
+             VALUES (?1, 7, 'alpha', 'claude', 'old tab', 'a title', '/tmp/demo', 3, 'Ada', 'conv-1', 0, 5, ?1)", [id]).unwrap();
+        let conn = Connection::open(&path).unwrap();
+        for sql in &MIGRATIONS[..45] { conn.execute_batch(sql).unwrap(); }
+        conn.pragma_update(None, "user_version", 45).unwrap();
+        older(&conn, 1);
+        drop(conn);
+
+        let store = Store::open(&path).unwrap();
+        let mut e = ended(2, 7, 2);
+        (e.model, e.effort) = (Some("opus".into()), Some("high".into()));
+        store.retire_session(2, None, Some((&e, 0))).unwrap();
+        older(&store.conn.lock(), 3);
+        drop(store);
+
+        let list = Store::open(&path).unwrap().ended_sessions(10).unwrap();
+        assert_eq!(list.iter().map(|e| (e.id, e.model.as_deref(), e.effort.as_deref())).collect::<Vec<_>>(),
+            [(3, None, None), (2, Some("opus"), Some("high")), (1, None, None)]);
+        // The rest of an old row reads as before.
+        let old = EndedSession { channel_name: "alpha".into(), channel_archived: true, name: "old tab".into(),
+            agent: Some("Ada".into()), conversation: Some("conv-1".into()), exit_code: Some(0), created_at: 5, ..ended(1, 7, 1) };
+        assert_eq!(list[2], old);
     }
 
     #[test]

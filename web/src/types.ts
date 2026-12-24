@@ -1176,6 +1176,10 @@ export interface EndedSession {
   agent: string | null;
   /** The CLI's own conversation id (Claude's session id, Codex's thread). */
   conversation: string | null;
+  /** The model and effort level it was started with, as passed to the CLI. null: the CLI's default,
+   * a shell, or a tab closed before Muster kept them. Absent from an older backend. */
+  model?: string | null;
+  effort?: string | null;
   /** null: still running when the tab closed (closing stopped it). */
   exit_code: number | null;
   created_at: number;

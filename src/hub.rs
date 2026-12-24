@@ -299,6 +299,18 @@ struct Started {
     early_exit: Option<i32>,
 }
 
+/// The model and effort level a tab was started with (`EndedSession`). Its arguments say so: a
+/// named agent's are rebuilt from the agent at every start, so a run launched without a model
+/// used the CLI's default, whatever the agent was changed to since. Only a tab with no launch on
+/// record takes what its arguments leave out from its agent (not one that switched to another CLI).
+fn started_with(entry: &SessEntry, agent: Option<&crate::agents::Agent>) -> (Option<String>, Option<String>) {
+    let (model, effort) = crate::adapters::model_and_effort(entry.info.kind, &entry.extra_args);
+    match agent.filter(|a| entry.generation == 0 && a.kind == entry.info.kind) {
+        Some(a) => (model.or_else(|| a.model.clone()), effort.or_else(|| a.effort.clone())),
+        None => (model, effort),
+    }
+}
+
 /// A Screen update can't override a Hook update younger than this.
 const HOOK_GRACE_MS: i64 = 1500;
 const EVENT_BUS_CAP: usize = 4096;
@@ -4678,7 +4690,9 @@ impl Hub {
             anyhow::ensure!(g.sessions.contains_key(&id), "no such session: {id}");
             // What the "Archived sessions" list keeps of it, saved with the removal.
             let ended = {
-                let info = &g.sessions[&id].info;
+                let entry = &g.sessions[&id];
+                let info = &entry.info;
+                let (model, effort) = started_with(entry, agent.as_ref());
                 EndedSession {
                     id,
                     channel_id: info.channel_id,
@@ -4691,6 +4705,8 @@ impl Hub {
                     account_profile_id: info.account_profile_id,
                     agent: agent.as_ref().map(|a| a.name.clone()),
                     conversation: agent.as_ref().and_then(|a| a.resume_id.as_deref().map(|c| clip(c, ENDED_NAME_MAX))),
+                    model: model.map(|m| clip(&m, ENDED_NAME_MAX)),
+                    effort: effort.map(|e| clip(&e, ENDED_NAME_MAX)),
                     exit_code: info.exit_code,
                     created_at: info.created_at,
                     ended_at: now_ms(),
@@ -7455,6 +7471,41 @@ mod tests {
         assert_eq!(list[1].agent, None);
         assert!(list.iter().all(|e| e.ended_at > 0 && e.exit_code.is_none()));
         assert_eq!(hub.ended_session_count().unwrap(), 2);
+    }
+
+    #[test]
+    fn a_closed_tab_keeps_the_model_and_effort_it_was_started_with() {
+        let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        // The agent's Claude tab (session 2), closed with these arguments after `launch`.
+        let closed = |tab: &[&str], launch: u64, agent: (SessionKind, Option<&str>, Option<&str>)| {
+            let hub = agent_fixture();
+            let id = hub.agents.by_session(2).unwrap().id;
+            hub.agents.update(&hub.store, id, |a| {
+                (a.kind, a.model, a.effort) = (agent.0, agent.1.map(Into::into), agent.2.map(Into::into));
+            }).unwrap();
+            hub.set_session_extra_args(2, args(tab)).unwrap();
+            hub.inner.lock().sessions.get_mut(&2).unwrap().generation = launch;
+            hub.remove_session(2).unwrap();
+            let e = hub.ended_sessions(1).unwrap().remove(0);
+            assert_eq!((e.id, e.agent.as_deref()), (2, Some("ada")));
+            (e.model, e.effort)
+        };
+        let is = |m: Option<&str>, e: Option<&str>| (m.map(String::from), e.map(String::from));
+        let claude = SessionKind::Claude;
+        let opus = (claude, Some("opus"), Some("high"));
+        // No launch on record: the agent's settings fill in what the arguments leave out.
+        assert_eq!(closed(&[], 0, opus), is(Some("opus"), Some("high")));
+        assert_eq!(closed(&["--model", "haiku"], 0, opus), is(Some("haiku"), Some("high")));
+        assert_eq!(closed(&["--model=haiku", "--effort=low"], 0, opus), is(Some("haiku"), Some("low")));
+        // Launched, then the agent was edited: what ran, not what its next start would use.
+        assert_eq!(closed(&["--model", "haiku", "--effort", "low"], 42, opus), is(Some("haiku"), Some("low")));
+        assert_eq!(closed(&["--resume", "conv-1"], 42, opus), is(None, None));
+        // The agent moved to Codex; this tab was still Claude's.
+        assert_eq!(closed(&[], 0, (SessionKind::Codex, Some("gpt-6-sol"), Some("xhigh"))), is(None, None));
+        // Bounded like the record's other names.
+        let long = "m".repeat(ENDED_NAME_MAX + 50);
+        assert_eq!(closed(&["--model", &long, "--effort", &long], 42, opus),
+            is(Some(&long[..ENDED_NAME_MAX]), Some(&long[..ENDED_NAME_MAX])));
     }
 
     /// `muster close` inside a session (`session.close`), through the real MCP guards and store:

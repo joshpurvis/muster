@@ -601,8 +601,9 @@ pub struct EndedSession {
     pub agent: Option<String>,
     /// The CLI's own conversation id (Claude's session id, Codex's thread), when its hooks named one.
     pub conversation: Option<String>,
-    /// The model it was started with, as passed to the CLI (None: the CLI's own default, a shell,
-    /// or a tab closed before Muster kept it). A switch inside the CLI (`/model`) isn't seen.
+    /// The model of its last start that worked, as passed to the CLI (None: the CLI's own default,
+    /// a shell, two Codex model flags, or a tab closed before Muster kept it). `kind` is that
+    /// start's too. A switch inside the CLI (`/model`) isn't seen.
     pub model: Option<String>,
     /// The effort level it was started with, likewise.
     pub effort: Option<String>,

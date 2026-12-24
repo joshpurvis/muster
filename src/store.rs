@@ -45,8 +45,45 @@ pub struct StoredTerminal {
     /// spend caps refuse unattended work for a run whose key isn't the one the backend reads.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key_fp: Option<String>,
+    /// What this launch runs with. None: an older backend prepared it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch: Option<Launch>,
     pub pending: bool,
     pub retired: bool,
+}
+
+/// What one launch ran with, for the closed tab's record (`EndedSession`). Fixed when the launch
+/// is prepared: the tab's own kind, account and arguments are its next start's, and change
+/// before that start is known to work (or while a launch is still unconfirmed).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Launch {
+    pub kind: SessionKind,
+    pub account_profile_id: Option<i64>,
+    /// None: it passed no model, so the CLI's own default ran.
+    pub model: Option<String>,
+    /// None: likewise.
+    pub effort: Option<String>,
+}
+
+impl Launch {
+    pub fn new(kind: SessionKind, account_profile_id: Option<i64>, extra_args: &[String]) -> Self {
+        let (model, effort) = crate::adapters::model_and_effort(kind, extra_args);
+        Launch { kind, account_profile_id, model, effort }
+    }
+}
+
+/// A tab's last launch that the host confirmed started (`runtime_state` key
+/// `last-launch:<session>`). A start that fails leaves it, so a closed tab's record says what
+/// ran and not what was tried. `generation`: that run, so a run an older backend started since
+/// (it saves none) is told apart (`hub::last_launch_at_load`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct LastLaunch {
+    pub generation: u64,
+    pub launch: Launch,
+}
+
+fn last_launch_key(session: SessionId) -> String {
+    format!("last-launch:{session}")
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -4052,6 +4089,7 @@ impl Store {
         tx.execute("DELETE FROM runtime_state WHERE key=?1", [format!("hook-session:{id}")])?;
         tx.execute("DELETE FROM runtime_state WHERE key=?1", [format!("cold-send:{id}")])?;
         tx.execute("DELETE FROM runtime_state WHERE key=?1", [codex_thread_key(id)])?;
+        tx.execute("DELETE FROM runtime_state WHERE key=?1", [last_launch_key(id)])?;
         tx.commit()?;
         Ok(())
     }
@@ -4100,9 +4138,17 @@ impl Store {
         transaction.execute("DELETE FROM sessions WHERE id=?1", [id])?;
         transaction.execute("DELETE FROM runtime_state WHERE key=?1", [format!("hook-session:{id}")])?;
         transaction.execute("DELETE FROM runtime_state WHERE key=?1", [format!("cold-send:{id}")])?;
+        transaction.execute("DELETE FROM runtime_state WHERE key=?1", [last_launch_key(id)])?;
         transaction.execute("DELETE FROM events WHERE session_id=?1", [id])?;
         transaction.commit()?;
         Ok(())
+    }
+
+    /// Tests that start and close a tab for real: its files are the process's, not the store's, so
+    /// tests running side by side need different ids.
+    #[cfg(test)]
+    pub fn next_session_id_for_test(&self, id: SessionId) {
+        self.conn.lock().execute("UPDATE sqlite_sequence SET seq=?1 WHERE name='sessions'", [id - 1]).unwrap();
     }
 
     #[cfg(test)]
@@ -4230,6 +4276,29 @@ impl Store {
             params![id, serde_json::to_string(run)?],
         )?;
         Ok(())
+    }
+
+    /// The host confirmed launch `run` of session `id` started: save that and the tab's new last
+    /// launch together, so a crash can't leave a confirmed run whose settings are unknown.
+    pub fn confirm_terminal(&self, id: SessionId, run: &StoredTerminal, last: &LastLaunch) -> anyhow::Result<()> {
+        anyhow::ensure!(!run.pending && last.generation == run.spec.run.generation, "invalid launch confirmation");
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "INSERT INTO terminal_runs(session_id, record) VALUES (?1, ?2) ON CONFLICT(session_id) DO UPDATE SET record=excluded.record",
+            params![id, serde_json::to_string(run)?],
+        )?;
+        tx.execute(
+            "INSERT INTO runtime_state(key, record) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET record=excluded.record",
+            params![last_launch_key(id), serde_json::to_string(last)?],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Session `id`'s last confirmed launch (`LastLaunch`), if one was saved.
+    pub fn last_launch(&self, id: SessionId) -> anyhow::Result<Option<LastLaunch>> {
+        self.load_runtime(&last_launch_key(id))
     }
 
     /// Reserve before sending a spawn request. Deleting retired launch records

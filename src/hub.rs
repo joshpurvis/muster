@@ -27,7 +27,7 @@ use crate::paths;
 use crate::pty;
 use crate::terminal::{Terminal as PtySession, TerminalService, Output};
 use muster_terminal_protocol::{Command as HostCommand, RunId, SpawnSpec};
-use crate::store::{Store, StoredSession, StoredTerminal};
+use crate::store::{LastLaunch, Launch, Store, StoredSession, StoredTerminal};
 use crate::worktree;
 
 /// Pushed to every connected client (and to in-daemon listeners such as the injector,
@@ -299,16 +299,26 @@ struct Started {
     early_exit: Option<i32>,
 }
 
-/// The model and effort level a tab was started with (`EndedSession`). Its arguments say so: a
-/// named agent's are rebuilt from the agent at every start, so a run launched without a model
-/// used the CLI's default, whatever the agent was changed to since. Only a tab with no launch on
-/// record takes what its arguments leave out from its agent (not one that switched to another CLI).
-fn started_with(entry: &SessEntry, agent: Option<&crate::agents::Agent>) -> (Option<String>, Option<String>) {
-    let (model, effort) = crate::adapters::model_and_effort(entry.info.kind, &entry.extra_args);
-    match agent.filter(|a| entry.generation == 0 && a.kind == entry.info.kind) {
-        Some(a) => (model.or_else(|| a.model.clone()), effort.or_else(|| a.effort.clone())),
-        None => (model, effort),
+/// What a tab ran with, for its record when it closes (`EndedSession`): its last launch that
+/// started. Its own kind, account and arguments are its next start's: a restart that failed, or
+/// a switch to another CLI that never started, already changed them. Without such a launch they
+/// are all there is, and a named agent's settings fill in what the arguments leave out when no
+/// launch was even tried (not from an agent that switched to another CLI).
+fn ran_with(entry: &SessEntry, agent: Option<&crate::agents::Agent>) -> Launch {
+    if let Some(last) = &entry.last_launch { return last.launch.clone() }
+    let mut launch = Launch::new(entry.info.kind, entry.info.account_profile_id, &entry.extra_args);
+    if let Some(a) = agent.filter(|a| entry.generation == 0 && a.kind == entry.info.kind) {
+        launch.model = launch.model.or_else(|| a.model.clone());
+        launch.effort = launch.effort.or_else(|| a.effort.clone());
     }
+    launch
+}
+
+/// The launch `record` stands for, once it is known to have started. An older backend's record
+/// doesn't say what it ran with: the tab's stored settings do, as they were that start's.
+fn launch_of(record: &StoredTerminal, info: &SessionInfo, extra_args: &[String]) -> LastLaunch {
+    let launch = record.launch.clone().unwrap_or_else(|| Launch::new(info.kind, info.account_profile_id, extra_args));
+    LastLaunch { generation: record.spec.run.generation, launch }
 }
 
 /// A Screen update can't override a Hook update younger than this.
@@ -329,6 +339,9 @@ struct SessEntry {
     pty: Option<Arc<PtySession>>,
     /// Generation of the process being started / running.
     generation: u64,
+    /// The last launch the host confirmed started (`ran_with`). Only a later confirmed one
+    /// replaces it.
+    last_launch: Option<LastLaunch>,
     /// Main prompt/stop boundaries even when the displayed state stays Working.
     turn_seq: u64,
     /// Exit reported before the PTY was installed (process died instantly).
@@ -989,6 +1002,7 @@ impl Hub {
                 tab_thread_at_load(store.codex_thread(info.id)?,
                     terminal_records.get(&info.id).map(|r| r.spec.run.generation), generation)
             } else { None };
+            let last_launch = last_launch_at_load(&store, record, &info, &extra_args)?;
             cache_rules.refresh(&mut info);
             store.update_session(&info)?;
             if let Some(token) = &token { inner.tokens.insert(token.clone(), info.id); }
@@ -1002,6 +1016,7 @@ impl Hub {
                     token,
                     pty,
                     generation,
+                    last_launch,
                     early_exit: None,
                     last_hook_at,
                     antigravity_callback,
@@ -3683,6 +3698,7 @@ impl Hub {
                     token: None,
                     pty: None,
                     generation: 0,
+                    last_launch: None,
                     early_exit: None,
                     last_hook_at: 0,
                     antigravity_callback: None,
@@ -3988,11 +4004,13 @@ impl Hub {
         // No stored launch record holds the key, whatever the session's provider; only the
         // variables Muster set to it are filled in again when it is re-sent (restore_spec).
         let (stored_spec, key_refs) = crate::openrouter::redact_spec(launch.clone(), self.openrouter_key(), &injected);
+        let last_launch = LastLaunch { generation, launch: Launch::new(info.kind, account, &ctx.extra_args) };
         let mut record = StoredTerminal {
             host_instance: host.client.hello.instance.clone(), token: token.clone(), port_base,
             spec: stored_spec, key_refs, pending: true, retired: false,
             // Which key it bills (the spend caps only trust readings of that key).
             key_fp: openrouter.as_ref().map(|k| k.fingerprint()),
+            launch: Some(last_launch.launch.clone()),
         };
         let previous = {
             let mut g = self.inner.lock();
@@ -4107,7 +4125,11 @@ impl Hub {
                     record.retired = superseded.is_some() || records.get(&id).is_some_and(|r| r.retired);
                     // A lost acknowledgement still leaves the prepared identity.
                     // Removal's durable retirement must never be overwritten here.
-                    if let Err(error) = self.store.save_terminal(id, &record) {
+                    let saved = match record.retired {
+                        true => self.store.save_terminal(id, &record),
+                        false => self.store.confirm_terminal(id, &record, &last_launch),
+                    };
+                    if let Err(error) = saved {
                         tracing::warn!(session = id, "persisting terminal acknowledgement: {error:#}");
                     }
                     records.insert(id, record);
@@ -4121,6 +4143,7 @@ impl Hub {
             let Some(e) = g.sessions.get_mut(&id) else {
                 anyhow::bail!("session {id} was removed while starting");
             };
+            e.last_launch = Some(last_launch);
             let old = e.token.replace(token.clone());
             self.set_pty(id, e, Some(pty.clone()));
             // The initial state was installed before Spawn. Callbacks that arrived since
@@ -4641,7 +4664,7 @@ impl Hub {
     pub(crate) fn test_unconfirmed_launch(&self, id: SessionId, pending: bool, detail: &str) {
         let generation = self.inner.lock().sessions.get(&id).map_or(0, |e| e.generation);
         let record = StoredTerminal { host_instance: "fixture-host".into(), token: "run-token".into(), key_refs: Default::default(),
-            key_fp: None, port_base: 20000, pending, retired: !pending,
+            key_fp: None, launch: None, port_base: 20000, pending, retired: !pending,
             spec: SpawnSpec { run: RunId { id, generation }, program: "/bin/true".into(),
                 args: vec![], env: BTreeMap::new(), cwd: std::env::temp_dir(), cols: 80, rows: 24 } };
         self.terminal_records.lock().insert(id, record);
@@ -4692,17 +4715,18 @@ impl Hub {
             let ended = {
                 let entry = &g.sessions[&id];
                 let info = &entry.info;
-                let (model, effort) = started_with(entry, agent.as_ref());
+                let Launch { kind, account_profile_id, model, effort } = ran_with(entry, agent.as_ref());
                 EndedSession {
                     id,
                     channel_id: info.channel_id,
                     channel_name: g.channels.get(&info.channel_id).map(|c| clip(&c.name, ENDED_NAME_MAX)).unwrap_or_default(),
                     channel_archived: false,
-                    kind: info.kind,
+                    kind,
                     name: clip(&info.name, ENDED_NAME_MAX),
                     title: info.title.as_deref().map(|t| clip(t, ENDED_NAME_MAX)),
                     cwd: clip(&info.cwd, ENDED_PATH_MAX),
-                    account_profile_id: info.account_profile_id,
+                    // The tab's own, except that a switch to another CLI already replaced it.
+                    account_profile_id: if kind == info.kind { info.account_profile_id } else { account_profile_id },
                     agent: agent.as_ref().map(|a| a.name.clone()),
                     conversation: agent.as_ref().and_then(|a| a.resume_id.as_deref().map(|c| clip(c, ENDED_NAME_MAX))),
                     model: model.map(|m| clip(&m, ENDED_NAME_MAX)),
@@ -5379,7 +5403,10 @@ impl Hub {
                     if !record.key_refs.is_empty() {
                         record.key_fp = key.map(|k| k.fingerprint());
                     }
-                    self.store.save_terminal(id, &record)?;
+                    // Not the tab's settings now: a restart refused meanwhile may have changed them.
+                    let last_launch = launch_of(&record, &e.info, &e.extra_args);
+                    self.store.confirm_terminal(id, &record, &last_launch)?;
+                    e.last_launch = Some(last_launch);
                     records.insert(id, record.clone());
                     drop(records);
                     let old = e.token.replace(record.token.clone());
@@ -5617,6 +5644,21 @@ fn tab_thread_at_load(saved: Option<crate::store::CodexThread>, latest_launch: O
         true => crate::store::CodexThread { generation, ..thread },
         false => thread,
     })
+}
+
+/// Session `info`'s last confirmed launch as a backend loads it: the saved one, unless `record`
+/// (its launch record, not a retired one) is a later run that started. That is a launch recovery
+/// just confirmed, or one an older backend started, which saves none. It is then saved, so that
+/// it outlives the record, which the next start replaces.
+fn last_launch_at_load(store: &Store, record: Option<&StoredTerminal>, info: &SessionInfo, extra_args: &[String])
+    -> anyhow::Result<Option<LastLaunch>> {
+    let saved = store.last_launch(info.id)?;
+    let ran = record.filter(|r| !r.pending && !r.retired)
+        .filter(|r| saved.as_ref().is_none_or(|s| s.generation < r.spec.run.generation));
+    let Some(record) = ran else { return Ok(saved) };
+    let last = launch_of(record, info, extra_args);
+    store.confirm_terminal(info.id, record, &last)?;
+    Ok(Some(last))
 }
 
 /// The tab's status after a run couldn't reopen its conversation.
@@ -5973,6 +6015,7 @@ pub fn derive_name(
 mod tests {
     mod agy_messaging;
     mod card_writer;
+    mod last_launch;
     mod quiet_depth;
     mod reply_loss;
     use super::*;
@@ -6689,7 +6732,7 @@ mod tests {
     }
 
     fn remember_launch(hub: &Hub, pending: bool) {
-        let record = StoredTerminal { host_instance: "fixture-host".into(), token: "run-token".into(), key_refs: Default::default(), key_fp: None,
+        let record = StoredTerminal { host_instance: "fixture-host".into(), token: "run-token".into(), key_refs: Default::default(), key_fp: None, launch: None,
             port_base: 20000, pending, retired: false,
             spec: SpawnSpec { run: RunId { id: 1, generation: 42 }, program: "/bin/true".into(),
                 args: vec![], env: BTreeMap::new(), cwd: std::env::temp_dir(), cols: 80, rows: 24 } };
@@ -6751,7 +6794,7 @@ mod tests {
     #[test]
     fn hook_count_state_and_grace_are_checkpointed_without_duplicate_effects() {
         let hub = move_fixture();
-        let record = StoredTerminal { host_instance: "fixture".into(), token: "callback-token".into(), key_refs: Default::default(), key_fp: None,
+        let record = StoredTerminal { host_instance: "fixture".into(), token: "callback-token".into(), key_refs: Default::default(), key_fp: None, launch: None,
             port_base: 20000, pending: false, retired: false,
             spec: SpawnSpec { run: RunId { id: 2, generation: 42 }, program: "/bin/true".into(), args: vec![],
                 env: BTreeMap::new(), cwd: "/".into(), cols: 80, rows: 24 } };
@@ -6808,7 +6851,7 @@ mod tests {
         let hub = move_fixture();
         let directory = std::env::temp_dir().join(format!("muster-input-boundary-{}", paths::random_token()));
         let mut inbox = crate::hook_inbox::Inbox::open(&directory.join("hooks.sqlite")).unwrap();
-        let record = StoredTerminal { host_instance: "fixture".into(), token: "callback-token".into(), key_refs: Default::default(), key_fp: None,
+        let record = StoredTerminal { host_instance: "fixture".into(), token: "callback-token".into(), key_refs: Default::default(), key_fp: None, launch: None,
             port_base: 20000, pending: false, retired: false,
             spec: SpawnSpec { run: RunId { id: 2, generation: 42 }, program: "/bin/true".into(), args: vec![],
                 env: BTreeMap::new(), cwd: directory.clone(), cols: 80, rows: 24 } };
@@ -7021,7 +7064,7 @@ mod tests {
                 ]),
                 cwd: std::env::temp_dir(), cols: 80, rows: 24 }, Some(key), &["ANTHROPIC_AUTH_TOKEN".to_string()]);
             StoredTerminal { host_instance: "input-host".into(), token: "run-token".into(),
-                port_base: 20000, pending: true, retired: false, spec, key_refs, key_fp: None }
+                port_base: 20000, pending: true, retired: false, spec, key_refs, key_fp: None, launch: None }
         };
         let status = |directory: &Path| muster_terminal_protocol::TerminalStatus { run, pid: Some(1), alive: true,
             drained: false, has_processes: true, exit_code: None, title: None, cols: 80, rows: 24, output_seq: 0,
@@ -7079,7 +7122,7 @@ mod tests {
         let (service, directory, received) = crate::terminal::testing::serving_host("hub-hot-path");
         let hub = move_fixture();
         let terminal = install_terminal(&hub, &service, 2, 42, &directory);
-        let record = StoredTerminal { host_instance: "fixture".into(), token: "callback-token".into(), key_refs: Default::default(), key_fp: None,
+        let record = StoredTerminal { host_instance: "fixture".into(), token: "callback-token".into(), key_refs: Default::default(), key_fp: None, launch: None,
             port_base: 20000, pending: false, retired: false,
             spec: SpawnSpec { run: terminal.run(), program: "/bin/true".into(), args: vec![],
                 env: BTreeMap::new(), cwd: directory.clone(), cols: 80, rows: 24 } };
@@ -7474,17 +7517,17 @@ mod tests {
     }
 
     #[test]
-    fn a_closed_tab_keeps_the_model_and_effort_it_was_started_with() {
+    fn a_tab_closed_without_a_launch_on_record_keeps_its_settings_model_and_effort() {
         let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        // The agent's Claude tab (session 2), closed with these arguments after `launch`.
-        let closed = |tab: &[&str], launch: u64, agent: (SessionKind, Option<&str>, Option<&str>)| {
+        // The agent's Claude tab (session 2), closed with these arguments. What tabs that
+        // were started keep: hub/tests/last_launch.rs.
+        let closed = |tab: &[&str], agent: (SessionKind, Option<&str>, Option<&str>)| {
             let hub = agent_fixture();
             let id = hub.agents.by_session(2).unwrap().id;
             hub.agents.update(&hub.store, id, |a| {
                 (a.kind, a.model, a.effort) = (agent.0, agent.1.map(Into::into), agent.2.map(Into::into));
             }).unwrap();
             hub.set_session_extra_args(2, args(tab)).unwrap();
-            hub.inner.lock().sessions.get_mut(&2).unwrap().generation = launch;
             hub.remove_session(2).unwrap();
             let e = hub.ended_sessions(1).unwrap().remove(0);
             assert_eq!((e.id, e.agent.as_deref()), (2, Some("ada")));
@@ -7493,18 +7536,15 @@ mod tests {
         let is = |m: Option<&str>, e: Option<&str>| (m.map(String::from), e.map(String::from));
         let claude = SessionKind::Claude;
         let opus = (claude, Some("opus"), Some("high"));
-        // No launch on record: the agent's settings fill in what the arguments leave out.
-        assert_eq!(closed(&[], 0, opus), is(Some("opus"), Some("high")));
-        assert_eq!(closed(&["--model", "haiku"], 0, opus), is(Some("haiku"), Some("high")));
-        assert_eq!(closed(&["--model=haiku", "--effort=low"], 0, opus), is(Some("haiku"), Some("low")));
-        // Launched, then the agent was edited: what ran, not what its next start would use.
-        assert_eq!(closed(&["--model", "haiku", "--effort", "low"], 42, opus), is(Some("haiku"), Some("low")));
-        assert_eq!(closed(&["--resume", "conv-1"], 42, opus), is(None, None));
+        // The agent's settings fill in what the arguments leave out.
+        assert_eq!(closed(&[], opus), is(Some("opus"), Some("high")));
+        assert_eq!(closed(&["--model", "haiku"], opus), is(Some("haiku"), Some("high")));
+        assert_eq!(closed(&["--model=haiku", "--effort=low"], opus), is(Some("haiku"), Some("low")));
         // The agent moved to Codex; this tab was still Claude's.
-        assert_eq!(closed(&[], 0, (SessionKind::Codex, Some("gpt-6-sol"), Some("xhigh"))), is(None, None));
+        assert_eq!(closed(&[], (SessionKind::Codex, Some("gpt-6-sol"), Some("xhigh"))), is(None, None));
         // Bounded like the record's other names.
         let long = "m".repeat(ENDED_NAME_MAX + 50);
-        assert_eq!(closed(&["--model", &long, "--effort", &long], 42, opus),
+        assert_eq!(closed(&["--model", &long, "--effort", &long], opus),
             is(Some(&long[..ENDED_NAME_MAX]), Some(&long[..ENDED_NAME_MAX])));
     }
 
@@ -8461,7 +8501,7 @@ mod tests {
                 e.info.exit_code = Some(1);
             }
             hub.terminal_records.lock().insert(3, StoredTerminal { host_instance: "gone".into(), token: "t".into(),
-                key_refs: Default::default(), key_fp: None, port_base: 20000, pending: false, retired: false,
+                key_refs: Default::default(), key_fp: None, launch: None, port_base: 20000, pending: false, retired: false,
                 spec: SpawnSpec { run: RunId { id: 3, generation }, program: "codex".into(),
                     args: ["resume", "-c", "k=v", "--", "th-1"].map(String::from).to_vec(), env: BTreeMap::new(),
                     cwd: std::env::temp_dir(), cols: 120, rows: 32 } });
@@ -8479,7 +8519,7 @@ mod tests {
     /// A launch record for session `id`'s run `generation`, as `start_process` saves it.
     fn launch_record(id: SessionId, generation: u64, args: &[&str], retired: bool) -> StoredTerminal {
         StoredTerminal { host_instance: "gone".into(), token: format!("t-{id}-{generation}"),
-            key_refs: Default::default(), key_fp: None, port_base: 20000, pending: false, retired,
+            key_refs: Default::default(), key_fp: None, launch: None, port_base: 20000, pending: false, retired,
             spec: SpawnSpec { run: RunId { id, generation }, program: "agent".into(),
                 args: args.iter().map(|s| s.to_string()).collect(), env: BTreeMap::new(),
                 cwd: std::env::temp_dir(), cols: 120, rows: 32 } }
@@ -8987,7 +9027,7 @@ mod tests {
         let directory = std::env::temp_dir().join(format!("muster-restart-{}", paths::random_token()));
         let mut inbox = crate::hook_inbox::Inbox::open(&directory.join("hooks.sqlite")).unwrap();
         let record = StoredTerminal { host_instance: "fixture".into(), token: "demo".into(), key_refs: Default::default(),
-            key_fp: None, port_base: 20000, pending: false, retired: false,
+            key_fp: None, launch: None, port_base: 20000, pending: false, retired: false,
             spec: SpawnSpec { run: RunId { id: 2, generation: 42 }, program: "/bin/true".into(), args: vec![],
                 env: BTreeMap::new(), cwd: directory.clone(), cols: 80, rows: 24 } };
         hub.terminal_records.lock().insert(2, record);
@@ -9164,7 +9204,7 @@ mod tests {
         let path = dir.join("hooks.sqlite");
         *hub.callback_inbox.lock() = Some(crate::hook_inbox::Inbox::open(&path).unwrap());
         hub.terminal_records.lock().insert(2, StoredTerminal {
-            host_instance: "test".into(), token: "agy-tok".into(), key_refs: Default::default(), key_fp: None,
+            host_instance: "test".into(), token: "agy-tok".into(), key_refs: Default::default(), key_fp: None, launch: None,
             port_base: 20000, pending: false, retired: false,
             spec: SpawnSpec {
                 run: RunId { id: 2, generation: 0 }, program: "agy".into(), args: vec![],

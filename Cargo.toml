@@ -32,6 +32,8 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tempfile = "3"
 sha2 = "0.11"
+# Codex reads `-c key=value` as TOML; the archive reads it the same way (src/adapters/mod.rs).
+toml = { version = "0.8", default-features = false, features = ["parse"] }
 tokio = { version = "1", features = ["full"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

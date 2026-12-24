@@ -147,6 +147,13 @@ impl ApiKey {
         &self.0
     }
 
+    /// Remove accidental occurrences from a value before storing it.
+    pub(crate) fn redact(&self, value: &mut String) {
+        if value.contains(self.expose()) {
+            *value = value.replace(self.expose(), REMOVED);
+        }
+    }
+
     /// A short, one-way fingerprint of the key (a salted SHA-256, 64 bits shown): tells two keys
     /// apart (which key an OpenRouter session was launched with) without revealing either.
     pub fn fingerprint(&self) -> String {
@@ -314,14 +321,12 @@ pub fn redact_spec(
         if injected.contains(name) && v == key.expose() {
             v.clear();
             refs.env.push(name.clone());
-        } else if v.contains(key.expose()) {
-            *v = v.replace(key.expose(), REMOVED);
+        } else {
+            key.redact(v);
         }
     }
     for v in spec.args.iter_mut() {
-        if v.contains(key.expose()) {
-            *v = v.replace(key.expose(), REMOVED);
-        }
+        key.redact(v);
     }
     (spec, refs)
 }

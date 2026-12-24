@@ -70,6 +70,14 @@ impl Launch {
         let (model, effort) = crate::adapters::model_and_effort(kind, extra_args);
         Launch { kind, account_profile_id, model, effort }
     }
+
+    /// Decoding a CLI override can reveal a key that wasn't literal in the arguments.
+    pub fn redact(&mut self, key: Option<&crate::openrouter::ApiKey>) {
+        let Some(key) = key else { return };
+        for value in self.model.iter_mut().chain(&mut self.effort) {
+            key.redact(value);
+        }
+    }
 }
 
 /// A tab's last launch that the host confirmed started (`runtime_state` key

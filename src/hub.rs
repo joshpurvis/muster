@@ -316,8 +316,12 @@ fn ran_with(entry: &SessEntry, agent: Option<&crate::agents::Agent>) -> Launch {
 
 /// The launch `record` stands for, once it is known to have started. An older backend's record
 /// doesn't say what it ran with: the tab's stored settings do, as they were that start's.
-fn launch_of(record: &StoredTerminal, info: &SessionInfo, extra_args: &[String]) -> LastLaunch {
-    let launch = record.launch.clone().unwrap_or_else(|| Launch::new(info.kind, info.account_profile_id, extra_args));
+fn launch_of(record: &StoredTerminal, info: &SessionInfo, extra_args: &[String], key: Option<&crate::openrouter::ApiKey>) -> LastLaunch {
+    let launch = record.launch.clone().unwrap_or_else(|| {
+        let mut launch = Launch::new(info.kind, info.account_profile_id, extra_args);
+        launch.redact(key);
+        launch
+    });
     LastLaunch { generation: record.spec.run.generation, launch }
 }
 
@@ -888,6 +892,10 @@ impl Hub {
     pub fn new(cfg: HubConfig, store: Store) -> anyhow::Result<Arc<Hub>> {
         let state_seq = crate::store::StateSequences::new(&store);
         let mut terminal_records = store.load_terminals()?;
+        // Recovery may re-save a prepared launch under a different configured key.
+        for launch in terminal_records.values_mut().filter_map(|r| r.launch.as_mut()) {
+            launch.redact(cfg.openrouter_key.as_ref());
+        }
         let mut inventory = match &cfg.terminal_host {
             Some(host) => host.inventory()?,
             None => Vec::new(),
@@ -1002,7 +1010,7 @@ impl Hub {
                 tab_thread_at_load(store.codex_thread(info.id)?,
                     terminal_records.get(&info.id).map(|r| r.spec.run.generation), generation)
             } else { None };
-            let last_launch = last_launch_at_load(&store, record, &info, &extra_args)?;
+            let last_launch = last_launch_at_load(&store, record, &info, &extra_args, cfg.openrouter_key.as_ref())?;
             cache_rules.refresh(&mut info);
             store.update_session(&info)?;
             if let Some(token) = &token { inner.tokens.insert(token.clone(), info.id); }
@@ -4004,7 +4012,8 @@ impl Hub {
         // No stored launch record holds the key, whatever the session's provider; only the
         // variables Muster set to it are filled in again when it is re-sent (restore_spec).
         let (stored_spec, key_refs) = crate::openrouter::redact_spec(launch.clone(), self.openrouter_key(), &injected);
-        let last_launch = LastLaunch { generation, launch: Launch::new(info.kind, account, &ctx.extra_args) };
+        let mut last_launch = LastLaunch { generation, launch: Launch::new(info.kind, account, &ctx.extra_args) };
+        last_launch.launch.redact(self.openrouter_key());
         let mut record = StoredTerminal {
             host_instance: host.client.hello.instance.clone(), token: token.clone(), port_base,
             spec: stored_spec, key_refs, pending: true, retired: false,
@@ -4715,7 +4724,9 @@ impl Hub {
             let ended = {
                 let entry = &g.sessions[&id];
                 let info = &entry.info;
-                let Launch { kind, account_profile_id, model, effort } = ran_with(entry, agent.as_ref());
+                let mut launch = ran_with(entry, agent.as_ref());
+                launch.redact(self.openrouter_key());
+                let Launch { kind, account_profile_id, model, effort } = launch;
                 EndedSession {
                     id,
                     channel_id: info.channel_id,
@@ -5404,7 +5415,7 @@ impl Hub {
                         record.key_fp = key.map(|k| k.fingerprint());
                     }
                     // Not the tab's settings now: a restart refused meanwhile may have changed them.
-                    let last_launch = launch_of(&record, &e.info, &e.extra_args);
+                    let last_launch = launch_of(&record, &e.info, &e.extra_args, key);
                     self.store.confirm_terminal(id, &record, &last_launch)?;
                     e.last_launch = Some(last_launch);
                     records.insert(id, record.clone());
@@ -5650,13 +5661,13 @@ fn tab_thread_at_load(saved: Option<crate::store::CodexThread>, latest_launch: O
 /// (its launch record, not a retired one) is a later run that started. That is a launch recovery
 /// just confirmed, or one an older backend started, which saves none. It is then saved, so that
 /// it outlives the record, which the next start replaces.
-fn last_launch_at_load(store: &Store, record: Option<&StoredTerminal>, info: &SessionInfo, extra_args: &[String])
-    -> anyhow::Result<Option<LastLaunch>> {
+fn last_launch_at_load(store: &Store, record: Option<&StoredTerminal>, info: &SessionInfo, extra_args: &[String],
+    key: Option<&crate::openrouter::ApiKey>) -> anyhow::Result<Option<LastLaunch>> {
     let saved = store.last_launch(info.id)?;
     let ran = record.filter(|r| !r.pending && !r.retired)
         .filter(|r| saved.as_ref().is_none_or(|s| s.generation < r.spec.run.generation));
     let Some(record) = ran else { return Ok(saved) };
-    let last = launch_of(record, info, extra_args);
+    let last = launch_of(record, info, extra_args, key);
     store.confirm_terminal(info.id, record, &last)?;
     Ok(Some(last))
 }
@@ -7002,8 +7013,8 @@ mod tests {
         assert_eq!(hub.agents.prov(2), None);
     }
 
-    #[test]
-    fn an_openrouter_agent_gets_the_gateway_and_no_record_holds_the_key() {
+    #[tokio::test]
+    async fn an_openrouter_agent_gets_the_gateway_and_no_record_holds_the_key() {
         use crate::openrouter::{ApiKey, Provider};
         const KEY: &str = "sk-or-fixture-secret-4242";
         let (service, directory, received) = crate::terminal::testing::serving_host("hub-openrouter");
@@ -7011,12 +7022,15 @@ mod tests {
         assert_eq!(hub.session_provider(2), Provider::OpenRouter);
         assert_eq!(hub.session_provider(1), Provider::Subscription);
         hub.check_session_provider(2).unwrap();
+        // A key pasted into the arguments reaches the host, but not the decoded launch fields.
+        hub.set_session_extra_args(2, vec!["--model".into(), format!("vendor/{KEY}"), "--effort".into(), KEY.into()]).unwrap();
         for id in [1, 2] {
             let _ = hub.start_process(id, None, None); // the fixture host refuses every launch
         }
         let spawns = received.spawns.lock().clone();
         assert_eq!(spawns.len(), 2, "{spawns:?}");
         let (shell, claude) = (&spawns[0], &spawns[1]);
+        assert!(claude.args.contains(&format!("vendor/{KEY}")));
         assert_eq!(claude.env["ANTHROPIC_BASE_URL"], "https://openrouter.ai/api");
         assert_eq!(claude.env["ANTHROPIC_AUTH_TOKEN"], KEY);
         assert_eq!(claude.env["ANTHROPIC_API_KEY"], "");
@@ -7036,6 +7050,23 @@ mod tests {
             assert!(!serde_json::to_string(record).unwrap().contains(KEY));
         }
         assert!(!serde_json::to_string(&hub.sessions()).unwrap().contains(KEY));
+        let saved = hub.store.load_terminals().unwrap().remove(&2).unwrap();
+        let launch = saved.launch.unwrap();
+        assert_eq!(launch.model.as_deref(), Some("vendor/<muster: removed OpenRouter key>"));
+        assert_eq!(launch.effort.as_deref(), Some("<muster: removed OpenRouter key>"));
+        // Recover a confirmed run from before terminals carried launch metadata.
+        hub.store.save_terminal(2, &launch_record(2, saved.spec.run.generation + 1, &[], false)).unwrap();
+        let recovered = Hub::new(hub.cfg.clone(), hub.store.clone()).unwrap();
+        let last = recovered.store.load_runtime::<serde_json::Value>("last-launch:2").unwrap().unwrap();
+        assert!(!last.to_string().contains(KEY));
+        assert_eq!(last["launch"], serde_json::to_value(&launch).unwrap());
+        recovered.remove_session(2).unwrap();
+        let list = crate::rpc::dispatch(&recovered, &crate::devices::Principal::Local, "session.ended_list", serde_json::json!({}))
+            .await.map_err(|e| e.0).unwrap();
+        assert!(!list.to_string().contains(KEY));
+        assert_eq!(list[0]["model"], last["launch"]["model"]);
+        assert_eq!(list[0]["effort"], last["launch"]["effort"]);
+        drop(recovered);
         drop((hub, service));
         let _ = std::fs::remove_dir_all(directory);
 

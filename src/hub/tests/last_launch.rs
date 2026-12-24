@@ -57,6 +57,10 @@ struct Tab {
 
 impl Tab {
     fn new() -> Self {
+        Self::keyed(None)
+    }
+
+    fn keyed(key: Option<crate::openrouter::ApiKey>) -> Self {
         let host = Arc::new(Host { answer: Mutex::new(Answer::Start), runs: Default::default() });
         let shared = host.clone();
         let (service, _dir, _server) = fake_host("last-launch", move |listener| {
@@ -75,7 +79,7 @@ impl Tab {
         // Its own in every test: closing a tab deletes its folder, which tests share by id.
         static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(50_000);
         let id = NEXT.fetch_add(1, Ordering::SeqCst);
-        let hub = fixture_with(Some(service), |store| {
+        let hub = fixture_keyed(Some(service), key, |store| {
             store.next_session_id_for_test(id);
             let mut info = crate::mcp::guard::test_session(0, None);
             (info.kind, info.window_id) = (Claude, Some(1));
@@ -155,6 +159,25 @@ impl Tab {
 
 fn row(kind: SessionKind, model: Option<&str>, effort: Option<&str>) -> (String, Value, Value) {
     (kind.as_str().into(), json!(model), json!(effort))
+}
+
+#[tokio::test]
+async fn launch_redaction_covers_confirmed_starts_and_unstarted_agent_settings() {
+    const KEY: &str = "sk-or-fixture-secret-4242";
+    for start in [true, false] {
+        let tab = Tab::keyed(crate::openrouter::ApiKey::new(KEY));
+        tab.edit(Claude, Some(KEY), Some(KEY));
+        if start {
+            tab.restart(Answer::Start).await.unwrap();
+            let saved = tab.hub.store.load_terminals().unwrap().remove(&tab.id).unwrap();
+            assert!(!serde_json::to_string(&saved).unwrap().contains(KEY));
+            let last = tab.hub.store.last_launch(tab.id).unwrap().unwrap();
+            assert!(!serde_json::to_string(&last).unwrap().contains(KEY));
+            assert_eq!(saved.launch, Some(last.launch));
+        }
+        let removed = Some("<muster: removed OpenRouter key>");
+        assert_eq!(tab.close().await, row(Claude, removed, removed));
+    }
 }
 
 #[tokio::test]

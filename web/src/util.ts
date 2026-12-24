@@ -86,11 +86,20 @@ export function save(key: string, value: unknown) {
 
 export function debounce<A extends unknown[]>(fn: (...a: A) => void, ms: number) {
   let t: number | undefined;
+  let run: (() => void) | null = null;
+  const now = () => {
+    clearTimeout(t);
+    const f = run;
+    run = null;
+    f?.();
+  };
   const d = (...a: A) => {
     clearTimeout(t);
-    t = setTimeout(() => fn(...a), ms);
+    run = () => fn(...a);
+    t = setTimeout(now, ms);
   };
-  return d;
+  /** Make a call that is still waiting now. */
+  return Object.assign(d, { now });
 }
 
 export const isMac = typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.platform);

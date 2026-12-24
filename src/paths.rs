@@ -49,6 +49,21 @@ pub fn panel_port_override(port: u16) -> anyhow::Result<Option<u16>> {
     panel_port(port, std::env::var("MUSTER_PANEL_PORT").ok())
 }
 
+/// Before a reload stops the backend on `port`, whose panels are on `panel_port`: would the next
+/// one, started with this environment, find its ports usable? A panel port of its own choosing
+/// always is; one named in `MUSTER_PANEL_PORT` must be free, or the one the backend gives up.
+pub fn check_ports(port: u16, panel_port: Option<u16>) -> anyhow::Result<()> {
+    if let Some(p) = port_override()?.filter(|p| *p != 0) {
+        anyhow::ensure!(p == port, "MUSTER_PORT is {p}, but the application port is pinned to {port}");
+    }
+    let requested = panel_port_override(port)?;
+    if let Some(p) = requested.filter(|p| *p != 0 && Some(*p) != panel_port) {
+        std::net::TcpListener::bind(("127.0.0.1", p))
+            .map_err(|e| anyhow::anyhow!("panel port {p} (MUSTER_PANEL_PORT) can't be used: {e}"))?;
+    }
+    Ok(())
+}
+
 fn env_port(var: &str, value: Option<String>) -> anyhow::Result<Option<u16>> {
     match value {
         Some(v) if !v.trim().is_empty() => {

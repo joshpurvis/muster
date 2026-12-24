@@ -1,8 +1,9 @@
 # Follow-ups for `feature/remote-parity`
 
 - **Pages from before this change.** A page still running an older UI ignores `window_taken`. After
-  its window is taken over it goes on showing it, and can still resize its terminals and save its
-  layout, until it is reloaded. This lasts only until every open window has loaded the new UI.
+  its window is taken over it goes on showing it, and can still resize its terminals, until it is
+  reloaded. The backend refuses its layouts. This lasts only until every open window has loaded the
+  new UI.
 - **Panel port after a conflict.** When another program has the port after Muster's, panels get a
   free port that changes with each start, and an SSH tunnel has to follow it. `MUSTER_PANEL_PORT`
   picks a fixed one. The log line "panel port … unavailable" is the only sign of the conflict.

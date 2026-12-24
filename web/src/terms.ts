@@ -567,6 +567,9 @@ export function mount(sid: number, host: HTMLElement) {
   ro.observe(host);
   enableWebgl(e);
   requestAnimationFrame(() => {
+    // Shown elsewhere, hidden or closed by now (another page can take the window over before a
+    // background tab gets its frame): this pane no longer sizes or streams it.
+    if (entries.get(sid) !== e || e.host !== host || !host.isConnected) return;
     fitNow(e);
     if (!e.attached) attach(e);
     else e.term.refresh(0, e.term.rows - 1);

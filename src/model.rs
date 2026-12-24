@@ -727,7 +727,7 @@ pub struct UiPrefsChange {
     pub cache_ttl: Option<crate::cache::CacheTtlChange>,
     /// Only from a click in Muster's window (`rpc::dispatch_via`, `Via::Window`).
     pub auto_reset: Option<bool>,
-    /// Only through `agy_switch::set`: on takes the owner (`rpc::dispatch_via`).
+    /// Only through `agy_switch`: on takes the owner (`rpc::dispatch_via`).
     pub antigravity_messaging: Option<bool>,
     pub viewer: Option<crate::viewer_prefs::ViewerPrefsChange>,
     /// A browser's own earlier preferences: each is taken only if none was ever saved.

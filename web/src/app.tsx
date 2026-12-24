@@ -22,6 +22,7 @@ import {
   fullscreen,
   applyEvent,
   applyHello,
+  connectionClosed,
   daemonRestarting,
   daemonStopped,
   displaced,
@@ -124,6 +125,7 @@ rpc.onHello = async (h, reconnect) => {
   if (reconnect) terms.reattachAll();
 };
 rpc.onEvent = applyEvent;
+rpc.onClosed = connectionClosed;
 
 // Muster is shutting down (this window's "Shut down Muster", or another's): don't reconnect;
 // the stopped screen says how to start it again.

@@ -596,7 +596,7 @@ async fn dispatch_inner(hub: &Arc<Hub>, who: &Principal, method: &str, params: V
                 // It names a program the backend runs: chosen on this computer only.
                 human_only(who, "prefs.set shell", &params)?;
             }
-            let mut p: UiPrefsChange = parse(params)?;
+            let p: UiPrefsChange = parse(params)?;
             // Muster restarting agents on its own: the owner's click in the window, either way.
             if p.auto_reset.is_some() && via != Via::Window {
                 return Err(RpcError(crate::auto_reset::BY_WINDOW.into()));
@@ -604,15 +604,12 @@ async fn dispatch_inner(hub: &Arc<Hub>, who: &Principal, method: &str, params: V
             // Turning it on: only the owner, shown by the connection (`owner_proof`: a click in
             // the window, which the WebSocket checks first, `by_window`); off from anywhere
             // (src/agy_switch.rs).
-            if let Some(on) = p.antigravity_messaging.take() {
-                if on {
-                    owner_proof(hub, who, via)
-                        .await
-                        .map_err(|why| RpcError(format!("{} ({why})", crate::agy_switch::ON_BY_OWNER)))?;
-                }
-                crate::agy_switch::set(hub, on, true)?;
+            if p.antigravity_messaging == Some(true) {
+                owner_proof(hub, who, via)
+                    .await
+                    .map_err(|why| RpcError(format!("{} ({why})", crate::agy_switch::ON_BY_OWNER)))?;
             }
-            to_value(hub.set_ui_prefs(p)?)
+            to_value(crate::agy_switch::set_prefs(hub, p, true)?)
         }
 
         "workspace.add" => {
@@ -766,6 +763,7 @@ async fn dispatch_inner(hub: &Arc<Hub>, who: &Principal, method: &str, params: V
             hub.reorder_channels(&p.ids)?;
             Ok(json!({}))
         }
+        "channel.folders" => to_value(crate::channel_folders::get(hub)),
         "channel.set_folders" => {
             #[derive(Deserialize)]
             #[serde(deny_unknown_fields)]
@@ -1082,7 +1080,7 @@ async fn dispatch_inner(hub: &Arc<Hub>, who: &Principal, method: &str, params: V
                 layout: Value,
             }
             let p: P = parse(params)?;
-            hub.set_window_layout(p.id, p.layout)?;
+            hub.set_window_layout(p.id, p.layout, ws_conn())?;
             Ok(json!({}))
         }
         "window.focused" => {
@@ -2410,6 +2408,16 @@ tokio::task_local! {
 enum Link {
     Http(Option<std::net::SocketAddr>),
     Ws { conn: u64, link: WsLink },
+}
+
+/// The WebSocket connection this call came in on; None over HTTP (the CLI) or from Muster itself.
+fn ws_conn() -> Option<u64> {
+    LINK.try_with(|link| match link {
+        Link::Ws { conn, .. } => Some(*conn),
+        Link::Http(_) => None,
+    })
+    .ok()
+    .flatten()
 }
 
 /// Is this call the owner's own, shown by its connection: a click in Muster's window
@@ -3928,6 +3936,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_refused_change_leaves_antigravity_messaging_alone() {
+        let (hub, _st) = fixture();
+        crate::agy_switch::set(&hub, true, true).unwrap();
+        let before = call(&hub, "prefs.get", json!({})).await.unwrap();
+        let mut rx = hub.subscribe();
+        for bad in [
+            json!({"viewer": {"font_size": 25}}), json!({"seed_viewer": {"font_size": 25}}),
+            json!({"shell": "no-such-shell-xyz"}), json!({"cache_ttl": {"claude": 99999}}),
+        ] {
+            let mut change = bad.clone();
+            change["antigravity_messaging"] = json!(false);
+            change["decorations"] = json!(false);
+            assert!(call(&hub, "prefs.set", change).await.is_err(), "{bad}");
+            assert_eq!(call(&hub, "prefs.get", json!({})).await.unwrap(), before, "{bad}");
+            assert!(crate::agy_switch::on(&hub));
+        }
+        assert!(rx.try_recv().is_err(), "nothing changed, so nobody is told anything");
+        // Accepted, the switch and the rest are one change.
+        let now = call(&hub, "prefs.set", json!({"antigravity_messaging": false, "viewer": {"font_size": 24}})).await.unwrap();
+        assert_eq!((&now["antigravity_messaging"], &now["viewer"]["font_size"]), (&json!(false), &json!(24)));
+        assert_eq!(now["revision"].as_i64(), before["revision"].as_i64().map(|r| r + 1));
+        assert_eq!(drain(&mut rx, "prefs_changed"), [now]);
+    }
+
+    #[tokio::test]
     async fn channel_folders_are_shared_and_a_stale_change_is_refused() {
         let (hub, _st) = fixture();
         let mut rx = hub.subscribe();
@@ -3939,9 +3972,11 @@ mod tests {
         assert_eq!(call(&hub, "hello", json!({})).await.unwrap()["channel_folders"], saved);
         // The same list again: no new revision and no event.
         assert_eq!(call(&hub, "channel.set_folders", json!({"folders": work, "revision": 1})).await.unwrap(), saved);
-        // Made from an older list: refused, so the other window's change isn't lost.
+        // Made from an older list: refused, so the other window's change isn't lost. A page that
+        // missed that change reads the list as it is now.
         let e = call(&hub, "channel.set_folders", json!({"folders": [], "revision": 0})).await.unwrap_err();
         assert_eq!(e, crate::channel_folders::CHANGED);
+        assert_eq!(call(&hub, "channel.folders", json!({})).await.unwrap(), saved);
         assert!(call(&hub, "channel.set_folders", json!({"folders": [{"id": 0, "name": "x"}]})).await.is_err());
         assert!(drain(&mut rx, "channel_folders_changed").is_empty());
         // An archived channel leaves its folder, which stays.
@@ -3981,6 +4016,43 @@ mod tests {
         assert_eq!(claim(&hub, 2, true, json!({"id": 1, "page": "laptop", "force": true})).await, 1);
         assert!(hub.holds_window(2) && !hub.holds_window(1));
         assert_eq!(drain(&mut rx, "window_taken"), [json!({"id": 1})]);
+    }
+
+    /// The desk's page sent a layout just before the laptop took the window (or held one back
+    /// while it was disconnected); it reaches the backend after the takeover.
+    #[tokio::test]
+    async fn a_layout_from_a_connection_that_lost_the_window_is_refused() {
+        let (hub, _st) = fixture();
+        let (link, _w) = window_link();
+        let save = async |conn: u64, layout: &str| {
+            let r = ws_call(&hub, conn, &link, "window.set_layout", json!({"id": 1, "layout": {"from": layout}})).await;
+            r["error"]["message"].as_str().map(str::to_owned)
+        };
+        let stored = || hub.window(1).unwrap().layout.unwrap()["from"].as_str().unwrap().to_owned();
+        assert_eq!(claim(&hub, 1, true, json!({"id": 1, "page": "desk"})).await, 1);
+        assert_eq!(save(1, "desk").await, None);
+        assert_eq!(claim(&hub, 2, true, json!({"id": 1, "page": "laptop", "force": true})).await, 1);
+        assert_eq!(save(2, "laptop").await, None);
+        for conn in [1, 3] {
+            assert!(save(conn, "desk, late").await.is_some_and(|e| e.contains("open in another Muster window")), "{conn}");
+            assert_eq!(stored(), "laptop");
+        }
+        // The desk reconnected as another connection and was given another window.
+        assert_ne!(claim(&hub, 3, true, json!({"id": 1, "page": "desk"})).await, 1);
+        assert!(save(3, "desk, queued").await.is_some());
+        assert_eq!(stored(), "laptop");
+        // Taken back, it saves again, and the laptop doesn't.
+        assert_eq!(claim(&hub, 3, true, json!({"id": 1, "page": "desk", "force": true})).await, 1);
+        assert_eq!(save(3, "desk again").await, None);
+        assert!(save(2, "laptop, late").await.is_some());
+        assert_eq!(stored(), "desk again");
+        // The CLI (no WebSocket) sets a layout as before.
+        call(&hub, "window.set_layout", json!({"id": 1, "layout": {"from": "cli"}})).await.unwrap();
+        assert!(http(&hub, None, "window.set_layout", json!({"id": 1, "layout": {"from": "cli"}})).await.get("error").is_none());
+        assert_eq!(stored(), "cli");
+        // Nobody holds it: any connection may, as before.
+        hub.release_windows(3);
+        assert_eq!(save(2, "script").await, None);
     }
 
     #[tokio::test]

@@ -29,7 +29,7 @@ use std::sync::Arc;
 
 use crate::agents::Source;
 use crate::hub::Hub;
-use crate::model::{SessionKind, UiPrefsChange};
+use crate::model::{SessionKind, UiPrefs, UiPrefsChange};
 
 /// The setting's name, as the CLI and the docs spell it.
 pub const SETTING: &str = "antigravity-messaging";
@@ -71,9 +71,17 @@ pub fn check_agent(hub: &Hub, a: &crate::agents::Agent) -> Result<(), String> {
 /// every Muster session, on this computer, shown by the call's connection (the caller decides, as
 /// for `--lead on`: `rpc::owner_proof`). Returns the value now.
 pub fn set(hub: &Arc<Hub>, on_now: bool, by_owner: bool) -> anyhow::Result<bool> {
+    let change = UiPrefsChange { antigravity_messaging: Some(on_now), ..Default::default() };
+    Ok(set_prefs(hub, change, by_owner)?.antigravity_messaging)
+}
+
+/// `prefs.set`: change preferences, this setting among them if `change` has it. All are checked
+/// and saved together, and only then does the switch act: a refused change does nothing at all.
+pub fn set_prefs(hub: &Arc<Hub>, change: UiPrefsChange, by_owner: bool) -> anyhow::Result<UiPrefs> {
+    let Some(on_now) = change.antigravity_messaging else { return hub.set_ui_prefs(change) };
     anyhow::ensure!(!on_now || by_owner, ON_BY_OWNER);
     let before = on(hub);
-    hub.set_ui_prefs(UiPrefsChange { antigravity_messaging: Some(on_now), ..Default::default() })?;
+    let prefs = hub.set_ui_prefs(change)?;
     if before != on_now {
         hub.notice("info", if on_now {
             "Automated messages to Antigravity agents and sessions are on again (antigravity-messaging)."
@@ -85,7 +93,7 @@ pub fn set(hub: &Arc<Hub>, on_now: bool, by_owner: bool) -> anyhow::Result<bool>
     if !on_now {
         crate::inject::refuse_antigravity(hub);
     }
-    Ok(on_now)
+    Ok(prefs)
 }
 
 /// A prompt `source` sent was refused here after it was queued: its sender sees why (a message

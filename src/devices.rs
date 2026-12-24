@@ -689,6 +689,7 @@ mod tests {
             "channel.set_permissions",
             "channel.set_layout",
             "channel.reorder",
+            "channel.folders",
             "channel.set_folders",
             "prefs.set",
             "channel.move",

@@ -141,6 +141,12 @@ export function documentTitle(win: Pick<Win, "id" | "name"> | null, needsYou: nu
   return needsYou > 0 ? `(${needsYou}) ${base}` : base;
 }
 
+/** What the standby screen says of the window it `lost`, as its heading and as document.title.
+ * `now`: that window as it is now, which may have been renamed, let go or removed since. */
+export function displacedTitle(lost: Pick<Win, "id" | "name">, now: Win | undefined): string {
+  return `${windowLabel(now ?? lost)} ${now?.open ? "is open" : "was closed"} elsewhere`;
+}
+
 // ---------------- shared window prefs ----------------
 
 /** Take `next` (a `prefs.set` reply or a `prefs_changed` event) over `cur` unless it is older:

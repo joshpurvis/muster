@@ -1673,6 +1673,7 @@ fn reload() -> anyhow::Result<()> {
                 Err(error) => return Err(error),
             }
         }
+        paths::check_ports(d.port, d.panel_port).context("nothing was stopped; the backend is still running")?;
         warn_openrouter_key_lost(&hello);
         // Gone meanwhile (nothing to stop): the start below finds whatever runs now.
         if let Some(backend) = &backend {

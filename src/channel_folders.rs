@@ -14,6 +14,8 @@ use crate::store::{Store, StoredWindow};
 
 /// Where the folders are kept (`runtime_state`).
 const KEY: &str = "channel-folders";
+/// No change may add folders past this. Older versions had no limit, so a list they left (`seed`)
+/// can be longer: all of it is kept, and it can only shrink.
 pub const MAX_FOLDERS: usize = 200;
 /// Longer names are cut to this many characters.
 pub const NAME_MAX: usize = 100;
@@ -45,9 +47,9 @@ fn clean_name(name: &str) -> String {
 }
 
 /// The folders as they are stored: names cleaned, and each member a live channel in one folder
-/// (the first that lists it). Err for a list no client of ours sends.
-fn checked(folders: Vec<ChannelFolder>, live: &HashSet<ChannelId>) -> anyhow::Result<Vec<ChannelFolder>> {
-    anyhow::ensure!(folders.len() <= MAX_FOLDERS, "at most {MAX_FOLDERS} channel folders");
+/// (the first that lists it). `had`: how many there are now. Err for a list no client of ours sends.
+fn checked(folders: Vec<ChannelFolder>, live: &HashSet<ChannelId>, had: usize) -> anyhow::Result<Vec<ChannelFolder>> {
+    anyhow::ensure!(folders.len() <= MAX_FOLDERS.max(had), "at most {MAX_FOLDERS} channel folders");
     let mut ids = HashSet::new();
     let mut filed = HashSet::new();
     folders
@@ -90,7 +92,7 @@ pub fn set(hub: &Hub, folders: Vec<ChannelFolder>, from: Option<u64>) -> anyhow:
     let _one_at_a_time = hub.folders_lock.lock();
     let now = get(hub);
     anyhow::ensure!(from.is_none_or(|r| r == now.revision), CHANGED);
-    let folders = checked(folders, &live_channels(hub))?;
+    let folders = checked(folders, &live_channels(hub), now.folders.len())?;
     if folders == now.folders {
         return Ok(now);
     }
@@ -111,6 +113,10 @@ pub fn seed(store: &Store, windows: &[StoredWindow], channels: &BTreeMap<Channel
         return Ok(());
     }
     tracing::info!("sharing {} channel folders kept in the windows' layouts with every window", folders.len());
+    if folders.len() > MAX_FOLDERS {
+        tracing::warn!("these {} channel folders are all kept, but none can be added until fewer than {MAX_FOLDERS} are left",
+            folders.len());
+    }
     store.save_runtime(KEY, &ChannelFolders { folders, revision: 0 })
 }
 
@@ -142,7 +148,6 @@ fn merge(windows: &[StoredWindow], channels: &BTreeMap<ChannelId, Channel>) -> V
         for f in w.layout.as_ref().map(of_layout).unwrap_or_default() {
             let at = match out[..earlier].iter().position(|o| o.name.to_lowercase() == f.name.to_lowercase()) {
                 Some(at) => at,
-                None if out.len() == MAX_FOLDERS => continue,
                 None => {
                     let taken = out.iter().any(|o| o.id == f.id);
                     let id = if taken { out.iter().map(|o| o.id).max().unwrap_or(0) + 1 } else { f.id };
@@ -226,9 +231,9 @@ mod tests {
     #[test]
     fn a_written_list_is_checked_and_bounded() {
         let live = HashSet::from([1, 2, 3]);
-        let ok = checked(vec![folder(4, " Work\n ", true, &[1, 1, 9, 2]), folder(5, "Home", false, &[2, 3])], &live).unwrap();
+        let ok = checked(vec![folder(4, " Work\n ", true, &[1, 1, 9, 2]), folder(5, "Home", false, &[2, 3])], &live, 0).unwrap();
         assert_eq!(ok, [folder(4, "Work", true, &[1, 2]), folder(5, "Home", false, &[3])]);
-        let long = checked(vec![folder(1, &"é".repeat(500), false, &[])], &live).unwrap();
+        let long = checked(vec![folder(1, &"é".repeat(500), false, &[])], &live, 0).unwrap();
         assert_eq!(long[0].name.chars().count(), NAME_MAX);
         for bad in [
             vec![folder(0, "Zero", false, &[])],
@@ -238,7 +243,26 @@ mod tests {
             vec![folder(1, " \t ", false, &[])],
             (1..=MAX_FOLDERS as i64 + 1).map(|id| folder(id, "Many", false, &[])).collect(),
         ] {
-            assert!(checked(bad.clone(), &live).is_err(), "{bad:?}");
+            assert!(checked(bad.clone(), &live, 0).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn folders_past_the_limit_are_all_kept_and_can_only_become_fewer() {
+        let ch = channels(&[(1, 1), (2, 2)]);
+        let many = |window: WindowId, member: ChannelId| {
+            json!((1..=110).map(|id| json!({"id": id, "name": format!("{window}-{id}"), "collapsed": id == 110,
+                "members": if id == 110 { vec![member] } else { vec![] }})).collect::<Vec<_>>())
+        };
+        let all = merge(&[window(1, many(1, 1)), window(2, many(2, 2))], &ch);
+        assert_eq!(all.len(), 220);
+        let last = all.last().unwrap();
+        assert_eq!((last.name.as_str(), last.collapsed, &last.members[..]), ("2-110", true, &[2][..]));
+        let live = HashSet::from([1, 2]);
+        assert_eq!(checked(all.clone(), &live, 220).unwrap(), all, "a rename, a move or a filing still saves");
+        assert!(checked(all[1..].to_vec(), &live, 220).is_ok());
+        let more = [all.clone(), vec![folder(999, "One more", false, &[])]].concat();
+        assert_eq!(checked(more, &live, 220).unwrap_err().to_string(), "at most 200 channel folders");
+        assert!(checked(all[..201].to_vec(), &live, 200).is_err(), "back under the limit, it holds");
     }
 }

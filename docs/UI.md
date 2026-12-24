@@ -59,7 +59,8 @@ the rows add tab counts and, where applicable, elapsed time, the agent's `cold` 
 **Organize channels.** Use the folder icon beside Channels or **New folder…** in the menu.
 Drag a channel above or below another channel, onto a folder to put it last, or onto **Unfiled**
 to take it back out. Escape cancels a drag. The channel menu also offers **Move up**, **Move down**
-and **Move to folder**. Use a folder's menu to rename, reorder or remove it. Removing it leaves
+and **Move to folder**. If another window has just removed that folder, the channel stays where it is and
+a message says so. Use a folder's menu to rename, reorder or remove it. Removing it leaves
 its channels under Unfiled. Folders are one level deep and shared by every window, including which
 ones are closed, like the channel order; a change shows in the other windows at once. A window
 leaves out a folder whose channels are all in other windows (**Move to folder** still lists it), and
@@ -1155,22 +1156,25 @@ on each explicit rename, as long as muster created the branch and it has no upst
   tabs), else a new empty window. `muster open [path] [--window N]` opens a window on a folder
   (a new tab there) or reclaims window N.
 - The window keeps its number in `sessionStorage`, so a reload reclaims the same window.
-- **Switch windows in place.** The window chip's menu, `⋯` ▸ **Switch window** and the palette
-  ("Switch to Window 2") list every window: this one checked, others marked "open elsewhere · take
-  over" or "closed". Choosing one shows it here, with its tabs and layout. The chip's menu also has
-  **Rename window…** and **New window**.
+- **Switch windows in place.** The window chip's menu and `⋯` ▸ **Switch window** list every window:
+  this one checked, others marked "open elsewhere · take over" or "closed". The palette ("Switch to
+  Window 2") lists only the others, with the same marks. Choosing one shows it here, with its tabs and
+  layout. The chip's menu also has **Rename window…** and **New window**.
 - **Take over a window open elsewhere**, for example the desktop's from a laptop's browser over SSH.
   Choosing it moves it here in one click. The page that had it shows "Window 1 is open elsewhere"
   with **Take back Window 1** and **Open another window** (`components/Displaced.tsx`). Until one is
   clicked, that page detaches its terminals, so the two never fight over a terminal's size, and
   neither saves a layout nor claims a window, also after a reconnect. Shortcuts are off and the dialog has the
   focus, not a button, so a key meant for a terminal can't take the window back. When the other page
-  lets the window go, the heading says it was closed elsewhere. Only a click takes a window over: a
+  lets the window go, the heading says it was closed elsewhere; the page's title says the same. Only a click takes a window over: a
   page that asks for a window another page shows (`#window=1`, a reload, a reconnect) still gets
   another one, and its toast offers **Take over Window 1**.
-- **SSH from another computer.** Forward both ports: `ssh -L 7433:127.0.0.1:7433 -L
-  7434:127.0.0.1:7434 <host>`, then open the link `muster url` prints there. 7434 is the panels'
-  port (`MUSTER_PANEL_PORT`); it stays the same across `muster reload` unless another program takes it.
+- **SSH from another computer.** Forward two ports, Muster's and its panels', each to the same number.
+  With the default ports: `ssh -L 7433:127.0.0.1:7433 -L 7434:127.0.0.1:7434 <host>`, then open the
+  link `muster url` prints there. The host can use other ports: `port` and `panel_port` in its
+  `daemon.json` (`$XDG_RUNTIME_DIR/muster/`) say which. If the page loads but panels stay empty, compare
+  `panel_port`: it follows `MUSTER_PANEL_PORT`, else it is `port` + 1, else, while another program has
+  that one, a free port that changes with each start.
 - `document.title` = `muster · <window name>` with a `(N) ` prefix when N sessions in this window
   need you. The native window mirrors the document title, and the WM helpers find windows by
   this title.

@@ -8,29 +8,41 @@ export interface SharedFolders {
   revision: number;
 }
 
+export interface FolderDaemon {
+  save(s: SharedFolders): Promise<SharedFolders>;
+  load(): Promise<SharedFolders>;
+}
+
 const TRIES = 5;
 
 export class FolderSync {
   private saved: SharedFolders = { folders: [], revision: 0 };
+  /** The newest revision heard on this connection: nothing older replaces it. */
+  private newest = 0;
   /** Changes the daemon hasn't confirmed, oldest first. */
   private waiting: FolderChange[] = [];
   private sending = false;
 
   constructor(
-    private save: (s: SharedFolders) => Promise<SharedFolders>,
+    private daemon: FolderDaemon,
     private show: (folders: ChannelFolder[]) => void,
     private failed: (e: unknown) => void,
+    /** A change was given up: another window removed the folder it needs. */
+    private gone: () => void,
   ) {}
 
-  /** The daemon's folders in a hello. */
-  hello(s: SharedFolders) {
+  /** The daemon's folders, in a hello, an event or a reply. They can arrive out of order: an event
+   * overtakes the hello that was read before it. */
+  heard(s: SharedFolders) {
+    if (s.revision < this.newest) return;
+    this.newest = s.revision;
     this.saved = s;
     this.draw();
   }
 
-  /** The daemon's folders in an event or a reply (which may come late). */
-  heard(s: SharedFolders) {
-    if (s.revision >= this.saved.revision) this.hello(s);
+  /** The connection closed. The next one may reach a daemon that counts from its own start. */
+  disconnected() {
+    this.newest = 0;
   }
 
   change(c: FolderChange) {
@@ -40,27 +52,45 @@ export class FolderSync {
   }
 
   private folders(): ChannelFolder[] {
-    return this.waiting.reduce((f, c) => c(f), this.saved.folders);
+    return this.waiting.reduce((f, c) => c(f) ?? f, this.saved.folders);
   }
 
   private draw() {
     this.show(this.folders());
   }
 
+  /** Give up the waiting changes that can't be made on the daemon's list any more. */
+  private prune() {
+    let folders = this.saved.folders;
+    const able = this.waiting.filter((c) => {
+      const next = c(folders);
+      folders = next ?? folders;
+      return next !== null;
+    });
+    if (able.length === this.waiting.length) return;
+    this.waiting = able;
+    this.draw();
+    this.gone();
+  }
+
   private async send() {
     if (this.sending) return;
     this.sending = true;
     let tries = 0;
-    while (this.waiting.length) {
+    for (;;) {
+      this.prune();
       const sent = this.waiting.length;
+      if (!sent) break;
       const { revision } = this.saved;
       try {
-        const now = await this.save({ folders: this.folders(), revision });
+        const now = await this.daemon.save({ folders: this.folders(), revision });
         this.waiting.splice(0, sent);
         this.heard(now);
         tries = 0;
       } catch (e) {
-        // The newer folders (`channel_folders_changed`) arrive before the refusal.
+        // Another window changed them first. Its change usually arrives before this refusal; when
+        // it didn't, ask for the list as it is now.
+        if (this.saved.revision === revision) await this.daemon.load().then((s) => this.heard(s), () => {});
         if (this.saved.revision !== revision && ++tries < TRIES) continue;
         this.waiting.splice(0, sent);
         this.draw();

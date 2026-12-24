@@ -3,6 +3,7 @@ import {
   basename,
   confirmAfterFocus,
   confirmAfterUpsert,
+  displacedTitle,
   documentTitle,
   type JumpCandidate,
   jumpOrder,
@@ -250,6 +251,15 @@ Deno.test("windowLabel and documentTitle", () => {
   assertEquals(documentTitle({ id: 2, name: "2" }, 0), "muster · 2");
   assertEquals(documentTitle({ id: 2, name: "review" }, 3), "(3) muster · review");
   assertEquals(documentTitle(null, 1), "(1) muster");
+});
+
+Deno.test("the standby title follows the window as it is now", () => {
+  const lost = { id: 1, name: "1" };
+  const now = (over: Partial<Win>) => ({ ...lost, open: true, ...over }) as Win;
+  assertEquals(displacedTitle(lost, now({})), "Window 1 is open elsewhere");
+  assertEquals(displacedTitle(lost, now({ name: "Checkout" })), "Checkout is open elsewhere");
+  assertEquals(displacedTitle(lost, now({ name: "Checkout", open: false })), "Checkout was closed elsewhere");
+  assertEquals(displacedTitle(lost, undefined), "Window 1 was closed elsewhere", "removed");
 });
 
 // ---------------- names ----------------

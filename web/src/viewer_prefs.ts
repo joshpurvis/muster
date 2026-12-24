@@ -120,61 +120,129 @@ export function toWire(v: Viewer): ViewerPrefs {
   return out;
 }
 
+/** Changes to send, and which edit of this page each one is. */
+export interface ViewerEdits {
+  viewer: ViewerPrefs;
+  edits: ReadonlyMap<string, number>;
+}
+
 /**
  * Keeps this page's viewer preferences and the daemon's the same. The daemon's win over what the
- * browser had kept, except a change made on this page that it hasn't heard yet. A browser's own
- * earlier preferences go up once, for what the daemon never saved; a new browser's defaults never do.
+ * browser had kept, except changes made on this page, until the daemon confirms them. A browser's
+ * own earlier preferences go up once, for what the daemon never saved; a new browser's defaults
+ * never do.
  */
 export class ViewerSync {
-  /** What the daemon has, as this page holds it. For what it never saved: this page's own value,
-   * so only a change to it is sent. */
-  private known: ViewerPrefs;
+  /** What this page showed when last looked at: a value that differs since was changed on it. */
+  private shown: Record<string, unknown>;
+  /** Changes the daemon hasn't confirmed: each field's newest edit. They count up, so the answer to
+   * an older edit is never taken for the newest, not even when that one set the old value again. */
+  private pending = new Map<string, number>();
+  private count = 0;
+  /** What the daemon has, as last heard. */
+  private server: ViewerPrefs = {};
+  /** What this browser had kept when the page loaded, before anything was changed on it: what
+   * `seed` hands over. Null once the daemon has it. */
+  private earlier: ViewerPrefs | null;
   /** The daemon keeps viewer preferences (an older one doesn't say). */
-  private kept = false;
+  private kept: boolean;
 
-  constructor(local: Viewer) {
-    this.known = toWire(local);
+  /** `mirror`: what this browser keeps is a copy of a daemon's (`mirrors`, from an earlier page), not
+   * preferences of its own from before the daemon kept them. */
+  constructor(local: Viewer, mirror = false) {
+    this.shown = toWire(local) as Record<string, unknown>;
+    this.earlier = mirror ? null : toWire(local);
+    this.kept = mirror;
+  }
+
+  /** This browser has nothing of its own left to hand over. */
+  get mirrors() {
+    return this.earlier === null;
+  }
+
+  /** Notice what was changed on this page. */
+  private look(local: Viewer) {
+    const now = toWire(local) as Record<string, unknown>;
+    for (const k of KEYS) {
+      const [name] = FIELDS[k];
+      if (same(now[name], this.shown[name])) continue;
+      this.shown[name] = now[name];
+      this.pending.set(name, ++this.count);
+    }
+  }
+
+  /** Show the daemon's values, except where a change of this page still waits. */
+  private follow(local: Viewer): Viewer {
+    const show = { ...local } as Record<string, unknown>;
+    for (const k of KEYS) {
+      const [name, read] = FIELDS[k];
+      const theirs = read(this.server[name]);
+      if (theirs === undefined || this.pending.has(name) || same(this.shown[name], theirs)) continue;
+      show[k] = theirs;
+      this.shown[name] = theirs;
+    }
+    return show as unknown as Viewer;
   }
 
   /** The daemon's preferences (a hello, or `prefs_changed`): what this page shows from now on. */
   heard(server: ViewerPrefs | undefined, local: Viewer): Viewer {
+    this.look(local);
     this.kept = server !== undefined;
     if (!server) return local;
-    const mine = toWire(local);
+    this.server = server;
+    return this.follow(local);
+  }
+
+  /** After a hello: this browser's earlier preferences, for all the daemon never saved. Null unless
+   * one of those isn't just the default. */
+  seed(): ViewerPrefs | null {
+    if (!this.kept || !this.earlier) return null;
+    const missing = Object.entries(this.earlier).filter(([name]) => this.server[name as keyof ViewerPrefs] === undefined);
+    const defaults = toWire(defaultViewer) as Record<string, unknown>;
+    if (missing.some(([name, v]) => !same(v, defaults[name]))) return Object.fromEntries(missing);
+    this.earlier = null;
+    return null;
+  }
+
+  /** The daemon has what `seed` gave. */
+  seeded() {
+    this.earlier = null;
+  }
+
+  /** Changes made on this page that the daemon hasn't confirmed (null: none). */
+  changes(local: Viewer): ViewerEdits | null {
+    this.look(local);
+    if (!this.kept) return null;
+    const edits = new Map([...this.pending].filter(([name]) => this.shown[name] !== undefined));
+    return edits.size ? { viewer: Object.fromEntries([...edits.keys()].map((name) => [name, this.shown[name]])), edits } : null;
+  }
+
+  /** The daemon saved `edits`: a field changed on this page since then still waits. */
+  confirmed({ edits }: ViewerEdits, local: Viewer): Viewer {
+    this.look(local);
+    this.settle(edits);
+    return this.follow(local);
+  }
+
+  /** The daemon refused `edits`: they stay in this browser and aren't sent again. */
+  refused({ edits }: ViewerEdits) {
+    this.settle(edits);
+  }
+
+  private settle(edits: ReadonlyMap<string, number>) {
+    for (const [name, n] of edits) if (this.pending.get(name) === n) this.pending.delete(name);
+  }
+
+  /** A reload cut off these changes of the page before this one (`changes`): they wait again. */
+  restore(unsent: unknown, local: Viewer): Viewer {
     const show = { ...local } as Record<string, unknown>;
-    const known = { ...this.known } as Record<string, unknown>;
     for (const k of KEYS) {
       const [name, read] = FIELDS[k];
-      const theirs = read(server[name]);
-      if (theirs === undefined) continue;
-      const edited = !same(mine[name], known[name]);
-      known[name] = theirs;
-      if (!edited && !same(mine[name], theirs)) show[k] = theirs;
+      const v = read((unsent as ViewerPrefs | null)?.[name]);
+      if (v === undefined) continue;
+      show[k] = this.shown[name] = v;
+      this.pending.set(name, ++this.count);
     }
-    this.known = known;
     return show as unknown as Viewer;
-  }
-
-  /** On a hello: this browser's earlier preferences, for all the daemon never saved. Null unless
-   * one of those isn't just the default. */
-  seed(server: ViewerPrefs | undefined, local: Viewer): ViewerPrefs | null {
-    if (!server) return null;
-    const mine = toWire(local);
-    const missing = Object.entries(mine).filter(([name]) => server[name as keyof ViewerPrefs] === undefined);
-    const defaults = toWire(defaultViewer) as Record<string, unknown>;
-    return missing.some(([name, v]) => !same(v, defaults[name])) ? Object.fromEntries(missing) : null;
-  }
-
-  /** Changes made on this page that the daemon hasn't heard (null: none). */
-  changes(local: Viewer): ViewerPrefs | null {
-    if (!this.kept) return null;
-    const known = this.known as Record<string, unknown>;
-    const out = Object.entries(toWire(local)).filter(([name, v]) => !same(v, known[name]));
-    return out.length ? Object.fromEntries(out) : null;
-  }
-
-  /** The daemon refused `change`: it stays in this browser and isn't sent again. */
-  refused(change: ViewerPrefs) {
-    this.known = { ...this.known, ...change };
   }
 }

@@ -2,7 +2,7 @@
 // terminals run on in the daemon and stream to that page, not here.
 import { useEffect, useRef, useState } from "preact/hooks";
 import * as A from "../actions.ts";
-import { windowLabel } from "../model.ts";
+import { displacedTitle, windowLabel } from "../model.ts";
 import { connStatus } from "../rpc.ts";
 import { displaced, windowById } from "../state.ts";
 
@@ -30,7 +30,7 @@ export function Displaced() {
         aria-describedby="displaced-text"
         tabIndex={-1}
       >
-        <h1 id="displaced-title">{now?.open ? `${label} is open elsewhere` : `${label} was closed elsewhere`}</h1>
+        <h1 id="displaced-title">{displacedTitle(lost, now)}</h1>
         <p id="displaced-text">
           {now?.open
             ? "You switched to it in another Muster window. Its terminals and agents keep running."

@@ -29,7 +29,8 @@ const shot = async (b: Browser, name: string) => {
 const ready = (b: Browser) => b.wait(`!!${M}?.rpc && ${M}.windowId.value != null`, 15000);
 const shows = (b: Browser): Promise<number | null> => b.eval(`${M}.windowId.value`);
 const title = (b: Browser) => b.eval(`document.querySelector('#displaced-title')?.textContent ?? ''`);
-const standby = (b: Browser, text: string) => b.wait(`document.querySelector('#displaced-title')?.textContent === ${js(text)}`, 5000);
+const standby = (b: Browser, text: string) =>
+  b.wait(`document.querySelector('#displaced-title')?.textContent === ${js(text)} && document.title === ${js(text)}`, 5000);
 const button = (b: Browser, label: string) =>
   b.eval(`(() => { const e = [...document.querySelectorAll('button')].find((x) => x.textContent.trim() === ${js(label)});
     if (!e || e.disabled) throw Error('no button: ' + ${js(label)}); e.click(); })()`);
@@ -45,11 +46,45 @@ const folders = (b: Browser): Promise<string[]> =>
 const foldersAre = (b: Browser, want: string[]) =>
   b.wait(`JSON.stringify([...document.querySelectorAll('.folder-head[data-folder] .channel-name')].map((e) => e.textContent)) === ${js(js(want))}`, 4000);
 const prefs = (b: Browser) => b.eval(`${M}.prefs.value`);
-/** What the page asks the daemon from now on. */
+/** What the page asks the daemon from now on, and the windows whose layout it saves. */
 const record = (b: Browser) =>
-  b.eval(`(() => { const rpc = ${M}.rpc, call = rpc.call.bind(rpc); globalThis.asked = [];
-    rpc.call = (m, p) => { asked.push(m); return call(m, p); }; })()`);
+  b.eval(`(() => { const rpc = ${M}.rpc, call = rpc.call.bind(rpc); globalThis.asked = []; globalThis.layoutsOf = [];
+    rpc.call = (m, p) => { asked.push(m); if (m === 'window.set_layout') layoutsOf.push(p.id); return call(m, p); }; })()`);
 const asked = (b: Browser): Promise<string[]> => b.eval(`globalThis.asked`);
+/** The page's connection drops, and stays down until `online`. */
+const offline = async (b: Browser) => {
+  await b.eval(`(() => { const real = WebSocket; globalThis.back = () => { globalThis.WebSocket = real; dispatchEvent(new Event('online')); };
+    globalThis.WebSocket = class { constructor() { throw Error('offline'); } }; ${M}.rpc.ws.close(); })()`);
+  await b.wait(`!${M}.rpc.isOpen`);
+};
+const online = async (b: Browser) => {
+  await b.eval(`back()`);
+  await b.wait(`${M}.rpc.isOpen && ${M}.windowId.value !== null`, 8000);
+};
+const select = async (b: Browser, channel: number) => {
+  await b.click(`.channel-row[data-channel-id="${channel}"] .channel-select`);
+  await b.wait(`${M}.activeChannelId.value === ${channel}`, 4000);
+};
+const switchTo = async (b: Browser, id: number) => {
+  await b.click(".win-chip");
+  await pick(b, `Window ${id}`);
+  await b.wait(`${M}.windowId.value === ${id}`, 5000);
+};
+const theme = async (b: Browser, name: string) => {
+  await b.eval(`document.querySelector('.win-more').click()`);
+  await pick(b, "Theme");
+  await b.sleep(150);
+  await pick(b, name);
+};
+/** The daemon's value of `read(hello)` becomes `want`. */
+const daemonHas = async (what: string, read: (h: any) => unknown, want: unknown) => {
+  let got: unknown;
+  for (let i = 0; i < 40; i++) {
+    if (js(got = read(await call(laptop, "hello"))) === js(want)) return;
+    await laptop.sleep(100);
+  }
+  throw new Error(`${what}: ${js(got)}, not ${js(want)}`);
+};
 
 try {
   // ---- the desktop: a browser with preferences from before the daemon kept them
@@ -65,7 +100,7 @@ try {
   await desk.wait(`${M}.windowSessions.value.length >= 2`, 8000);
   const old = { theme: "dark", fontSize: 16, statusLine: false, usageHidden: ["codex"], hiddenRuns: { 7: 3 }, recentFolders: ["/tmp/northstar"] };
   await desk.eval(`(() => { localStorage.setItem('muster.prefs', ${js(js(old))});
-    localStorage.setItem('muster.coldDismissed', '["9:1"]'); location.reload(); })()`);
+    localStorage.setItem('muster.coldDismissed', '["9:1"]'); localStorage.removeItem('muster.viewerMirror'); location.reload(); })()`);
   await desk.sleep(600);
   await ready(desk);
   let viewer: any;
@@ -248,6 +283,125 @@ try {
   await desk.wait(`${M}.windowId.value === ${one}`, 5000);
   check(await shows(laptop) === other, "a free window is taken back without putting anyone out");
   ok("the palette and the chip switch windows; a window left free can be taken back");
+
+  // ---- a folder goes while a menu still offers it
+  const filed = (h: any) => h.channel_folders.folders.find((f: any) => f.members.includes(receipts))?.name;
+  const from2 = filed(await hello());
+  const [lost] = (await folders(desk)).filter((name) => name !== from2);
+  await desk.click(`.channel-row[data-channel-id="${receipts}"] .channel-select`, { button: "right" });
+  await pick(desk, "Move to folder");
+  await desk.sleep(150);
+  const left = (await hello()).channel_folders;
+  await call(laptop, "channel.set_folders", { folders: left.folders.filter((f: any) => f.name !== lost), revision: left.revision });
+  await foldersAre(desk, [from2]);
+  await pick(desk, lost);
+  await desk.wait(`document.body.innerText.includes('That folder was removed in another window')`, 4000);
+  check(filed(await hello()) === from2, "the channel stays in the folder it was in");
+  ok("moving a channel to a folder another window removed says so and moves nothing");
+
+  // ---- a terminal still waiting for its first frame when the window is taken over
+  await laptop.click('button[aria-label="New folder"]');
+  await laptop.wait(`document.querySelector('input[aria-label="Folder name"]')`);
+  await laptop.type("Side");
+  await laptop.key("Enter");
+  await foldersAre(laptop, ["Side"]);
+  await laptop.click(`.channel-row[data-channel-id="${returns}"] .channel-select`, { button: "right" });
+  await pick(laptop, "Move to folder");
+  await laptop.sleep(150);
+  await pick(laptop, "Side");
+  await laptop.wait(`document.querySelector('.channel-folder .channel-row[data-channel-id="${returns}"]')`, 4000);
+  await desk.eval(`(() => { const real = requestAnimationFrame, held = []; globalThis.requestAnimationFrame = (f) => held.push(f);
+    globalThis.frame = () => { globalThis.requestAnimationFrame = real; held.splice(0).forEach((f) => f(performance.now())); }; })()`);
+  const gifts = await make(desk, "Gift cards");
+  await desk.wait(`document.querySelector('.channel-row[data-channel-id="${gifts}"]')`, 4000);
+  await select(desk, gifts);
+  const gift = (await hello()).sessions.find((s: any) => s.channel_id === gifts).id;
+  await desk.wait(`document.querySelector('[data-host-sid="${gift}"]')`, 4000);
+  check(!(await desk.eval(`${M}.attached()`)).includes(gift), "its frame hasn't come");
+  await record(desk);
+  await switchTo(laptop, one);
+  await standby(desk, `Window ${one} is open elsewhere`);
+  await desk.eval(`frame()`);
+  await desk.sleep(400);
+  const late = (await asked(desk)).filter((m) => m === "session.attach" || m === "session.resize");
+  check(!late.length && js(await desk.eval(`${M}.attached()`)) === "[]", `the standby page asked: ${late}`);
+  ok("a frame that comes after the takeover neither sizes nor streams the terminal");
+
+  // ---- what this page made elsewhere stays there; the standby title follows the window
+  check(js(await folders(laptop)) === js([from2]), "a folder made in the other window, with its channels, isn't shown in this one");
+  await call(laptop, "window.rename", { id: one, name: "Checkout" });
+  await standby(desk, "Checkout is open elsewhere");
+  await switchTo(laptop, other);
+  await standby(desk, "Checkout was closed elsewhere");
+  await call(laptop, "window.rename", { id: one, name: String(one) });
+  await standby(desk, `Window ${one} was closed elsewhere`);
+  await button(desk, `Take back Window ${one}`);
+  await desk.wait(`${M}.windowId.value === ${one}`, 5000);
+  ok("the standby heading and the page's title both follow a rename and a close");
+
+  // ---- layouts changed while a page is disconnected
+  const active = (h: any) => h.windows.find((w: any) => w.id === one).layout.active;
+  await record(desk);
+  await offline(desk);
+  await select(desk, receipts);
+  await desk.sleep(700); // past the debounce
+  await online(desk);
+  check(await shows(desk) === one, "nobody took it");
+  await daemonHas("the layout changed offline", active, receipts);
+  // Taken over meanwhile: the old page's change is never sent.
+  await desk.eval(`layoutsOf.length = 0`);
+  await offline(desk);
+  await select(desk, checkout);
+  await desk.sleep(700);
+  await switchTo(laptop, one);
+  await select(laptop, gifts);
+  await daemonHas("the laptop's layout", active, gifts);
+  await online(desk);
+  await desk.sleep(900);
+  check(await shows(desk) === other && active(await hello()) === gifts, "the laptop's layout stays");
+  check(!(await desk.eval(`layoutsOf`)).includes(one), "the desktop never asks to replace it");
+  // Taken over and let go again meanwhile: the desktop gets its window back as the laptop left it.
+  await switchTo(desk, one);
+  await standby(laptop, `Window ${one} is open elsewhere`);
+  await button(laptop, "Open another window");
+  await laptop.wait(`${M}.windowId.value === ${other}`, 5000);
+  await offline(desk);
+  await select(desk, checkout);
+  await desk.sleep(700);
+  await switchTo(laptop, one);
+  await select(laptop, receipts);
+  await daemonHas("the laptop's layout", active, receipts);
+  await switchTo(laptop, other);
+  await online(desk);
+  await desk.wait(`${M}.windowId.value === ${one} && ${M}.activeChannelId.value === ${receipts}`, 5000);
+  await desk.sleep(700);
+  check(active(await hello()) === receipts, "still as the laptop left it");
+  ok("a layout changed offline is saved on return, unless another page had the window meanwhile");
+
+  // ---- a preference changed right before the page goes
+  const saved2 = (h: any) => h.prefs.viewer.theme;
+  check(saved2(await hello()) === "light", "light so far");
+  const reloaded = async (go: () => Promise<unknown>) => {
+    await desk.eval(`globalThis.old = true`);
+    await go();
+    await desk.wait(`globalThis.old === undefined && !!${M}?.rpc && ${M}.windowId.value === ${one}`, 15000);
+  };
+  await reloaded(async () => {
+    await theme(desk, "Dark");
+    await desk.key("Ctrl+Shift+R");
+  });
+  check(saved2(await hello()) === "dark", "saved before the page went");
+  await desk.wait(`document.documentElement.dataset.theme === 'dark'`, 4000);
+  await laptop.wait(`document.documentElement.dataset.theme === 'dark'`, 4000);
+  // Muster can't be reached, and the browser reloads the page: the next one still has the change.
+  await offline(desk);
+  await theme(desk, "Light");
+  await reloaded(() => desk.eval(`location.reload()`));
+  await daemonHas("the change a reload cut off", saved2, "light");
+  check(await desk.eval(`document.documentElement.dataset.theme`) === "light", "and shows it");
+  await laptop.wait(`document.documentElement.dataset.theme === 'light'`, 4000);
+  check(await desk.eval(`sessionStorage.getItem('muster.viewerUnsent')`) === null, "nothing left to send");
+  ok("a preference changed just before a reload is kept, connected or not");
 
   for (const b of [desk, laptop]) {
     const errors = b.console.filter((line) => line.startsWith("exception:"));

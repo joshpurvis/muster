@@ -2236,6 +2236,8 @@ async function handle(method: string, p: any, ws?: WebSocket): Promise<unknown> 
       if (!ws) throw new Error("window.claim is WebSocket only");
       return claim(ws, typeof p.id === "number" ? p.id : undefined, p.page || undefined, p.force === true);
     }
+    case "channel.folders":
+      return channelFolders;
     case "channel.set_folders": {
       if (p.revision !== undefined && p.revision !== channelFolders.revision) {
         throw new Error("the channel folders changed in another window; try again");
@@ -2273,6 +2275,9 @@ async function handle(method: string, p: any, ws?: WebSocket): Promise<unknown> 
     case "window.set_layout": {
       const w = winById(p.id);
       if (!w) throw new Error(`no such window: ${p.id}`);
+      if (ws && holding.get(ws) !== w.id && [...holding.values()].includes(w.id)) {
+        throw new Error(`window ${w.id} is open in another Muster window; its layout was not changed`);
+      }
       w.layout = p.layout ?? null; // no event echo
       return {};
     }

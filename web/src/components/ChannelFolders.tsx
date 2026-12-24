@@ -1,10 +1,11 @@
 import { useState } from "preact/hooks";
 import {
-  activeChannelId, changeFolders, channelFolders, channels, foldersMadeHere, sessionsByChannel, toast, unread, windowChannels,
-  windowFolders, windowId,
+  activeChannelId, changeFolders, channelFolders, channels, folderGone, foldersMade, sessionsByChannel, toast, unread,
+  windowChannels, windowFolders, windowId,
 } from "../state.ts";
 import {
-  addFolder, changeFolder, type ChannelDrop, type ChannelFolder, channelOrder, fileChannel, folderOf, placeFolder, removeFolder,
+  addFolder, changeFolder, type ChannelDrop, type ChannelFolder, channelOrder, fileChannel, folderOf, newFolderId, nowMade,
+  placeFolder, removeFolder,
 } from "../layout/channelFolders.ts";
 import { channelActivity } from "../sidebar.ts";
 import { IconChevron, IconFolder, IconMore } from "../icons.tsx";
@@ -19,8 +20,8 @@ const current = () => channelFolders.peek();
 export function NewFolder({ done }: { done: () => void }) {
   return <div class="channel-rename"><InlineEdit fields={[{ value: "", label: "Folder name" }]}
     onCancel={done} onCommit={([name]) => {
-      const id = Math.max(0, ...current().map((f) => f.id)) + 1;
-      foldersMadeHere.value = new Set([...foldersMadeHere.peek(), id]);
+      const id = newFolderId();
+      foldersMade.value = nowMade(foldersMade.peek(), windowId.peek(), id);
       changeFolders(addFolder(id, name));
       done();
       requestAnimationFrame(() => document.querySelector<HTMLButtonElement>(`[data-folder="${id}"] button`)?.focus());
@@ -81,9 +82,11 @@ let moving = false;
 export async function moveChannel(id: number, drop: ChannelDrop) {
   if (moving || !windowChannels.peek().some((c) => c.id === id)) return;
   const win = windowId.peek();
+  // Another window can remove it while this one's menu is open, or while the order is saved below.
+  const gone = () => drop.folder !== 0 && !current().some((f) => f.id === drop.folder);
+  if (gone()) return folderGone();
   const group = siblings(drop.folder);
   if (drop.anchor != null && (!group.includes(drop.anchor) || drop.anchor === id)) return;
-  if (drop.folder && !current().some((f) => f.id === drop.folder)) return;
   const all = [...channels.peek()].sort((a, b) => a.sort_order - b.sort_order || a.id - b.id).map((c) => c.id);
   const ids = channelOrder(all, group, id, drop);
   closeCard();
@@ -95,6 +98,7 @@ export async function moveChannel(id: number, drop: ChannelDrop) {
       channels.value = channels.peek().map((c) => ({ ...c, sort_order: order.get(c.id) ?? c.sort_order }));
     }
     if (win !== windowId.peek()) return;
+    if (gone()) return folderGone();
     if (folderOf(current(), id) !== drop.folder || current().some((f) => f.id === drop.folder && f.collapsed)) {
       changeFolders((folders) => fileChannel(folders, id, drop.folder));
     }

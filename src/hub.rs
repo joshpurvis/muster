@@ -3203,13 +3203,19 @@ impl Hub {
 
     /// `window.set_layout`: store the frontend's split layout (null clears it). No event: the
     /// window that saved it already has it, and echoing it would fight concurrent edits.
-    pub fn set_window_layout(&self, id: WindowId, layout: serde_json::Value) -> anyhow::Result<()> {
+    /// `conn`: the WebSocket connection that sent it, refused while another connection holds the
+    /// window: a page that lost it may have sent this before it heard so. The CLI has none.
+    pub fn set_window_layout(&self, id: WindowId, layout: serde_json::Value, conn: Option<u64>) -> anyhow::Result<()> {
         let layout = if layout.is_null() { None } else { Some(layout) };
+        // Checked under the lock a claim takes, so no takeover comes between check and save.
         let mut g = self.inner.lock();
         let w = g
             .windows
             .get_mut(&id)
             .ok_or_else(|| anyhow::anyhow!("no such window: {id}"))?;
+        if let (Some(conn), Some(holder)) = (conn, w.holder) {
+            anyhow::ensure!(conn == holder, "window {id} is open in another Muster window; its layout was not changed");
+        }
         self.store.set_window_layout(id, layout.as_ref())?;
         w.layout = layout;
         Ok(())
@@ -7607,7 +7613,7 @@ mod tests {
     #[test]
     fn a_forced_claim_takes_the_window_and_tells_only_the_page_that_had_it() {
         let hub = move_fixture();
-        hub.set_window_layout(1, serde_json::json!({"v": 2})).unwrap();
+        hub.set_window_layout(1, serde_json::json!({"v": 2}), None).unwrap();
         assert_eq!(hub.claim_window_for(1, Some(1), Some("desk"), false).unwrap().id, 1);
         let spare = hub.claim_window_for(2, Some(1), Some("laptop"), false).unwrap().id;
         assert_ne!(spare, 1);
@@ -7740,12 +7746,12 @@ mod tests {
         let hub = move_fixture();
         let mut rx = hub.subscribe();
         let layout = serde_json::json!({"type": "pane", "id": "g1", "tabs": [1, 2], "active": 1});
-        hub.set_window_layout(1, layout.clone()).unwrap();
+        hub.set_window_layout(1, layout.clone(), None).unwrap();
         assert!(drain(&mut rx).is_empty());
         assert_eq!(hub.window(1).unwrap().layout, Some(layout.clone()));
         assert_eq!(hub.store.load_windows().unwrap()[0].layout, Some(layout));
-        assert!(hub.set_window_layout(9, serde_json::json!({})).is_err());
-        hub.set_window_layout(1, serde_json::Value::Null).unwrap();
+        assert!(hub.set_window_layout(9, serde_json::json!({}), None).is_err());
+        hub.set_window_layout(1, serde_json::Value::Null, None).unwrap();
         assert_eq!(hub.window(1).unwrap().layout, None);
     }
 

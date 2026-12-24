@@ -64,6 +64,7 @@ import {
   tabChannel,
   updateSidebar,
   windowChannels,
+  windowReclaimed,
   setPref,
   lastBackend,
   daemonRestarting,
@@ -73,6 +74,7 @@ import {
   updateStatus,
   dismissToastKey,
   saveLayoutNow,
+  savePrefsNow,
   toast,
   updateLayout,
   windowId,
@@ -246,11 +248,13 @@ async function doClaim(want: WindowId | null, chosen: boolean): Promise<void> {
     knowWindow(w);
     // Another page took it before this reply came.
     if (takenMeanwhile.has(w.id)) return standBy(w.id);
+    const again = windowId.value === w.id;
     batch(() => {
-      if (windowId.value !== w.id) closeWindowUi();
+      if (!again) closeWindowUi();
       displaced.value = null;
       windowId.value = w.id;
     });
+    if (again) windowReclaimed(w);
     rememberWindow(w.id);
     native.tellNativeWindow(w.id);
     // Asked for a window another page shows (this one reconnected after a restart beside a newer
@@ -299,7 +303,7 @@ export async function switchToWindow(id: WindowId): Promise<void> {
   if (id === windowId.peek()) return;
   // A backend that can't hand it over: bring that window to the front instead.
   if (!canTakeOver.peek() && windows.peek().find((w) => w.id === id)?.open) return openClientWindow(id);
-  await settleLayout();
+  await settlePage();
   await claimChosen(id);
 }
 
@@ -1577,17 +1581,22 @@ export function openJump(initial = "") {
 
 // ---------- window and Muster lifecycle ----------
 
-/** Save a layout change that is still waiting, but never hold the page up for long. */
-/** Save the layout and unsaved note typing before the page goes. Note typing is kept in this
- * browser first (notes.ts), so a save still on its way when the wait ends isn't lost: the next
- * page of this window saves it. */
-function settleLayout(): Promise<unknown> {
+/** Save the layout, preference changes and unsaved note typing before the page goes, but never hold
+ * it up for long. Note typing and preferences are kept in this browser first (notes.ts, state.ts),
+ * so a save still on its way when the wait ends isn't lost: the next page of this window saves it. */
+function settlePage(): Promise<unknown> {
   persistAllDrafts();
-  return Promise.race([Promise.all([saveLayoutNow(), flushAllDrafts()]), new Promise((r) => setTimeout(r, 2000))]);
+  return Promise.race([
+    Promise.all([saveLayoutNow(), savePrefsNow(), flushAllDrafts()]),
+    new Promise((r) => setTimeout(r, 2000)),
+  ]);
 }
 
-// A page going away (closed, reloaded by the browser) keeps and sends unsaved note typing first.
-addEventListener("pagehide", () => void flushAllDrafts());
+// A page going away (closed, reloaded by the browser) keeps and sends these first.
+addEventListener("pagehide", () => {
+  void savePrefsNow();
+  void flushAllDrafts();
+});
 
 /** Go ahead with `go` (`what`: "Reload", "Close") unless note typing is neither saved nor kept
  * in this browser (storage full or blocked): then ask first. */
@@ -1610,12 +1619,12 @@ function leaveUnlessUnsaved(what: string, go: () => void) {
 
 /** Ctrl+Shift+R: reload this window, which also loads the active UI release. */
 export function reloadWindow() {
-  settleLayout().finally(() => leaveUnlessUnsaved("Reload", () => location.reload()));
+  settlePage().finally(() => leaveUnlessUnsaved("Reload", () => location.reload()));
 }
 
 /** Close this window only; its tabs stay in it for the next `muster`. */
 export async function closeWindow() {
-  await settleLayout();
+  await settlePage();
   leaveUnlessUnsaved("Close", async () => {
     if (!(await native.closeWindow())) toast("warn", "This browser won't let Muster close the window. Close it yourself.");
   });

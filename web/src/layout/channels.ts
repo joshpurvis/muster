@@ -373,3 +373,13 @@ export function changeChannelLayout(
 ): WindowLayoutState {
   return { ...s, layouts: { ...s.layouts, [channel]: fn(s.layouts[channel] ?? emptyLayout()) } };
 }
+
+/** A stored layout as text to compare: the daemon gives one back with its keys in another order,
+ * and a size's last digit can differ. */
+export function layoutKey(layout: unknown): string {
+  return JSON.stringify(layout ?? null, (_, v) => {
+    if (typeof v === "number") return Number(v.toPrecision(12));
+    if (!v || typeof v !== "object" || Array.isArray(v)) return v;
+    return Object.fromEntries(Object.entries(v).sort(([a], [b]) => a < b ? -1 : 1));
+  });
+}

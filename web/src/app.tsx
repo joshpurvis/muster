@@ -4,7 +4,7 @@ import "./styles.css";
 import "./cards.css";
 import { ActionRail } from "./components/ActionRail.tsx";
 import { render } from "preact";
-import { effect } from "@preact/signals";
+import { computed, effect } from "@preact/signals";
 import { useEffect, useRef, useState } from "preact/hooks";
 import { connStatus, rpc } from "./rpc.ts";
 import {
@@ -22,8 +22,10 @@ import {
   fullscreen,
   applyEvent,
   applyHello,
+  connectionClosed,
   daemonRestarting,
   daemonStopped,
+  displaced,
   focusedSession,
   focusedTabId,
   helloDone,
@@ -40,6 +42,7 @@ import {
   updateLayout,
   windowId,
   windowLostListeners,
+  windowTakenListeners,
   windowPrefs,
   windowChannels,
   windowSessions,
@@ -56,7 +59,8 @@ import { WindowControls } from "./components/WindowControls.tsx";
 import { TerminalDrawer } from "./components/TerminalDrawer.tsx";
 import { StatusLine } from "./components/StatusLine.tsx";
 import { Overlays, Toasts } from "./components/Overlays.tsx";
-import { MenuHost } from "./components/Menu.tsx";
+import { closeMenu, MenuHost } from "./components/Menu.tsx";
+import { Displaced } from "./components/Displaced.tsx";
 import { Sidebar } from "./components/Sidebar.tsx";
 import { agentCard } from "./components/AgentCard.tsx";
 import { Kbd, TooltipHost } from "./components/common.tsx";
@@ -100,7 +104,9 @@ mq.addEventListener("change", applyThemePref);
 }
 
 // ---------- wiring ----------
-terms.setFontSize(prefs.value.fontSize);
+// Also when another window changes it.
+const fontSize = computed(() => prefs.value.fontSize);
+effect(() => terms.setFontSize(fontSize.value));
 terms.setInputPaused((sid) => !!sessions.value.get(sid)?.input_interrupted);
 terms.onTerminalError((text) => toast("error", text));
 // A click on a Muster link in a terminal shows what it names: a closed note opens as a tab of the
@@ -119,6 +125,7 @@ rpc.onHello = async (h, reconnect) => {
   if (reconnect) terms.reattachAll();
 };
 rpc.onEvent = applyEvent;
+rpc.onClosed = connectionClosed;
 
 // Muster is shutting down (this window's "Shut down Muster", or another's): don't reconnect;
 // the stopped screen says how to start it again.
@@ -142,6 +149,10 @@ effect(() => {
 });
 
 windowLostListeners.push(() => A.claimWindow());
+windowTakenListeners.push((id) => {
+  closeMenu();
+  A.windowTaken(id);
+});
 addEventListener("focus", () => A.windowFocused());
 
 removedSessionListeners.push((id) => terms.dispose(id));
@@ -192,6 +203,7 @@ rpc.start();
   windowChannels,
   windowSessions,
   windowId,
+  displaced,
   focusedSession,
   agents,
   openRouter,
@@ -443,6 +455,7 @@ function Splash() {
       </div>
     );
   }
+  if (displaced.value) return <Displaced />;
   return (
     <div class="splash">
       <div class="splash-inner">

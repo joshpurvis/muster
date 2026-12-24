@@ -2879,6 +2879,16 @@ legend {
   outline: none;
 }
 
+/* The standby screen (components/Displaced.tsx). Its status line is there, empty, before it has
+ * something to announce: it collapses until then. */
+.displaced p {
+  text-wrap: balance;
+}
+
+.displaced [role="status"]:empty {
+  margin: -12px 0 0;
+}
+
 .splash-actions {
   display: flex;
   justify-content: center;

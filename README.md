@@ -221,7 +221,10 @@ serve `web/dist` from disk.
 | Database, session logs, worktrees, agent homes (`agents/`) | `$XDG_DATA_HOME/muster` | `MUSTER_DATA_DIR` |
 | Backend discovery/logs and terminal host socket/lock/log | `$XDG_RUNTIME_DIR/muster` | `MUSTER_RUNTIME_DIR` |
 | Port | 7433 (a free port if busy on first launch; pinned thereafter) | `MUSTER_PORT` |
+| Port for agent panels | the port + 1, so 7434 beside 7433 (a free port if busy) | `MUSTER_PANEL_PORT` |
 | Independent UI releases | `$MUSTER_DATA_DIR/ui/{releases,current}` | `MUSTER_WEB_DIR` (direct built UI override) |
+
+The ports in use now are `port` and `panel_port` in `daemon.json`, in the runtime directory above.
 
 Log verbosity: `MUSTER_LOG=debug`.
 

@@ -1074,6 +1074,9 @@ export type ServerEvent =
   | { event: "notice"; data: { level: "info" | "warn" | "error"; text: string; schedule?: number } }
   | { event: "window_upserted"; data: Win }
   | { event: "window_removed"; data: { id: WindowId } }
+  /** Another page took over the window this one showed; sent to this connection only. */
+  | { event: "window_taken"; data: { id: WindowId } }
+  | { event: "channel_folders_changed"; data: import("./shared_folders.ts").SharedFolders }
   | { event: "agent_upserted"; data: Agent }
   | { event: "agent_removed"; data: { id: number; name: string } }
   | { event: "agent_message"; data: AgentMessage }
@@ -1129,8 +1132,31 @@ export interface WindowPrefs {
    * Off by default; on only from the owner (this window, or the CLI outside Muster). Missing
    * from older backends. */
   antigravity_messaging?: boolean;
+  /** The viewer's own preferences, `{}` until one is saved. Missing from backends that leave them
+   * to each browser. */
+  viewer?: ViewerPrefs;
   /** Raised by every `prefs.set` (missing from the first builds that had prefs). */
   revision?: number;
+}
+
+/** src/viewer_prefs.rs: a field nobody saved yet is absent. `Prefs` (viewer_prefs.ts) says what
+ * each means. */
+export interface ViewerPrefs {
+  font_size?: number;
+  theme?: "system" | "dark" | "light";
+  last_agent?: "claude" | "codex" | "shell" | "antigravity" | "none";
+  recent?: string[];
+  recent_folders?: string[];
+  status_line?: boolean;
+  alt_to_terminal?: boolean;
+  jump_raises?: boolean;
+  agent_feed?: boolean;
+  hidden_runs?: Record<string, number>;
+  usage_card?: boolean;
+  usage_hidden?: string[];
+  codex_model?: string;
+  cold_dismissed?: string[];
+  dismissed_updates?: Record<string, string>;
 }
 
 /** A closed tab (src/model.rs `EndedSession`), for "Archived sessions" (docs/UI.md). */
@@ -1178,6 +1204,13 @@ export interface HelloResult {
   sessions: SessionInfo[];
   /** Missing from daemons without windows: then every channel is a tab of this window. */
   windows?: Win[];
+  /** The channel folders every window shares. Missing from backends that leave them in each
+   * window's layout. */
+  channel_folders?: import("./shared_folders.ts").SharedFolders;
+  capabilities?: {
+    /** `window.claim` heeds `force`. Missing from older backends. */
+    window_takeover?: boolean;
+  };
   home: string;
   default_shell: string;
   /** The shell used when none is set: the account's login shell, else `$SHELL`. */

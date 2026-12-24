@@ -1,6 +1,6 @@
 import { channelOrder } from "./channelFolders.ts";
 import {
-  changeChannelLayout, folderChannel, followingChannel, loadChannelLayout, reconcileChannels, rememberPlace,
+  changeChannelLayout, folderChannel, followingChannel, layoutKey, loadChannelLayout, reconcileChannels, rememberPlace,
   savedChannel, sidebarWidth, type TabHome, type WindowLayoutState,
 } from "./channels.ts";
 import {
@@ -685,4 +685,11 @@ Deno.test("inserting into a folder keeps the slots of other folders and windows"
   equal(channelOrder(all, [1, 3, 5], 6, { folder: 1, anchor: 3 }), [1, 2, 6, 4, 3, 5]);
   equal(channelOrder(all, [1, 3, 5], 1, { folder: 1, anchor: 3, after: true }), [3, 2, 1, 4, 5, 6]);
   equal(channelOrder(all, [1, 3, 5], 1, { folder: 1, anchor: 99 }), all);
+});
+
+Deno.test("a layout compares equal however the daemon wrote it down, and not to another one", () => {
+  const ours = { v: 2, active: 7, layouts: { 7: { sizes: [0.1 + 0.2, 0.7], zoom: null } } };
+  equal(layoutKey({ layouts: { 7: { zoom: null, sizes: [0.3, 0.7] } }, active: 7, v: 2 }), layoutKey(ours));
+  assert(layoutKey({ ...ours, active: 8 }) !== layoutKey(ours), "another channel is open");
+  equal(layoutKey(undefined), layoutKey(null));
 });

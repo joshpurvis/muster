@@ -57,6 +57,15 @@ pub enum ServerEvent {
     WindowRemoved {
         id: WindowId,
     },
+    /// Another page took over window `id` (`window.claim` with `force`). Sent only to the
+    /// connection that held it, `conn` (`rpc::forwarded`).
+    WindowTaken {
+        id: WindowId,
+        #[serde(skip)]
+        conn: u64,
+    },
+    /// The sidebar's channel folders, shared by every window (src/channel_folders.rs).
+    ChannelFoldersChanged(crate::channel_folders::ChannelFolders),
     /// Sent on create and on ANY change (state, title, queued count, exit, resize).
     SessionUpserted(SessionInfo),
     SessionRemoved {
@@ -580,6 +589,8 @@ pub struct Hub {
     updates: crate::updates::Updates,
     /// Serializes `set_ui_prefs`.
     prefs_lock: Mutex<()>,
+    /// Serializes `channel_folders::set`.
+    pub(crate) folders_lock: Mutex<()>,
     /// The cold-cache rules from the shared preferences (`UiPrefs.cache_*`, src/cache.rs).
     cache_rules: Mutex<crate::cache::CacheRules>,
     /// OpenRouter's model list (`openrouter.models`).
@@ -676,6 +687,9 @@ impl Hub {
     /// serialized from read to broadcast, so the last write is what is stored and what every
     /// client hears last.
     pub fn set_ui_prefs(&self, change: UiPrefsChange) -> anyhow::Result<UiPrefs> {
+        for viewer in [&change.viewer, &change.seed_viewer].into_iter().flatten() {
+            viewer.check()?;
+        }
         let _one_at_a_time = self.prefs_lock.lock();
         let mut p = self.ui_prefs();
         if let Some(d) = change.decorations {
@@ -698,6 +712,12 @@ impl Hub {
         }
         if let Some(on) = change.antigravity_messaging {
             p.antigravity_messaging = on;
+        }
+        if let Some(viewer) = change.seed_viewer {
+            p.viewer.seed(viewer);
+        }
+        if let Some(viewer) = change.viewer {
+            p.viewer.set(viewer);
         }
         p.revision += 1;
         self.store.save_runtime(UI_PREFS_KEY, &p)?;
@@ -991,7 +1011,12 @@ impl Hub {
             );
         }
         let panels = store.load_panels()?;
-        for w in store.load_windows()? {
+        let windows = store.load_windows()?;
+        // Before the windows without tabs go, and their folders with them.
+        if let Err(e) = crate::channel_folders::seed(&store, &windows, &inner.channels) {
+            tracing::warn!("sharing the windows' channel folders: {e:#}");
+        }
+        for w in windows {
             // Nothing holds a window at startup: ones without tabs or tasks are gone for good.
             if window_unused(&inner, w.id) && !panels.iter().any(|p| !p.closed && p.window_id == Some(w.id)) {
                 if let Err(e) = store.delete_window(w.id) {
@@ -1077,6 +1102,7 @@ impl Hub {
             rt: tokio::runtime::Handle::try_current().ok(),
             updates: Default::default(),
             prefs_lock: Mutex::new(()),
+            folders_lock: Mutex::new(()),
             cache_rules: Mutex::new(cache_rules),
             openrouter_models: Arc::new(crate::openrouter::ModelCache::new(paths::data_dir().join("openrouter-models.json"))),
             weak: weak.clone(),
@@ -2961,11 +2987,14 @@ impl Hub {
     /// and adopts channels and sessions without a (live) window.
     #[cfg(test)]
     pub fn claim_window(&self, conn: u64, id: Option<WindowId>) -> anyhow::Result<Window> {
-        self.claim_window_for(conn, id, None)
+        self.claim_window_for(conn, id, None, false)
     }
 
-    /// `claim_window` with the claiming page's id (`window.claim`'s `page`).
-    pub fn claim_window_for(&self, conn: u64, id: Option<WindowId>, page: Option<&str>) -> anyhow::Result<Window> {
+    /// `claim_window` with the claiming page's id (`window.claim`'s `page`). `force`: the human
+    /// asked for this window by name, so it is taken from another page that holds it, and that
+    /// page's connection hears `WindowTaken`. Only a claim with a page id can force.
+    pub fn claim_window_for(&self, conn: u64, id: Option<WindowId>, page: Option<&str>, force: bool) -> anyhow::Result<Window> {
+        let force = force && page.is_some();
         let mut events = Vec::new();
         let w = {
             let mut g = self.inner.lock();
@@ -2981,7 +3010,7 @@ impl Hub {
             };
             let id = match id {
                 Some(id) if id < 1 => anyhow::bail!("invalid window id: {id}"),
-                Some(id) => match taken(&g, id) {
+                Some(id) => match taken(&g, id).filter(|_| !force) {
                     Some(other) => {
                         tracing::info!(conn, window = id, holder = other,
                             "window.claim: another page shows this window; giving this one another window");
@@ -3024,7 +3053,12 @@ impl Hub {
                 .collect();
             if let Some(w) = g.windows.get_mut(&target) {
                 if let Some(prev) = w.holder.filter(|h| *h != conn) {
-                    tracing::info!(conn, window = target, from = prev, "window.claim: the same page took its window back from its old connection");
+                    if force && w.holder_page.as_deref() != page {
+                        tracing::info!(conn, window = target, from = prev, "window.claim: taken over from another page");
+                        events.push(ServerEvent::WindowTaken { id: target, conn: prev });
+                    } else {
+                        tracing::info!(conn, window = target, from = prev, "window.claim: the same page took its window back from its old connection");
+                    }
                 }
                 w.holder = Some(conn);
                 w.holder_page = page.map(str::to_owned);
@@ -3169,13 +3203,19 @@ impl Hub {
 
     /// `window.set_layout`: store the frontend's split layout (null clears it). No event: the
     /// window that saved it already has it, and echoing it would fight concurrent edits.
-    pub fn set_window_layout(&self, id: WindowId, layout: serde_json::Value) -> anyhow::Result<()> {
+    /// `conn`: the WebSocket connection that sent it, refused while another connection holds the
+    /// window: a page that lost it may have sent this before it heard so. The CLI has none.
+    pub fn set_window_layout(&self, id: WindowId, layout: serde_json::Value, conn: Option<u64>) -> anyhow::Result<()> {
         let layout = if layout.is_null() { None } else { Some(layout) };
+        // Checked under the lock a claim takes, so no takeover comes between check and save.
         let mut g = self.inner.lock();
         let w = g
             .windows
             .get_mut(&id)
             .ok_or_else(|| anyhow::anyhow!("no such window: {id}"))?;
+        if let (Some(conn), Some(holder)) = (conn, w.holder) {
+            anyhow::ensure!(conn == holder, "window {id} is open in another Muster window; its layout was not changed");
+        }
         self.store.set_window_layout(id, layout.as_ref())?;
         w.layout = layout;
         Ok(())
@@ -7542,15 +7582,15 @@ mod tests {
         // The owner's restart (27 Nov 2026): the new window shows window 1, then the old window's
         // page reconnects and asks for window 1 too.
         let hub = move_fixture();
-        assert_eq!(hub.claim_window_for(1, None, Some("new")).unwrap().id, 1);
-        let old = hub.claim_window_for(2, Some(1), Some("old")).unwrap();
+        assert_eq!(hub.claim_window_for(1, None, Some("new"), false).unwrap().id, 1);
+        let old = hub.claim_window_for(2, Some(1), Some("old"), false).unwrap();
         assert_ne!(old.id, 1, "the old window gets one of its own");
         // A claim with no page id (an older UI, a script) can't take it either.
-        assert_ne!(hub.claim_window_for(3, Some(1), None).unwrap().id, 1);
+        assert_ne!(hub.claim_window_for(3, Some(1), None, false).unwrap().id, 1);
         assert_ne!(hub.claim_window(3, Some(1)).unwrap().id, 1);
         // But a hold without a page id never keeps a page out: conn 3's window goes to page "new2".
         let scripts = hub.claim_window(3, None).unwrap().id;
-        assert_eq!(hub.claim_window_for(6, Some(scripts), Some("new2")).unwrap().id, scripts);
+        assert_eq!(hub.claim_window_for(6, Some(scripts), Some("new2"), false).unwrap().id, scripts);
         assert!(hub.holds_window(6) && !hub.holds_window(3));
         hub.release_windows(6);
         assert!(hub.holds_window(1) && hub.holds_window(2));
@@ -7559,7 +7599,7 @@ mod tests {
         hub.release_windows(3);
         assert!(hub.holds_window(1) && hub.window(1).unwrap().open);
         // The new page reconnects while its old connection lingers: it takes window 1 back.
-        assert_eq!(hub.claim_window_for(4, Some(1), Some("new")).unwrap().id, 1);
+        assert_eq!(hub.claim_window_for(4, Some(1), Some("new"), false).unwrap().id, 1);
         assert!(hub.holds_window(4) && !hub.holds_window(1));
         assert_eq!(hub.last_claim(1), Some((1, Some(4))), "the log can name the window and its holder");
         hub.release_windows(1);
@@ -7567,7 +7607,84 @@ mod tests {
         assert_eq!(hub.last_claim(1), None);
         // Released, a window is free for any page again.
         hub.release_windows(4);
-        assert_eq!(hub.claim_window_for(5, Some(1), Some("other")).unwrap().id, 1);
+        assert_eq!(hub.claim_window_for(5, Some(1), Some("other"), false).unwrap().id, 1);
+    }
+
+    #[test]
+    fn a_forced_claim_takes_the_window_and_tells_only_the_page_that_had_it() {
+        let hub = move_fixture();
+        hub.set_window_layout(1, serde_json::json!({"v": 2}), None).unwrap();
+        assert_eq!(hub.claim_window_for(1, Some(1), Some("desk"), false).unwrap().id, 1);
+        let spare = hub.claim_window_for(2, Some(1), Some("laptop"), false).unwrap().id;
+        assert_ne!(spare, 1);
+        let taken = |rx: &mut broadcast::Receiver<ServerEvent>| {
+            std::iter::from_fn(|| rx.try_recv().ok())
+                .filter_map(|e| match e {
+                    ServerEvent::WindowTaken { id, conn } => Some((id, conn)),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut rx = hub.subscribe();
+        // Forcing takes a page id, so a claim without one is an ordinary claim.
+        assert_ne!(hub.claim_window_for(3, Some(1), None, true).unwrap().id, 1);
+        assert!(hub.holds_window(1) && taken(&mut rx).is_empty());
+        hub.release_windows(3);
+        // Taken over: with its layout, and the window the laptop had goes (it was empty).
+        let w = hub.claim_window_for(2, Some(1), Some("laptop"), true).unwrap();
+        assert_eq!((w.id, w.open, w.layout), (1, true, Some(serde_json::json!({"v": 2}))));
+        assert!(hub.window(spare).is_none());
+        assert_eq!(taken(&mut rx), [(1, 1)]);
+        assert!(hub.holds_window(2) && !hub.holds_window(1));
+        // The desk's page reconnects: still a passive claim, which never takes it back.
+        hub.release_windows(1);
+        assert!(hub.window(1).unwrap().open);
+        assert_ne!(hub.claim_window_for(4, Some(1), Some("desk"), false).unwrap().id, 1);
+        assert!(hub.holds_window(2) && taken(&mut rx).is_empty());
+        // Taken back with a click, on that new connection.
+        assert_eq!(hub.claim_window_for(4, Some(1), Some("desk"), true).unwrap().id, 1);
+        assert_eq!(taken(&mut rx), [(1, 2)]);
+        // Forcing a window nobody else shows, or the page's own over its old connection: no one
+        // is told they lost it.
+        assert_eq!(hub.claim_window_for(4, Some(1), Some("desk"), true).unwrap().id, 1);
+        assert_eq!(hub.claim_window_for(5, Some(1), Some("desk"), true).unwrap().id, 1);
+        assert!(hub.holds_window(5) && taken(&mut rx).is_empty());
+    }
+
+    #[test]
+    fn the_first_start_shares_the_folders_each_window_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let start = || {
+            let store = Store::open(&dir.path().join("test.db")).unwrap();
+            Hub::new(HubConfig { port: 0, client_token: "t".into(), muster_bin: "/bin/true".into(),
+                terminal_host: None, openrouter_key: None }, store).unwrap()
+        };
+        let folders = |list: serde_json::Value| serde_json::json!({"v": 2, "sidebar": {"folders": list}});
+        {
+            let store = Store::open(&dir.path().join("test.db")).unwrap();
+            let ws = store.insert_workspace("repo", "/w/repo", false, 0).unwrap();
+            for id in [1, 2] {
+                store.upsert_window(id, &id.to_string(), 0, 0).unwrap();
+                let ch = Channel { workspace_id: ws, window_id: Some(1), ..crate::mcp::guard::test_channel(0) };
+                assert_eq!(store.insert_channel(&ch).unwrap(), id);
+            }
+            store.set_window_layout(1, Some(&folders(serde_json::json!([
+                {"id": 3, "name": "Work", "collapsed": true, "members": [2, 77]}])))).unwrap();
+            // A window without tabs goes at startup; its folders don't.
+            store.set_window_layout(2, Some(&folders(serde_json::json!([
+                {"id": 3, "name": "Home", "collapsed": false, "members": [2, 1]}])))).unwrap();
+        }
+        let hub = start();
+        assert!(hub.window(2).is_none());
+        let shared = crate::channel_folders::get(&hub);
+        assert_eq!(serde_json::to_value(&shared).unwrap(), serde_json::json!({"revision": 0, "folders": [
+            {"id": 3, "name": "Work", "collapsed": true, "members": [2]},
+            {"id": 4, "name": "Home", "collapsed": false, "members": [1]},
+        ]}));
+        // Only once: folders removed since stay removed, whatever a layout still holds.
+        crate::channel_folders::set(&hub, vec![], Some(0)).unwrap();
+        drop(hub);
+        assert_eq!(crate::channel_folders::get(&start()), crate::channel_folders::ChannelFolders { folders: vec![], revision: 1 });
     }
 
     #[test]
@@ -7629,12 +7746,12 @@ mod tests {
         let hub = move_fixture();
         let mut rx = hub.subscribe();
         let layout = serde_json::json!({"type": "pane", "id": "g1", "tabs": [1, 2], "active": 1});
-        hub.set_window_layout(1, layout.clone()).unwrap();
+        hub.set_window_layout(1, layout.clone(), None).unwrap();
         assert!(drain(&mut rx).is_empty());
         assert_eq!(hub.window(1).unwrap().layout, Some(layout.clone()));
         assert_eq!(hub.store.load_windows().unwrap()[0].layout, Some(layout));
-        assert!(hub.set_window_layout(9, serde_json::json!({})).is_err());
-        hub.set_window_layout(1, serde_json::Value::Null).unwrap();
+        assert!(hub.set_window_layout(9, serde_json::json!({}), None).is_err());
+        hub.set_window_layout(1, serde_json::Value::Null, None).unwrap();
         assert_eq!(hub.window(1).unwrap().layout, None);
     }
 

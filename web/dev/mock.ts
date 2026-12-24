@@ -203,8 +203,11 @@ const windowPrefs = {
   cache_ttl: { ...DEFAULT_CACHE_TTL },
   auto_reset: false,
   antigravity_messaging: false,
+  viewer: {} as Record<string, unknown>,
   revision: 0,
 };
+/** The channel folders every window shares (src/channel_folders.rs). */
+let channelFolders = { folders: [] as any[], revision: 0 };
 
 /** src/cache.rs `CacheRules::cold_at` (and `refresh`'s `cache_ttl_min`). */
 function coldAt(s: Session): number | null {
@@ -263,6 +266,8 @@ interface Win {
 const windows: Win[] = [];
 /** Which window each connection holds. */
 const holding = new Map<WebSocket, number>();
+/** The page id each connection's claim carried. */
+const pages = new Map<WebSocket, string>();
 
 function newWindow(id?: number, name?: string): Win {
   const wid = id ?? (windows.reduce((m, w) => Math.max(m, w.id), 0) + 1);
@@ -368,6 +373,7 @@ function defaultWindow(): Win {
 function release(ws: WebSocket) {
   const id = holding.get(ws);
   holding.delete(ws);
+  pages.delete(ws);
   const w = windows.find((x) => x.id === id);
   if (!w || [...holding.values()].includes(w.id)) return;
   w.open = false;
@@ -375,9 +381,19 @@ function release(ws: WebSocket) {
   removeWindowIfEmpty(w);
 }
 
-function claim(ws: WebSocket, id?: number): Win {
+/** src/hub.rs `claim_window_for`: a window another page shows is given only with `force`. */
+function claim(ws: WebSocket, id?: number, page?: string, force = false): Win {
   const held = windows.find((x) => x.id === holding.get(ws));
-  if (held && (id === undefined || id === held.id)) return held;
+  if (held && id === held.id) return held;
+  const other = [...holding].find(([c, w]) => c !== ws && w === id)?.[0];
+  const keeps = other && pages.has(other) && pages.get(other) !== page;
+  if (keeps && !(force && page)) id = undefined;
+  else if (other) {
+    holding.delete(other);
+    pages.delete(other);
+    if (keeps) other.send(JSON.stringify({ event: "window_taken", data: { id } }));
+  }
+  if (held && id === undefined && !keeps) return held;
   release(ws);
   let w: Win | undefined;
   if (id !== undefined) w = windows.find((x) => x.id === id) ?? newWindow(id);
@@ -386,6 +402,7 @@ function claim(ws: WebSocket, id?: number): Win {
   }
   w.open = true;
   holding.set(ws, w.id);
+  if (page) pages.set(ws, page);
   // Adopt channels without a (live) window, except a hidden agent's task.
   for (const c of channels) {
     if (c.archived) continue;
@@ -2130,6 +2147,7 @@ async function handle(method: string, p: any, ws?: WebSocket): Promise<unknown> 
       return {
         ui_protocol: 2,
         cards: true,
+        capabilities: { cards: true, window_takeover: true },
         version: "0.0.0-mock",
         workspaces,
         channels: channels.filter((c) => !c.archived),
@@ -2141,6 +2159,7 @@ async function handle(method: string, p: any, ws?: WebSocket): Promise<unknown> 
         notes: [...notes.keys()].map(getNote).map(noteSummary),
         ended_sessions: ended.length,
         windows,
+        channel_folders: channelFolders,
         home: HOME,
         default_shell: "/bin/bash",
         updates,
@@ -2166,6 +2185,7 @@ async function handle(method: string, p: any, ws?: WebSocket): Promise<unknown> 
       if (typeof p.auto_reset === "boolean") windowPrefs.auto_reset = p.auto_reset;
       if (typeof p.antigravity_messaging === "boolean") windowPrefs.antigravity_messaging = p.antigravity_messaging;
       Object.assign(windowPrefs.cache_ttl, p.cache_ttl ?? {});
+      windowPrefs.viewer = { ...p.seed_viewer, ...windowPrefs.viewer, ...p.viewer };
       for (const s of sessions.values()) {
         const ttlBefore = s.cache_ttl_min ?? null;
         const at = coldAt(s);
@@ -2214,7 +2234,18 @@ async function handle(method: string, p: any, ws?: WebSocket): Promise<unknown> 
       return { exe: "/mock/target/release/muster" };
     case "window.claim": {
       if (!ws) throw new Error("window.claim is WebSocket only");
-      return claim(ws, typeof p.id === "number" ? p.id : undefined);
+      return claim(ws, typeof p.id === "number" ? p.id : undefined, p.page || undefined, p.force === true);
+    }
+    case "channel.folders":
+      return channelFolders;
+    case "channel.set_folders": {
+      if (p.revision !== undefined && p.revision !== channelFolders.revision) {
+        throw new Error("the channel folders changed in another window; try again");
+      }
+      if (JSON.stringify(p.folders) === JSON.stringify(channelFolders.folders)) return channelFolders;
+      channelFolders = { folders: p.folders, revision: channelFolders.revision + 1 };
+      broadcast("channel_folders_changed", channelFolders);
+      return channelFolders;
     }
     case "window.create": {
       const w = newWindow(undefined, p.name);
@@ -2244,6 +2275,9 @@ async function handle(method: string, p: any, ws?: WebSocket): Promise<unknown> 
     case "window.set_layout": {
       const w = winById(p.id);
       if (!w) throw new Error(`no such window: ${p.id}`);
+      if (ws && holding.get(ws) !== w.id && [...holding.values()].includes(w.id)) {
+        throw new Error(`window ${w.id} is open in another Muster window; its layout was not changed`);
+      }
       w.layout = p.layout ?? null; // no event echo
       return {};
     }

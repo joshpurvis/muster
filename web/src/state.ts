@@ -1,6 +1,6 @@
 // App state as signals. Server state is replaced/merged from hello + ServerEvents; this window's
-// channel layouts and sidebar are owned here and saved with window.set_layout; UI prefs
-// persist to localStorage.
+// channel layouts and sidebar are owned here and saved with window.set_layout; the viewer's prefs
+// and the channel folders are the daemon's, shared by every window.
 
 import { addons, addonRevision, type AddonRegistry } from "./addons.ts";
 import { loadedFramePolicy, needsFramePolicyReload } from "./frame_policy.ts";
@@ -26,13 +26,14 @@ import type {
   SessionId,
   SessionInfo,
   TimelineEvent,
+  ViewerPrefs,
   Win,
   WindowId,
   WindowPrefs,
   Workspace,
 } from "./types.ts";
 import { needsHuman } from "./types.ts";
-import { rpc } from "./rpc.ts";
+import { rpc, RpcError } from "./rpc.ts";
 import { sessionSizeChanged } from "./terms.ts";
 import { applyNoteRemoved, applyNotesHello, applyNoteUpsert, notes, notesSupported, restoreDrafts } from "./notes.ts";
 import { endedRevision, endedSupported } from "./ended.ts";
@@ -59,12 +60,18 @@ import {
   removeSession,
 } from "./layout/tree.ts";
 import {
-  changeChannelLayout, followingChannel, loadChannelLayout, reconcileChannels, savedChannel,
+  changeChannelLayout, followingChannel, layoutKey, loadChannelLayout, reconcileChannels, savedChannel,
   type SidebarState, type TabHome, type WindowLayoutState,
 } from "./layout/channels.ts";
 import {
+  type ChannelFolder, changeFolder, type FolderChange, foldersShown, madeIn, type MadeFolders,
+} from "./layout/channelFolders.ts";
+import { FolderSync, type SharedFolders } from "./shared_folders.ts";
+import { type Prefs, readPrefs, type Viewer, ViewerSync } from "./viewer_prefs.ts";
+import {
   confirmAfterFocus,
   confirmAfterUpsert,
+  displacedTitle,
   documentTitle,
   lostWindow,
   needsYouOrder,
@@ -108,6 +115,11 @@ export const windows = signal<Win[]>([]);
 export const windowsSupported = signal(false);
 /** The window this client claimed (null until claimed, or without window support). */
 export const windowId = signal<WindowId | null>(null);
+/** Another page took over the window this one showed (`window_taken`). The standby screen shows
+ * (components/Displaced.tsx) until the human picks a window: this page never takes one by itself. */
+export const displaced = signal<Pick<Win, "id" | "name"> | null>(null);
+/** The backend hands over a window another page shows (`window.claim` with `force`). */
+export const canTakeOver = signal(false);
 
 export const channelById = computed(() => new Map(channels.value.map((c) => [c.id, c])));
 export const workspaceById = computed(() => new Map(workspaces.value.map((w) => [w.id, w])));
@@ -422,66 +434,8 @@ export const unread = computed(() => {
 
 // ---------------- prefs ----------------
 
-export interface Prefs {
-  fontSize: number;
-  theme: "system" | "dark" | "light";
-  lastAgent: "claude" | "codex" | "shell" | "antigravity" | "none";
-  /** Jump recency keys ("s:<id>", "f:<path>"), most recent first. */
-  recent: string[];
-  /** Folders new tabs were opened in, most recent first. */
-  recentFolders: string[];
-  statusLine: boolean;
-  /** Pass Alt shortcuts (except Alt+Shift+…) through to a focused terminal. */
-  altToTerminal: boolean;
-  /** Jump / Alt+J focus the other window (window.raise) instead of pulling its tab here. */
-  jumpRaises: boolean;
-  /** The sidebar's message log is expanded. */
-  agentFeed: boolean;
-  /** Failed schedule runs hidden from the sidebar's Needs you box: schedule id → the run hidden. */
-  hiddenRuns: Record<string, number>;
-  /** The sidebar's Usage card shows each account's bars. */
-  usageCard: boolean;
-  /** Accounts left out of the sidebar's Usage card (`AccountBars.hide` keys, ticked off in Usage
-   * details). An account is left out while every one of its keys is here. */
-  usageHidden: string[];
-  /** The Codex model new Codex tabs start with (`--model <slug>`), e.g. `gpt-6.3-astra`; empty:
-   * Codex's own default. Named agents keep their own model. */
-  codexModel: string;
-}
-
-const defaultPrefs: Prefs = {
-  fontSize: 13,
-  theme: "system",
-  lastAgent: "claude",
-  recent: [],
-  recentFolders: [],
-  statusLine: true,
-  altToTerminal: false,
-  jumpRaises: false,
-  agentFeed: true,
-  hiddenRuns: {},
-  usageCard: true,
-  usageHidden: [],
-  codexModel: "",
-};
-
-function loadPrefs(): Prefs {
-  const raw = load<Partial<Prefs>>("prefs", {});
-  const out: Prefs = { ...defaultPrefs };
-  for (const k of Object.keys(defaultPrefs) as (keyof Prefs)[]) {
-    const v = raw?.[k];
-    // Only keep values of the expected type (old builds stored other shapes).
-    if (
-      v !== undefined && typeof v === typeof defaultPrefs[k] &&
-      Array.isArray(v) === Array.isArray(defaultPrefs[k])
-    ) {
-      (out as unknown as Record<string, unknown>)[k] = v;
-    }
-  }
-  return out;
-}
-
-export const prefs = signal<Prefs>(loadPrefs());
+export type { Prefs };
+export const prefs = signal<Prefs>(readPrefs(load<Partial<Prefs>>("prefs", {})));
 const savePrefs = debounce((p: Prefs) => save("prefs", p), 200);
 effect(() => savePrefs(prefs.value));
 
@@ -495,6 +449,91 @@ export function pushRecent(key: string) {
 
 export function pushRecentFolder(path: string) {
   setPref("recentFolders", pushFront(prefs.value.recentFolders, path.replace(/\/+$/, "") || "/", 12));
+}
+
+// The daemon keeps these for every browser this viewer uses (viewer_prefs.ts); localStorage, above,
+// has them for the first paint and for backends that don't.
+const viewer = computed((): Viewer => ({
+  ...prefs.value, coldDismissed: coldDismissed.value, dismissedUpdates: dismissedUpdates.value,
+}));
+const viewerSync = new ViewerSync(viewer.peek(), load<unknown>("viewerMirror", false) === true);
+
+function setViewer({ coldDismissed: cold, dismissedUpdates: updates, ...rest }: Viewer) {
+  batch(() => {
+    if (JSON.stringify(rest) !== JSON.stringify(prefs.peek())) prefs.value = rest;
+    if (cold !== coldDismissed.peek()) coldDismissed.value = cold;
+    if (updates !== dismissedUpdates.peek()) dismissedUpdates.value = updates;
+  });
+}
+
+/** Show the daemon's viewer preferences here. */
+const showViewer = (server: ViewerPrefs | undefined) => setViewer(viewerSync.heard(server, viewer.peek()));
+
+// Changes the daemon hasn't confirmed, kept in this tab: a reload that cuts them off sends them again.
+const UNSENT_KEY = "muster.viewerUnsent";
+try {
+  const unsent = sessionStorage.getItem(UNSENT_KEY);
+  if (unsent) setViewer(viewerSync.restore(JSON.parse(unsent), viewer.peek()));
+} catch { /* storage unavailable, or not ours */ }
+
+function keepUnsent() {
+  const unsent = viewerSync.changes(viewer.peek());
+  try {
+    if (unsent) sessionStorage.setItem(UNSENT_KEY, JSON.stringify(unsent.viewer));
+    else sessionStorage.removeItem(UNSENT_KEY);
+  } catch { /* storage unavailable */ }
+}
+
+/** Send the changes the daemon hasn't confirmed, one call at a time: it may handle two at once, in
+ * either order. While disconnected they wait for the next hello. */
+async function sendChanges() {
+  for (;;) {
+    const change = rpc.isOpen ? viewerSync.changes(viewer.peek()) : null;
+    if (!change) return;
+    try {
+      const p = await rpc.call<WindowPrefs>("prefs.set", { viewer: change.viewer });
+      if (newerPrefs(windowPrefs.peek(), p)) {
+        windowPrefs.value = p;
+        showViewer(p.viewer);
+      }
+      setViewer(viewerSync.confirmed(change, viewer.peek()));
+    } catch (e) {
+      // Lost or timed out: the daemon may not have it, so it goes on waiting.
+      if (!(e instanceof RpcError && e.answered)) return;
+      viewerSync.refused(change);
+      console.warn("Muster didn't save these preferences:", e);
+    }
+    keepUnsent();
+  }
+}
+let sendingChanges: Promise<void> | null = null;
+const saveChanges = () => sendingChanges ??= sendChanges().finally(() => (sendingChanges = null));
+const saveChangesSoon = debounce(saveChanges, 400);
+effect(() => {
+  viewer.value;
+  keepUnsent();
+  saveChangesSoon();
+});
+
+/** Save preference changes still waiting for their debounce (before the page goes away). */
+export function savePrefsNow(): Promise<unknown> {
+  savePrefs.now();
+  return saveChanges();
+}
+
+function viewerHello(server: ViewerPrefs | undefined) {
+  showViewer(server);
+  const seed = viewerSync.seed();
+  const settled = () => viewerSync.mirrors && save("viewerMirror", true);
+  settled();
+  if (seed) {
+    rpc.call("prefs.set", { seed_viewer: seed }).then(() => {
+      viewerSync.seeded();
+      settled();
+    }).catch(() => {}); // the next hello tries again
+  }
+  keepUnsent();
+  saveChangesSoon();
 }
 
 // ---------------- overlays, toasts, inline UI ----------------
@@ -657,6 +696,35 @@ export function updateSidebar(change: Partial<SidebarState>) {
   if (s) channelLayout.value = { ...s, sidebar: { ...s.sidebar, ...change } };
 }
 
+/** The folders every window shares; null from backends that leave them in each window's layout. */
+const sharedFolders = signal<ChannelFolder[] | null>(null);
+const folderSync = new FolderSync(
+  {
+    save: ({ folders, revision }) => rpc.call<SharedFolders>("channel.set_folders", { folders, revision }),
+    load: () => rpc.isOpen ? rpc.call<SharedFolders>("channel.folders") : Promise.reject(new Error("Disconnected")),
+  },
+  (folders) => (sharedFolders.value = folders),
+  (e) => toast("error", `Couldn't save the channel folders: ${e instanceof Error ? e.message : e}`),
+  folderGone,
+);
+/** Say why a channel didn't move: another window removed the folder it was to go into. */
+export function folderGone() {
+  toast("warn", "That folder was removed in another window, so the channel stays where it was.");
+}
+/** The connection closed (rpc.ts `onClosed`). */
+export const connectionClosed = () => folderSync.disconnected();
+export const channelFolders = computed(() => sharedFolders.value ?? channelLayout.value?.sidebar.folders ?? []);
+/** Folders made on this page: they show in the window they were made in while empty, even with no
+ * channel in it. */
+export const foldersMade = signal<MadeFolders>({ window: null, ids: new Set() });
+
+export function changeFolders(change: FolderChange) {
+  if (sharedFolders.peek()) return folderSync.change(change);
+  const folders = change(channelFolders.peek());
+  if (folders) updateSidebar({ folders });
+  else folderGone();
+}
+
 /** Channels whose default window is here, or with a tab here (including panels and notes). */
 export const windowChannels = computed(() => {
   const ids = new Set([
@@ -668,6 +736,12 @@ export const windowChannels = computed(() => {
     (!windowsSupported.value || c.window_id === windowId.value || ids.has(c.id)))
     .sort((a, b) => a.sort_order - b.sort_order || a.id - b.id);
 });
+
+/** The folders the sidebar shows in this window. */
+export const windowFolders = computed(() => sharedFolders.value
+  ? foldersShown(sharedFolders.value, new Set(windowChannels.value.map((c) => c.id)), new Set(channelById.value.keys()),
+    madeIn(foldersMade.value, windowId.value))
+  : channelFolders.value);
 
 export function tabChannel(tab: number): number | null {
   if (isPinnedTab(tab)) return activeChannelId.value;
@@ -683,10 +757,8 @@ export function tabChannel(tab: number): number | null {
 
 /** Jump, Needs you and schedule links must also reach rows in closed folders. */
 export function revealChannelRow(id: number) {
-  const folders = channelLayout.peek()?.sidebar.folders;
-  if (folders?.some((f) => f.collapsed && f.members.includes(id))) {
-    updateSidebar({ folders: folders.map((f) => f.members.includes(id) ? { ...f, collapsed: false } : f) });
-  }
+  const folder = channelFolders.peek().find((f) => f.collapsed && f.members.includes(id));
+  if (folder) changeFolders(changeFolder(folder.id, { collapsed: false }));
 }
 
 export function selectChannel(id: number) {
@@ -843,16 +915,20 @@ effect(() => {
   const id = windowId.value;
   if (supported && id === null) return;
   const owner = supported ? id : null;
-  if (layoutOwner === owner) return;
-  const w = supported ? myWindow.peek() : null;
+  if (layoutOwner !== owner) loadLayout(owner);
+});
+
+function loadLayout(owner: WindowId | null) {
+  const w = owner === null ? null : myWindow.peek();
   const tabs = liveTabs.peek();
   const addonKeep = addons.peek().map((a) => ({ id: addonTab(a.id), channel: null, pinned: `addon:${a.id}`, kept: true }));
   const stored = loadChannelLayout(w?.layout, windowChannels.peek().map((c) => c.id), [...tabs, ...addonKeep]);
   layoutOwner = owner;
   lastSaved = w?.layout ? JSON.stringify(w.layout) : "";
+  daemonLayouts = new Set([layoutKey(w?.layout)]);
   clearTimeout(saveTimer);
   channelLayout.value = stored;
-});
+}
 
 // Reconcile every channel, including background channels: arrivals join their own workspace.
 effect(() => {
@@ -871,15 +947,25 @@ let lastSaved = "";
 let setLayoutMissing = false;
 /** The `window.set_layout` call still on its way, if any (`lastSaved` is set when it starts). */
 let saving: Promise<unknown> | null = null;
+/** The layouts the daemon can have for this window if only this page saved any: the one it loaded
+ * or last saved, and those sent since without an answer (`layoutKey`). */
+let daemonLayouts = new Set<string>();
 
 function saveLayout(id: WindowId): Promise<unknown> {
   const cur = channelLayout.peek();
   if (!cur || windowId.peek() !== id || layoutOwner !== id) return saving ?? Promise.resolve();
+  // Never queued for a later connection: another page may have this window by then. This page
+  // saves it once it has claimed the window again (`windowReclaimed`).
+  if (!rpc.isOpen) return Promise.resolve();
   const json = JSON.stringify(cur);
   // Already sent: done once that call is.
   if (json === lastSaved) return saving ?? Promise.resolve();
   lastSaved = json;
-  const p: Promise<unknown> = rpc.call("window.set_layout", { id, layout: cur }).catch((e) => {
+  const key = layoutKey(cur);
+  daemonLayouts.add(key);
+  const p: Promise<unknown> = rpc.call("window.set_layout", { id, layout: cur }).then(() => {
+    if (lastSaved === json) daemonLayouts = new Set([key]);
+  }).catch((e) => {
     lastSaved = "";
     if (/^unknown method/i.test(e instanceof Error ? e.message : String(e))) setLayoutMissing = true;
   }).finally(() => {
@@ -903,6 +989,37 @@ export function saveLayoutNow(): Promise<unknown> {
   clearTimeout(saveTimer);
   if (id === null || !windowsSupported.peek() || setLayoutMissing) return saving ?? Promise.resolve();
   return saveLayout(id);
+}
+
+/** This page claimed the window it was showing again, after a reconnect. */
+export function windowReclaimed(w: Win) {
+  if (layoutOwner !== w.id) return;
+  // Another page had it in between and changed the layout: that one counts, not this page's.
+  if (daemonLayouts.has(layoutKey(w.layout))) void saveLayoutNow();
+  else loadLayout(w.id);
+}
+
+/** This page is without a window from now on, and stops saving its layout: another page has it. Claiming one
+ * again loads that window's layout as the daemon has it then. */
+export function leaveWindow() {
+  clearTimeout(saveTimer);
+  layoutOwner = undefined;
+  batch(() => {
+    windowId.value = null;
+    channelLayout.value = null;
+    closeWindowUi();
+  });
+}
+
+/** Close what belongs to the window shown so far, before this page shows another. */
+export function closeWindowUi() {
+  batch(() => {
+    overlay.value = null;
+    fullscreen.value = null;
+    renaming.value = null;
+    confirmClose.value = null;
+    drawerFocused.value = false;
+  });
 }
 
 // Persist migrated notes' inferred homes. The saved layout already protects their placement if
@@ -949,6 +1066,8 @@ export function knowWindow(w: Win) {
 export const removedSessionListeners: ((id: SessionId) => void)[] = [];
 /** Called when the window this client holds disappeared (it must claim again). */
 export const windowLostListeners: (() => void)[] = [];
+/** Called when another page took over window `id` from this one. */
+export const windowTakenListeners: ((id: WindowId) => void)[] = [];
 
 /** While a placement is pending, hold the sessions that appeared in this window since `before`. */
 function holdArrivals(before: ReadonlySet<SessionId>) {
@@ -987,6 +1106,7 @@ export function applyHello(h: HelloResult) {
     updateStatus.value = h.updates ?? null;
     lastBackend.value = { pid: h.pid ?? null, host: h.terminal_host?.instance ?? null, build: h.build ?? null };
     windowPrefs.value = h.prefs ?? null;
+    viewerHello(h.prefs?.viewer);
     workspaces.value = [...h.workspaces].sort((a, b) => a.created_at - b.created_at || a.id - b.id);
     accountProfiles.value = h.account_profiles ?? [];
     accountProfilesSupported.value = Array.isArray(h.account_profiles);
@@ -995,6 +1115,9 @@ export function applyHello(h: HelloResult) {
     channels.value = h.channels.filter((c) => !c.archived);
     windowsSupported.value = Array.isArray(h.windows);
     windows.value = [...(h.windows ?? [])].sort((a, b) => a.id - b.id);
+    canTakeOver.value = !!h.capabilities?.window_takeover;
+    if (h.channel_folders) folderSync.heard(h.channel_folders);
+    else sharedFolders.value = null;
     const prev = sessions.value;
     versions.bumpAll();
     sessions.value = new Map(h.sessions.map((s) => [s.id, s]));
@@ -1134,6 +1257,12 @@ export function applyEvent(ev: ServerEvent) {
       windows.value = windows.value.filter((w) => w.id !== ev.data.id);
       if (lostWindow(ev, windowId.value)) { for (const f of windowLostListeners) f(); }
       break;
+    case "window_taken":
+      for (const f of windowTakenListeners) f(ev.data.id);
+      break;
+    case "channel_folders_changed":
+      folderSync.heard(ev.data);
+      break;
     case "session_upserted": {
       versions.bump(ev.data.id);
       upsertSession(ev.data);
@@ -1223,7 +1352,10 @@ export function applyEvent(ev: ServerEvent) {
       updateStatus.value = ev.data;
       break;
     case "prefs_changed":
-      if (newerPrefs(windowPrefs.value, ev.data)) windowPrefs.value = ev.data;
+      if (newerPrefs(windowPrefs.value, ev.data)) {
+        windowPrefs.value = ev.data;
+        showViewer(ev.data.viewer);
+      }
       break;
     case "daemon_stopping":
       // A restart keeps the connection retrying; anything else (a shutdown) stops it.
@@ -1353,5 +1485,7 @@ effect(() => {
 });
 
 effect(() => {
-  document.title = documentTitle(windowsSupported.value ? myWindow.value : null, needsYouHere.value + actionItems.value.length);
+  // Not `muster · <name>`: that is how the daemon finds the window to raise.
+  if (displaced.value) document.title = displacedTitle(displaced.value, windowById.value.get(displaced.value.id));
+  else document.title = documentTitle(windowsSupported.value ? myWindow.value : null, needsYouHere.value + actionItems.value.length);
 });

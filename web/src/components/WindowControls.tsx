@@ -1,9 +1,10 @@
 // The window's controls, at the right end of the top-right group's strip: Split right / down,
-// the window chip (2+ windows), Jump and the ⋯ menu, plus a "Reconnecting…" pill. While a tab is
+// the window chip (2+ windows; its menu switches windows), Jump and the ⋯ menu, plus a "Reconnecting…" pill. While a tab is
 // dragged, the focused strip shows "→ Window N / → New window" drop targets (MoveTargets).
 import { useRef } from "preact/hooks";
 import {
   accountProfilesSupported,
+  canTakeOver,
   focusedSession,
   overlay,
   prefs,
@@ -20,17 +21,36 @@ import * as A from "../actions.ts";
 import { Kbd } from "./common.tsx";
 import { type MenuItem, openMenuAt } from "./Menu.tsx";
 import { IconMore, IconSearch, IconSplitDown, IconSplitRight } from "../icons.tsx";
-import { windowLabel } from "../model.ts";
+import { windowChoices, windowLabel } from "../model.ts";
 import { cx } from "../util.ts";
 
 const THEME_NAME = { system: "Match system", dark: "Dark", light: "Light" } as const;
+
+/** Every window, to show in this page, with the one it shows checked. */
+function switchItems(): MenuItem[] {
+  return windowChoices(windows.value, windowId.value, canTakeOver.value).map((w) => ({
+    label: w.label,
+    hint: w.note,
+    checked: w.mine,
+    run: () => void A.switchToWindow(w.id),
+  }));
+}
+
+const renameItem = (): MenuItem => ({ label: "Rename window…", run: () => (overlay.value = { kind: "rename_window" }) });
+const newItem = (): MenuItem => ({ label: "New window", run: () => void A.newWindow() });
 
 function moreMenu(): MenuItem[] {
   const p = prefs.value;
   const shared = windowPrefs.value;
   return [
     ...(windowId.value !== null
-      ? [{ label: "Rename window…", run: () => (overlay.value = { kind: "rename_window" }) }, "sep" as const]
+      ? [
+        ...(windows.value.length > 1
+          ? [{ label: "Switch window", submenu: [...switchItems(), "sep" as const, newItem()] }]
+          : []),
+        renameItem(),
+        "sep" as const,
+      ]
       : []),
     {
       label: "Theme",
@@ -123,6 +143,7 @@ export function moveMenu(sid: number): MenuItem[] {
 
 export function WindowControls({ empty = false }: { empty?: boolean }) {
   const menuRef = useRef<HTMLButtonElement>(null);
+  const chipRef = useRef<HTMLButtonElement>(null);
   const status = connStatus.value;
   const me = windows.value.find((w) => w.id === windowId.value);
   const showWin = windowsSupported.value && !!me && windows.value.length > 1;
@@ -162,10 +183,12 @@ export function WindowControls({ empty = false }: { empty?: boolean }) {
       )}
       {showWin && me && (
         <button
+          ref={chipRef}
           type="button"
           class="win-chip"
-          data-tip="This window · click to rename"
-          onClick={() => (overlay.value = { kind: "rename_window" })}
+          aria-haspopup="menu"
+          data-tip="Switch or rename this window"
+          onClick={() => openMenuAt(chipRef.current!, [...switchItems(), "sep", renameItem(), newItem()], { alignRight: true, minWidth: 220 })}
         >
           {windowLabel(me)}
         </button>

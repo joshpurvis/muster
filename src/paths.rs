@@ -4,6 +4,7 @@
 //! - `MUSTER_RUNTIME_DIR` (default `$XDG_RUNTIME_DIR/muster`, fallback `~/.local/state/muster`):
 //!   `daemon.json`, lock file, daemon log.
 //! - `MUSTER_PORT` (default 7433; when unset and busy, a free port is picked).
+//! - `MUSTER_PANEL_PORT` (default the application port + 1; when unset and busy, a free port).
 
 use std::path::{Path, PathBuf};
 
@@ -39,14 +40,44 @@ pub fn runtime_dir() -> PathBuf {
 
 /// Port requested via `MUSTER_PORT`, if any. `Err` if set but unparsable.
 pub fn port_override() -> anyhow::Result<Option<u16>> {
-    match std::env::var("MUSTER_PORT") {
-        Ok(v) if !v.trim().is_empty() => {
-            Ok(Some(v.trim().parse().map_err(|_| {
-                anyhow::anyhow!("MUSTER_PORT is not a valid port: {v}")
-            })?))
+    env_port("MUSTER_PORT", std::env::var("MUSTER_PORT").ok())
+}
+
+/// Port requested for the panel server via `MUSTER_PANEL_PORT`, if any. `Err` if set but
+/// unparsable, or the application's own `port`.
+pub fn panel_port_override(port: u16) -> anyhow::Result<Option<u16>> {
+    panel_port(port, std::env::var("MUSTER_PANEL_PORT").ok())
+}
+
+/// Before a reload stops the backend on `port`, whose panels are on `panel_port`: would the next
+/// one, started with this environment, find its ports usable? A panel port of its own choosing
+/// always is; one named in `MUSTER_PANEL_PORT` must be free, or the one the backend gives up.
+pub fn check_ports(port: u16, panel_port: Option<u16>) -> anyhow::Result<()> {
+    if let Some(p) = port_override()?.filter(|p| *p != 0) {
+        anyhow::ensure!(p == port, "MUSTER_PORT is {p}, but the application port is pinned to {port}");
+    }
+    let requested = panel_port_override(port)?;
+    if let Some(p) = requested.filter(|p| *p != 0 && Some(*p) != panel_port) {
+        std::net::TcpListener::bind(("127.0.0.1", p))
+            .map_err(|e| anyhow::anyhow!("panel port {p} (MUSTER_PANEL_PORT) can't be used: {e}"))?;
+    }
+    Ok(())
+}
+
+fn env_port(var: &str, value: Option<String>) -> anyhow::Result<Option<u16>> {
+    match value {
+        Some(v) if !v.trim().is_empty() => {
+            Ok(Some(v.trim().parse().map_err(|_| anyhow::anyhow!("{var} is not a valid port: {v}"))?))
         }
         _ => Ok(None),
     }
+}
+
+fn panel_port(port: u16, value: Option<String>) -> anyhow::Result<Option<u16>> {
+    let requested = env_port("MUSTER_PANEL_PORT", value)?;
+    anyhow::ensure!(requested != Some(port),
+        "MUSTER_PANEL_PORT is {port}, the application's own port; panels need another one");
+    Ok(requested)
 }
 
 pub fn discovery_path() -> PathBuf {
@@ -215,6 +246,20 @@ pub fn token_eq(a: &str, b: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn port_overrides_are_ports_and_the_panels_is_never_the_applications() {
+        let v = |s: &str| Some(s.to_string());
+        assert_eq!(super::env_port("X", None).unwrap(), None);
+        assert_eq!(super::env_port("X", v(" ")).unwrap(), None);
+        assert_eq!(super::env_port("X", v(" 7433 ")).unwrap(), Some(7433));
+        assert_eq!(super::panel_port(7433, None).unwrap(), None);
+        assert_eq!(super::panel_port(7433, v("9001")).unwrap(), Some(9001));
+        for (value, why) in [("7433", "the application's own port"), ("70000", "not a valid port"), ("abc", "not a valid port")] {
+            let e = super::panel_port(7433, v(value)).unwrap_err().to_string();
+            assert!(e.starts_with("MUSTER_PANEL_PORT is") && e.contains(why), "{e}");
+        }
+    }
+
     #[test]
     fn launch_url_carries_window() {
         let d = super::Discovery {

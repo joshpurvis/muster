@@ -3,6 +3,7 @@ import {
   basename,
   confirmAfterFocus,
   confirmAfterUpsert,
+  displacedTitle,
   documentTitle,
   type JumpCandidate,
   jumpOrder,
@@ -24,6 +25,7 @@ import {
   tabText,
   taskLabel,
   upsertWindow,
+  windowChoices,
   windowIdOf,
   windowLabel,
   windowParam,
@@ -249,6 +251,15 @@ Deno.test("windowLabel and documentTitle", () => {
   assertEquals(documentTitle({ id: 2, name: "2" }, 0), "muster · 2");
   assertEquals(documentTitle({ id: 2, name: "review" }, 3), "(3) muster · review");
   assertEquals(documentTitle(null, 1), "(1) muster");
+});
+
+Deno.test("the standby title follows the window as it is now", () => {
+  const lost = { id: 1, name: "1" };
+  const now = (over: Partial<Win>) => ({ ...lost, open: true, ...over }) as Win;
+  assertEquals(displacedTitle(lost, now({})), "Window 1 is open elsewhere");
+  assertEquals(displacedTitle(lost, now({ name: "Checkout" })), "Checkout is open elsewhere");
+  assertEquals(displacedTitle(lost, now({ name: "Checkout", open: false })), "Checkout was closed elsewhere");
+  assertEquals(displacedTitle(lost, undefined), "Window 1 was closed elsewhere", "removed");
 });
 
 // ---------------- names ----------------
@@ -477,6 +488,16 @@ Deno.test("midTurn: an agent working, stuck or waiting on the user asks first; s
     assertEquals(midTurn(sess(1, 1, state)), false, `claude ${state}`);
     assertEquals(midTurn(sess(1, 1, state, 0, { kind: "codex" })), false, `codex ${state}`);
   }
+});
+
+Deno.test("windowChoices marks this window, and says what picking each other one does", () => {
+  const w = (id: number, name: string, open: boolean) => ({ id, name, open }) as Win;
+  const list = [w(1, "1", true), w(2, "Review", true), w(3, "3", false)];
+  const notes = (takeover: boolean) => windowChoices(list, 2, takeover).map((c) => [c.label, c.mine, c.note ?? ""]);
+  assertEquals(notes(true), [
+    ["Window 1", false, "open elsewhere · take over"], ["Review", true, ""], ["Window 3", false, "closed"],
+  ]);
+  assertEquals(notes(false)[0], ["Window 1", false, "open elsewhere"], "an older backend can't hand one over");
 });
 
 Deno.test("lostWindow: removed, or held by nobody, re-claims; other windows and held ones don't", () => {

@@ -681,7 +681,7 @@ pub struct InboxItem {
 pub const UI_PREFS_KEY: &str = "ui-prefs";
 
 /// Preferences every window shares, kept by the backend so a new native window knows them
-/// before it is built (`prefs.get` / `prefs.set`). Per-viewer prefs stay in localStorage.
+/// before it is built and a browser elsewhere starts with them (`prefs.get` / `prefs.set`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UiPrefs {
@@ -701,6 +701,10 @@ pub struct UiPrefs {
     /// Muster types automated messages into Antigravity agents and sessions (src/agy_switch.rs).
     /// Off by default, also for preferences saved before it existed; turned on only by the owner.
     pub antigravity_messaging: bool,
+    /// What each browser once kept to itself (theme, font size, hidden alerts, recent folders).
+    /// Always sent, `{}` until a page saves any.
+    #[serde(deserialize_with = "crate::viewer_prefs::lenient")]
+    pub viewer: crate::viewer_prefs::ViewerPrefs,
     /// Raised by every `prefs.set`, so a client can tell a stale reply from a newer change.
     pub revision: u64,
 }
@@ -708,7 +712,7 @@ pub struct UiPrefs {
 impl Default for UiPrefs {
     fn default() -> Self {
         Self { decorations: true, shell: None, cache_warn: true, cache_ttl: Default::default(), auto_reset: false,
-            antigravity_messaging: false, revision: 0 }
+            antigravity_messaging: false, viewer: Default::default(), revision: 0 }
     }
 }
 
@@ -723,8 +727,11 @@ pub struct UiPrefsChange {
     pub cache_ttl: Option<crate::cache::CacheTtlChange>,
     /// Only from a click in Muster's window (`rpc::dispatch_via`, `Via::Window`).
     pub auto_reset: Option<bool>,
-    /// Only through `agy_switch::set`: on takes the owner (`rpc::dispatch_via`).
+    /// Only through `agy_switch`: on takes the owner (`rpc::dispatch_via`).
     pub antigravity_messaging: Option<bool>,
+    pub viewer: Option<crate::viewer_prefs::ViewerPrefsChange>,
+    /// A browser's own earlier preferences: each is taken only if none was ever saved.
+    pub seed_viewer: Option<crate::viewer_prefs::ViewerPrefsChange>,
 }
 
 pub fn now_ms() -> i64 {

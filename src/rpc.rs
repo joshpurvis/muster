@@ -117,11 +117,12 @@ pub fn hello(hub: &Hub) -> Value {
         "addon_revision": addons.revision,
         "panel_origin": format!("http://127.0.0.1:{}", hub.panels.port.load(Ordering::Relaxed)),
         "cards": true,
-        "capabilities": {"cards": true},
+        "capabilities": {"cards": true, "window_takeover": true},
         "notes": crate::notes::list(hub).unwrap_or_default(),
         // How many closed tabs "Archived sessions" lists; absent from older backends.
         "ended_sessions": hub.ended_session_count().unwrap_or(0),
         "windows": hub.windows(),
+        "channel_folders": crate::channel_folders::get(hub),
         "home": crate::paths::home_dir().to_string_lossy(),
         "default_shell": crate::adapters::shell::user_shell(),
         "login_shell": crate::adapters::shell::fallback_shell(),
@@ -262,6 +263,10 @@ async fn dispatch_inner(hub: &Arc<Hub>, who: &Principal, method: &str, params: V
                     fields.remove("panel_origin");
                     fields.remove("notes");
                     fields.remove("ended_sessions");
+                    fields.remove("channel_folders");
+                    if let Some(prefs) = fields.get_mut("prefs").and_then(Value::as_object_mut) {
+                        prefs.remove("viewer");
+                    }
                 }
             }
             Ok(result)
@@ -591,7 +596,7 @@ async fn dispatch_inner(hub: &Arc<Hub>, who: &Principal, method: &str, params: V
                 // It names a program the backend runs: chosen on this computer only.
                 human_only(who, "prefs.set shell", &params)?;
             }
-            let mut p: UiPrefsChange = parse(params)?;
+            let p: UiPrefsChange = parse(params)?;
             // Muster restarting agents on its own: the owner's click in the window, either way.
             if p.auto_reset.is_some() && via != Via::Window {
                 return Err(RpcError(crate::auto_reset::BY_WINDOW.into()));
@@ -599,15 +604,12 @@ async fn dispatch_inner(hub: &Arc<Hub>, who: &Principal, method: &str, params: V
             // Turning it on: only the owner, shown by the connection (`owner_proof`: a click in
             // the window, which the WebSocket checks first, `by_window`); off from anywhere
             // (src/agy_switch.rs).
-            if let Some(on) = p.antigravity_messaging.take() {
-                if on {
-                    owner_proof(hub, who, via)
-                        .await
-                        .map_err(|why| RpcError(format!("{} ({why})", crate::agy_switch::ON_BY_OWNER)))?;
-                }
-                crate::agy_switch::set(hub, on, true)?;
+            if p.antigravity_messaging == Some(true) {
+                owner_proof(hub, who, via)
+                    .await
+                    .map_err(|why| RpcError(format!("{} ({why})", crate::agy_switch::ON_BY_OWNER)))?;
             }
-            to_value(hub.set_ui_prefs(p)?)
+            to_value(crate::agy_switch::set_prefs(hub, p, true)?)
         }
 
         "workspace.add" => {
@@ -760,6 +762,19 @@ async fn dispatch_inner(hub: &Arc<Hub>, who: &Principal, method: &str, params: V
             let p: P = parse(params)?;
             hub.reorder_channels(&p.ids)?;
             Ok(json!({}))
+        }
+        "channel.folders" => to_value(crate::channel_folders::get(hub)),
+        "channel.set_folders" => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct P {
+                folders: Vec<crate::channel_folders::ChannelFolder>,
+                /// The revision this list was made from (absent: replace whatever is there).
+                #[serde(default)]
+                revision: Option<u64>,
+            }
+            let p: P = parse(params)?;
+            to_value(crate::channel_folders::set(hub, p.folders, p.revision)?)
         }
         "channel.post" => {
             #[derive(Deserialize)]
@@ -1065,7 +1080,7 @@ async fn dispatch_inner(hub: &Arc<Hub>, who: &Principal, method: &str, params: V
                 layout: Value,
             }
             let p: P = parse(params)?;
-            hub.set_window_layout(p.id, p.layout)?;
+            hub.set_window_layout(p.id, p.layout, ws_conn())?;
             Ok(json!({}))
         }
         "window.focused" => {
@@ -2049,13 +2064,16 @@ pub async fn approve_from_window(hub: &Arc<Hub>, who: &Principal, conn: u64, lin
     Ok(crate::schedules::approve(hub, p.id, p.seen)?)
 }
 
-/// Whether a connection gets `ev`: `own_device` is the paired device it belongs to, None for the
-/// desktop client token. Named agents, schedules, panels and notes aren't on the phone (no
-/// agent.*, panel.* or note.* method is either; docs/ANDROID.md); a phone's alert status
-/// (`push_changed`) goes to that phone only, never to other phones or the desktop.
-fn forwarded(own_device: Option<i64>, ev: &ServerEvent) -> bool {
-    if let ServerEvent::PushChanged { device_id } = ev {
-        return own_device == Some(*device_id);
+/// Whether connection `conn` gets `ev`: `own_device` is the paired device it belongs to, None for
+/// the desktop client token. Named agents, schedules, panels, notes and channel folders aren't on
+/// the phone (no agent.*, panel.* or note.* method is either; docs/ANDROID.md); a phone's alert
+/// status (`push_changed`) goes to that phone only, never to other phones or the desktop, and
+/// `window_taken` only to the connection that lost its window.
+fn forwarded(conn: u64, own_device: Option<i64>, ev: &ServerEvent) -> bool {
+    match ev {
+        ServerEvent::PushChanged { device_id } => return own_device == Some(*device_id),
+        ServerEvent::WindowTaken { conn: lost, .. } => return conn == *lost,
+        _ => {}
     }
     own_device.is_none()
         || !matches!(
@@ -2067,6 +2085,7 @@ fn forwarded(own_device: Option<i64>, ev: &ServerEvent) -> bool {
             | ServerEvent::AddonsChanged { .. }
             | ServerEvent::NoteUpserted(_) | ServerEvent::NoteRemoved { .. }
             | ServerEvent::QuestionUpserted(_) | ServerEvent::PrUpserted(_) | ServerEvent::CardUpserted(_)
+            | ServerEvent::ChannelFoldersChanged(_)
         )
 }
 
@@ -2391,6 +2410,16 @@ enum Link {
     Ws { conn: u64, link: WsLink },
 }
 
+/// The WebSocket connection this call came in on; None over HTTP (the CLI) or from Muster itself.
+fn ws_conn() -> Option<u64> {
+    LINK.try_with(|link| match link {
+        Link::Ws { conn, .. } => Some(*conn),
+        Link::Http(_) => None,
+    })
+    .ok()
+    .flatten()
+}
+
 /// Is this call the owner's own, shown by its connection: a click in Muster's window
 /// (`from_window`), or the CLI in a terminal outside every Muster session (`owner_terminal`)?
 /// Leaving out `from_session` shows nothing: any program inside a session can leave it out.
@@ -2579,9 +2608,13 @@ pub async fn ws_session(socket: WebSocket, hub: Arc<Hub>, who: Principal, link: 
         let out = out_tx.clone();
         let mut rx = hub.subscribe();
         tokio::spawn(async move {
-            let forward = |ev: ServerEvent| {
-                if !forwarded(own_device, &ev) {
+            let forward = |mut ev: ServerEvent| {
+                if !forwarded(conn, own_device, &ev) {
                     return None;
+                }
+                // As in its `hello`: the desktop's recent folders aren't the phone's.
+                if let (Some(_), ServerEvent::PrefsChanged(p)) = (own_device, &mut ev) {
+                    p.viewer = Default::default();
                 }
                 serde_json::to_string(&ev).ok().map(|t| Message::Text(t.into()))
             };
@@ -2882,16 +2915,20 @@ async fn handle_request(
             struct P {
                 #[serde(default)]
                 id: Option<WindowId>,
-                /// The page's own id (random per page load): only the same page takes a window
-                /// another connection holds (`Hub::claim_window_for`).
+                /// The page's own id (random per page load): without `force`, only the same page
+                /// takes a window another connection holds (`Hub::claim_window_for`).
                 #[serde(default)]
                 page: Option<String>,
+                /// Take window `id` from the page that shows it. Heeded only with a `page` that
+                /// counts (below), so a script can never put a page out of its window.
+                #[serde(default)]
+                force: bool,
             }
             // Through the response queue, after the events it emits.
             let r = parse::<P>(req.params).and_then(|p| {
                 // Only a page of Muster's UI keeps others out of its window (`claim_window_for`).
                 let page = p.page.filter(|s| link.ui_origin && !s.is_empty() && s.len() <= 128);
-                to_value(hub.claim_window_for(conn, p.id, page.as_deref())?)
+                to_value(hub.claim_window_for(conn, p.id, page.as_deref(), p.force)?)
             });
             let _ = resp.send(Message::Text(response(&req.id, r).to_string().into())).await;
         }
@@ -3163,12 +3200,17 @@ mod tests {
     #[test]
     fn a_phones_alert_status_goes_to_that_phone_only() {
         let ev = ServerEvent::PushChanged { device_id: 4 };
-        assert!(forwarded(Some(4), &ev));
-        assert!(!forwarded(Some(5), &ev), "another phone");
-        assert!(!forwarded(None, &ev), "the desktop");
+        assert!(forwarded(1, Some(4), &ev));
+        assert!(!forwarded(1, Some(5), &ev), "another phone");
+        assert!(!forwarded(1, None, &ev), "the desktop");
         let note = ServerEvent::NoteRemoved { id: 1 };
-        assert!(forwarded(None, &note) && !forwarded(Some(4), &note));
-        assert!(forwarded(Some(4), &ServerEvent::SessionRemoved { id: 1 }));
+        assert!(forwarded(1, None, &note) && !forwarded(1, Some(4), &note));
+        let taken = ServerEvent::WindowTaken { id: 1, conn: 7 };
+        assert!(forwarded(7, None, &taken) && !forwarded(8, None, &taken), "only the connection that lost it");
+        assert_eq!(serde_json::to_value(&taken).unwrap(), json!({"event": "window_taken", "data": {"id": 1}}));
+        let folders = ServerEvent::ChannelFoldersChanged(Default::default());
+        assert!(forwarded(1, None, &folders) && !forwarded(1, Some(4), &folders));
+        assert!(forwarded(1, Some(4), &ServerEvent::SessionRemoved { id: 1 }));
     }
 
     /// A hub with workspace 1, channel 1 and exited sessions 1 (shell), 2 (claude), 3 (codex),
@@ -3246,8 +3288,8 @@ mod tests {
         assert_eq!(err.to_string(), crate::addon::NOT_ALLOWED);
         let err = crate::addon::message(&hub, "counter", "http://localhost:5173", "alpha", "hello".into()).await.unwrap_err();
         assert_eq!(err.to_string(), crate::addon::NOT_SENT);
-        assert!(forwarded(None, &ServerEvent::AddonsChanged {}));
-        assert!(!forwarded(Some(1), &ServerEvent::AddonsChanged {}));
+        assert!(forwarded(1, None, &ServerEvent::AddonsChanged {}));
+        assert!(!forwarded(1, Some(1), &ServerEvent::AddonsChanged {}));
         let list = call(&hub, "addon.list", json!({})).await.unwrap();
         assert_eq!(list["revision"], hello(&hub)["addon_revision"]);
         assert_eq!(list["addons"], hello(&hub)["addons"]);
@@ -3838,7 +3880,7 @@ mod tests {
         let mut rx = hub.subscribe();
         let ttl = json!({"claude": 60, "claude_openrouter": 5, "codex_chatgpt": 0, "codex_openrouter": 30, "antigravity": 60});
         let prefs = |d: bool, r: u64| json!({"decorations": d, "cache_warn": true, "cache_ttl": ttl, "auto_reset": false,
-            "antigravity_messaging": false, "revision": r});
+            "antigravity_messaging": false, "viewer": {}, "revision": r});
         assert_eq!(call(&hub, "prefs.get", json!({})).await.unwrap(), prefs(true, 0));
         let set = prefs(false, 1);
         assert_eq!(call(&hub, "prefs.set", json!({"decorations": false})).await.unwrap(), set);
@@ -3858,6 +3900,159 @@ mod tests {
         for bad in [json!({"claude": 1441}), json!({"gemini": 5}), json!({"claude": -1}), json!({"antigravity": 1441})] {
             assert!(call(&hub, "prefs.set", json!({"cache_ttl": bad})).await.is_err(), "{bad}");
         }
+    }
+
+    #[tokio::test]
+    async fn viewer_prefs_are_shared_seeded_once_and_bounded() {
+        let (hub, _st) = fixture();
+        let mut rx = hub.subscribe();
+        // A new browser changes one setting before the one with years of them connects.
+        let p = call(&hub, "prefs.set", json!({"viewer": {"theme": "light"}})).await.unwrap();
+        assert_eq!(p["viewer"], json!({"theme": "light"}));
+        let p = call(&hub, "prefs.set", json!({"seed_viewer": {"theme": "dark", "font_size": 16, "hidden_runs": {"4": -1700000000000i64}}}))
+            .await.unwrap();
+        let seeded = json!({"theme": "light", "font_size": 16, "hidden_runs": {"4": -1700000000000i64}});
+        assert_eq!(p["viewer"], seeded, "only what was never saved");
+        assert_eq!(drain(&mut rx, "prefs_changed").last().unwrap()["viewer"], seeded);
+        assert_eq!(call(&hub, "hello", json!({})).await.unwrap()["prefs"]["viewer"], seeded);
+        // A bad write is refused whole, and leaves the settings sent with it alone too.
+        for bad in [json!({"font_size": 99}), json!({"theme": "blue"}), json!({"recent": vec!["x"; 51]}), json!({"nope": 1})] {
+            for field in ["viewer", "seed_viewer"] {
+                assert!(call(&hub, "prefs.set", json!({"decorations": false, field: bad})).await.is_err(), "{field}: {bad}");
+            }
+        }
+        let now = call(&hub, "prefs.get", json!({})).await.unwrap();
+        assert_eq!((now["viewer"].clone(), now["decorations"].clone(), now["revision"].clone()), (seeded, json!(true), json!(2)));
+        // The guarded settings stay guarded beside viewer ones.
+        let viewer = json!({"theme": "system"});
+        assert!(call(&hub, "prefs.set", json!({"viewer": viewer, "auto_reset": true})).await.is_err());
+        assert!(call(&hub, "prefs.set", json!({"viewer": viewer, "antigravity_messaging": true})).await.is_err());
+        assert!(call(&hub, "prefs.set", json!({"viewer": viewer, "shell": "sh", "from_session": 2})).await.is_err());
+        assert_eq!(call(&hub, "prefs.get", json!({})).await.unwrap()["revision"], 2);
+        // A phone gets the shared settings, never the desktop's recent folders and the like.
+        let phone = dispatch(&hub, &Principal::Device { id: 1 }, "hello", json!({})).await.map_err(|e| e.0).unwrap();
+        assert!(phone["prefs"]["decorations"].is_boolean() && phone["prefs"].get("viewer").is_none());
+        assert!(phone.get("channel_folders").is_none());
+    }
+
+    #[tokio::test]
+    async fn a_refused_change_leaves_antigravity_messaging_alone() {
+        let (hub, _st) = fixture();
+        crate::agy_switch::set(&hub, true, true).unwrap();
+        let before = call(&hub, "prefs.get", json!({})).await.unwrap();
+        let mut rx = hub.subscribe();
+        for bad in [
+            json!({"viewer": {"font_size": 25}}), json!({"seed_viewer": {"font_size": 25}}),
+            json!({"shell": "no-such-shell-xyz"}), json!({"cache_ttl": {"claude": 99999}}),
+        ] {
+            let mut change = bad.clone();
+            change["antigravity_messaging"] = json!(false);
+            change["decorations"] = json!(false);
+            assert!(call(&hub, "prefs.set", change).await.is_err(), "{bad}");
+            assert_eq!(call(&hub, "prefs.get", json!({})).await.unwrap(), before, "{bad}");
+            assert!(crate::agy_switch::on(&hub));
+        }
+        assert!(rx.try_recv().is_err(), "nothing changed, so nobody is told anything");
+        // Accepted, the switch and the rest are one change.
+        let now = call(&hub, "prefs.set", json!({"antigravity_messaging": false, "viewer": {"font_size": 24}})).await.unwrap();
+        assert_eq!((&now["antigravity_messaging"], &now["viewer"]["font_size"]), (&json!(false), &json!(24)));
+        assert_eq!(now["revision"].as_i64(), before["revision"].as_i64().map(|r| r + 1));
+        assert_eq!(drain(&mut rx, "prefs_changed"), [now]);
+    }
+
+    #[tokio::test]
+    async fn channel_folders_are_shared_and_a_stale_change_is_refused() {
+        let (hub, _st) = fixture();
+        let mut rx = hub.subscribe();
+        assert_eq!(call(&hub, "hello", json!({})).await.unwrap()["channel_folders"], json!({"folders": [], "revision": 0}));
+        let work = json!([{"id": 1, "name": "Work", "collapsed": false, "members": [1, 1, 99]}]);
+        let saved = json!({"folders": [{"id": 1, "name": "Work", "collapsed": false, "members": [1]}], "revision": 1});
+        assert_eq!(call(&hub, "channel.set_folders", json!({"folders": work, "revision": 0})).await.unwrap(), saved);
+        assert_eq!(drain(&mut rx, "channel_folders_changed"), std::slice::from_ref(&saved));
+        assert_eq!(call(&hub, "hello", json!({})).await.unwrap()["channel_folders"], saved);
+        // The same list again: no new revision and no event.
+        assert_eq!(call(&hub, "channel.set_folders", json!({"folders": work, "revision": 1})).await.unwrap(), saved);
+        // Made from an older list: refused, so the other window's change isn't lost. A page that
+        // missed that change reads the list as it is now.
+        let e = call(&hub, "channel.set_folders", json!({"folders": [], "revision": 0})).await.unwrap_err();
+        assert_eq!(e, crate::channel_folders::CHANGED);
+        assert_eq!(call(&hub, "channel.folders", json!({})).await.unwrap(), saved);
+        assert!(call(&hub, "channel.set_folders", json!({"folders": [{"id": 0, "name": "x"}]})).await.is_err());
+        assert!(drain(&mut rx, "channel_folders_changed").is_empty());
+        // An archived channel leaves its folder, which stays.
+        call(&hub, "channel.archive", json!({"id": 1})).await.unwrap();
+        assert_eq!(call(&hub, "hello", json!({})).await.unwrap()["channel_folders"]["folders"][0]["members"], json!([]));
+    }
+
+    /// `window.claim` as a WebSocket sends it, on connection `conn`: the window's id.
+    async fn claim(hub: &Arc<Hub>, conn: u64, ui_origin: bool, params: Value) -> i64 {
+        let link = WsLink { ui_origin, peer: None, server: None };
+        let (out, _outbox) = mpsc::channel(8);
+        let (resp, mut replies) = mpsc::channel(8);
+        let req = serde_json::from_value(json!({"id": 1, "method": "window.claim", "params": params})).unwrap();
+        handle_request(hub, &Principal::Local, conn, &link, req, &out, &resp, &Default::default()).await;
+        let Some(Message::Text(text)) = replies.recv().await else { panic!("no reply") };
+        let reply: Value = serde_json::from_str(text.as_str()).unwrap();
+        reply["result"]["id"].as_i64().unwrap_or_else(|| panic!("{reply}"))
+    }
+
+    #[tokio::test]
+    async fn only_a_page_of_the_ui_can_force_a_window_from_another() {
+        let (hub, _st) = fixture();
+        assert_eq!(claim(&hub, 1, true, json!({"id": 1, "page": "desk"})).await, 1);
+        let mut rx = hub.subscribe();
+        // A script (no Origin of the UI), a page without a usable id, and a passive claim.
+        for (ui_origin, params) in [
+            (false, json!({"id": 1, "page": "script", "force": true})),
+            (true, json!({"id": 1, "force": true})),
+            (true, json!({"id": 1, "page": "", "force": true})),
+            (true, json!({"id": 1, "page": "x".repeat(129), "force": true})),
+            (true, json!({"id": 1, "page": "laptop"})),
+            (true, json!({"id": 1, "page": "laptop", "force": false})),
+        ] {
+            assert_ne!(claim(&hub, 2, ui_origin, params.clone()).await, 1, "{ui_origin} {params}");
+        }
+        assert!(hub.holds_window(1) && drain(&mut rx, "window_taken").is_empty());
+        assert_eq!(claim(&hub, 2, true, json!({"id": 1, "page": "laptop", "force": true})).await, 1);
+        assert!(hub.holds_window(2) && !hub.holds_window(1));
+        assert_eq!(drain(&mut rx, "window_taken"), [json!({"id": 1})]);
+    }
+
+    /// The desk's page sent a layout just before the laptop took the window (or held one back
+    /// while it was disconnected); it reaches the backend after the takeover.
+    #[tokio::test]
+    async fn a_layout_from_a_connection_that_lost_the_window_is_refused() {
+        let (hub, _st) = fixture();
+        let (link, _w) = window_link();
+        let save = async |conn: u64, layout: &str| {
+            let r = ws_call(&hub, conn, &link, "window.set_layout", json!({"id": 1, "layout": {"from": layout}})).await;
+            r["error"]["message"].as_str().map(str::to_owned)
+        };
+        let stored = || hub.window(1).unwrap().layout.unwrap()["from"].as_str().unwrap().to_owned();
+        assert_eq!(claim(&hub, 1, true, json!({"id": 1, "page": "desk"})).await, 1);
+        assert_eq!(save(1, "desk").await, None);
+        assert_eq!(claim(&hub, 2, true, json!({"id": 1, "page": "laptop", "force": true})).await, 1);
+        assert_eq!(save(2, "laptop").await, None);
+        for conn in [1, 3] {
+            assert!(save(conn, "desk, late").await.is_some_and(|e| e.contains("open in another Muster window")), "{conn}");
+            assert_eq!(stored(), "laptop");
+        }
+        // The desk reconnected as another connection and was given another window.
+        assert_ne!(claim(&hub, 3, true, json!({"id": 1, "page": "desk"})).await, 1);
+        assert!(save(3, "desk, queued").await.is_some());
+        assert_eq!(stored(), "laptop");
+        // Taken back, it saves again, and the laptop doesn't.
+        assert_eq!(claim(&hub, 3, true, json!({"id": 1, "page": "desk", "force": true})).await, 1);
+        assert_eq!(save(3, "desk again").await, None);
+        assert!(save(2, "laptop, late").await.is_some());
+        assert_eq!(stored(), "desk again");
+        // The CLI (no WebSocket) sets a layout as before.
+        call(&hub, "window.set_layout", json!({"id": 1, "layout": {"from": "cli"}})).await.unwrap();
+        assert!(http(&hub, None, "window.set_layout", json!({"id": 1, "layout": {"from": "cli"}})).await.get("error").is_none());
+        assert_eq!(stored(), "cli");
+        // Nobody holds it: any connection may, as before.
+        hub.release_windows(3);
+        assert_eq!(save(2, "script").await, None);
     }
 
     #[tokio::test]

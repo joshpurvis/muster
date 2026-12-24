@@ -59,10 +59,13 @@ the rows add tab counts and, where applicable, elapsed time, the agent's `cold` 
 **Organize channels.** Use the folder icon beside Channels or **New folder…** in the menu.
 Drag a channel above or below another channel, onto a folder to put it last, or onto **Unfiled**
 to take it back out. Escape cancels a drag. The channel menu also offers **Move up**, **Move down**
-and **Move to folder**. Use a folder's menu to rename, reorder or remove it. Removing it leaves
-its channels under Unfiled. Folders are one level deep and saved with the window, including which
-ones are closed. Channel order still uses the shared saved order. Filing a channel leaves its
-working directory, worktree and tabs alone.
+and **Move to folder**. If another window has just removed that folder, the channel stays where it is and
+a message says so. Use a folder's menu to rename, reorder or remove it. Removing it leaves
+its channels under Unfiled. Folders are one level deep and shared by every window, including which
+ones are closed, like the channel order; a change shows in the other windows at once. A window
+leaves out a folder whose channels are all in other windows (**Move to folder** still lists it), and
+one without channels shows only folders made in it. Filing a channel leaves its working directory,
+worktree and tabs alone.
 
 Click a folder to expand or collapse it, or focus it and use Right or Left. A closed folder
 shows activity or requests for attention in its channels. Jumping to another channel opens its folder.
@@ -177,8 +180,9 @@ launch offers Try again. Archiving the channel stops its drawer shell along with
   closes. `+` at the end of each strip opens a new tab in that group (selected channel, last agent kind); `▾` next to it:
   New channel…, New worktree channel, New terminal in this channel, and Claude / Codex / Shell / Antigravity.
 - The **top-right group's** strip ends with the window controls: Split right `◫`, Split down
-  `⊟` (acting on the focused group), a chip naming the window (only with 2+ windows; click
-  renames), Jump `🔍 Ctrl Space`, and `⋯` (Rename window…, Theme ▸, Status line, Codex model…
+  `⊟` (acting on the focused group), a chip naming the window (only with 2+ windows; its menu
+  switches windows, see "Windows"), Jump `🔍 Ctrl Space`, and `⋯` (Switch window ▸ with 2+ windows,
+  Rename window…, Theme ▸, Status line, Codex model…
   (a model slug such as `gpt-6.3-astra` that new Codex tabs start with as `--model`, kept on their
   restarts; named agents keep their own model; also in the palette), Terminal gets Alt keys, Jump focuses the other window, System title bar (native window only), Command
   palette, Keyboard shortcuts, then Reload window, Close window, Restart Muster…, Shut down Muster…), plus a
@@ -609,8 +613,8 @@ waiting for input, stuck or in error past `SessionInfo.cache_cold_at` (see docs/
   and turns grey at 60 minutes. Resuming keeps the clock. Starting a new conversation clears it.
 - **Start fresh** (named agents only): the agent's Start fresh, a new conversation, for when the
   old context isn't needed.
-- **×** dismisses the bar for this idle period only (per viewer, kept in localStorage across
-  reloads): once a later turn ends and goes cold too, it comes back.
+- **×** dismisses the bar for this idle period only (per viewer, in every window
+  and browser): once a later turn ends and goes cold too, it comes back.
 - It never takes the keyboard: its buttons don't take focus when pressed and the terminal keeps
   it. A polite live region inside it says once per idle period (not on each tab switch, and
   without the ticking time) "<agent>: the prompt cache has likely expired, so the next turn
@@ -697,7 +701,7 @@ docs/PROTOCOL.md "Updates and window preferences"), in this order:
 
 When the backend and the UI both changed, the backend banner comes first and the UI banner shows
 after the restart. The banner is hidden while a dialog is open, and has its own polite live
-region (apart from the toasts' status region) that announces each update once. `×` dismisses that update (per viewer, in localStorage) until a different one
+region (apart from the toasts' status region) that announces each update once. `×` dismisses that update (per viewer) until a different one
 of the same kind arrives; the next waiting update shows meanwhile.
 
 If a backend restart changes the panel-server origin, this slot instead shows “Muster's backend
@@ -776,7 +780,7 @@ dialog has it, then Cancel and one primary button.
   last). `>` switches to commands (Ctrl+Shift+P opens with `>`), and every command lists its
   shortcut. Choosing a tab in another window **pulls it into this window's focused group**
   (`session.set_window`) by default. The setting "Jump focuses the other window" (palette or `⋯`,
-  stored in localStorage) makes it call `window.raise` instead, falling back to pulling when
+  a viewer preference) makes it call `window.raise` instead, falling back to pulling when
   that returns `raised: false`. Raising doesn't select the tab over there (there is no RPC for
   that).
 - **New channel…** (Alt+Shift+N): opens a separate workspace. Folder first and large (path
@@ -798,6 +802,7 @@ dialog has it, then Cancel and one primary button.
   there would close them. Picking a folder from the switcher follows the same rule. Ctrl+Shift+N skips the dialog (see Worktrees). It has no model choice, so
   no provider choice either: running on OpenRouter is a named agent's setting (below).
 - **Rename window…** (palette, `⋯`, the window chip): a small dialog; the title follows.
+- **Switch window…** (palette, `⋯`, the window chip): see "Windows".
 - **Permissions** opens from the tab menu, the shield icon or the palette. The shield (amber globe or shield for elevated permissions, red warning shield for full access or bypass) shows only on the focused tab: a channel's permissions are the same on all its tabs. New channels and agents start Claude and Antigravity in **Auto**. Claude checks actions before running them. Choose **Your default** to use the account’s Claude Code setting. Changes apply at the next launch.
 - **New agent / Edit agent** and the **message** overlay: see "Agents in the sidebar".
 - **Shortcuts sheet** (Alt+/ or F1). Context menus are custom and keyboard navigable. Toasts sit
@@ -1151,6 +1156,25 @@ on each explicit rename, as long as muster created the branch and it has no upst
   tabs), else a new empty window. `muster open [path] [--window N]` opens a window on a folder
   (a new tab there) or reclaims window N.
 - The window keeps its number in `sessionStorage`, so a reload reclaims the same window.
+- **Switch windows in place.** The window chip's menu and `⋯` ▸ **Switch window** list every window:
+  this one checked, others marked "open elsewhere · take over" or "closed". The palette ("Switch to
+  Window 2") lists only the others, with the same marks. Choosing one shows it here, with its tabs and
+  layout. The chip's menu also has **Rename window…** and **New window**.
+- **Take over a window open elsewhere**, for example the desktop's from a laptop's browser over SSH.
+  Choosing it moves it here in one click. The page that had it shows "Window 1 is open elsewhere"
+  with **Take back Window 1** and **Open another window** (`components/Displaced.tsx`). Until one is
+  clicked, that page detaches its terminals, so the two never fight over a terminal's size, and
+  neither saves a layout nor claims a window, also after a reconnect. Shortcuts are off and the dialog has the
+  focus, not a button, so a key meant for a terminal can't take the window back. When the other page
+  lets the window go, the heading says it was closed elsewhere; the page's title says the same. Only a click takes a window over: a
+  page that asks for a window another page shows (`#window=1`, a reload, a reconnect) still gets
+  another one, and its toast offers **Take over Window 1**.
+- **SSH from another computer.** Forward two ports, Muster's and its panels', each to the same number.
+  With the default ports: `ssh -L 7433:127.0.0.1:7433 -L 7434:127.0.0.1:7434 <host>`, then open the
+  link `muster url` prints there. The host can use other ports: `port` and `panel_port` in its
+  `daemon.json` (`$XDG_RUNTIME_DIR/muster/`) say which. If the page loads but panels stay empty, compare
+  `panel_port`: it follows `MUSTER_PANEL_PORT`, else it is `port` + 1, else, while another program has
+  that one, a free port that changes with each start.
 - `document.title` = `muster · <window name>` with a `(N) ` prefix when N sessions in this window
   need you. The native window mirrors the document title, and the WM helpers find windows by
   this title.
@@ -1216,7 +1240,8 @@ Enable **Terminal gets Alt keys** to use Antigravity’s Alt+J shortcut in its f
   (created if missing). A claim answered with another window than the one asked for (another page
   shows it, as an old window that reconnects after `muster stop` and `muster`) switches to that
   window with a toast: "Window 1 is open in another Muster window, so this one shows Window 2
-  now."
+  now.", with **Take over Window 1** where the backend can hand it over. `window_taken` puts this
+  page on its standby screen (see "Windows").
 - Daemons without windows (hello has no `windows`): every session is a tab of this window, in
   task `sort_order`; the layout is kept in memory only; window UI (window chip, Move to window,
   Jump focuses the other window, Rename window) is hidden; new tabs send the folder name as
@@ -1227,10 +1252,13 @@ Enable **Terminal gets Alt keys** to use Antigravity’s Alt+J shortcut in its f
   (else an error toast). Without `window.set_layout` the layout isn't saved (a reload rebuilds
   one group per channel). Durable empty channels require the matching protocol 2 backend.
 - Desktop notifications (daemon, `notify.rs`) are unchanged.
-- Per-viewer prefs in `localStorage` (try/catch): font size, theme, last agent kind, recent
+- Per-viewer prefs, kept by the backend (`prefs.viewer`) and shared by every window and browser: font size, theme, last agent kind, recent
   folders, Jump recency, status line on/off, the Codex model for new tabs, "Terminal gets Alt keys", "Jump focuses the other
-  window", the sidebar's message log expanded or not, the failed runs hidden from Needs you, the active tab per window, and the
-  dismissed updates. The system title bar is shared by every window and kept by the backend.
+  window", the sidebar's message log expanded or not, the failed runs hidden from Needs you, the
+  Usage card and the accounts hidden in it, and the dismissed updates and cold cache bars.
+  `localStorage` (try/catch) mirrors them, for the first paint and for older backends. The first page
+  that connects with preferences of its own saves them; from then on the backend's win, so a new
+  browser starts with them (`web/src/viewer_prefs.ts`).
 - `window.focused` is called on window focus and right after a claim when the page has focus.
 - Performance: batch output per animation frame per terminal. Never re-render the Preact tree on
   output bytes.

@@ -2,7 +2,7 @@
 // binary, makes a temp dir and passes scoped Deno permissions:
 //   deno run --allow-net=127.0.0.1 --allow-read=<tmp>,<bin> --allow-write=<tmp> \
 //            --allow-run=<bin>,git,python3,unshare,openssl scripts/smoke.ts <tmp> <bin>
-// The panel proxy gets an ephemeral loopback port. Python reads the fixture SQLite DB and
+// The panel server gets the next port (a free one when that is taken). Python reads the fixture SQLite DB and
 // lists command lines (no push endpoint or signed token may be on one); openssl makes the
 // phone-alerts fake push service's certificate.
 // Never uses port 7433 or the default data dirs.
@@ -28,7 +28,18 @@ const ENV = {
   MUSTER_ANTIGRAVITY_GUARDS: "off",
   // No desktop notifications from the test daemon (schedule alerts would reach the real desktop).
   MUSTER_NO_NOTIFY: "1",
+  MUSTER_PANEL_PORT: "",
 };
+
+/** The port after the daemon's is free, so its panel server takes it. */
+const nextFree = PORT < 65535 && await (async () => {
+  try {
+    Deno.listen({ hostname: "127.0.0.1", port: PORT + 1 }).close();
+    return true;
+  } catch {
+    return false;
+  }
+})();
 
 let passed = 0;
 function ok(cond: unknown, what: string): void {
@@ -488,6 +499,7 @@ done
   await Deno.remove(`${ch.cwd}/smoke-shot.png`);
   const proxyOrigin = hello.panel_origin;
   ok(proxyOrigin === `http://127.0.0.1:${JSON.parse(await Deno.readTextFile(`${RUNTIME}/daemon.json`)).panel_port}` && !proxyOrigin.endsWith(`:${PORT}`), "discovery and hello agree on a separate panel origin");
+  if (nextFree) ok(proxyOrigin === `http://127.0.0.1:${PORT + 1}`, "the panel server takes the port after the application's");
   const proxy = await fetch(`${proxyOrigin}/proxy`);
   const proxyHtml = await proxy.text();
   ok(proxy.status === 200 && proxy.headers.get("content-security-policy")?.includes("connect-src 'none'") && !proxyHtml.includes(d.token) && !proxy.headers.has("set-cookie"), "proxy has CSP and no client token or cookies");
@@ -1126,7 +1138,8 @@ done
   ok(c.terminal(sid).includes("BG-GONE1"), "background job of an exited shell killed by session.kill");
 
   // --- clean backend shutdown also preserves terminals
-  const beforeCleanStop = (await c.call("hello")).sessions.find((x: Json) => x.id === sid);
+  h = await c.call("hello");
+  const beforeCleanStop = { panel_origin: h.panel_origin, session: h.sessions.find((x: Json) => x.id === sid) };
   // An open window across the restart (`muster stop`, then `muster`): the old window keeps
   // retrying and reconnects beside the new one. A click in the new one must still count.
   const uiOrigin = `http://127.0.0.1:${PORT}`;
@@ -1193,13 +1206,27 @@ done
     await page.open();
     ok((await page.call("window.claim", { id: scriptWin, page: "smoke-page" })).id === scriptWin,
       "a script's window claim can't keep a page of Muster's UI out of that window");
+    // Taking a window over: only with a page of the UI's click (`force` and a page id), and only
+    // the page that loses the window hears it.
+    const takenFrom = (w: Client) => w.events.filter((e) => e.event === "window_taken").map((e) => e.data.id);
+    ok((await noOrigin.call("window.claim", { id: heldWin, page: "smoke-script", force: true })).id !== heldWin,
+      "a script can't force a page out of its window");
+    ok((await page.call("window.claim", { id: heldWin, force: true })).id !== heldWin, "nor can a claim without a page id");
+    ok((await page.call("window.claim", { id: heldWin, page: "smoke-page", force: true })).id === heldWin, "a page takes over a window another page shows");
+    await waitFor("window_taken", () => Promise.resolve(takenFrom(again).length > 0));
+    ok(takenFrom(again).join() === String(heldWin) && [page, noOrigin, c].every((w) => !takenFrom(w).length),
+      "only the page that lost the window hears window_taken");
+    ok((await clickIn(again)).includes("holds no window") && (await clickIn(page)).includes("no question"),
+      "clicks count in the page that took the window, not in the one that lost it");
+    ok((await again.call("window.claim", { id: heldWin, page: "smoke-new", force: true })).id === heldWin, "and it is taken back the same way");
     noOrigin.close();
     page.close();
     again.close();
   }
   h = await c.call("hello");
+  if (nextFree) ok(h.panel_origin === beforeCleanStop.panel_origin, "a restart keeps the panel port, so an SSH tunnel to it still works");
   s = h.sessions.find((x: Json) => x.id === sid);
-  ok(s.state !== "exited" && s.pid === beforeCleanStop.pid, "after clean backend stop: original terminal process survives");
+  ok(s.state !== "exited" && s.pid === beforeCleanStop.session.pid, "after clean backend stop: original terminal process survives");
 
   // archive with worktree removal (branch kept)
   await c.call("channel.archive", { id: ch.id, remove_worktree: true });

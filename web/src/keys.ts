@@ -9,6 +9,7 @@ import {
   confirmClose,
   daemonRestarting,
   daemonStopped,
+  displaced,
   lifecycleChecking,
   focusedSession,
   focusedTabId,
@@ -24,6 +25,7 @@ import {
   toast,
   windowId,
   windowPrefs,
+  windows,
   windowsSupported,
 } from "./state.ts";
 import { hasTerminalFocus, setShortcutMatcher } from "./terms.ts";
@@ -399,6 +401,13 @@ export const commands: Command[] = [
     run: () => A.approveFocused("deny"),
   },
   {
+    id: "switch-window",
+    title: "Switch window…",
+    group: "Window",
+    enabled: () => windowId.value !== null && windows.value.length > 1,
+    run: () => A.openJump(">Switch to "),
+  },
+  {
     id: "rename-window",
     title: "Rename window…",
     group: "Window",
@@ -704,6 +713,7 @@ function overlayAllows(b: Binding): boolean {
   // Muster is restarting or shut down, or a confirmed Restart or Shut down is still being
   // checked: no shortcut may act (one would reach a later backend, or none, or replace the
   // dialog of a request that can't be withdrawn). The screen shown has nothing a shortcut drives.
+  // Nor has the standby screen of a page whose window another page took over.
   if (lifecycleBusy()) return false;
   const o = overlay.value;
   if (!o) return true;
@@ -711,9 +721,10 @@ function overlayAllows(b: Binding): boolean {
   return ["jump", "palette", "shortcuts"].includes(b.cmd.id);
 }
 
-/** A restart or shutdown is confirmed (being checked) or under way. */
+/** A restart or shutdown is confirmed (being checked) or under way, or this page is without a window. */
 function lifecycleBusy(): boolean {
-  return lifecycleChecking.value !== null || daemonRestarting.value !== null || daemonStopped.value;
+  return lifecycleChecking.value !== null || daemonRestarting.value !== null || daemonStopped.value ||
+    displaced.value !== null;
 }
 
 /** A pending "Close?" only takes keys while its question is on screen in this window. */

@@ -1,8 +1,12 @@
 import { useState } from "preact/hooks";
 import {
-  activeChannelId, channelLayout, channels, sessionsByChannel, toast, unread, updateSidebar, windowChannels, windowId,
+  activeChannelId, changeFolders, channelFolders, channels, folderGone, foldersMade, sessionsByChannel, toast, unread,
+  windowChannels, windowFolders, windowId,
 } from "../state.ts";
-import { channelOrder, fileChannel, folderOf, type ChannelDrop, type ChannelFolder } from "../layout/channelFolders.ts";
+import {
+  addFolder, changeFolder, type ChannelDrop, type ChannelFolder, channelOrder, fileChannel, folderOf, newFolderId, nowMade,
+  placeFolder, removeFolder,
+} from "../layout/channelFolders.ts";
 import { channelActivity } from "../sidebar.ts";
 import { IconChevron, IconFolder, IconMore } from "../icons.tsx";
 import { cx } from "../util.ts";
@@ -11,15 +15,14 @@ import { InlineEdit } from "./common.tsx";
 import { closeCard } from "./AgentCard.tsx";
 import { contextMenu, openMenuAt, type MenuItem } from "./Menu.tsx";
 
-const current = () => channelLayout.peek()?.sidebar.folders ?? [];
-const save = (folders: ChannelFolder[]) => updateSidebar({ folders });
+const current = () => channelFolders.peek();
 
 export function NewFolder({ done }: { done: () => void }) {
   return <div class="channel-rename"><InlineEdit fields={[{ value: "", label: "Folder name" }]}
     onCancel={done} onCommit={([name]) => {
-      const folders = current();
-      const id = Math.max(0, ...folders.map((f) => f.id)) + 1;
-      save([{ id, name, collapsed: false, members: [] }, ...folders]);
+      const id = newFolderId();
+      foldersMade.value = nowMade(foldersMade.peek(), windowId.peek(), id);
+      changeFolders(addFolder(id, name));
       done();
       requestAnimationFrame(() => document.querySelector<HTMLButtonElement>(`[data-folder="${id}"] button`)?.focus());
     }} /></div>;
@@ -28,20 +31,22 @@ export function NewFolder({ done }: { done: () => void }) {
 export function FolderHeader({ folder, ids }: { folder: ChannelFolder; ids: number[] }) {
   const [editing, edit] = useState(false);
   const { id, name, collapsed } = folder;
-  const change = (patch: Partial<ChannelFolder>) => save(current().map((f) => f.id === id ? { ...f, ...patch } : f));
+  const change = (patch: { name?: string; collapsed?: boolean }) => changeFolders(changeFolder(id, patch));
+  // Past the next folder shown here: those between belong to other windows.
+  const beside = (delta: number) => {
+    const shown = windowFolders.peek();
+    return shown[shown.findIndex((f) => f.id === id) + delta];
+  };
   const shift = (delta: number) => {
-    const folders = [...current()];
-    const i = folders.findIndex((f) => f.id === id);
-    if (i < 0 || !folders[i + delta]) return;
-    folders.splice(i + delta, 0, ...folders.splice(i, 1));
-    save(folders);
+    const next = beside(delta);
+    if (next) changeFolders(placeFolder(id, next.id, delta > 0));
   };
   const items = (): MenuItem[] => [
     { label: "Rename folder", run: () => edit(true) },
-    { label: "Move up", disabled: current()[0]?.id === id, run: () => shift(-1) },
-    { label: "Move down", disabled: current().at(-1)?.id === id, run: () => shift(1) },
+    { label: "Move up", disabled: !beside(-1), run: () => shift(-1) },
+    { label: "Move down", disabled: !beside(1), run: () => shift(1) },
     "sep",
-    { label: "Remove folder", hint: "Keep channels", run: () => save(current().filter((f) => f.id !== id)) },
+    { label: "Remove folder", hint: "Keep channels", run: () => changeFolders(removeFolder(id)) },
   ];
   if (editing) return <div class="channel-rename"><InlineEdit fields={[{ value: name, label: "Folder name" }]}
     onCommit={([name]) => { change({ name }); edit(false); }} onCancel={() => edit(false)} /></div>;
@@ -77,9 +82,11 @@ let moving = false;
 export async function moveChannel(id: number, drop: ChannelDrop) {
   if (moving || !windowChannels.peek().some((c) => c.id === id)) return;
   const win = windowId.peek();
+  // Another window can remove it while this one's menu is open, or while the order is saved below.
+  const gone = () => drop.folder !== 0 && !current().some((f) => f.id === drop.folder);
+  if (gone()) return folderGone();
   const group = siblings(drop.folder);
   if (drop.anchor != null && (!group.includes(drop.anchor) || drop.anchor === id)) return;
-  if (drop.folder && !current().some((f) => f.id === drop.folder)) return;
   const all = [...channels.peek()].sort((a, b) => a.sort_order - b.sort_order || a.id - b.id).map((c) => c.id);
   const ids = channelOrder(all, group, id, drop);
   closeCard();
@@ -91,8 +98,9 @@ export async function moveChannel(id: number, drop: ChannelDrop) {
       channels.value = channels.peek().map((c) => ({ ...c, sort_order: order.get(c.id) ?? c.sort_order }));
     }
     if (win !== windowId.peek()) return;
+    if (gone()) return folderGone();
     if (folderOf(current(), id) !== drop.folder || current().some((f) => f.id === drop.folder && f.collapsed)) {
-      save(fileChannel(current(), id, drop.folder));
+      changeFolders((folders) => fileChannel(folders, id, drop.folder));
     }
     requestAnimationFrame(() => document.querySelector(`.channel-row[data-channel-id="${id}"]`)?.scrollIntoView({ block: "nearest" }));
   } catch (e) {

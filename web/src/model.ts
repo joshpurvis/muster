@@ -106,6 +106,17 @@ export function windowLabel(w: Pick<Win, "id" | "name">): string {
   return /^\d+$/.test(n) ? `Window ${n}` : n;
 }
 
+/** Every window, as the menus that switch this page's window list them. `takeover`: the backend
+ * hands over a window another page shows; without it, picking one raises that page instead. */
+export function windowChoices(windows: Win[], mine: WindowId | null, takeover: boolean) {
+  return windows.map((w) => ({
+    id: w.id,
+    label: windowLabel(w),
+    mine: w.id === mine,
+    note: w.id === mine ? undefined : !w.open ? "closed" : takeover ? "open elsewhere · take over" : "open elsewhere",
+  }));
+}
+
 /**
  * Did this page lose the window it shows (`mine`) by this event, so it must claim one again?
  * Yes when that window was removed, or is reported held by nobody (another page took it and then
@@ -128,6 +139,12 @@ export function windowParam(hash: string): number | null {
 export function documentTitle(win: Pick<Win, "id" | "name"> | null, needsYou: number): string {
   const base = win ? `muster · ${(win.name ?? "").trim() || win.id}` : "muster";
   return needsYou > 0 ? `(${needsYou}) ${base}` : base;
+}
+
+/** What the standby screen says of the window it `lost`, as its heading and as document.title.
+ * `now`: that window as it is now, which may have been renamed, let go or removed since. */
+export function displacedTitle(lost: Pick<Win, "id" | "name">, now: Win | undefined): string {
+  return `${windowLabel(now ?? lost)} ${now?.open ? "is open" : "was closed"} elsewhere`;
 }
 
 // ---------------- shared window prefs ----------------

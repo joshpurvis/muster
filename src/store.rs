@@ -45,8 +45,53 @@ pub struct StoredTerminal {
     /// spend caps refuse unattended work for a run whose key isn't the one the backend reads.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key_fp: Option<String>,
+    /// What this launch runs with. None: an older backend prepared it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch: Option<Launch>,
     pub pending: bool,
     pub retired: bool,
+}
+
+/// What one launch ran with, for the closed tab's record (`EndedSession`). Fixed when the launch
+/// is prepared: the tab's own kind, account and arguments are its next start's, and change
+/// before that start is known to work (or while a launch is still unconfirmed).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Launch {
+    pub kind: SessionKind,
+    pub account_profile_id: Option<i64>,
+    /// None: it passed no model, so the CLI's own default ran.
+    pub model: Option<String>,
+    /// None: likewise.
+    pub effort: Option<String>,
+}
+
+impl Launch {
+    pub fn new(kind: SessionKind, account_profile_id: Option<i64>, extra_args: &[String]) -> Self {
+        let (model, effort) = crate::adapters::model_and_effort(kind, extra_args);
+        Launch { kind, account_profile_id, model, effort }
+    }
+
+    /// Decoding a CLI override can reveal a key that wasn't literal in the arguments.
+    pub fn redact(&mut self, key: Option<&crate::openrouter::ApiKey>) {
+        let Some(key) = key else { return };
+        for value in self.model.iter_mut().chain(&mut self.effort) {
+            key.redact(value);
+        }
+    }
+}
+
+/// A tab's last launch that the host confirmed started (`runtime_state` key
+/// `last-launch:<session>`). A start that fails leaves it, so a closed tab's record says what
+/// ran and not what was tried. `generation`: that run, so a run an older backend started since
+/// (it saves none) is told apart (`hub::last_launch_at_load`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct LastLaunch {
+    pub generation: u64,
+    pub launch: Launch,
+}
+
+fn last_launch_key(session: SessionId) -> String {
+    format!("last-launch:{session}")
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -798,6 +843,12 @@ const MIGRATIONS: &[&str] = &[
     DELETE FROM usage_history WHERE tool='claude' AND claude_confirmed=1;
     CREATE TRIGGER clear_claude_confirmations AFTER DELETE ON usage_observations
         BEGIN DELETE FROM claude_confirmations WHERE account=OLD.account; END;
+    "#,
+    // v46: the model and effort level a closed tab was started with (`EndedSession`). NULL for
+    // tabs closed before this, and for those an older backend closes.
+    r#"
+    ALTER TABLE ended_sessions ADD COLUMN model TEXT;
+    ALTER TABLE ended_sessions ADD COLUMN effort TEXT;
     "#,
 ];
 
@@ -4046,6 +4097,7 @@ impl Store {
         tx.execute("DELETE FROM runtime_state WHERE key=?1", [format!("hook-session:{id}")])?;
         tx.execute("DELETE FROM runtime_state WHERE key=?1", [format!("cold-send:{id}")])?;
         tx.execute("DELETE FROM runtime_state WHERE key=?1", [codex_thread_key(id)])?;
+        tx.execute("DELETE FROM runtime_state WHERE key=?1", [last_launch_key(id)])?;
         tx.commit()?;
         Ok(())
     }
@@ -4071,10 +4123,11 @@ impl Store {
                 .or_else(|| e.conversation.clone());
             transaction.execute(
                 "INSERT OR REPLACE INTO ended_sessions(id, channel_id, channel_name, kind, name, title, cwd,
-                    account_profile_id, agent, conversation, exit_code, created_at, ended_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                    account_profile_id, agent, conversation, exit_code, created_at, ended_at, model, effort)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
                 params![e.id, e.channel_id, e.channel_name, e.kind.as_str(), e.name, e.title, e.cwd,
-                    e.account_profile_id, e.agent, conversation, e.exit_code, e.created_at, e.ended_at],
+                    e.account_profile_id, e.agent, conversation, e.exit_code, e.created_at, e.ended_at,
+                    e.model, e.effort],
             )?;
             transaction.execute(
                 "DELETE FROM ended_sessions WHERE id IN (
@@ -4093,9 +4146,17 @@ impl Store {
         transaction.execute("DELETE FROM sessions WHERE id=?1", [id])?;
         transaction.execute("DELETE FROM runtime_state WHERE key=?1", [format!("hook-session:{id}")])?;
         transaction.execute("DELETE FROM runtime_state WHERE key=?1", [format!("cold-send:{id}")])?;
+        transaction.execute("DELETE FROM runtime_state WHERE key=?1", [last_launch_key(id)])?;
         transaction.execute("DELETE FROM events WHERE session_id=?1", [id])?;
         transaction.commit()?;
         Ok(())
+    }
+
+    /// Tests that start and close a tab for real: its files are the process's, not the store's, so
+    /// tests running side by side need different ids.
+    #[cfg(test)]
+    pub fn next_session_id_for_test(&self, id: SessionId) {
+        self.conn.lock().execute("UPDATE sqlite_sequence SET seq=?1 WHERE name='sessions'", [id - 1]).unwrap();
     }
 
     #[cfg(test)]
@@ -4225,6 +4286,29 @@ impl Store {
         Ok(())
     }
 
+    /// The host confirmed launch `run` of session `id` started: save that and the tab's new last
+    /// launch together, so a crash can't leave a confirmed run whose settings are unknown.
+    pub fn confirm_terminal(&self, id: SessionId, run: &StoredTerminal, last: &LastLaunch) -> anyhow::Result<()> {
+        anyhow::ensure!(!run.pending && last.generation == run.spec.run.generation, "invalid launch confirmation");
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "INSERT INTO terminal_runs(session_id, record) VALUES (?1, ?2) ON CONFLICT(session_id) DO UPDATE SET record=excluded.record",
+            params![id, serde_json::to_string(run)?],
+        )?;
+        tx.execute(
+            "INSERT INTO runtime_state(key, record) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET record=excluded.record",
+            params![last_launch_key(id), serde_json::to_string(last)?],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Session `id`'s last confirmed launch (`LastLaunch`), if one was saved.
+    pub fn last_launch(&self, id: SessionId) -> anyhow::Result<Option<LastLaunch>> {
+        self.load_runtime(&last_launch_key(id))
+    }
+
     /// Reserve before sending a spawn request. Deleting retired launch records
     /// must not let a replacement backend reuse a host's generation tombstone.
     pub fn next_terminal_generation(&self, observed_floor: u64) -> anyhow::Result<u64> {
@@ -4334,7 +4418,8 @@ impl Store {
         let conn = self.conn.lock();
         let mut q = conn.prepare(
             "SELECT e.id, e.channel_id, substr(COALESCE(c.name, e.channel_name), 1, ?2), COALESCE(c.archived, 1), e.kind, e.name,
-                e.title, e.cwd, e.account_profile_id, e.agent, e.conversation, e.exit_code, e.created_at, e.ended_at
+                e.title, e.cwd, e.account_profile_id, e.agent, e.conversation, e.exit_code, e.created_at, e.ended_at,
+                e.model, e.effort
              FROM ended_sessions e LEFT JOIN channels c ON c.id = e.channel_id
              ORDER BY e.ended_at DESC, e.id DESC LIMIT ?1",
         )?;
@@ -4355,6 +4440,8 @@ impl Store {
                 exit_code: r.get(11)?,
                 created_at: r.get(12)?,
                 ended_at: r.get(13)?,
+                model: r.get(14)?,
+                effort: r.get(15)?,
             }))
         })?;
         let mut out = Vec::new();
@@ -4979,7 +5066,7 @@ mod tests {
         EndedSession {
             id, channel_id, channel_name: "old name".into(), channel_archived: false, kind: SessionKind::Claude,
             name: format!("s{id}"), title: Some("a title".into()), cwd: "/tmp/demo".into(), account_profile_id: Some(3),
-            agent: None, conversation: None, exit_code: None, created_at: at - 10, ended_at: at,
+            agent: None, conversation: None, model: None, effort: None, exit_code: None, created_at: at - 10, ended_at: at,
         }
     }
 
@@ -5014,6 +5101,37 @@ mod tests {
         let e = &store.ended_sessions(10).unwrap()[0];
         assert_eq!((e.channel_name.as_str(), e.channel_archived), ("old name", true));
         assert_eq!(store.ended_session_count().unwrap(), 1);
+    }
+
+    #[test]
+    fn tabs_closed_before_v46_have_no_model_and_later_ones_keep_theirs() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("muster.db");
+        // What a backend before v46 writes, also after this one has upgraded the database.
+        let older = |conn: &Connection, id: i64| conn.execute(
+            "INSERT INTO ended_sessions(id, channel_id, channel_name, kind, name, title, cwd,
+                account_profile_id, agent, conversation, exit_code, created_at, ended_at)
+             VALUES (?1, 7, 'alpha', 'claude', 'old tab', 'a title', '/tmp/demo', 3, 'Ada', 'conv-1', 0, 5, ?1)", [id]).unwrap();
+        let conn = Connection::open(&path).unwrap();
+        for sql in &MIGRATIONS[..45] { conn.execute_batch(sql).unwrap(); }
+        conn.pragma_update(None, "user_version", 45).unwrap();
+        older(&conn, 1);
+        drop(conn);
+
+        let store = Store::open(&path).unwrap();
+        let mut e = ended(2, 7, 2);
+        (e.model, e.effort) = (Some("opus".into()), Some("high".into()));
+        store.retire_session(2, None, Some((&e, 0))).unwrap();
+        older(&store.conn.lock(), 3);
+        drop(store);
+
+        let list = Store::open(&path).unwrap().ended_sessions(10).unwrap();
+        assert_eq!(list.iter().map(|e| (e.id, e.model.as_deref(), e.effort.as_deref())).collect::<Vec<_>>(),
+            [(3, None, None), (2, Some("opus"), Some("high")), (1, None, None)]);
+        // The rest of an old row reads as before.
+        let old = EndedSession { channel_name: "alpha".into(), channel_archived: true, name: "old tab".into(),
+            agent: Some("Ada".into()), conversation: Some("conv-1".into()), exit_code: Some(0), created_at: 5, ..ended(1, 7, 1) };
+        assert_eq!(list[2], old);
     }
 
     #[test]

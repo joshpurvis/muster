@@ -1981,7 +1981,7 @@ mod tests {
             use muster_terminal_protocol::{RunId, SpawnSpec};
             store.save_terminal(1, &crate::store::StoredTerminal {
                 host_instance: "fixture".into(), token: "fixture".into(), port_base: 20000,
-                pending: false, retired: false, key_refs: Default::default(), key_fp: None,
+                pending: false, retired: false, key_refs: Default::default(), key_fp: None, launch: None,
                 spec: SpawnSpec {
                     run: RunId { id: 1, generation: 1 }, program: "/bin/true".into(), args: vec![],
                     env: [(key.into(), dir.to_str().unwrap().into())].into(),

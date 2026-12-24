@@ -1,0 +1,1 @@
+- Handle Codex TOML hexadecimal escapes such as `model_reasoning_effort="h\x69gh" # review` as `high` while preserving backslashes in single-quoted literals.

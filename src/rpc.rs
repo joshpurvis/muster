@@ -3415,6 +3415,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn ended_list_says_what_each_tab_was_started_with() {
+        let (hub, _st) = fixture();
+        let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        // 1: a shell, 2: Claude, 3: Codex.
+        hub.set_session_extra_args(2, args(&["--model", "opus", "--effort=high"])).unwrap();
+        hub.set_session_extra_args(3, args(&["-m", "gpt-6-sol", "-c", "model_reasoning_effort=xhigh"])).unwrap();
+        for id in [1, 2, 3] {
+            call(&hub, "session.remove", json!({"id": id})).await.unwrap();
+        }
+        let list = call(&hub, "session.ended_list", json!({})).await.unwrap();
+        let of = |id: i64| list.as_array().unwrap().iter().find(|e| e["id"] == id).unwrap().as_object().unwrap();
+        // A shell's are null, not left out, like the record's other optional fields.
+        assert_eq!((of(1).get("model"), of(1).get("effort")), (Some(&Value::Null), Some(&Value::Null)));
+        assert_eq!((&of(2)["model"], &of(2)["effort"]), (&json!("opus"), &json!("high")));
+        assert_eq!((&of(3)["model"], &of(3)["effort"]), (&json!("gpt-6-sol"), &json!("xhigh")));
+    }
+
+    #[tokio::test]
     async fn cli_ask_from_an_agent_is_that_agents_ask_agent() {
         let (hub, st) = fixture();
         agent(&hub, "rpc-ada");

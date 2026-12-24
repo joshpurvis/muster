@@ -2212,6 +2212,7 @@ dependencies = [
  "tao",
  "tempfile",
  "tokio",
+ "toml",
  "tracing",
  "tracing-subscriber",
  "webkit2gtk",

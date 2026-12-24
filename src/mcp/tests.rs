@@ -892,7 +892,7 @@ async fn tool_progress_over_http() {
     let (host, directory, _) = crate::terminal::testing::serving_host_with("mcp-progress", vec![status]);
     store.save_terminal(id, &StoredTerminal {
         host_instance: host.client.hello.instance.clone(), token: "alpha-token".into(), port_base: 20000,
-        retired: false, pending: false, key_refs: Default::default(), key_fp: None,
+        retired: false, pending: false, key_refs: Default::default(), key_fp: None, launch: None,
         spec: SpawnSpec { run, program: "/bin/true".into(), args: vec![], env: BTreeMap::new(), cwd, cols: 80, rows: 24 },
     }).unwrap();
     let hub = Hub::new(HubConfig {

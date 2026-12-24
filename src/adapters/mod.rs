@@ -162,7 +162,8 @@ pub fn check_extra_args(kind: SessionKind, args: &[String]) -> anyhow::Result<()
 }
 
 /// The allowlisted flags in `args`, each as its long name with its values, exactly as
-/// `check_extra_args` reads them (`--flag v`, `--flag=v`, `-fv`, `-f v`). Shells: none.
+/// `check_extra_args` reads them (`--flag v`, `--flag=v`, `-fv`, `-f v`, and Codex's `-m=v`).
+/// Shells: none.
 pub fn parse_extra_args<'a>(kind: SessionKind, args: &'a [String]) -> anyhow::Result<Vec<(&'static str, Vec<&'a str>)>> {
     let table = match kind {
         SessionKind::Claude => CLAUDE_ARGS,
@@ -195,7 +196,14 @@ pub fn parse_extra_args<'a>(kind: SessionKind, args: &'a [String]) -> anyhow::Re
         } else if let Some(short) = a.strip_prefix('-').filter(|s| !s.is_empty()) {
             let c = short.chars().next().unwrap();
             let rest = &short[c.len_utf8()..];
-            (table.iter().find(|(_, s, _)| *s == Some(c)), (!rest.is_empty()).then_some(rest))
+            let entry = table.iter().find(|(_, s, _)| *s == Some(c));
+            // Codex takes one `=` right after a short flag as a separator: `-m=x` is `-m x`. Only
+            // its model is read so here; `-c=key=value` stays refused (its key reads as empty).
+            let value = match entry {
+                Some((long, _, _)) if kind == SessionKind::Codex && *long == "--model" => rest.strip_prefix('=').unwrap_or(rest),
+                _ => rest,
+            };
+            (entry, (!rest.is_empty()).then_some(value))
         } else {
             (None, None)
         };
@@ -241,6 +249,52 @@ pub fn parse_extra_args<'a>(kind: SessionKind, args: &'a [String]) -> anyhow::Re
         out.push((long, values));
     }
     Ok(out)
+}
+
+/// The text Codex reads from the value of `-c key=value` for a setting that is a string: TOML
+/// (quotes, escapes, a trailing `# comment`), else, as for a bare word, the value itself without
+/// the quotes around it. None for any other TOML value (`5`, `true`): Codex refuses to start.
+fn codex_config_text(value: &str) -> Option<String> {
+    match toml::from_str::<toml::Table>(&format!("_x_ = {value}")) {
+        Ok(table) => table.get("_x_").and_then(|v| v.as_str()).map(str::to_string),
+        Err(_) => Some(value.trim().trim_matches(['"', '\'']).to_string()),
+    }
+}
+
+/// The model and effort level `args` ask the CLI for (None: its own default), as the CLI reads
+/// them: the last value of a repeated flag or `-c` key wins, and Codex's `--model` beats its
+/// `-c model=` wherever each stands. Codex refuses to start with two `--model`/`-m` flags, also
+/// two alike, so there no model ran and none is named (all seen with codex-cli 0.179.0). As
+/// written, so an Antigravity slug that names a level (`gemini-4-neon-high`) stays the model and
+/// gives no effort. Shells, and arguments the allowlist refuses (nothing starts with them), have
+/// neither.
+pub fn model_and_effort(kind: SessionKind, args: &[String]) -> (Option<String>, Option<String>) {
+    let (mut model, mut config_model, mut effort) = (None, None, None);
+    let mut model_flags = 0;
+    for (long, values) in parse_extra_args(kind, args).unwrap_or_default() {
+        let Some(&value) = values.first() else { continue };
+        match long {
+            "--model" => {
+                model_flags += 1;
+                model = Some(value.to_string());
+            }
+            "--effort" => effort = Some(value.to_string()),
+            "--config" => {
+                let Some((key, value)) = value.split_once('=') else { continue };
+                match key.trim() {
+                    "model" => config_model = codex_config_text(value),
+                    "model_reasoning_effort" => effort = codex_config_text(value),
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    if kind == SessionKind::Codex && model_flags > 1 {
+        (model, config_model) = (None, None);
+    }
+    let set = |v: Option<String>| v.map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+    (set(model).or_else(|| set(config_model)), set(effort))
 }
 
 #[derive(Debug, Clone)]
@@ -410,6 +464,78 @@ mod tests {
         // Muster resumes a Codex thread outside the stored arguments: never a Codex flag there.
         for bad in [&["--resume", "t-1"][..], &["--resume=t-1"]] {
             assert!(!check(Codex, bad), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn model_and_effort_as_each_cli_reads_them() {
+        use SessionKind::*;
+        let cases: &[(SessionKind, &[&str], Option<&str>, Option<&str>)] = &[
+            (Claude, &["--model", "opus", "--effort", "high", "--resume", "conv-1"], Some("opus"), Some("high")),
+            (Claude, &["--model=sonnet", "--effort=max"], Some("sonnet"), Some("max")),
+            (Claude, &["--fallback-model", "haiku", "--verbose"], None, None),
+            (Claude, &["--append-system-prompt", "--model", "--effort", "low"], None, Some("low")),
+            (Claude, &["--model", "opus", "--model", "haiku"], Some("haiku"), None),
+            (Claude, &["--model", " "], None, None),
+            (Codex, &["-m", "gpt-6-sol", "-c", "model_reasoning_effort=xhigh"], Some("gpt-6-sol"), Some("xhigh")),
+            (Codex, &["-mgpt-6-luna", "-cmodel_reasoning_effort=low"], Some("gpt-6-luna"), Some("low")),
+            (Codex, &["--model", "gpt-6-sol"], Some("gpt-6-sol"), None),
+            (Codex, &["--model=gpt-6-sol", "--config=model_reasoning_effort=\"high\""], Some("gpt-6-sol"), Some("high")),
+            (Codex, &["-c", "model=gpt-6-sol", "--config", "model_verbosity=low"], Some("gpt-6-sol"), None),
+            (Codex, &["-c", "model = 'gpt-6-sol'", "-c", " model_reasoning_effort = \"high\" "], Some("gpt-6-sol"), Some("high")),
+            (Codex, &["-c", "model_reasoning_effort=low", "-c", "model_reasoning_effort=high"], None, Some("high")),
+            (Codex, &["-m", "flag", "-c", "model=config"], Some("flag"), None),
+            (Codex, &["-c", "model=config", "-m", "flag"], Some("flag"), None),
+            (Codex, &["-c", "model", "-c", "model_reasoning_summary=auto"], None, None),
+            // Every spelling of the flag, each also over a config override on either side.
+            (Codex, &["-m=gpt-6-sol"], Some("gpt-6-sol"), None),
+            (Codex, &["-mgpt-6-sol"], Some("gpt-6-sol"), None),
+            (Codex, &["-m", "gpt-6-sol"], Some("gpt-6-sol"), None),
+            (Codex, &["-m=gpt-6-sol", "-c", "model=config"], Some("gpt-6-sol"), None),
+            (Codex, &["-c", "model=config", "-m=gpt-6-sol"], Some("gpt-6-sol"), None),
+            (Codex, &["-c", "model=config", "-mgpt-6-sol"], Some("gpt-6-sol"), None),
+            (Codex, &["-c", "model=config", "-m", "gpt-6-sol"], Some("gpt-6-sol"), None),
+            (Codex, &["-c", "model=config", "--model=gpt-6-sol"], Some("gpt-6-sol"), None),
+            // One attached `=` is a separator; a separate argument is the value as it stands.
+            (Codex, &["-m==foo"], Some("=foo"), None),
+            (Codex, &["-m", "=foo"], Some("=foo"), None),
+            // An empty attached value doesn't take the next argument.
+            (Codex, &["-m=", "-c", "model=config"], Some("config"), None),
+            // `-c=` stays refused, so nothing ran with these.
+            (Codex, &["-c=model=gpt-6-sol"], None, None),
+            (Codex, &["-m", "gpt-6-sol", "-c=model_reasoning_effort=high"], None, None),
+            // `-c` values are TOML: comments, escapes, a literal `#`, literal strings.
+            (Codex, &["-c", "model_reasoning_effort=\"high\" # for review"], None, Some("high")),
+            (Codex, &["-c", "model='gpt-6-sol' # for review"], Some("gpt-6-sol"), None),
+            (Codex, &["-c", "model_reasoning_effort=\"h\\u0069gh\""], None, Some("high")),
+            (Codex, &["-c", "model=\"a\\\"b\\\\c\""], Some("a\"b\\c"), None),
+            (Codex, &["-c", "model='h\\u0069gh'"], Some("h\\u0069gh"), None),
+            (Codex, &["-c", "model=\"gpt#6\" # not this"], Some("gpt#6"), None),
+            (Codex, &["-c", "model=a=b"], Some("a=b"), None),
+            // Not TOML: plain text, as Codex falls back to.
+            (Codex, &["-c", "model=gpt-6-sol # bare"], Some("gpt-6-sol # bare"), None),
+            (Codex, &["-c", "model=\"gpt-6-sol"], Some("gpt-6-sol"), None),
+            // TOML, but no string: Codex refuses to start.
+            (Codex, &["-c", "model=5", "-c", "model_reasoning_effort=true"], None, None),
+            // Codex also refuses two model flags, however each is spelled, and also two alike.
+            (Codex, &["-m", "foo", "--model", "bar"], None, None),
+            (Codex, &["--model=foo", "-m=bar"], None, None),
+            (Codex, &["-mfoo", "-mfoo"], None, None),
+            (Codex, &["-m", "foo", "-c", "model=config", "-m", "bar", "-c", "model_reasoning_effort=low"], None, Some("low")),
+            // A repeated config key is no error: the last one wins.
+            (Codex, &["-c", "model=foo", "-c", "model=\"bar\""], Some("bar"), None),
+            (Codex, &["-m", "flag", "-c", "model=foo", "-c", "model=bar"], Some("flag"), None),
+            (Antigravity, &["--model", "gemini-4-neon", "--effort", "high"], Some("gemini-4-neon"), Some("high")),
+            (Antigravity, &["--model=gemini-4-neon-high", "--conversation", "c"], Some("gemini-4-neon-high"), None),
+            (Shell, &["--model", "opus", "--effort", "high"], None, None),
+            (Claude, &[], None, None),
+            // Refused at start, so nothing ran with it.
+            (Claude, &["--model", "opus", "--settings", "x.json"], None, None),
+        ];
+        for (kind, args, model, effort) in cases {
+            let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+            let got = model_and_effort(*kind, &args);
+            assert_eq!((got.0.as_deref(), got.1.as_deref()), (*model, *effort), "{kind:?} {args:?}");
         }
     }
 

@@ -227,7 +227,7 @@ function endSession(s: Session) {
     id: s.id, channel_id: s.channel_id, channel_name: c?.name ?? "", channel_archived: !c || !!c.archived,
     kind: s.kind, name: s.name, title: s.title, cwd: s.cwd, account_profile_id: s.account_profile_id ?? null,
     agent: agentList.find((a) => a.session_id === s.id)?.name ?? null,
-    conversation: s.kind === "shell" ? null : crypto.randomUUID(), exit_code: (s as any).exit_code ?? null,
+    conversation: s.kind === "shell" ? null : crypto.randomUUID(), model: null, effort: null, exit_code: (s as any).exit_code ?? null,
     created_at: (s as any).created_at ?? now(), ended_at: now(),
   });
   ended.splice(1000);

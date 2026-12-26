@@ -28,7 +28,7 @@ mode 0600: `{"pid": 123, "port": 7433, "panel_port": 7434, "token": "<client tok
 | `POST /hook/<event>` | `Authorization: Bearer <session token>` | Agent hook callbacks (body: JSON payload). |
 | `POST /quiet/take` | `Authorization: Bearer <session token>` | Body `{"msg": <id> \| null, "permission_mode": <string> \| null}`: the message id of the envelope the prompt starts with (null: a prompt Muster didn't type in, the human's turn), and the `permission_mode` of Claude Code's `UserPromptSubmit` payload, the mode the process runs in now (`plan`, `default`, `acceptEdits`, `auto`, or `bypassPermissions`). An unknown mode or null uses the tab's configured width. The quiet messages waiting for the turn this session's `UserPromptSubmit` hook is starting (docs/MCP.md "Quiet messages"), marked offered: `{context: string \| null, quiet: {agent: number[], session: number[]}, left: number}`. Only that session's own, and only while the token's run is its current one; `context` is null when none wait for this turn or the session isn't Claude. Not reachable through a funnel or proxy. |
 | `POST /usage/claude` | `Authorization: Bearer <session token>` | A Claude session's status-line usage report (`muster statusline`): `{rate_limits: {five_hour?, seven_day?: {used_percentage, resets_at}}, api_duration_ms?, context?: {conversation, tokens, context_window_size?}}` (`api_duration_ms`: the run's `cost.total_api_duration_ms`; more than the run's previous report is the evidence that the numbers are newly fetched; a report may carry it alone, as the baseline before the run's first response; `context`: the conversation's id, Claude Code's `session_id`, and its size, `context_window.current_usage`'s input, cache-write and cache-read tokens, kept per named agent with that conversation for the cold-answer rule (only from a report that carries `api_duration_ms`, which orders them), docs/MCP.md "Questions for the human"; other fields are ignored), at most 16 KiB. Attributed by the token to its session and run, and filed under the configuration folder recorded at that run's launch; a run without one is ignored. See "Claude account profiles". |
-| `POST /usage/antigravity` | `Authorization: Bearer <session token>` | An Antigravity tab's plan quota, sent by its title callback (`muster hook antigravity state`) along with its current context: `{context?: {tokens, context_window_size}, quota?: {<bucket>: {used_percentage, resets_at}}}` for the buckets `gemini-5h`, `gemini-weekly` (the Gemini models' pool), `3p-5h` and `3p-weekly` (the Claude and GPT models' pool, shown as Gemini Opus), from agy's `quota` (`used_percentage` is 100 × (1 − `remaining_fraction`), one decimal; `resets_at` Unix s from `reset_time`, null while no window is running; a bucket whose `reset_time` can't be read is not sent, so the last good reading stays). Context is session-specific. Its two unsigned integers are checked before either reading is recorded. Other buckets and fields are ignored. The callback skips identical payloads after a successful POST until the run restarts. The token must belong to an Antigravity session. Tabs share one login. The daemon keeps accepted changes in `runtime_state` across restarts. A report that advances at least one bucket and has no stale buckets also renews its unchanged readings. See `antigravity_usage.get`. |
+| `POST /usage/antigravity` | `Authorization: Bearer <session token>` | An Antigravity tab's plan quota, sent by its title callback (`muster hook antigravity state`) along with its current context: `{context?: {tokens, context_window_size}, quota?: {<bucket>: {used_percentage, resets_at}}}` for the buckets `gemini-5h`, `gemini-weekly` (the Gemini models' pool), `3p-5h` and `3p-weekly` (the Claude and GPT models' pool, shown as Gemini Opus), from agy's `quota` (`used_percentage` is 100 × (1 − `remaining_fraction`), one decimal; `resets_at` Unix s from `reset_time`, null while no window is running; a bucket whose `reset_time` can't be read is not sent, so the last good reading stays). Context is session-specific. Its two unsigned integers are checked before either reading is recorded. Other buckets and fields are ignored. The callback skips identical payloads after a successful POST until the run restarts. The token must belong to an Antigravity session. Tabs share one login. The daemon keeps the quota agy fetched last, higher or lower, and the quota each tab holds, in `runtime_state` across restarts. A tab repeating its quota with a new context, or leaving out some of its buckets, does not count as a new fetch. See `antigravity_usage.get`. |
 | `POST /mcp` | `Authorization: Bearer <session token>` | MCP Streamable HTTP. Clients accepting SSE can stream tool-call progress, receive a pending legacy tool-list notice on a call, or open a modern `subscriptions/listen` stream. Ordinary tool results use JSON. See [MCP](MCP.md#progress-during-long-waits). |
 | `GET /api/health` | none | `{"ok":true,"version":"..."}` |
 | `POST /api/trigger/<name>` | `Authorization: Bearer <the trigger's secret>` | Fire a URL trigger (body: up to 16 KiB of data, handed to its agent as quoted untrusted text). This machine only; see "Schedules", Phase 2. |
@@ -1853,11 +1853,13 @@ window the figures stay and their tips name the refusal), and the usage history 
 `AntigravityUsage` is `{pools[]}`, one per quota pool with any known window, Gemini first:
 `{id: "gemini" | "3p", name: "Gemini models" | "Gemini Opus", windows[]}` ("Gemini Opus" is the Claude and GPT models' pool), each
 window `{window_minutes (300 or 10080), used_percentage, resets_at (Unix s, or null while the
-pool is unused), observed_at (Unix ms of the last accepted change or renewal)}`. The daemon
-accepts each advance independently. Only a report with at least one advance and no stale
-bucket confirms its repeated readings. Those buckets keep their stored reset times and get
-a new observation time. History records these repeats at most once per bucket every ten
-minutes. A report containing only repeats or any stale reading leaves repeat timestamps alone.
+pool is unused), observed_at (Unix ms of the last accepted change or renewal)}`. A figure can
+fall before its reset. The daemon replaces or renews a reading, up or down, only with one agy
+fetched later, as shown by what the same tab sent before, by when a running window began, or by
+a 5-hour figure or window that moved on (docs/ACCOUNT_PROFILES.md, "Usage history"). A higher
+weekly figure needs that too. A tab redrawing its cached quota is not a new fetch. A renewed
+bucket keeps its stored reset time and gets a new observation time. History
+records these repeats at most once per bucket every ten minutes.
 Clients age each bucket with the same `stale_after_ms`. Muster sends
 no request for it. `muster profile usage` prints it after the Claude table, and its `--json`
 adds it as `antigravity`.
@@ -1869,15 +1871,16 @@ window first): `{key, tool: "claude" | "codex" | "antigravity", name, window_min
 (a Claude account's profile names joined with " · "). Each point is `{at (Unix ms the reading was
 true), used, resets_at (Unix s or null)}`, oldest first; the first may be from before `since`, so
 a line can enter the chart at its left edge. Across providers, reset times within ten minutes
-identify the same window. History rejects earlier windows and readings already expired at
-observation. Within one window, only the confirmed Claude decrease described above can
-lower the percentage. Claude status-line logs from other tools can backfill compatible
-earlier readings. They cannot replace confirmed readings or extend a running window after
-live coverage begins. After expiry they can cover a new window. Only confirmations accepted
-across the account's folders determine those boundaries. Claude repeats count toward freshness
-and reset comparisons even when omitted from the chart. Muster applies the chart range and
-ten-minute spacing for unchanged readings after those comparisons.
-A null reset cannot replace a running window.
+identify the same window. History rejects readings already expired at observation and, for
+Claude and Codex, earlier windows. Within one window, only the confirmed Claude decrease
+described above and an Antigravity reading fetched later can lower the percentage. Claude
+status-line logs from other tools can backfill compatible earlier readings. They cannot
+replace confirmed readings or extend a running window after live coverage begins. After
+expiry they can cover a new window. Only confirmations accepted across the account's folders
+determine those boundaries. Claude repeats count toward freshness and reset comparisons even
+when omitted from the chart. Muster applies the chart range and ten-minute spacing for
+unchanged readings after those comparisons.
+For Claude and Codex a null reset cannot replace a running window.
 A later window can start at a lower percentage. Codex history stores no plan identifier,
 so the plan-change exception in `codex_usage.get` applies only to the current snapshot.
 Readings are kept 35 days (docs/ACCOUNT_PROFILES.md, "Usage history").

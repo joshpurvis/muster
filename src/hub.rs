@@ -1480,7 +1480,7 @@ impl Hub {
         if report.is_empty() {
             return Ok(());
         }
-        self.store.record_antigravity_usage(&report, now_ms())
+        self.store.record_antigravity_usage((session, generation), &report, now_ms())
     }
 
     /// Store the readings in Codex's newest session logs that the usage history lacks.
@@ -6461,6 +6461,16 @@ mod tests {
         assert_eq!(u.pools[0].windows[0].used_percentage, 29.9);
         let saved = hub.store.load_runtime::<serde_json::Value>(crate::antigravity_usage::STATE_KEY).unwrap().unwrap();
         assert!(!saved.to_string().contains("example.invalid"), "{saved}");
+        // Each report is remembered for the run whose token sent it.
+        assert_eq!(saved["tabs"].as_object().unwrap().keys().collect::<Vec<_>>(), ["2"]);
+        assert_eq!(saved["tabs"]["2"]["generation"], hub.session_run(2).unwrap());
+        // The weekly figure falls while the 5-hour one moves on, before either resets.
+        body["quota"]["gemini-5h"]["used_percentage"] = serde_json::json!(31.0);
+        body["quota"]["gemini-weekly"]["used_percentage"] = serde_json::json!(4.8);
+        body["quota"]["3p-5h"] = serde_json::json!({"used_percentage": 12.5, "resets_at": reset});
+        hub.record_antigravity_usage("agy-run", &body).unwrap();
+        let u = hub.antigravity_usage().unwrap().unwrap();
+        assert_eq!(u.pools[0].windows.iter().map(|w| w.used_percentage).collect::<Vec<_>>(), [31.0, 4.8]);
     }
 
     /// Usage reports are attributed by the run's token alone: to that session's pinned profile,

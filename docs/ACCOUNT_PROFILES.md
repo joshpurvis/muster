@@ -230,22 +230,32 @@ the usage limit is stored as a 100% reading of the window that ran out, docs/PRO
 Antigravity keeps the quota agy fetched last, whether its figures rose or fell: agy corrects
 the weekly figure downwards within a window, and a plan change can lower them all. Every tab
 draws its own cached copy without a fetch time, so `merge` in `src/antigravity_usage.rs`
-works out the order. A tab sending the quota it already sent is ignored, whatever else
-changed in its report. Another report replaces a bucket's reading, or confirms the same one
-with a new observation time, only if it was fetched after that reading arrived. One of these
-has to show it:
+works out the order. A report replaces a bucket's reading, higher or lower, or confirms the
+same one with a new observation time, only if one of these shows it was fetched later:
 
-- the tab still held a different quota after that reading arrived (reports from one tab less than
-  3 seconds apart can land out of order, so they don't count for this);
-- a window in the report began after it arrived (its reset time minus its length);
-- a bucket moved on (a higher 5-hour figure, or a later window) and none moved back. agy fetches
-  all buckets at once, so that dates the whole report. A weekly figure within one window can't.
+- The tab still showed a different figure after that reading arrived. A callback can take up
+  to 3 seconds to arrive, so when the reading is another tab's, the old figure must have
+  come at least that much later. Two callbacks from one tab less than 3 seconds apart can be
+  in either order. Muster then keeps both quotas until a later callback shows which one the
+  tab holds.
+- A running window in the report began after that reading arrived (its reset time minus its
+  length).
+- The bucket itself moved on: a higher 5-hour figure or a later window. agy fetches all
+  buckets at once, so this also dates the stored readings that arrived in the same report as
+  the one it replaces, unless another bucket moved back. It counts only the first time a tab
+  shows the figure. A weekly figure can't show the order within its window, whether it is
+  higher or lower.
 
-A report that shows none of these can still raise a figure, unless its buckets only moved back.
-It never lowers or renews one. The first report of a run, or of a tab Muster has not heard since an
-upgrade, has only the last two to go by. The tabs' last quotas (numbers, times, session and run
-numbers, for the 64 heard last) are kept with the readings in `runtime_state`. An older version
-ignores them.
+A report is ignored if a bucket in it moved back (a lower 5-hour figure, an earlier window
+or one that is over) with nothing to show that is new and no bucket that moved on. Its other
+figures would otherwise pass for fetched now. A bucket missing from a report, or back after
+being left out, says nothing about a fetch. If the clock is set back more than 3 seconds,
+reports are ignored until it catches up, and count when they are sent again.
+
+Muster keeps the quota each of the 64 tabs heard last holds (numbers, times, session and run
+numbers) with the readings in `runtime_state`, and with each reading the session that sent
+it. An older version ignores both. A new run, or a tab not heard since an upgrade, starts
+without that memory.
 
 For each account and window length, reset times within ten minutes count as one window.
 Codex usage can rise within it or start lower in a later window. Claude also allows the confirmed

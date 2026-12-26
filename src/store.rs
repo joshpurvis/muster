@@ -992,7 +992,7 @@ fn repair_usage(conn: &Connection) -> anyhow::Result<()> {
             continue;
         }
         if let Some(p) = last {
-            stored.buckets.insert(id.into(), Bucket { observed_at: p.at, used_percentage: p.used, resets_at: p.resets_at });
+            stored.buckets.insert(id.into(), Bucket { observed_at: p.at, used_percentage: p.used, resets_at: p.resets_at, tab: None });
         } else {
             stored.buckets.remove(id);
         }

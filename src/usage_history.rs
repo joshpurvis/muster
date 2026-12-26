@@ -7,12 +7,13 @@
 //! - Codex: every `token_count` reading in the tails of its newest session logs
 //!   (src/codex_usage.rs), read by [`spawn`]'s sampler every [`CODEX_EVERY`] and whenever a
 //!   client reads `usage_history.get`, each dated by its own event.
-//! - Antigravity: advances and repeats confirmed by a fresh quota report (src/antigravity_usage.rs).
+//! - Antigravity: changes, up or down, and repeats that src/antigravity_usage.rs `merge` accepted
+//!   as the newest quota. The chart draws them as stored.
 //! - Earlier readings another tool logged on this machine ([`TapLogs`]): status-line logs of
 //!   Claude's bars (which also cover sessions Muster didn't start) and a Codex readings cache,
 //!   read on the same sampler from where the last read stopped.
 //!
-//! Keep advances within a window and genuine resets. Claude confirmations are
+//! Elsewhere keep advances within a window and genuine resets. Claude confirmations are
 //! evidence even on a flat line. Thin their repeats to [`HEARTBEAT_MS`] only
 //! after reconciling the account. Only numbers and times are recorded.
 
@@ -54,7 +55,7 @@ pub struct Point {
 }
 
 /// Reset times this close (seconds) identify one window even across different clients.
-const SAME_WINDOW_S: u64 = 600;
+pub const SAME_WINDOW_S: u64 = 600;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Change {
@@ -76,6 +77,20 @@ impl Point {
             return self.change(None);
         }
         self.change(previous)
+    }
+
+    /// Both in one window, or both with none running.
+    pub fn same_window(self, other: Self) -> bool {
+        match (self.resets_at, other.resets_at) {
+            (Some(a), Some(b)) => a.abs_diff(b) <= SAME_WINDOW_S,
+            (None, None) => true,
+            _ => false,
+        }
+    }
+
+    /// The same figure in the same window.
+    pub fn repeats(self, other: Self) -> bool {
+        self.used == other.used && self.same_window(other)
     }
 
     /// Compare a report at its own timestamp (including historical imports). A running
@@ -225,6 +240,9 @@ pub fn build(rows: &[Row], claude: &[crate::usage::HistoryAccount], now: i64, si
             for &(_, _, _, p, confirmed) in readings {
                 let change = if confirmed {
                     p.confirmed_claude_change(previous)
+                } else if tool == "antigravity" {
+                    // Stored only once shown to be the newest quota, lower or not.
+                    if previous.is_some_and(|q| p.repeats(q)) { Change::Repeat } else { Change::Advance }
                 } else {
                     p.change(previous)
                 };
@@ -589,6 +607,17 @@ mod tests {
         assert_eq!(points[0].resets_at, Some(5001));
         assert_eq!(points[1].resets_at, Some(5001));
         assert_eq!(points[2].used, 0.0);
+    }
+
+    #[test]
+    fn a_drop_antigravity_accepted_is_drawn_but_codex_rows_still_only_rise() {
+        let rows = |tool: &str, account: &str| [(10, 72.8), (HEARTBEAT_MS, 2.5), (HEARTBEAT_MS + 20, 2.5), (2 * HEARTBEAT_MS, 1.8)]
+            .map(|(at, used)| (tool.into(), account.into(), 10080, Point { at, used, resets_at: Some(5000) }, false));
+        let drawn = |rows: &[Row], since| build(rows, &[], 3 * HEARTBEAT_MS, since).series[0].points.iter()
+            .map(|p| p.used).collect::<Vec<_>>();
+        assert_eq!(drawn(&rows("antigravity", "gemini"), 0), [72.8, 2.5, 1.8]);
+        assert_eq!(drawn(&rows("antigravity", "gemini"), HEARTBEAT_MS + 30), [2.5, 1.8]);
+        assert_eq!(drawn(&rows("codex", "codex"), 0), [72.8]);
     }
 
     #[test]

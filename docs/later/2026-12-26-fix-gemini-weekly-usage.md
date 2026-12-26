@@ -1,0 +1,2 @@
+- When a plan change lowers the 5-hour figure too, a quota a tab fetched before the change but sends after it looks newer (its 5-hour figure is higher) and is shown until another tab's next fetch or two · src/antigravity_usage.rs `fetch_order` · needs agy to send a fetch time.
+- The weekly history between a drop the previous version ignored and the first report after the upgrade stays missing: only the tabs' last quotas exist, without times · src/antigravity_usage.rs.

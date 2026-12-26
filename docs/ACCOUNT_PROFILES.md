@@ -227,15 +227,31 @@ filed per configuration folder in the same transaction as the observation, and g
 snapshot's accounts when read. Codex's come from every `token_count` event in the tails of its six
 newest session logs that hold plan limits (logs of runs Codex refused hold none; a refusal at
 the usage limit is stored as a 100% reading of the window that ran out, docs/PROTOCOL.md `CodexUsage`), read every 5 minutes and on each `usage_history.get`, each dated by its event.
-Antigravity records each bucket's advances on arrival. If at least one bucket advances and
-none is stale, agy has fetched fresh quota. The other reported buckets then get a new
-observation time while keeping their stored reset times. A report with any stale bucket
-or no advances leaves unchanged buckets alone.
+Antigravity keeps the quota agy fetched last, whether its figures rose or fell: agy corrects
+the weekly figure downwards within a window, and a plan change can lower them all. Every tab
+draws its own cached copy without a fetch time, so `merge` in `src/antigravity_usage.rs`
+works out the order. A tab sending the quota it already sent is ignored, whatever else
+changed in its report. Another report replaces a bucket's reading, or confirms the same one
+with a new observation time, only if it was fetched after that reading arrived. One of these
+has to show it:
+
+- the tab still held a different quota after that reading arrived (reports from one tab less than
+  3 seconds apart can land out of order, so they don't count for this);
+- a window in the report began after it arrived (its reset time minus its length);
+- a bucket moved on (a higher 5-hour figure, or a later window) and none moved back. agy fetches
+  all buckets at once, so that dates the whole report. A weekly figure within one window can't.
+
+A report that shows none of these can still raise a figure, unless its buckets only moved back.
+It never lowers or renews one. The first report of a run, or of a tab Muster has not heard since an
+upgrade, has only the last two to go by. The tabs' last quotas (numbers, times, session and run
+numbers, for the 64 heard last) are kept with the readings in `runtime_state`. An older version
+ignores them.
 
 For each account and window length, reset times within ten minutes count as one window.
-Usage can rise within it or start lower in a later window. Claude also allows the confirmed
-decrease after a stale interval described above. A report from an earlier window,
-one already expired when reported, or a null reset during a running window is ignored.
+Codex usage can rise within it or start lower in a later window. Claude also allows the confirmed
+decrease after a stale interval described above, and Antigravity the ones just described. For all
+three, a reading already expired when reported is ignored. Codex and Claude also ignore a report
+from an earlier window or a null reset during a running window.
 A null reset after expiry can mark an unused Antigravity pool. Codex and Antigravity store
 repeats at most once per window every ten minutes. Claude keeps each accepted observation,
 including repeats, because its time and reset determine whether the next reading qualifies.

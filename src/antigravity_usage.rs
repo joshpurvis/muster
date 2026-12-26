@@ -13,13 +13,16 @@
 //!   percentage and a reset time, to `POST /usage/antigravity` with the run's session token. The
 //!   payload's email, account, plan, paths and everything else never leave the hook.
 //! - The daemon checks the shape again ([`parse_report`]). All tabs share one login, but
-//!   each redraws its own cached quota. A report with progress and no stale readings
-//!   also confirms its unchanged buckets. Timestamps survive restarts in `runtime_state`.
+//!   each redraws its own cached quota, so [`merge`] works out which one agy fetched last. The
+//!   readings and what each tab last sent survive restarts in `runtime_state`.
 //! - Muster sends no request for it: a pool is known once an Antigravity tab has reported it, and
 //!   its age shows how long ago that was (`antigravity_usage.get`).
 
+use crate::model::SessionId;
+use crate::usage_history::{Change, Point, SAME_WINDOW_S};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
+use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
 /// The quota buckets Muster shows: (bucket id, pool id, window length in minutes).
@@ -125,51 +128,160 @@ pub struct Bucket {
     pub observed_at: i64,
 }
 
-/// Every bucket's newest reading (`runtime_state` [`STATE_KEY`]).
+/// What one tab last sent. agy caches the quota per process, so a tab holding other numbers
+/// than before has fetched them in between.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Tab {
+    /// The run it was: a restarted agy starts over as an unknown tab.
+    pub generation: u64,
+    /// Unix ms of its newest report, redraws included.
+    pub at: i64,
+    /// Bucket id to (used percentage, reset time).
+    pub quota: BTreeMap<String, (f64, Option<i64>)>,
+}
+
+/// Every bucket's newest reading, and what each tab last sent (`runtime_state` [`STATE_KEY`]).
+/// Older versions ignore `tabs` and drop it when they write; it then fills again.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Stored {
     pub buckets: BTreeMap<String, Bucket>,
+    pub tabs: BTreeMap<SessionId, Tab>,
+}
+
+/// Tabs remembered; the one silent longest goes first and then counts as unknown.
+const MAX_TABS: usize = 64;
+
+/// A callback may take this long to arrive (src/hookcmd.rs gives up sooner), so two from one tab
+/// closer together than this can land in either order.
+const CALLBACK_DELAY_MS: i64 = 3000;
+
+/// What a report says about its own fetch, from the tab's previous one.
+enum Heard {
+    /// The same quota again: no news, whatever else made agy redraw its title.
+    Redraw,
+    /// The tab's first report: it may have been fetched at any time.
+    Unknown,
+    /// Another quota than the tab still held at this time (Unix ms).
+    FetchedAfter(i64),
+}
+
+impl Stored {
+    fn hear(&mut self, (session, generation): (SessionId, u64), report: &[Reported], now: i64) -> Heard {
+        let quota: BTreeMap<_, _> = report.iter().map(|r| (r.bucket.to_string(), (r.used_percentage, r.resets_at))).collect();
+        let heard = match self.tabs.get(&session).filter(|t| t.generation == generation) {
+            None => Heard::Unknown,
+            Some(t) => {
+                let point = |&(used, resets_at): &(f64, Option<i64>)| Point { at: now, used, resets_at };
+                let same = t.quota.len() == quota.len()
+                    && quota.iter().all(|(id, q)| t.quota.get(id).is_some_and(|old| point(q).repeats(point(old))));
+                if same { Heard::Redraw } else { Heard::FetchedAfter(t.at.min(now - CALLBACK_DELAY_MS)) }
+            }
+        };
+        self.tabs.insert(session, Tab { generation, at: now, quota });
+        if self.tabs.len() > MAX_TABS {
+            let oldest = self.tabs.iter().min_by_key(|(_, t)| t.at).map(|(id, _)| *id).expect("more than none");
+            self.tabs.remove(&oldest);
+        }
+        heard
+    }
 }
 
 impl Bucket {
-    pub fn point(&self) -> crate::usage_history::Point {
-        crate::usage_history::Point { at: self.observed_at, used: self.used_percentage, resets_at: self.resets_at }
+    pub fn point(&self) -> Point {
+        Point { at: self.observed_at, used: self.used_percentage, resets_at: self.resets_at }
+    }
+}
+
+impl Reported {
+    fn window_minutes(&self) -> i64 {
+        BUCKETS.iter().find(|(id, _, _)| *id == self.bucket).expect("an allowlisted bucket").2
+    }
+
+    /// Unix ms by which this reading's window had begun, so the report was fetched later. Leaves
+    /// room for reset times that wobble. A window that would begin after `now` says nothing.
+    fn window_began(&self, now: i64) -> Option<i64> {
+        let began = (self.resets_at? - self.window_minutes() * 60 - SAME_WINDOW_S as i64) * 1000;
+        (began <= now).then_some(began)
+    }
+
+    /// Whether this reading was fetched after (`Greater`) or before (`Less`) the stored one, when
+    /// the two show it by themselves. Within a window only the 5-hour figure does: agy can lower
+    /// the weekly one at any time.
+    fn fetch_order(&self, old: &Bucket, now: i64) -> Option<Ordering> {
+        let ended = |reset: i64| reset <= now.div_euclid(1000);
+        let point = Point { at: now, used: self.used_percentage, resets_at: self.resets_at };
+        let same_window = point.same_window(old.point());
+        if same_window && (point.used == old.used_percentage || self.window_minutes() > 300) {
+            return None;
+        }
+        match (old.resets_at, self.resets_at) {
+            // Numbers from a window that is over: a tab that has not fetched since.
+            (_, Some(b)) if ended(b) => Some(Ordering::Less),
+            (Some(_), Some(_)) if same_window => point.used.partial_cmp(&old.used_percentage),
+            (Some(a), Some(b)) => Some(b.cmp(&a)),
+            (None, Some(_)) => Some(Ordering::Greater),
+            (Some(a), None) => (!ended(a)).then_some(Ordering::Less),
+            (None, None) => None,
+        }
     }
 }
 
 #[derive(Default)]
 pub struct Merged {
-    pub advances: Vec<Reported>,
-    pub renewals: Vec<Reported>,
+    /// Buckets with a new reading, higher or lower.
+    pub changed: Vec<Reported>,
+    /// Buckets confirmed at the reading they had.
+    pub renewed: Vec<Reported>,
 }
 
-/// Progress is useful even in a mixed report. Wait until every bucket has been
-/// checked before treating the report as proof that agy fetched the whole quota.
-pub fn merge(stored: &mut Stored, report: &[Reported], now: i64) -> Merged {
-    use crate::usage_history::Change;
+/// Keep the quota agy fetched last. Every tab draws its own cached copy, reports carry no fetch
+/// time, and a lower figure can be genuine (agy corrects the weekly one, a plan change lowers
+/// them all) or an idle tab's. So a report counts once per fetch, and replaces or renews a
+/// bucket only when it was fetched later than the stored reading arrived:
+/// - the tab still held another quota after that, or a window in the report began after that;
+/// - or the readings show it: agy fetches all buckets at once, so a bucket that moved on (a
+///   higher 5-hour figure, a later window) with none that moved back dates the whole report.
+///
+/// Another report can still raise a figure, unless its buckets only moved back. It never lowers
+/// or renews one.
+pub fn merge(stored: &mut Stored, run: (SessionId, u64), report: &[Reported], now: i64) -> Merged {
     let mut merged = Merged::default();
-    let mut repeats = Vec::new();
-    let mut stale = false;
+    let tab_held_another = match stored.hear(run, report, now) {
+        Heard::Redraw => return merged,
+        Heard::Unknown => None,
+        Heard::FetchedAfter(at) => Some(at),
+    };
+    let fetched_after = report.iter().filter_map(|r| r.window_began(now)).chain(tab_held_another).max();
+    let order: Vec<Ordering> = report.iter()
+        .filter_map(|r| r.fetch_order(stored.buckets.get(r.bucket)?, now))
+        .collect();
+    let (later, earlier) = (order.contains(&Ordering::Greater), order.contains(&Ordering::Less));
     for r in report {
         let next = Bucket { used_percentage: r.used_percentage, resets_at: r.resets_at, observed_at: now };
-        let old = stored.buckets.get(r.bucket).map(Bucket::point);
-        match next.point().change(old) {
-            Change::Advance => {
-                stored.buckets.insert(r.bucket.to_string(), next);
-                merged.advances.push(r.clone());
+        if r.resets_at.is_some_and(|reset| reset <= now.div_euclid(1000)) {
+            continue;
+        }
+        if let Some(old) = stored.buckets.get_mut(r.bucket) {
+            if now < old.observed_at {
+                continue;
             }
-            Change::Repeat => repeats.push(r.bucket),
-            Change::Stale => stale = true,
+            let newer = (later && !earlier) || fetched_after.is_some_and(|at| at >= old.observed_at);
+            if next.point().repeats(old.point()) {
+                if newer {
+                    // Keep the stored reset in both the snapshot and any history heartbeat.
+                    old.observed_at = now;
+                    merged.renewed.push(Reported { resets_at: old.resets_at, ..r.clone() });
+                }
+                continue;
+            }
+            let raises = !earlier || later;
+            if !newer && !(raises && next.point().change(Some(old.point())) == Change::Advance) {
+                continue;
+            }
         }
-    }
-    if !stale && !merged.advances.is_empty() {
-        for bucket in repeats {
-            let b = stored.buckets.get_mut(bucket).expect("a repeat has a stored bucket");
-            b.observed_at = now;
-            // Keep the stored reset in both the snapshot and any history heartbeat.
-            merged.renewals.push(Reported { bucket, used_percentage: b.used_percentage, resets_at: b.resets_at });
-        }
+        stored.buckets.insert(r.bucket.to_string(), next);
+        merged.changed.push(r.clone());
     }
     merged
 }
@@ -302,19 +414,22 @@ mod tests {
     fn usage_idle_tabs_cannot_renew_lower_or_revive_expired_buckets() {
         let mut s = Stored::default();
         let reading = |used_percentage, resets_at| [Reported { bucket: "3p-weekly", used_percentage, resets_at }];
-        merge(&mut s, &reading(24.0, Some(5000)), 1000);
-        let active = s.clone();
-        for r in [reading(23.8, Some(5022)), reading(24.0, Some(4999)), reading(0.0, None),
-                  reading(100.0, Some(3000)), reading(24.0, Some(5000))] {
-            merge(&mut s, &r, 2000);
-            assert_eq!(s, active);
+        merge(&mut s, (1, 1), &reading(24.0, Some(5000)), 1000);
+        let active = s.buckets.clone();
+        // Tabs heard for the first time: nothing says when they fetched these.
+        for (tab, r) in [reading(23.8, Some(5022)), reading(24.0, Some(4999)), reading(0.0, None),
+                         reading(100.0, Some(3000)), reading(24.0, Some(5000))].iter().enumerate() {
+            for generation in [1, 2] {
+                merge(&mut s, (tab as SessionId + 2, generation), r, 2000);
+                assert_eq!(s.buckets, active);
+            }
         }
-        merge(&mut s, &reading(0.0, None), 5_000_000);
-        let idle = s.clone();
-        assert_eq!(idle.buckets["3p-weekly"].resets_at, None);
-        merge(&mut s, &reading(100.0, Some(5000)), 5_100_000);
-        assert_eq!(s, idle);
-        merge(&mut s, &reading(1.0, Some(9000)), 5_200_000);
+        merge(&mut s, (1, 1), &reading(0.0, None), 5_000_000);
+        let idle = s.buckets.clone();
+        assert_eq!(idle["3p-weekly"].resets_at, None);
+        merge(&mut s, (2, 2), &reading(100.0, Some(5000)), 5_100_000);
+        assert_eq!(s.buckets, idle);
+        merge(&mut s, (1, 1), &reading(1.0, Some(9000)), 5_200_000);
         assert_eq!(s.buckets["3p-weekly"].used_percentage, 1.0);
     }
 
@@ -326,12 +441,12 @@ mod tests {
             "gemini-weekly": {"used_percentage": 80, "resets_at": 2000},
             "gemini-5h": {"used_percentage": 30, "resets_at": 1000},
         }}));
-        assert_eq!(merge(&mut s, &first, 10).advances, first);
-        assert!(merge(&mut s, &first, 20).advances.is_empty());
+        assert_eq!(merge(&mut s, (1, 1), &first, 10).changed, first);
+        assert!(merge(&mut s, (1, 1), &first, 20).changed.is_empty());
         assert_eq!(s.buckets["gemini-5h"].observed_at, 10);
         // A partial report updates its own bucket and keeps the others.
         let partial = parse_report(&json!({"quota": {"3p-5h": {"used_percentage": 4, "resets_at": 3000}}}));
-        assert_eq!(merge(&mut s, &partial, 30).advances, partial);
+        assert_eq!(merge(&mut s, (1, 1), &partial, 30).changed, partial);
         let v = view(&s).unwrap();
         assert_eq!(v.pools.len(), 2);
         assert_eq!((v.pools[0].id, v.pools[0].name), ("gemini", "Gemini models"));
@@ -345,5 +460,264 @@ mod tests {
         // A stored record survives a restart as JSON.
         let back: Stored = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
         assert_eq!(back, s);
+    }
+
+    #[test]
+    fn only_the_tabs_heard_last_are_remembered() {
+        let mut s = Stored::default();
+        for tab in 0..=MAX_TABS as SessionId {
+            merge(&mut s, (tab, 1), &gemini((5.0, BUSY_RESET), 4.9), BUSY_AT + tab as i64);
+        }
+        assert_eq!((s.tabs.len(), s.tabs.contains_key(&0), s.tabs.contains_key(&1)), (MAX_TABS, false, true));
+    }
+
+    /// Title callbacks replayed through the store, as the hub does it.
+    struct Replay(crate::store::Store);
+
+    impl Replay {
+        fn new() -> Self {
+            Replay(crate::store::Store::open_memory().unwrap())
+        }
+
+        fn send(&self, tab: SessionId, at: i64, report: &[Reported]) {
+            self.0.record_antigravity_usage((tab, 1), report, at).unwrap();
+        }
+
+        fn stored(&self) -> Stored {
+            self.0.load_runtime(STATE_KEY).unwrap().unwrap()
+        }
+
+        fn used(&self, bucket: &str) -> f64 {
+            self.stored().buckets[bucket].used_percentage
+        }
+
+        fn observed(&self, bucket: &str) -> i64 {
+            self.stored().buckets[bucket].observed_at
+        }
+
+        /// The Gemini pool's (5-hour, weekly) figures.
+        fn gemini(&self) -> (f64, f64) {
+            (self.used("gemini-5h"), self.used("gemini-weekly"))
+        }
+
+        /// The percentages the Usage history window draws.
+        fn chart(&self, pool: &str, minutes: i64) -> Vec<f64> {
+            let rows = self.0.usage_history(0).unwrap();
+            let history = crate::usage_history::build(&rows, &[], i64::MAX, 0);
+            let series = history.series.iter().find(|s| s.key == format!("antigravity:{pool}") && s.window_minutes == minutes);
+            series.unwrap().points.iter().map(|p| p.used).collect()
+        }
+    }
+
+    fn reported(bucket: &'static str, used_percentage: f64, resets_at: Option<i64>) -> Reported {
+        Reported { bucket, used_percentage, resets_at }
+    }
+
+    /// One weekly window, its peak and a busy hour two days later: the pattern agy tabs
+    /// showed in Dec 2026, moved to invented times.
+    const WEEK: i64 = 1_794_866_070;
+    const PEAK_AT: i64 = 1_794_666_946_273;
+    const BUSY_AT: i64 = 1_794_815_520_000;
+    const BUSY_RESET: i64 = 1_794_826_360;
+
+    fn gemini((short, short_reset): (f64, i64), week: f64) -> Vec<Reported> {
+        vec![reported("gemini-5h", short, Some(short_reset)), reported("gemini-weekly", week, Some(WEEK))]
+    }
+
+    #[test]
+    fn a_large_weekly_drop_before_the_reset_is_recorded_and_charted() {
+        let r = Replay::new();
+        r.send(1, PEAK_AT, &gemini((40.0, 1_794_674_000), 72.8));
+        // Each later tab is new to Muster, and reports from a 5-hour window that began since.
+        r.send(2, 1_794_717_720_000, &gemini((3.0, 1_794_733_575), 2.5));
+        assert_eq!(r.gemini(), (3.0, 2.5));
+        r.send(3, 1_794_751_230_000, &gemini((0.4, 1_794_769_201), 1.8));
+        assert_eq!(r.gemini(), (0.4, 1.8));
+        assert_eq!(r.observed("gemini-weekly"), 1_794_751_230_000);
+        assert_eq!(r.chart("gemini", 10080), [72.8, 2.5, 1.8]);
+        // The first tab redraws its cached peak when its context changes.
+        r.send(1, 1_794_751_260_000, &gemini((40.0, 1_794_674_000), 72.8));
+        assert_eq!(r.gemini(), (0.4, 1.8));
+        assert_eq!(r.chart("gemini", 10080), [72.8, 2.5, 1.8]);
+    }
+
+    #[test]
+    fn a_small_weekly_drop_is_kept_while_the_five_hour_window_advances() {
+        let r = Replay::new();
+        let at = |minute: i64, second: i64| BUSY_AT + ((minute - 52) * 60 + second) * 1000;
+        for (tab, at, short, week, shown) in [
+            (1, at(55, 2), 5.1, 5.3, (5.1, 5.3)),
+            (2, at(56, 10), 6.1, 4.9, (6.1, 4.9)),
+            // Tab 3 redraws old numbers, then ones fetched before 2's latest.
+            (3, at(56, 26), 2.0, 3.2, (6.1, 4.9)),
+            (1, at(56, 32), 6.2, 4.8, (6.2, 4.8)),
+            (2, at(57, 10), 6.4, 4.9, (6.4, 4.9)),
+            (3, at(57, 28), 6.2, 4.8, (6.4, 4.9)),
+        ] {
+            r.send(tab, at, &gemini((short, BUSY_RESET), week));
+            assert_eq!(r.gemini(), shown, "tab {tab} sent {short} / {week}");
+        }
+        assert_eq!(r.chart("gemini", 300), [5.1, 6.1, 6.2, 6.4]);
+        assert_eq!(r.chart("gemini", 10080), [5.3, 4.9, 4.8, 4.9]);
+    }
+
+    #[test]
+    fn a_snapshot_stuck_for_days_recovers_on_the_next_report() {
+        let r = Replay::new();
+        // As the previous version left it: no memory of any tab, three buckets frozen.
+        let opus_week = 1_795_144_000;
+        r.0.save_runtime(STATE_KEY, &json!({"buckets": {
+            "gemini-5h": {"used_percentage": 6.4, "resets_at": BUSY_RESET, "observed_at": 1_794_815_830_000_i64},
+            "gemini-weekly": {"used_percentage": 72.8, "resets_at": WEEK, "observed_at": PEAK_AT},
+            "3p-5h": {"used_percentage": 0.0, "resets_at": null, "observed_at": PEAK_AT},
+            "3p-weekly": {"used_percentage": 31.0, "resets_at": opus_week, "observed_at": PEAK_AT},
+        }})).unwrap();
+        r.0.record_usage_history(&[crate::usage_history::Sample { tool: "antigravity", account: "gemini".into(),
+            window_minutes: 10080, at: PEAK_AT, used: 72.8, resets_at: Some(WEEK) }]).unwrap();
+        let quota = |short, week| {
+            let mut q = gemini((short, BUSY_RESET), week);
+            q.extend([reported("3p-5h", 0.0, None), reported("3p-weekly", 31.0, Some(opus_week))]);
+            q
+        };
+        // Even a redraw does it: its 5-hour window began long after the frozen readings.
+        let upgraded = 1_794_816_000_000;
+        r.send(2, upgraded, &quota(6.4, 4.9));
+        assert_eq!(r.gemini(), (6.4, 4.9));
+        for bucket in ["gemini-weekly", "3p-5h", "3p-weekly"] {
+            assert_eq!(r.observed(bucket), upgraded, "{bucket}");
+        }
+        assert_eq!(r.chart("gemini", 10080), [72.8, 4.9]);
+        // A tab open since the peak has not been heard from since the upgrade.
+        r.send(7, upgraded + 5_000, &gemini((40.0, 1_794_674_000), 72.8));
+        assert_eq!(r.gemini(), (6.4, 4.9));
+        r.send(2, upgraded + 90_000, &quota(6.9, 4.8));
+        assert_eq!(r.gemini(), (6.9, 4.8));
+        assert_eq!(r.observed("3p-weekly"), upgraded + 90_000);
+    }
+
+    #[test]
+    fn a_drop_in_one_pool_does_not_stop_the_others_from_renewing() {
+        let r = Replay::new();
+        let quota = |short, opus| {
+            let mut q = gemini((short, BUSY_RESET), 24.0);
+            q.extend([reported("3p-5h", opus, Some(BUSY_RESET)), reported("3p-weekly", 8.0, Some(WEEK + 9000))]);
+            q
+        };
+        let minute = |m: i64| BUSY_AT + m * 60_000;
+        r.send(1, minute(0), &quota(10.0, 5.0));
+        // From a tab not heard before, one pool looks newer and the other older.
+        r.send(2, minute(1), &quota(11.0, 4.0));
+        assert_eq!((r.used("gemini-5h"), r.used("3p-5h")), (11.0, 5.0));
+        assert_eq!(r.observed("3p-weekly"), minute(0));
+        // Its next fetch came after every stored reading, so all of it holds.
+        r.send(2, minute(2), &quota(12.0, 4.0));
+        assert_eq!((r.used("gemini-5h"), r.used("3p-5h")), (12.0, 4.0));
+        for (bucket, _, _) in BUCKETS {
+            assert_eq!(r.observed(bucket), minute(2), "{bucket}");
+        }
+        assert_eq!(r.chart("3p", 300), [5.0, 4.0]);
+    }
+
+    #[test]
+    fn a_plan_change_that_lowers_every_bucket_holds_once_a_tab_has_fetched_again() {
+        let r = Replay::new();
+        let quota = |short, week, opus_short, opus_week| {
+            let mut q = gemini((short, BUSY_RESET), week);
+            q.extend([reported("3p-5h", opus_short, Some(BUSY_RESET)), reported("3p-weekly", opus_week, Some(WEEK))]);
+            q
+        };
+        let minute = |m: i64| BUSY_AT + m * 60_000;
+        let shown = || ["gemini-5h", "gemini-weekly", "3p-5h", "3p-weekly"].map(|b| r.used(b));
+        r.send(1, minute(0), &quota(60.0, 40.0, 20.0, 30.0));
+        r.send(3, minute(0), &quota(60.0, 40.0, 20.0, 30.0));
+        r.send(2, minute(1), &quota(61.0, 40.1, 20.0, 30.0));
+        // Tab 1 was last heard before tab 2's reading: these could be older numbers.
+        r.send(1, minute(2), &quota(20.0, 12.0, 5.0, 9.0));
+        assert_eq!(shown(), [61.0, 40.1, 20.0, 30.0]);
+        // Tab 2 still held that reading a minute ago. What replaced it is newer.
+        r.send(2, minute(3), &quota(20.1, 12.0, 5.0, 9.0));
+        assert_eq!(shown(), [20.1, 12.0, 5.0, 9.0]);
+        let settled = r.stored().buckets;
+        // Idle tabs redraw the old plan's numbers for as long as they like.
+        for m in 4..40 {
+            r.send(3, minute(m), &quota(60.0, 40.0, 20.0, 30.0));
+            r.send(1, minute(m), &quota(20.0, 12.0, 5.0, 9.0));
+            assert_eq!(r.stored().buckets, settled, "minute {m}");
+        }
+        assert_eq!(r.chart("gemini", 300), [60.0, 61.0, 20.1]);
+        assert_eq!(r.chart("gemini", 10080), [40.0, 40.1, 12.0]);
+    }
+
+    #[test]
+    fn a_callback_landing_after_a_newer_one_does_not_bring_back_the_old_quota() {
+        let r = Replay::new();
+        let old = gemini((40.0, 1_794_674_000), 72.8);
+        r.send(1, PEAK_AT, &old);
+        let at = BUSY_AT;
+        r.send(1, at, &gemini((5.0, BUSY_RESET), 4.9));
+        r.send(1, at + 200, &old);
+        assert_eq!(r.gemini(), (5.0, 4.9));
+        // The seconds of a reset time can wobble between redraws. That is not another fetch.
+        r.send(1, at + 60_000, &gemini((5.0, BUSY_RESET + 1), 4.9));
+        let settled = r.stored().buckets;
+        r.send(1, at + 120_000, &gemini((5.0, BUSY_RESET), 4.9));
+        assert_eq!(r.stored().buckets, settled);
+        r.send(1, at + 180_000, &gemini((4.0, BUSY_RESET), 3.0));
+        assert_eq!(r.gemini(), (4.0, 3.0));
+    }
+
+    /// Many tabs fetch and redraw at random while the weekly figure wanders and sometimes
+    /// collapses. Whatever they redraw, the newest quota any of them has sent is shown.
+    #[test]
+    fn redraws_from_many_tabs_never_replace_a_newer_quota() {
+        for seed in 1..=40_u64 {
+            let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            let mut random = move |n: u64| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state % n
+            };
+            let mut stored = Stored::default();
+            let mut now = PEAK_AT;
+            // The server's figures in tenths of a percent: 5-hour, its reset, weekly.
+            let (mut short, mut reset, mut week) = (10_u64, now / 1000 + 18_000, 400_u64);
+            let mut tabs = vec![None::<(i64, Vec<Reported>)>; 8];
+            let mut newest: Option<(i64, Vec<Reported>)> = None;
+            for step in 0..400 {
+                now += 1000 + random(120_000) as i64;
+                (short, reset) = if now / 1000 >= reset { (1, now / 1000 + 18_000) } else { (short + 1 + random(4), reset) };
+                week = if random(60) == 0 { random(30) } else { (week + random(8)).saturating_sub(random(8)).min(1000) };
+                let tab = random(8) as usize;
+                if tabs[tab].is_none() || random(2) == 0 {
+                    tabs[tab] = Some((now, gemini((short as f64 / 10.0, reset), week as f64 / 10.0)));
+                    if random(4) == 0 {
+                        continue; // fetched, but drawn later
+                    }
+                }
+                let (fetched, quota) = tabs[tab].clone().unwrap();
+                merge(&mut stored, (tab as SessionId, 1), &quota, now);
+                if newest.as_ref().is_none_or(|(at, _)| fetched > *at) {
+                    newest = Some((fetched, quota));
+                }
+                let (_, want) = newest.as_ref().unwrap();
+                assert_eq!(stored.buckets["gemini-weekly"].used_percentage, want[1].used_percentage, "seed {seed}, step {step}");
+                if want[0].resets_at.unwrap() > now / 1000 {
+                    assert_eq!(stored.buckets["gemini-5h"].used_percentage, want[0].used_percentage, "seed {seed}, step {step}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_previous_version_reads_a_record_with_tabs_in_it() {
+        #[derive(Deserialize)]
+        #[serde(default)]
+        struct Previous { buckets: BTreeMap<String, Bucket> }
+        impl Default for Previous { fn default() -> Self { Previous { buckets: BTreeMap::new() } } }
+        let r = Replay::new();
+        r.send(1, BUSY_AT, &gemini((5.0, BUSY_RESET), 4.9));
+        let old: Previous = r.0.load_runtime(STATE_KEY).unwrap().unwrap();
+        assert_eq!(old.buckets, r.stored().buckets);
     }
 }

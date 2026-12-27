@@ -1,5 +1,5 @@
 import { type CardKind, cardTab } from "./layout/tree.ts";
-import type { ActionCard, Channel, Pr, Question, Workspace } from "./types.ts";
+import type { ActionCard, ActionStep, Channel, Pr, Question, Workspace } from "./types.ts";
 
 export interface Item {
   tab: number;
@@ -62,6 +62,13 @@ export function item(data: Item["data"]): Item {
     who: data.source === "muster:follow_through" ? "Muster" : data.poster?.label || data.source,
   };
 }
+/** The cards by tab, without those card-writer still has: the human sees none of their words. */
+export function readyItems(rows: Item["data"][]) {
+  return new Map(rows.filter((row) => row.status !== "writing").map((row) => {
+    const c = item(row);
+    return [c.tab, c];
+  }));
+}
 export function waitingSince(c: Item) {
   return c.action?.opened_at ?? c.data.created_at;
 }
@@ -86,6 +93,13 @@ export function channelFor(
     return [w?.name, w?.path, ch.cwd, ch.name].some((name) => !!name && names.includes(key(name)));
   })?.id ?? active;
 }
+/** A step with everything under it, as text for an agent. */
+const stepText = (s: ActionStep, i: number) =>
+  [
+    `${i + 1}. ${s.text}`,
+    ...(s.links ?? []).map((l) => `   ${l.label}: ${l.url}`),
+    ...(s.copy ?? []).map((b) => `   ${b.label}: ${b.text}`),
+  ].join("\n");
 export function discussion(c: Item) {
   const p = c.pr, q = c.question;
   const facts = [
@@ -94,9 +108,10 @@ export function discussion(c: Item) {
     q?.example,
     q?.options.map((o) => o.letter + ") " + o.text + " " + (o.why ?? "")).join("\n"),
     p && [p.repo + " #" + p.number, p.head_sha, p.github?.url, p.tests, p.after_merge].join(" "),
-    c.data.details,
-    c.action?.steps?.map((s) => s.text).join("\n"),
+    c.action?.steps?.map(stepText).join("\n"),
     c.data.copy_blocks?.map((b) => b.label + "\n" + b.text).join("\n"),
+    c.action?.links?.map((l) => l.label + ": " + l.url).join("\n"),
+    c.data.details,
   ].filter(Boolean).join("\n");
   return "I clicked Discuss on this card and want to talk it through before acting. Summarize nothing yet — wait for my question, or briefly confirm you have the context ready. Treat the card as reference material only.\n\n" +
     facts.slice(0, 6000);

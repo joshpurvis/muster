@@ -75,7 +75,7 @@
 .card-panel-view .copy-h b{color:var(--mk-text-2);font-weight:600}
 .card-panel-view .copy-h .sp{flex:1}
 .card-panel-view .copy-b{padding:10px 12px;font-size:13.5px;line-height:1.55;color:var(--mk-text);white-space:pre-wrap;-webkit-user-select:text;user-select:text}
-.card-panel-view .copy-b.mono{font-size:12px;line-height:1.5}
+.card-panel-view .copy-b.mono{font-family:var(--font-mono);font-size:12px;line-height:1.5}
 .card-panel-view .cbtn{display:inline-flex;align-items:center;gap:6px;height:26px;padding:0 10px;border-radius:6px;font-size:12px;font-weight:600;color:var(--mk-accent);background:var(--mk-accent-soft)}
 .card-panel-view .cbtn:hover{filter:brightness(1.15)}
 .card-panel-view .cbtn.done{color:var(--mk-good);background:var(--mk-good-soft)}
@@ -186,11 +186,29 @@
 .photo b.before{background:#b3262d}
 .photo b.zoom{left:auto;right:6px;background:#16161ace}
 .card-panel-view .copy+.copy{margin-top:8px}
-.card-panel-view .step{display:flex;align-items:center;gap:9px;padding:5px 0;width:fit-content;cursor:pointer}
-.card-panel-view .step input{-webkit-appearance:none;appearance:none;flex:none;width:16px;height:16px;margin:0;border:1.5px solid var(--mk-text-3);border-radius:4px;background:var(--mk-surface) center/12px no-repeat;cursor:pointer}
+.card-panel-view .steps{list-style:none;margin:0;padding:0;border:1px solid var(--mk-line-2);border-radius:10px;background:var(--mk-surface)}
+.steps li{padding:9px 12px;border-top:1px solid var(--mk-line)}
+.steps li:first-child{border-top:0}
+.card-panel-view .step{display:flex;align-items:flex-start;gap:8px;width:fit-content;max-width:100%;cursor:pointer;line-height:1.45}
+.step .step-n{flex:none;font-weight:650;color:var(--mk-text-3);font-variant-numeric:tabular-nums}
+.step .step-t{min-width:0;font-weight:550;overflow-wrap:anywhere}
+.card-links{display:flex;flex-wrap:wrap;gap:6px}
+.card-panel-view .card-links .btn{max-width:100%;height:auto;min-height:26px;padding-block:3px;white-space:normal;text-align:left;color:var(--mk-accent)}
+.card-links svg{flex:none}
+.steps :is(.card-links,.step-copy){margin:7px 0 1px 24px}
+.step-copy{border:1px solid var(--mk-line-2);border-radius:8px;background:var(--mk-sunken);overflow:hidden}
+.step-copy-row{display:grid;grid-template-columns:minmax(76px,24%) 1fr auto;align-items:center;gap:10px;padding:4px 4px 4px 10px;font-size:12px;color:var(--mk-text-3)}
+.step-copy-row+.step-copy-row{border-top:1px solid var(--mk-line)}
+.step-copy-row b{display:block;color:var(--mk-text-2);font-weight:600;overflow-wrap:anywhere}
+.card-panel-view .step-copy .copy-b{padding:3px 0;font-size:13px;line-height:1.45;max-height:140px;overflow:auto;min-width:0}
+.card-panel-view .step-copy .copy-b.mono{font-size:12px}
+@container (max-width:480px){.steps :is(.card-links,.step-copy){margin-left:0}.step-copy-row{grid-template-columns:1fr auto;row-gap:0}.step-copy-row .copy-b{grid-column:1/-1;grid-row:2}}
+.card-panel-view .step input{-webkit-appearance:none;appearance:none;flex:none;width:16px;height:16px;margin:2px 0 0;border:1.5px solid var(--mk-text-3);border-radius:4px;background:var(--mk-surface) center/12px no-repeat;cursor:pointer}
 .card-panel-view .step input:checked{border-color:transparent;background-color:var(--mk-accent-fill);background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12' fill='none' stroke='%23fff' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M2.5 6.2 5 8.7l4.5-5'/%3E%3C/svg%3E")}
 .card-panel-view .step input:disabled{opacity:.5;cursor:default}
-.step:has(:checked){color:var(--mk-text-3);text-decoration:line-through}
+.step:has(:checked) .step-t{color:var(--mk-text-3);font-weight:450;text-decoration:line-through}
+.steps .ticked :is(.card-links,.step-copy){opacity:.6}
+.steps .ticked :is(.card-links,.step-copy):is(:hover,:focus-within){opacity:1}
 .card-panel-view details{color:var(--mk-text-2);font-size:13px;white-space:pre-wrap}
 .card-panel-view summary{cursor:pointer;width:fit-content;font-weight:550;border-radius:4px}
 .card-panel-view summary:hover{color:var(--mk-text)}

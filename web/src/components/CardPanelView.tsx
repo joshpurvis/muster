@@ -1,5 +1,5 @@
-import { useEffect, useState } from "preact/hooks";
-import { allItems, clock, fetchItem } from "../cards.ts";
+import { useContext, useEffect, useState } from "preact/hooks";
+import { allItems, clock, fetchItem, withCardWriter } from "../cards.ts";
 import { completionLabel, deadline, type Item, projectColor, span } from "../cards_model.ts";
 import { parseCardTab } from "../layout/tree.ts";
 import { rpc } from "../rpc.ts";
@@ -9,7 +9,7 @@ import { canResumeFromCard } from "../schedules.ts";
 import { schedules, toast } from "../state.ts";
 import { startCard } from "../actions.ts";
 import { copyText } from "../util.ts";
-import { IconCheck, IconClock, IconCopy, IconPanel } from "../icons.tsx";
+import { IconCheck, IconClock, IconCopy, IconExternal, IconPanel } from "../icons.tsx";
 import { CardCtx, CardPeek } from "./CardPeek.tsx";
 import { closePeek } from "../card_peek.ts";
 import { CardReminder, QuickActions, SymbolIcon, update } from "./ActionRail.tsx";
@@ -28,9 +28,9 @@ import { RewriteDetails, RewriteLine } from "./CardRewrite.tsx";
 import { Dock } from "./PrsView.tsx";
 import { type ImageState, QuestionClip, useQuestionPictures } from "./QuestionMedia.tsx";
 import { PictureViewer } from "./PictureViewer.tsx";
-import type { CardExtra } from "../types.ts";
+import type { ActionStep, CopyItem } from "../types.ts";
 
-function CopyBlock({ b }: { b: NonNullable<CardExtra["copy_blocks"]>[number] }) {
+function CopyButton({ b }: { b: CopyItem }) {
   const [copied, set] = useState(false);
   useEffect(() => {
     if (!copied) return;
@@ -38,25 +38,100 @@ function CopyBlock({ b }: { b: NonNullable<CardExtra["copy_blocks"]>[number] }) 
     return () => clearTimeout(id);
   }, [copied]);
   return (
+    <button
+      type="button"
+      class={"cbtn" + (copied ? " done" : "")}
+      aria-label={(copied ? "Copied " : "Copy ") + b.label}
+      onClick={async () => {
+        if (await copyText(b.text)) set(true);
+        else toast("error", "Select the text and press Ctrl+C to copy it.");
+      }}
+    >
+      {copied ? <IconCheck size={12} /> : <IconCopy size={12} />}
+      <span role="status">{copied ? "Copied" : "Copy"}</span>
+    </button>
+  );
+}
+
+function CopyBlock({ b }: { b: CopyItem }) {
+  return (
     <div class="copy">
       <div class="copy-h">
         <b>{b.label}</b>
         {b.hint}
         <span class="sp" />
-        <button
-          type="button"
-          class={"cbtn" + (copied ? " done" : "")}
-          onClick={async () => {
-            if (await copyText(b.text)) set(true);
-            else toast("error", "Select the text and press Ctrl+C to copy it.");
-          }}
-        >
-          {copied ? <IconCheck size={12} /> : <IconCopy size={12} />}
-          <span role="status">{copied ? "Copied" : "Copy"}</span>
-        </button>
+        <CopyButton b={b} />
       </div>
       <div class={"copy-b" + (b.mono ? " mono" : "")}>{b.text}</div>
     </div>
+  );
+}
+
+function LinkButtons({ links }: { links: NonNullable<ActionStep["links"]> }) {
+  const card = useContext(CardCtx);
+  return (
+    <div class="card-links">
+      {links.map((l, i) => (
+        <button
+          type="button"
+          key={i + l.url}
+          class="btn sm"
+          data-tip={l.url}
+          onClick={(e) => openLink(l.url, card, e.currentTarget)}
+        >
+          <IconExternal size={12} />
+          <span>{l.label}</span>
+        </button>
+      ))}
+    </div>
+  );
+}
+
+/** What to do, top to bottom. What a step opens and pastes sits right under it. */
+function Steps({ c, steps, open }: { c: Item; steps: ActionStep[]; open: boolean }) {
+  return (
+    <section class="a-sect">
+      <h2 class="h2">
+        Your steps <span>{steps.filter((s) => s.done).length} of {steps.length} done</span>
+      </h2>
+      <ol class="steps">
+        {steps.map((s, index) => (
+          <li key={index} class={s.done ? "ticked" : undefined}>
+            <label class="step">
+              <input
+                type="checkbox"
+                checked={s.done}
+                disabled={!open}
+                onChange={(event) => {
+                  // Keep the saved value until the server accepts this revision.
+                  event.currentTarget.checked = s.done;
+                  void update(c, "toggle_step", { index });
+                }}
+              />
+              <span class="step-n">{index + 1}.</span>
+              <span class="step-t">
+                <LinkedText text={s.text} />
+              </span>
+            </label>
+            {!!s.links?.length && <LinkButtons links={s.links} />}
+            {!!s.copy?.length && (
+              <div class="step-copy">
+                {s.copy.map((b, i) => (
+                  <div class="step-copy-row" key={i + "-" + b.text}>
+                    <div>
+                      <b>{b.label}</b>
+                      {b.hint && <span>{b.hint}</span>}
+                    </div>
+                    <div class={"copy-b" + (b.mono ? " mono" : "")}>{b.text}</div>
+                    <CopyButton b={b} />
+                  </div>
+                ))}
+              </div>
+            )}
+          </li>
+        ))}
+      </ol>
+    </section>
   );
 }
 
@@ -296,7 +371,7 @@ function CardBody({ c }: { c: Item }) {
           <p class="mk-take">
             <LinkedText text={c.summary} />
           </p>
-          {(q || p) && <RewriteLine card={(q || p)!} />}
+          <RewriteLine card={d} />
           {p &&
             resultIssues(p).map((n, i) => (
               <p class="qv-warn" key={i}>
@@ -311,36 +386,22 @@ function CardBody({ c }: { c: Item }) {
           <Comparison c={c} />
           <Media key={q?.id ?? a?.media_version ?? p?.post ?? 0} c={c} />
           {q && <Candidates q={q} />}
+          {!!a?.steps?.length && <Steps c={c} steps={a.steps} open={open} />}
           {!!d.copy_blocks?.length && (
             <section class="a-sect">
               <h2 class="h2">Ready to copy</h2>
               {d.copy_blocks.map((b, i) => <CopyBlock key={i + "-" + b.text} b={b} />)}
             </section>
           )}
-          {!!a?.steps?.length && (
-            <section class="a-sect">
-              <h2 class="h2">Your steps</h2>
-              {a.steps.map((s, index) => (
-                <label class="step" key={index}>
-                  <input
-                    type="checkbox"
-                    checked={s.done}
-                    disabled={!open}
-                    onChange={(event) => {
-                      // Keep the saved value until the server accepts this revision.
-                      event.currentTarget.checked = s.done;
-                      void update(c, "toggle_step", { index });
-                    }}
-                  />
-                  {s.text}
-                </label>
-              ))}
+          {!!links.length && (
+            <section class="a-sect" aria-label="Links">
+              <LinkButtons links={links} />
             </section>
           )}
           <details class="a-sect">
             <summary>Details</summary>
             <p>{c.number} · {c.who} · {new Date(d.created_at).toLocaleString()}</p>
-            {(q || p) && <RewriteDetails card={(q || p)!} />}
+            <RewriteDetails card={d} />
             {p && (
               <button
                 type="button"
@@ -364,16 +425,6 @@ function CardBody({ c }: { c: Item }) {
                 </p>
               )
             )}
-            {links.map((l) => (
-              <button
-                type="button"
-                key={l.url}
-                class="qv-link"
-                onClick={(e) => openLink(l.url, context, e.currentTarget)}
-              >
-                {l.label}
-              </button>
-            ))}
           </details>
           {q?.answer && <Answered q={q} now={now} docked />}
         </div>
@@ -466,6 +517,11 @@ function CardBody({ c }: { c: Item }) {
 export function CardPanelView({ tab }: { tab: number }) {
   const c = allItems.value.get(tab);
   const [missing, set] = useState(false);
+  const waiting = withCardWriter(tab)
+    ? "Card-writer is rewording this card. The new version opens here when it’s ready."
+    : missing
+    ? "This card is unavailable."
+    : "Loading card…";
   useEffect(() => {
     if (!c) {
       const info = parseCardTab(tab)!;
@@ -474,7 +530,7 @@ export function CardPanelView({ tab }: { tab: number }) {
   }, [tab, !!c]);
   return (
     <div class={"card-panel-view" + (c?.pr ? " prs-view" : "")} tabIndex={-1} data-card-tab={tab}>
-      {c ? <CardBody c={c} /> : <p>{missing ? "This card is unavailable." : "Loading card…"}</p>}
+      {c ? <CardBody c={c} /> : <p>{waiting}</p>}
     </div>
   );
 }

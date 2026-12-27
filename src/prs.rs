@@ -873,7 +873,7 @@ pub fn post(hub: &Hub, caller: SessionId, args: Value) -> anyhow::Result<Value> 
         Err(PostRefusal::Full(n)) => anyhow::bail!("{n} cards are waiting in Muster (at most {MAX_OPEN}); try again once some are merged"),
         Err(PostRefusal::Changed) => anyhow::bail!("{} #{}'s card changed while you posted; post it again", c.repo, c.number),
     };
-    if let Some((id,post,_,_,r)) = allowed { crate::card_writer::take_back(hub,true,id,post,&r)?; }
+    if let Some((id,post,_,_,r)) = allowed { crate::card_writer::take_back(hub,crate::card_writer::Kind::Pr,id,post,&r)?; }
     forget_old_pictures(hub, &pr);
     if pr.status == Status::Writing {
         hub.card_work.notify_one();
@@ -987,7 +987,7 @@ pub fn withdraw(hub: &Hub, caller: SessionId, repo: &str, number: u64, reason: &
         p.withdrawn = Some(Ended { at: now_ms(), reason });
         Ok(())
     })?;
-    crate::card_writer::take_back(hub,true,pr.id,pr.post,&pr.rewrite)?;
+    crate::card_writer::take_back(hub,crate::card_writer::Kind::Pr,pr.id,pr.post,&pr.rewrite)?;
     // A withdrawn card is never shown again: its pictures go (posting and withdrawing again and
     // again can't fill the disk).
     let _ = std::fs::remove_dir_all(hub.store().pr_dir(pr.id));

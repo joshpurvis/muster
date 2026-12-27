@@ -729,7 +729,7 @@ pub(super) fn card_write(name: &str) -> bool {
     matches!(name, "post_question" | "post_pr" | "post_card" | "update_card")
 }
 
-fn clean_card_input(value: &mut Value) {
+pub(crate) fn clean_card_input(value: &mut Value) {
     match value {
         Value::String(s) => *s = clean_text(s),
         Value::Array(items) => items.iter_mut().for_each(clean_card_input),
@@ -2292,12 +2292,16 @@ fn video_schema(total: u32) -> Value {
         "caption":card_text(200),"duration_s":{"type":"integer","minimum":0}}})
 }
 
+fn copy_schema(description: &str) -> Value {
+    json!({"type":"array","maxItems":20,"description":description,"items":{"type":"object","required":["label","text"],
+        "properties":{"label":card_text(120),"text":card_text(65536),"hint":card_text(200),"mono":{"type":"boolean","description":"Show as code: a command, an id, an address."}}}})
+}
+
 fn extra_fields() -> Map<String, Value> {
     json!({
         "project":card_text(80), "due_at":{"type":"integer","description":"Unix milliseconds"},
         "due_label":card_text(120), "est_minutes":{"type":"integer","minimum":0},
-        "copy_blocks":{"type":"array","maxItems":20,"items":{"type":"object","required":["label","text"],
-            "properties":{"label":card_text(120),"text":card_text(65536),"hint":card_text(200),"mono":{"type":"boolean"}}}},
+        "copy_blocks":copy_schema("Text the human copies with one click, shown whole under Ready to copy."),
         "videos":{"type":"array","maxItems":8,"items":video_schema(64)}
     }).as_object().unwrap().clone()
 }
@@ -2305,6 +2309,12 @@ fn extra_fields() -> Map<String, Value> {
 fn card_definitions() -> Vec<Value> {
     let id = json!({"type":"integer","minimum":1});
     let question = &question_definitions()[0]["inputSchema"]["properties"];
+    let links = |description: &str| {
+        let mut links = question["links"].clone();
+        links["maxItems"] = json!(20);
+        links["description"] = json!(description);
+        links
+    };
     let mut fields = json!({
         "title":card_text(200),"summary":card_text(1200),"external_id":card_text(200),
         "reopen":{"type":"boolean","description":"Reopen your done or withdrawn card with this external_id. Rejected cards stay closed. Supplied steps start unchecked."},
@@ -2312,24 +2322,30 @@ fn card_definitions() -> Vec<Value> {
         "nag_every_min":{"type":["integer","null"],"minimum":15,"maximum":1440,"description":"Implies an alert. Repeat outside quiet hours while open and awake. Use null to stop repeating."},
         "kind":{"type":"string","enum":["action","outreach","review","approval"]},
         "changes":comparison_rows(false),"worked_example":worked_example(false),
-        "steps":{"type":"array","items":{"type":"object","properties":{"text":card_text(500),"done":{"type":"boolean"}},"required":["text"]}},
-        "pictures":{"type":"array","maxItems":6,"items":question["pictures"]["items"]},"links":question["links"],"details":card_text(4000),"note_to_self":card_text(4000),
+        "steps":{"type":"array","maxItems":100,"description":"What the human does, in order: one short action each. Put what a step pastes in its copy and what it opens in its links, right where the human needs them, never in details.",
+            "items":{"type":"object","properties":{"text":card_text(500),"done":{"type":"boolean","description":"Leave out to keep the human's tick when you repost the same text."},
+                "copy":copy_schema("Each value this step pastes, on its own: one address, command or field per entry. Shown under the step with a Copy button."),
+                "links":links("Pages this step opens, shown as buttons under the step.")},"required":["text"]}},
+        "pictures":{"type":"array","maxItems":6,"items":question["pictures"]["items"]},
+        "links":links("Pages for the whole card, shown above Details. Put a page only one step needs in that step's links."),
+        "details":{"type":"string","minLength":1,"maxLength":4000,"description":"Folded background and technical notes. The human may never open them: nothing to copy, open or do belongs here."},
+        "note_to_self":card_text(4000),
         "callback_url":{"type":"string","description":"Optional loopback HTTP endpoint for human outcomes."},
         "resume_schedule_id":{"type":["integer","null"],"minimum":1,"description":"Offer to resume a paused schedule when the human marks this card done. Named agents may link schedules they run or made, leads may link any except during webhook or add-on work. Use null to clear."},
         "primary_action":{"type":"object","properties":{"label":card_text(60),"url":card_text(2048),"style":card_text(40)},"required":["label"]}
     });
     let post = tool("post_card","Post an action card",
-        "Ask the human to do something in Needs you. Give a 4–200 character title and 10–1200 character summary. Reuse your external_id to replace an open card.",
+        "When enabled, card-writer rewords your facts before the owner sees the card, and the result has status writing. Ask the human to do something in Needs you. Give a 4–200 character title, a 10–1200 character summary and steps that each carry their own copy and links. Reuse your external_id to replace an open card.",
         json!({"type":"object","properties":fields,"required":["title","summary","project"],"additionalProperties":false}),false);
     fields.as_object_mut().unwrap().remove("external_id");
     fields.as_object_mut().unwrap().remove("reopen");
     fields["id"] = id.clone();
     vec![post,
-        tool("update_card","Update an action card","Change the supplied fields on your open card.",
+        tool("update_card","Update an action card","Change the supplied fields on your open card. Supplied steps replace all of them, with their copy, links and ticks. When card-writer is enabled, new words hide the card until it has reworded them; a new deadline, reminder or tick alone doesn't.",
             json!({"type":"object","properties":fields,"required":["id"],"additionalProperties":false}),false),
         tool("withdraw_card","Withdraw an action card","Withdraw an open action card you posted.",
             json!({"type":"object","properties":{"id":id,"reason":card_text(500)},"required":["id","reason"],"additionalProperties":false}),false),
-        tool("list_cards","List action cards","List open action cards by default. Unnamed sessions see their own.",
+        tool("list_cards","List action cards","List open action cards by default, with mine also those card-writer still has. Unnamed sessions see their own.",
             json!({"type":"object","properties":{"project":card_text(80),"mine":{"type":"boolean"},"limit":{"type":"integer","minimum":1,"maximum":200},
-                "status":{"type":"string","enum":["open","done","withdrawn","rejected","all"]}},"additionalProperties":false}),true)]
+                "status":{"type":"string","enum":["open","writing","done","withdrawn","rejected","all"],"description":"writing: with card-writer, only listed with mine."}},"additionalProperties":false}),true)]
 }

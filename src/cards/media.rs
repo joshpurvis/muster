@@ -146,6 +146,7 @@ pub(super) fn ticket(hub: &Hub, args: &Value) -> Result<Value> {
     let (dir, file_name) = match args["kind"].as_str() {
         Some("card") => {
             let c = hub.store().card(id)?;
+            ensure!(c.status != "writing", "card not ready");
             (c.dir(hub), name(c.fields.extra.videos.get(i).context("missing clip")?, i)?)
         }
         Some("pr") => {

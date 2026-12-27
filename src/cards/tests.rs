@@ -369,6 +369,7 @@ fn adding_or_shortening_an_interval_starts_a_fresh_wait() {
             id: 0, source: "session:1".into(), status: "open".into(),
             created_at: 1, opened_at: None, updated_at: 1, poster: None,
             withdraw_reason: None, last_nagged_at: prior.map(|_| 1), pending_alert: false,
+            post: 1, rewrite: Default::default(), prov: None,
             media_version: 0, fields: serde_json::from_value(args).unwrap(),
         };
         hub.store().save_card(&mut c, None, |_| Ok(())).unwrap();
@@ -466,15 +467,39 @@ fn a_burst_claims_every_card_but_dispatches_one_summary() {
 fn no_sink_leaves_due_cards_unclaimed() {
     let dir = tempfile::tempdir().unwrap();
     let hub = agent_hub_without_sinks(&dir.path().join("cards.db"));
-    quiet_now(&hub);
-    let mut args = order();
-    args["alert"] = json!(true);
-    tool(&hub, 1, "post_card", args).unwrap();
-    quiet(&hub, "00:00", "00:00");
+    // Posted in quiet hours, then outside them.
+    for id in [1, 2] {
+        if id == 1 { quiet_now(&hub) } else { quiet(&hub, "00:00", "00:00") }
+        let mut args = order();
+        args["external_id"] = json!(id.to_string());
+        args["alert"] = json!(true);
+        tool(&hub, 1, "post_card", args).unwrap();
+    }
     let now = now_ms();
-    assert_eq!(hub.store().due_card_nags(now).unwrap().len(), 1);
+    assert_eq!(hub.store().due_card_nags(now).unwrap().len(), 2);
     nag_tick(&hub, now).unwrap();
-    assert!(hub.store().card(1).unwrap().pending_alert);
+    for id in [1, 2] {
+        let c = hub.store().card(id).unwrap();
+        assert!(c.pending_alert && c.last_nagged_at.is_none());
+    }
+}
+
+#[test]
+fn an_update_keeps_links_from_before_they_were_checked() {
+    let dir = tempfile::tempdir().unwrap();
+    let (hub, _notes) = agent_hub(&dir.path().join("cards.db"));
+    tool(&hub, 1, "post_card", order()).unwrap();
+    let mut old = hub.store().card(1).unwrap();
+    old.fields.links = vec![Link { label: "x".repeat(121), url: "https://shop.example/orders".into() }; 21];
+    old.save(&hub).unwrap();
+
+    let update = |args| tool(&hub, 1, "update_card", args);
+    let after = update(json!({"id":1,"summary":"Check the monthly order.","est_minutes":5})).unwrap();
+    assert_eq!((&after["links"], &after["est_minutes"]), (&json!(old.fields.links), &json!(5)));
+    // Links the update brings are checked, also the same ones.
+    let error = update(json!({"id":1,"links":old.fields.links})).unwrap_err().to_string();
+    assert!(error.contains("invalid link"), "{error}");
+    update(json!({"id":1,"links":[{"label":"Order","url":"https://shop.example/orders"}]})).unwrap();
 }
 
 #[test]
@@ -496,4 +521,66 @@ fn reminder_switch_disables_both_opening_and_repeat_alerts() {
     nag_tick(&hub, now_ms() + 1_000_000).unwrap();
     assert!(notes.try_recv().is_err());
     assert!(hub.store().card(1).unwrap().last_nagged_at.is_none());
+}
+
+#[test]
+fn a_step_keeps_its_own_copy_and_links_and_old_steps_still_load() {
+    let old: Step = serde_json::from_value(json!({"text":"Check the total","done":true})).unwrap();
+    assert_eq!(json!(old), json!({"text":"Check the total","done":true}));
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("cards.db");
+    let (hub, _notes) = agent_hub(&path);
+    let mut args = order();
+    args["steps"] = json!([
+        {"text":"Open the order","links":[{"label":"Order 42","url":"https://shop.example/orders/42"},
+            {"label":"Notes","url":"muster://note/7"}]},
+        {"text":"Run the export","copy":[{"label":"Command","text":"shop export 42","mono":true},
+            {"label":"File name","text":"order-42.csv","hint":"Keep the date"}]},
+    ]);
+    let first = tool(&hub, 1, "post_card", args.clone()).unwrap();
+    assert_eq!(first["post"], 1);
+    assert_eq!(first["steps"][0]["links"], args["steps"][0]["links"]);
+    assert_eq!(first["steps"][1]["copy"][0]["text"], "shop export 42");
+    assert!(first["steps"][0].get("copy").is_none());
+    human(&hub, "card.toggle_step", json!({"id":1,"index":1})).unwrap();
+    drop(hub);
+
+    // The tick stays with the text, also when a repost changes what the step carries.
+    let (hub, _notes) = agent_hub(&path);
+    args["steps"][1]["copy"] = json!([{"label":"Command","text":"shop export 42 --csv"}]);
+    args["steps"][0]["text"] = json!("Open the order page");
+    let again = tool(&hub, 1, "post_card", args).unwrap();
+    assert_eq!(again["post"], 2);
+    assert_eq!(again["steps"][0]["done"], false);
+    assert_eq!(again["steps"][1]["done"], true);
+    assert_eq!(again["steps"][1]["copy"][0]["text"], "shop export 42 --csv");
+}
+
+#[test]
+fn step_copy_and_links_follow_the_cards_own_rules() {
+    let dir = tempfile::tempdir().unwrap();
+    let (hub, _notes) = agent_hub(&dir.path().join("cards.db"));
+    let link = |url: &str| json!([{"label":"Order","url":url}]);
+    let copy = json!({"label":"Command","text":"shop export"});
+    for (field, step_field, bad) in [
+        ("links", "links", link("shop.example/orders")),
+        ("links", "links", link("https://shop.example@other.example/")),
+        ("links", "links", json!([{"label":" ","url":"https://shop.example"}])),
+        ("links", "links", json!(vec![json!({"label":"Order","url":"https://shop.example"}); 21])),
+        ("copy_blocks", "copy", json!([{"label":"","text":"shop export"}])),
+        ("copy_blocks", "copy", json!([{"label":"Command","text":" "}])),
+        ("copy_blocks", "copy", json!(vec![copy.clone(); 21])),
+    ] {
+        let mut card = order();
+        card[field] = bad.clone();
+        assert!(tool(&hub, 1, "post_card", card).is_err(), "{field}: {bad}");
+        let mut card = order();
+        card["steps"] = json!([{"text":"Check the total"}, {"text":"Export it", step_field:bad}]);
+        let error = tool(&hub, 1, "post_card", card).unwrap_err().to_string();
+        assert!(error.contains("step 2"), "{error}");
+    }
+    let mut card = order();
+    card["steps"] = json!([{"text":"Export it","copy":vec![copy; 20],"links":link("https://shop.example")}]);
+    tool(&hub, 1, "post_card", card).unwrap();
 }

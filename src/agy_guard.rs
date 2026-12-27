@@ -26,6 +26,9 @@
 //! guard refuses the call (their reasons joined); otherwise an `ask` asks the human every time
 //! (`force_ask`). When this command can't read agy's payload or its own configuration, it asks
 //! too: a human looks before the call runs.
+//!
+//! Card checks are stricter ([`mcp_card_problems`], and [`card_problems`] for card-writer's
+//! words): a guard that can't start, fails or times out refuses the card.
 
 mod stop;
 
@@ -277,14 +280,15 @@ type GuardAnswer = (Decision, Option<String>);
 #[derive(Clone, Copy)]
 enum GuardMode {
     Hook(fn(Option<i32>, &[u8], &[u8]) -> GuardAnswer),
-    McpCard,
+    /// A card, checked by Muster itself: only a guard that ran and allowed it lets it through.
+    Card { writer: bool },
 }
 
 impl GuardMode {
     fn failure(self, reason: &str) -> GuardAnswer {
         match self {
             Self::Hook(_) => (Decision::Allow, None),
-            Self::McpCard => (Decision::Deny, Some(reason.into())),
+            Self::Card { .. } => (Decision::Deny, Some(reason.into())),
         }
     }
 }
@@ -304,8 +308,11 @@ fn run_guard(g: &Guard, input: &[u8], cwd: &Path, mode: GuardMode) -> GuardAnswe
     cmd.arg("-c").arg(&g.command)
         .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())
         .process_group(0);
-    if matches!(mode, GuardMode::McpCard) {
-        cmd.env_clear().current_dir(cwd);
+    if matches!(mode, GuardMode::Card { .. }) || cwd.is_dir() {
+        cmd.current_dir(cwd);
+    }
+    if matches!(mode, GuardMode::Card { writer: false }) {
+        cmd.env_clear();
         for key in [
             "PATH", "HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "LC_CTYPE", "TERM", "TMPDIR",
             "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME", "XDG_DATA_HOME", "DENO_DIR",
@@ -314,12 +321,10 @@ fn run_guard(g: &Guard, input: &[u8], cwd: &Path, mode: GuardMode) -> GuardAnswe
                 cmd.env(key, value);
             }
         }
-    } else if cwd.is_dir() {
-        cmd.current_dir(cwd);
     }
     cmd.env("CLAUDE_PROJECT_DIR", cwd);
     let Ok(mut child) = cmd.spawn() else {
-        return mode.failure("could not start a card guard in the channel folder");
+        return mode.failure("could not start a card guard in its folder");
     };
     let pid = child.id() as i32;
     let (mut stdin, out, err) = (child.stdin.take(), child.stdout.take(), child.stderr.take());
@@ -360,9 +365,9 @@ fn run_guard(g: &Guard, input: &[u8], cwd: &Path, mode: GuardMode) -> GuardAnswe
     }
     match mode {
         GuardMode::Hook(read_answer) => read_answer(code, &stdout, &stderr),
-        GuardMode::McpCard if matches!(code, Some(0 | 2)) =>
+        GuardMode::Card { .. } if matches!(code, Some(0 | 2)) =>
             pre_tool_answer(code, &stdout, &stderr, "a guard changed this call, which Muster can't apply here"),
-        GuardMode::McpCard => mode.failure("a card guard failed"),
+        GuardMode::Card { .. } => mode.failure("a card guard failed"),
     }
 }
 
@@ -407,6 +412,7 @@ pub fn decide(payload: &[u8], config: Option<Config>) -> Value {
     combine(&run_guards(guards, &input, &cwd, GuardMode::Hook(answer)))
 }
 
+/// What the guards refuse in card-writer's words. A guard that couldn't check them refuses them.
 pub(crate) fn card_problems(config: &Config, tool: &str, fields: &Value) -> Vec<String> {
     check_card(config, tool, fields, true)
 }
@@ -457,8 +463,7 @@ fn check_card(config: &Config, tool: &str, fields: &Value, writer: bool) -> Vec<
     if writer {
         input["muster_card_writer"] = json!(true);
     }
-    let mode = if writer { GuardMode::Hook(answer) } else { GuardMode::McpCard };
-    run_guards(guards, &serde_json::to_vec(&input).unwrap(), Path::new(&config.cwd), mode)
+    run_guards(guards, &serde_json::to_vec(&input).unwrap(), Path::new(&config.cwd), GuardMode::Card { writer })
         .into_iter().filter_map(|(decision, reason)| (decision != Decision::Allow)
             .then(|| reason.unwrap_or_else(|| format!("card guard returned {decision:?}")).chars().take(MAX_REASON).collect())).collect()
 }

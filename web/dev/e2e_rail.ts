@@ -254,8 +254,50 @@ try {
   await rpc("schedule.update", { id: scheduleId, when: { kind: "cron", cron: "0 9 * * *" }, ends_at: null });
   await b.wait(combined);
   await wait(".step input");
-  await b.click(".cbtn");
-  await wait(".cbtn.done");
+  // Top to bottom: the steps, the text they point to below, the links, and only then the fold.
+  const parts = await b.eval<string>(`[...document.querySelectorAll('.a-page > .a-sect')].map(s =>
+    s.matches('details') ? 'details' : s.getAttribute('aria-label') ?? s.querySelector('.h2').firstChild.textContent.trim()).join(' > ')`);
+  if (parts !== "Your steps > Ready to copy > Links > details") throw new Error("Wrong card order: " + parts);
+  if (!await b.eval(`(() => {
+    const fold = document.querySelector('.a-page > details'), links = [...document.querySelectorAll('[aria-label=Links] .btn')];
+    return !fold.open && !fold.querySelector('.card-links') && links.length === 2 &&
+      links.every(e => e.checkVisibility() && e.getBoundingClientRect().bottom <= fold.getBoundingClientRect().top);
+  })()`)) throw new Error("The card's links must show above the closed Details");
+  // Every step's link opens and every copy button copies its own text, in one click each.
+  await b.eval(`globalThis.opened = []; globalThis.copied = [];
+    globalThis.open = url => { opened.push(url); return null; };
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: async t => { copied.push(t); } } });`);
+  const press = async (sel: string) => {
+    await b.eval(`document.querySelector('${sel}').scrollIntoView({block:'center'})`);
+    await b.click(sel);
+  };
+  await press(".steps li:nth-child(1) .card-links .btn");
+  await press("[aria-label=Links] .btn:nth-child(2)");
+  const opened = await b.eval("opened.join(' ')");
+  if (opened !== "https://mail.example/campaigns/new?list=beta https://beacon.example/plan") {
+    throw new Error("Wrong pages opened: " + opened);
+  }
+  for (const [step, row] of [[2, 1], [2, 2], [4, 1]]) {
+    const button = `.steps li:nth-child(${step}) .step-copy-row:nth-child(${row}) .cbtn`;
+    await press(button);
+    await wait(button + ".done");
+  }
+  const copied = await b.eval("copied.join(' | ')");
+  if (copied !== "Beacon is open. Your invite is inside. | hello@beacon.example | test@beacon.example") {
+    throw new Error("Wrong text copied: " + copied);
+  }
+  if (await b.eval("document.querySelector('.step input:checked')")) throw new Error("Copying must not tick a step");
+  await press(".copy .cbtn");
+  await wait(".copy .cbtn.done");
+  console.log("Steps come first with their own links and copy buttons; card links stay above Details");
+  // Card-writer takes the open card back for new words: gone from the rail, then here again.
+  await rpc("card.mock_writing", { id: 1, on: true });
+  await count(7);
+  await b.wait("document.querySelector('.card-panel-view').textContent.includes('Card-writer is rewording this card')");
+  await rpc("card.mock_writing", { id: 1, on: false });
+  await count(8);
+  await wait(".step input");
+  console.log("A card in writing leaves the rail and comes back to its open tab");
   await b.eval("document.querySelector('.step').scrollIntoView({block:'center'})");
   await b.click(".step input");
   await wait(".step input:checked");

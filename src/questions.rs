@@ -823,7 +823,7 @@ pub fn withdraw(hub: &Hub, caller: SessionId, number: i64, reason: &str) -> anyh
         q.withdrawn = Some(Withdrawn { at: now_ms(), reason });
         Ok(())
     })?;
-    crate::card_writer::take_back(hub,false,q.id,1,&q.rewrite)?;
+    crate::card_writer::take_back(hub,crate::card_writer::Kind::Question,q.id,1,&q.rewrite)?;
     publish(hub, &q);
     Ok(json!({"number": q.id, "question": format!("Q{}", q.id), "status": q.status}))
 }
@@ -1199,7 +1199,7 @@ pub fn withdraw_for_removed_agent(hub: &Hub, agent_id: i64, agent_name: &str) {
         });
         match res {
             Ok((updated, true)) => {
-                let _ = crate::card_writer::take_back(hub, false, updated.id, 1, &updated.rewrite);
+                let _ = crate::card_writer::take_back(hub, crate::card_writer::Kind::Question, updated.id, 1, &updated.rewrite);
                 publish(hub, &updated);
             }
             Ok((_, false)) => {}

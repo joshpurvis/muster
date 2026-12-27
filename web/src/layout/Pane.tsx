@@ -55,6 +55,7 @@ import { connStatus } from "../rpc.ts";
 import * as A from "../actions.ts";
 import * as terms from "../terms.ts";
 import type { LinkAction } from "../terminal_links.ts";
+import { useTabStrip } from "./useTabStrip.ts";
 import { drag, startTabDrag } from "./dnd.tsx";
 import { InlineEdit, SessionDot } from "../components/common.tsx";
 import { type MenuItem, openMenu, openMenuAt } from "../components/Menu.tsx";
@@ -322,7 +323,7 @@ export function Group(
       data-pane={pane.id}
       onPointerDownCapture={() => A.focusGroup(pane.id)}
     >
-      {!fullscreen && <TabStrip pane={pane} tabs={tabs} focused={focused} zoomed={zoomed} controls={controls} />}
+      {!fullscreen && <TabStrip key={pane.id} pane={pane} tabs={tabs} focused={focused} zoomed={zoomed} controls={controls} />}
       {fullscreen && (active || activeNote || activeCard || activeAddon) && (
         // Terminals keep Esc (agents and editors use it), so a terminal shown fullscreen gets
         // this way back (a note's editor keeps Esc too); a panel has the same button in its strip.
@@ -438,46 +439,12 @@ function TabStrip(
     controls: boolean;
   },
 ) {
-  const tabsRef = useRef<HTMLDivElement>(null);
   const moreRef = useRef<HTMLButtonElement>(null);
   const plusMoreRef = useRef<HTMLButtonElement>(null);
-  const [overflow, setOverflow] = useState(false);
   const d = drag.value;
-
-  // Overflow detection: re-measure on every render (tabs added/renamed) and on resize.
-  const measure = () => {
-    const el = tabsRef.current;
-    if (el) setOverflow(el.scrollWidth > el.clientWidth + 1 && el.childElementCount > 1);
-  };
-  useLayoutEffect(measure);
-  useEffect(() => {
-    const el = tabsRef.current;
-    if (!el) return;
-    const ro = new ResizeObserver(measure);
-    ro.observe(el);
-    return () => ro.disconnect();
-  }, []);
-
-  // Keep the active tab visible when it changes (keyboard cycling, reveal, new tab).
-  useLayoutEffect(() => {
-    const el = tabsRef.current;
-    const t = el?.querySelector<HTMLElement>(".tab.active");
-    if (!el || !t) return;
-    const r = t.getBoundingClientRect();
-    const box = el.getBoundingClientRect();
-    if (r.left < box.left) el.scrollLeft -= box.left - r.left + 8;
-    else if (r.right > box.right) el.scrollLeft += r.right - box.right + 8;
-  }, [pane.active, tabs.length, overflow]);
-
-  const onWheel = (e: WheelEvent) => {
-    const el = tabsRef.current;
-    if (!el || el.scrollWidth <= el.clientWidth) return;
-    // Vertical wheels scroll the strip sideways.
-    if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
-      e.preventDefault();
-      el.scrollLeft += e.deltaY;
-    }
-  };
+  const { tabsRef, overflow, onWheel, onScroll, onPointerLeave } = useTabStrip(
+    { tabs, active: pane.active }, !!d,
+  );
 
   const openAll = () => {
     openMenuAt(
@@ -535,6 +502,7 @@ function TabStrip(
     <div
       class={cx("tabstrip", focused && "focused", overflow && "overflowing", controls && "has-controls")}
       data-tabstrip={pane.id}
+      onPointerLeave={onPointerLeave}
     >
       <div
         class="tabs"
@@ -542,6 +510,7 @@ function TabStrip(
         aria-label="Tabs"
         ref={tabsRef}
         onWheel={onWheel}
+        onScroll={onScroll}
         onKeyDown={onKeyDown}
       >
         {tabs.map((id, i) => {

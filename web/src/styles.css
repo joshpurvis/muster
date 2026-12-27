@@ -828,6 +828,12 @@ button.sl-item:hover {
   scrollbar-width: none;
 }
 
+/* Keep the scroll range during consecutive closes without adding a tab or a drop target. */
+.tabs::after {
+  content: "";
+  flex: 0 0 var(--tab-tail, 0px);
+}
+
 .tabs::-webkit-scrollbar {
   display: none;
 }

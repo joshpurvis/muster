@@ -1,3 +1,4 @@
+import { closeOffset, slotEdges } from "./tab_slots.ts";
 import {
   activateTab,
   addTab,
@@ -185,6 +186,41 @@ Deno.test("removeSession picks next tab as active", () => {
   assertEquals(allPanes(s.root)[0].active, 3);
   s = removeSession(s, 3);
   assertEquals(allPanes(s.root)[0].active, 1);
+});
+
+Deno.test("consecutive closes keep the active slot through middle, last and inactive removals", () => {
+  let state = activateTab(emptyLayout([1, 2, 3, 4, 5, 6]), 3);
+  let widths = [120, 103.5, 146, 96, 110, 123];
+  let left = 0;
+  for (const id of [5, 3, 1, 4, 6]) {
+    const before = allPanes(state.root)[0];
+    state = removeSession(state, id);
+    const after = allPanes(state.root)[0];
+    const start = closeOffset(before, after)!;
+    assert(start !== null);
+    left += widths.slice(0, start).reduce((a, b) => a + b, 0);
+    widths = widths.slice(start, start + after.tabs.length);
+    const active = after.tabs.indexOf(after.active!);
+    assertEquals(left + widths.slice(0, active).reduce((a, b) => a + b, 0), 223.5);
+    assertEquals(widths[active], 146);
+  }
+  assertEquals(closeOffset(allPanes(state.root)[0], { tabs: [], active: null }), null);
+});
+
+Deno.test("only ordered removals with the expected successor reuse tab slots", () => {
+  const before = { tabs: [1, 2, 3, 4], active: 2 };
+  assertEquals(closeOffset(before, { tabs: [3, 4], active: 3 }), 1);
+  assertEquals(closeOffset(before, { tabs: [1, 3, 4], active: 4 }), null);
+  assertEquals(closeOffset(before, { tabs: [3, 1, 4], active: 3 }), null);
+  assertEquals(closeOffset(before, { tabs: [1, 3, 5], active: 3 }), null);
+  assertEquals(closeOffset(before, { ...before, active: 3 }), null);
+});
+
+Deno.test("closing at the scroll limit keeps only the visible gap on either edge", () => {
+  assertEquals(slotEdges(-644, 700, 796), { leading: 0, trailing: 96, scroll: 644 });
+  assertEquals(slotEdges(-644, 604, 796), { leading: 0, trailing: 192, scroll: 644 });
+  assertEquals(slotEdges(-60, 900, 796), { leading: 0, trailing: 0, scroll: 60 });
+  assertEquals(slotEdges(139.5, 697, 838), { leading: 139.5, trailing: 141, scroll: 0 });
 });
 
 Deno.test("normalize flattens nested same-direction splits with scaled sizes", () => {

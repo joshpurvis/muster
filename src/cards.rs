@@ -1,5 +1,7 @@
 //! Local action cards and the fields shared by all three kinds of inbox item.
 use crate::{
+    agents,
+    card_writer::Kind,
     hub::{Hub, ServerEvent},
     model::{SessionId, now_ms},
     notify::{self, CardTarget, Note},
@@ -18,8 +20,10 @@ use std::{
 mod media;
 #[cfg(test)]
 mod tests;
+mod writing;
 pub(crate) use media::name as video_file;
 pub use media::{Tickets, copy_question_videos, copy_videos, video};
+pub(crate) use writing::{WRITABLE, hold_alert};
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Extra {
@@ -70,6 +74,23 @@ impl Video {
 fn length(s: &str, min: usize, max: usize) -> bool {
     (min..=max).contains(&s.trim().chars().count())
 }
+
+/// The same limits for a card's own copy blocks and for one step's.
+fn valid_copy(blocks: &[CopyBlock]) -> bool {
+    blocks.len() <= 20
+        && blocks
+            .iter()
+            .all(|b| length(&b.label, 1, 120) && length(&b.text, 1, 65536))
+}
+
+/// The same limits for a card's own links and for one step's.
+fn valid_links(links: &[Link]) -> bool {
+    links.len() <= 20
+        && links.iter().all(|l| {
+            length(&l.label, 1, 120)
+                && (questions::web_address(&l.url) || crate::links::is_link(&l.url))
+        })
+}
 impl Extra {
     fn validate(&self) -> Result<()> {
         ensure!(
@@ -86,11 +107,7 @@ impl Extra {
             "use a Unix timestamp in milliseconds"
         );
         ensure!(
-            self.copy_blocks.len() <= 20
-                && self
-                    .copy_blocks
-                    .iter()
-                    .all(|b| length(&b.label, 1, 120) && length(&b.text, 1, 65536)),
+            valid_copy(&self.copy_blocks),
             "check the copy block labels and text"
         );
         ensure!(
@@ -126,6 +143,12 @@ struct Step {
     text: String,
     #[serde(default)]
     done: bool,
+    /// What this step opens.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    links: Vec<Link>,
+    /// What this step pastes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    copy: Vec<CopyBlock>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 struct Primary {
@@ -165,17 +188,31 @@ pub struct Fields {
 fn action() -> String {
     "action".into()
 }
+fn first_post() -> u32 {
+    1
+}
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Card {
     pub id: i64,
     pub source: String,
+    /// `writing` (card-writer has it, and only its poster can see it), `open`, `done`,
+    /// `withdrawn` or `rejected`.
     pub status: String,
+    /// Counts the posts, updates and reopenings of this card. Names card-writer's job.
+    #[serde(default = "first_post")]
+    pub post: u32,
+    #[serde(flatten)]
+    pub rewrite: crate::card_writer::Rewrite,
+    /// Where the post came from, kept for card-writer's messages.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) prov: Option<agents::Prov>,
     pub created_at: i64,
-    /// Absent on records created before recurring cards. Use created_at then.
+    /// Absent on records created before recurring cards (use created_at then), and while
+    /// card-writer has a card the human hasn't seen yet.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub opened_at: Option<i64>,
     pub updated_at: i64,
-    poster: Option<Who>,
+    pub(crate) poster: Option<Who>,
     withdraw_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) last_nagged_at: Option<i64>,
@@ -186,7 +223,7 @@ pub struct Card {
     pub fields: Fields,
 }
 impl Card {
-    fn alert(&self, hub: &Hub, at: i64, kind: &str) {
+    pub(crate) fn alert(&self, hub: &Hub, at: i64, kind: &str) {
         send_alert(hub, CardTarget::One(self.id), kind, at, self.fields.extra.channel_id,
             format!("A{} · {}", self.id, self.fields.title), self.fields.summary.clone());
     }
@@ -196,9 +233,35 @@ impl Card {
             .card_dir(self.id)
             .join(self.media_version.to_string())
     }
+    /// The card for its poster and the window, without card-writer's job.
+    pub(crate) fn view(&self) -> Value {
+        let mut v = json!(self);
+        let fields = v.as_object_mut().unwrap();
+        fields.remove("writing");
+        fields.remove("prov");
+        v
+    }
+    /// The window's copy. It shows nothing of a card until card-writer is finished with it, and
+    /// drops the version it had.
+    fn window_view(&self) -> Value {
+        if self.status == "writing" {
+            json!({"id":self.id,"updated_at":self.updated_at,"status":self.status})
+        } else {
+            self.view()
+        }
+    }
     pub(crate) fn publish(&self, hub: &Hub) -> Value {
-        let v = json!(self);
-        hub.emit(ServerEvent::CardUpserted(v.clone()));
+        hub.emit(ServerEvent::CardUpserted(self.window_view()));
+        self.view()
+    }
+    /// What the poster gets back from a post or an update.
+    fn posted(&self) -> Value {
+        let mut v = self.view();
+        if self.status == "writing" {
+            let label = format!("A{}", self.id);
+            v["note"] = json!(crate::card_writer::post_note(&label));
+            v["card"] = json!(label);
+        }
         v
     }
     fn save(&mut self, hub: &Hub) -> Result<Value> {
@@ -215,20 +278,53 @@ fn local(hub: &Hub, url: &str) -> Result<crate::web_preview::Target> {
     ensure!(!target.https, "use a local http URL");
     Ok(target)
 }
+/// Every problem with the words on a card, whoever wrote them.
+fn problems(f: &Fields) -> Vec<String> {
+    let mut found: Vec<String> = f.extra.validate().err().map(|e| e.to_string()).into_iter().collect();
+    let mut need = |ok: bool, why: &str| {
+        if !ok {
+            found.push(why.into());
+        }
+    };
+    need(f.extra.project.is_some(), "project is required");
+    need(
+        length(&f.title, 4, 200) && !f.title.contains(['\r', '\n']),
+        "title needs 4 to 200 characters on one line",
+    );
+    need(length(&f.summary, 10, 1200), "summary needs 10 to 1200 characters");
+    need(
+        f.steps.len() <= 100 && f.steps.iter().all(|s| length(&s.text, 1, 500)),
+        "check the steps",
+    );
+    for (i, step) in f.steps.iter().enumerate() {
+        let n = i + 1;
+        need(valid_copy(&step.copy), &format!("check the labels and text of step {n}'s copy"));
+        need(valid_links(&step.links), &format!("invalid link in step {n}"));
+    }
+    need(
+        f.pictures.len() <= 6
+            && f.pictures
+                .iter()
+                .all(|p| length(&p.caption, 1, 200) && Path::new(&p.path).is_absolute()),
+        "use up to six captioned pictures with absolute paths",
+    );
+    need(valid_links(&f.links), "invalid link");
+    need(
+        f.primary_action.as_ref().is_none_or(|a| length(&a.label, 1, 60)),
+        "invalid button label",
+    );
+    need(
+        serde_json::to_vec(f).is_ok_and(|v| v.len() <= 256 * 1024),
+        "card text exceeds 256 KiB",
+    );
+    found
+}
 fn validate(hub: &Hub, f: &Fields) -> Result<()> {
-    f.extra.validate()?;
+    let found = problems(f);
+    ensure!(found.is_empty(), "{}", found.join("\n"));
     ensure!(
         f.nag_every_min.is_none_or(|m| (15..=1440).contains(&m)),
         "nag_every_min must be between 15 and 1440 minutes"
-    );
-    ensure!(f.extra.project.is_some(), "project is required");
-    ensure!(
-        length(&f.title, 4, 200) && !f.title.contains(['\r', '\n']),
-        "title needs 4 to 200 characters on one line"
-    );
-    ensure!(
-        length(&f.summary, 10, 1200),
-        "summary needs 10 to 1200 characters"
     );
     ensure!(
         matches!(
@@ -241,40 +337,16 @@ fn validate(hub: &Hub, f: &Fields) -> Result<()> {
         f.external_id.as_ref().is_none_or(|s| length(s, 1, 200)),
         "invalid external_id"
     );
-    ensure!(
-        f.steps.len() <= 100 && f.steps.iter().all(|s| length(&s.text, 1, 500)),
-        "check the steps"
-    );
-    ensure!(
-        f.pictures.len() <= 6
-            && f.pictures
-                .iter()
-                .all(|p| length(&p.caption, 1, 200) && Path::new(&p.path).is_absolute()),
-        "use up to six captioned pictures with absolute paths"
-    );
-    ensure!(
-        f.links
-            .iter()
-            .all(|l| questions::web_address(&l.url) || crate::links::is_link(&l.url)),
-        "invalid link"
-    );
-    if let Some(a) = &f.primary_action {
-        ensure!(length(&a.label, 1, 60), "invalid button label");
-        if let Some(url) = &a.url {
-            ensure!(
-                (url.starts_with("https://") && url.parse::<axum::http::Uri>().is_ok_and(|u| u.host().is_some()) && questions::web_address(url))
-                    || local(hub, url).is_ok(),
-                "use https or local http"
-            );
-        }
+    if let Some(url) = f.primary_action.as_ref().and_then(|a| a.url.as_ref()) {
+        ensure!(
+            (url.starts_with("https://") && url.parse::<axum::http::Uri>().is_ok_and(|u| u.host().is_some()) && questions::web_address(url))
+                || local(hub, url).is_ok(),
+            "use https or local http"
+        );
     }
     if let Some(url) = &f.callback_url {
         local(hub, url)?;
     }
-    ensure!(
-        serde_json::to_vec(f)?.len() <= 256 * 1024,
-        "card text exceeds 256 KiB"
-    );
     Ok(())
 }
 fn app_source(args: &Value) -> Result<&str> {
@@ -322,22 +394,26 @@ fn post(hub: &Hub, source: &str, poster: Option<Who>, args: Value, patch: bool) 
     if let Some(c) = &old {
         ensure!(c.source == source, "only the poster can update this card");
         if !patch && poster.is_none() && c.status != "open" {
-            return Ok(json!(c));
+            return Ok(c.view());
         }
         ensure!(
             !reopen || c.status != "rejected",
             "the human rejected this card; post a new external_id or ask first"
         );
         ensure!(
-            c.status == "open" || (reopen && matches!(c.status.as_str(), "done" | "withdrawn")),
+            matches!(c.status.as_str(), "open" | "writing")
+                || (reopen && matches!(c.status.as_str(), "done" | "withdrawn")),
             "card is already closed"
         );
     }
-    let opening = old.as_ref().is_none_or(|c| c.status != "open");
-    let mut raw = if patch {
-        json!(&old.as_ref().unwrap().fields)
-    } else {
-        json!({})
+    let reopening = old.as_ref().is_some_and(|c| !matches!(c.status.as_str(), "open" | "writing"));
+    // The human hasn't seen this occurrence yet: card-writer may still have it.
+    let opening = old.as_ref().is_none_or(|c| reopening || (c.status == "writing" && c.opened_at.is_none()));
+    // The poster changes its own words, not card-writer's.
+    let asked = old.as_ref().map(Card::asked).transpose()?;
+    let mut raw = match &asked {
+        Some(asked) if patch => json!(asked),
+        _ => json!({}),
     };
     for (k, v) in args.as_object().context("expected a card")? {
         ensure!(
@@ -345,6 +421,7 @@ fn post(hub: &Hub, source: &str, poster: Option<Who>, args: Value, patch: bool) 
                 k.as_str(),
                 "rejected" | "snoozed_until" | "channel_id" | "status" | "poster" | "media_version"
                     | "last_nagged_at" | "pending_alert" | "opened_at"
+                    | "post" | "prov" | "writing" | "asked_as" | "rewritten"
             ) && !(patch && k == "external_id")
                 && !(poster.is_none() && matches!(k.as_str(), "alert" | "nag_every_min")),
             "cannot set {k}"
@@ -353,21 +430,21 @@ fn post(hub: &Hub, source: &str, poster: Option<Who>, args: Value, patch: bool) 
     }
     let mut fields: Fields = serde_json::from_value(raw)?;
     // A feed may resend its snapshot after the human has checked some steps.
-    if opening && old.is_some() {
+    if reopening {
         for step in &mut fields.steps {
             step.done = false;
         }
-    } else if !patch && let Some(previous) = &old {
+    } else if !patch && let Some(previous) = &asked {
         for (index, step) in fields.steps.iter_mut().enumerate() {
             if args["steps"][index].get("done").is_none()
-                && let Some(prior) = previous.fields.steps.get(index)
+                && let Some(prior) = previous.steps.get(index)
                 && prior.text == step.text
             {
                 step.done = prior.done;
             }
         }
     }
-    if !opening {
+    if !reopening {
         fields.extra.snoozed_until = old.as_ref().and_then(|c| c.fields.extra.snoozed_until);
     }
     fields.extra.channel_id = poster
@@ -387,7 +464,7 @@ fn post(hub: &Hub, source: &str, poster: Option<Who>, args: Value, patch: bool) 
         let schedule = hub.schedules.get(id)
             .with_context(|| format!("no schedule {id} (see list_schedules)"))?;
         use crate::agents::Origin;
-        let lead = crate::agents::is_lead(&agent)
+        let lead = agents::is_lead(&agent)
             && !matches!(prov.map(|p| p.origin), Some(Origin::Webhook | Origin::Addon(_)));
         ensure!(
             schedule.belongs_to(agent.id) || lead,
@@ -395,11 +472,11 @@ fn post(hub: &Hub, source: &str, poster: Option<Who>, args: Value, patch: bool) 
         );
     }
     if let Some(old) = &old
-        && !opening
-        && old.fields == fields
+        && !reopening
+        && asked.as_ref() == Some(&fields)
         && (poster.is_none() || old.poster == poster)
     {
-        return Ok(json!(old));
+        return Ok(old.posted());
     }
 
     // A changed patch refreshes explicitly supplied files. A feed resends
@@ -408,16 +485,40 @@ fn post(hub: &Hub, source: &str, poster: Option<Who>, args: Value, patch: bool) 
         None => (true, true),
         Some(_) if patch => (args.get("pictures").is_some(), args.get("videos").is_some()),
         Some(old) => (
-            old.fields.pictures != fields.pictures,
+            asked.as_ref().is_none_or(|a| a.pictures != fields.pictures),
             old.fields.extra.videos != fields.extra.videos,
         ),
+    };
+    let next_post = old.as_ref().map_or(1, |c| c.post.saturating_add(1));
+    let (rewrite, revision) = match (&old, &asked) {
+        // Card-writer already has these facts: its job goes on.
+        (Some(old), Some(asked)) if old.status == "writing" && asked.facts() == fields.facts() => {
+            (old.rewrite.clone(), old.post)
+        }
+        // A new setting, deadline or tick needs no new words.
+        (Some(old), Some(asked)) if old.status == "open" && asked.words() == fields.words() => {
+            if old.rewrite.asked_as.is_some() {
+                fields.reword(&old.fields);
+            }
+            (old.rewrite.clone(), next_post)
+        }
+        // Card-writer works for agents. An app's feed shows its own words.
+        _ if poster.is_some() => (crate::card_writer::prepare(hub, fields.facts())?, next_post),
+        _ => (Default::default(), next_post),
+    };
+    let writing = rewrite.writing.is_some();
+    let prov = match (&old, &poster) {
+        (Some(old), _) if writing && old.post == revision => old.prov,
+        (_, Some(p)) if writing => Some(agents::outgoing(hub.agents().prov(p.session_id)).prov(None)),
+        _ => None,
     };
     let now = now_ms();
     let wants_alert = fields.alert || fields.nag_every_min.is_some();
     let alert = opening && wants_alert && reminders_enabled();
     let (pending_alert, last_nagged_at) = match old.as_ref().filter(|_| !opening) {
         None => {
-            let defer = alert && crate::schedules::quiet_of(&hub.schedules.settings()).contains(now);
+            // The human can't open the card before card-writer is finished with it.
+            let defer = alert && (writing || hold_alert(hub, now));
             (defer, (alert && !defer).then_some(now))
         }
         Some(previous) => {
@@ -431,14 +532,17 @@ fn post(hub: &Hub, source: &str, poster: Option<Who>, args: Value, patch: bool) 
     let mut c = Card {
         id: old.as_ref().map_or(0, |c| c.id),
         created_at: old.as_ref().map_or(now, |c| c.created_at),
-        opened_at: Some(match &old {
-            Some(c) if !opening => c.opened_at.unwrap_or(c.created_at),
-            _ => now,
-        }),
+        opened_at: match &old {
+            Some(c) if !opening => Some(c.opened_at.unwrap_or(c.created_at)),
+            _ => (!writing).then_some(now),
+        },
         updated_at: now,
         source: source.into(),
         poster,
-        status: "open".into(),
+        status: if writing { "writing" } else { "open" }.into(),
+        post: revision,
+        rewrite,
+        prov,
         withdraw_reason: None,
         pending_alert,
         last_nagged_at,
@@ -453,16 +557,25 @@ fn post(hub: &Hub, source: &str, poster: Option<Who>, args: Value, patch: bool) 
             c.media_version = c.updated_at;
             media::store(hub, c, old.as_ref(), pictures_changed, videos_changed)
         })?;
-    if let Some(old) = old
-        && old.media_version != c.media_version
-    {
-        let _ = std::fs::remove_dir_all(old.dir(hub));
+    let shown = old.as_ref().is_some_and(|c| c.status == "open");
+    if let Some(old) = old {
+        if old.media_version != c.media_version {
+            let _ = std::fs::remove_dir_all(old.dir(hub));
+        }
+        if old.status == "writing" && old.post != c.post {
+            crate::card_writer::take_back(hub, Kind::Action, old.id, old.post, &old.rewrite)?;
+        }
     }
-    let result = c.publish(hub);
+    if writing {
+        hub.card_work.notify_one();
+    }
+    if shown || !writing {
+        c.publish(hub);
+    }
     if alert && !pending_alert && notify::has_sink(hub) {
         c.alert(hub, now, "open");
     }
-    Ok(result)
+    Ok(c.posted())
 }
 
 fn reminders_enabled() -> bool {
@@ -585,6 +698,7 @@ pub(crate) fn stall_card(hub: &Hub, q: &questions::Question, stage: questions::F
         id: 0, source: FOLLOW_THROUGH.into(), status: "open".into(), created_at: now,
         opened_at: Some(now), updated_at: now, poster: None, withdraw_reason: None,
         last_nagged_at: None, pending_alert: false, media_version: 0, fields,
+        post: first_post(), rewrite: Default::default(), prov: None,
     })
 }
 
@@ -616,23 +730,29 @@ pub fn app(hub: &Hub, method: &str, args: Value) -> Result<Value> {
                 "use done or withdrawn"
             );
             if c.status == status {
-                return Ok(json!(c));
+                return Ok(c.view());
             }
             ensure!(c.status == "open", "already closed");
             c.status = status.into();
             c.save(hub)
         }
-        "list" => list(hub, &args, args["source"].as_str()),
+        "list" => list(hub, &args, args["source"].as_str(), &shown(&args)),
         _ => bail!("unknown operation"),
     }
 }
-fn list(hub: &Hub, args: &Value, source: Option<&str>) -> Result<Value> {
+/// The states anyone may list. A card card-writer has is its poster's business.
+const SHOWN: [&str; 4] = ["open", "done", "withdrawn", "rejected"];
+fn shown(args: &Value) -> Vec<&str> {
     let status = args["status"].as_str().filter(|s| *s != "all");
+    SHOWN.into_iter().filter(|s| status.is_none_or(|want| want == *s)).collect()
+}
+fn list(hub: &Hub, args: &Value, source: Option<&str>, statuses: &[&str]) -> Result<Value> {
     let limit = args["limit"]
         .as_u64()
         .unwrap_or(i64::MAX as u64)
         .min(i64::MAX as u64) as usize;
-    Ok(json!({"cards":hub.store().cards(source,None,status,args["project"].as_str(),limit)?}))
+    let cards = hub.store().cards(source, None, Some(statuses), args["project"].as_str(), limit)?;
+    Ok(json!({"cards":cards.iter().map(Card::view).collect::<Vec<_>>()}))
 }
 pub fn tool(hub: &Hub, caller: SessionId, name: &str, args: Value) -> Result<Value> {
     let me = relay::who(hub, caller).context("missing caller")?;
@@ -648,7 +768,7 @@ pub fn tool(hub: &Hub, caller: SessionId, name: &str, args: Value) -> Result<Val
         "withdraw_card" => {
             let mut c = hub.store().card(id(&args)?)?;
             ensure!(
-                c.source == source && c.status == "open",
+                c.source == source && matches!(c.status.as_str(), "open" | "writing"),
                 "only your open cards can be withdrawn"
             );
             let why = args["reason"]
@@ -657,16 +777,24 @@ pub fn tool(hub: &Hub, caller: SessionId, name: &str, args: Value) -> Result<Val
                 .context("give a short reason")?;
             c.withdraw_reason = Some(why.into());
             c.status = "withdrawn".into();
-            c.save(hub)
+            let rewrite = c.rewrite.clone();
+            c.rewrite.writing = None;
+            let v = c.save(hub)?;
+            crate::card_writer::take_back(hub, Kind::Action, c.id, c.post, &rewrite)?;
+            Ok(v)
         }
         "list_cards" => {
             let mine = args["mine"] == true || me.agent_id.is_none();
             let mut opts = args;
             opts["limit"] = json!(opts["limit"].as_u64().unwrap_or(50).min(200));
-            if opts.get("status").is_none() {
-                opts["status"] = json!("open");
-            }
-            list(hub, &opts, mine.then_some(source.as_str()))
+            let statuses = match opts["status"].as_str() {
+                None if mine => vec!["open", "writing"],
+                None => vec!["open"],
+                Some("writing") if mine => vec!["writing"],
+                Some("all") if mine => [&SHOWN[..], &["writing"]].concat(),
+                Some(_) => shown(&opts),
+            };
+            list(hub, &opts, mine.then_some(source.as_str()), &statuses)
         }
         _ => bail!("unknown card tool"),
     }
@@ -674,9 +802,13 @@ pub fn tool(hub: &Hub, caller: SessionId, name: &str, args: Value) -> Result<Val
 
 pub fn read(hub: &Hub, method: &str, args: Value) -> Result<Value> {
     match method {
-        "card.list" => list(hub, &args, None),
-        "card.get" => Ok(json!(hub.store().card(id(&args)?)?)),
-        "card.picture" => media::picture(hub, &hub.store().card(id(&args)?)?, index(&args)?),
+        "card.list" => list(hub, &args, None, &shown(&args)),
+        "card.get" => Ok(hub.store().card(id(&args)?)?.window_view()),
+        "card.picture" => {
+            let c = hub.store().card(id(&args)?)?;
+            ensure!(c.status != "writing", "card not ready");
+            media::picture(hub, &c, index(&args)?)
+        }
         "card.video" => media::ticket(hub, &args),
         _ => bail!("unknown method"),
     }
@@ -882,6 +1014,8 @@ pub fn human(hub: &Arc<Hub>, method: &str, args: Value) -> Result<Value> {
             if matches!(action, "complete" | "snooze" | "reject") {
                 callback(hub, &c, action, reason, resumed);
             }
+            // The poster knows the card by its own words.
+            let asked = c.asked()?;
             if c.status != "open"
                 && let Some(p) = c.poster
             {
@@ -891,12 +1025,12 @@ pub fn human(hub: &Arc<Hub>, method: &str, args: Value) -> Result<Value> {
                     format!("A{id}"),
                     format!(
                         "The human marked A{id} ({}) {}{}.\n{}\n{}\n{}",
-                        c.fields.title,
+                        asked.title,
                         c.status,
                         resumed.map(|name| format!(" and resumed schedule {name}")).unwrap_or_default(),
-                        c.fields.summary,
+                        asked.summary,
                         reason.unwrap_or_default(),
-                        c.fields.note_to_self.unwrap_or_default()
+                        asked.note_to_self.unwrap_or_default()
                     ),
                 );
             }

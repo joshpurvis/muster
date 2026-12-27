@@ -2421,11 +2421,15 @@ impl Store {
         Ok(raw.as_deref().map(serde_json::from_str).transpose()?)
     }
 
-    pub fn writing_cards(&self) -> anyhow::Result<Vec<(bool, i64)>> {
+    /// Every card card-writer still has, in post order.
+    pub fn writing_cards(&self) -> anyhow::Result<Vec<(crate::card_writer::Kind, i64)>> {
+        use crate::card_writer::Kind;
         let conn = self.conn.lock();
         let mut stmt = conn.prepare("SELECT 0, id, created_at FROM questions WHERE status='writing' OR (status='withdrawn' AND CASE WHEN json_valid(record) THEN json_extract(record,'$.writing.return_text') IS NOT NULL END)
-            UNION ALL SELECT 1, id, created_at FROM prs WHERE status='writing' OR (status='withdrawn' AND CASE WHEN json_valid(record) THEN json_extract(record,'$.writing.return_text') IS NOT NULL END) ORDER BY 3, 2, 1")?;
-        Ok(stmt.query_map([], |r| Ok((r.get(0)?,r.get(1)?)))?.collect::<Result<_,_>>()?)
+            UNION ALL SELECT 1, id, created_at FROM prs WHERE status='writing' OR (status='withdrawn' AND CASE WHEN json_valid(record) THEN json_extract(record,'$.writing.return_text') IS NOT NULL END)
+            UNION ALL SELECT 2, id, updated_at FROM cards WHERE status='writing' ORDER BY 3, 2, 1")?;
+        let kind = |n: i64| match n { 0 => Kind::Question, 1 => Kind::Pr, _ => Kind::Action };
+        Ok(stmt.query_map([], |r| Ok((kind(r.get(0)?),r.get(1)?)))?.collect::<Result<_,_>>()?)
     }
 
     pub fn insert_sourced_message(&self, m: &crate::agents::AgentMessage, since: i64, cap: usize,
@@ -5833,13 +5837,16 @@ impl Store {
         Ok(serde_json::from_str(&record)?)
     }
 
-    pub fn cards(&self, source: Option<&str>, external: Option<&str>, status: Option<&str>,
+    /// Newest first. No `statuses`: any, including cards card-writer still has.
+    pub fn cards(&self, source: Option<&str>, external: Option<&str>, statuses: Option<&[&str]>,
         project: Option<&str>, limit: usize) -> anyhow::Result<Vec<crate::cards::Card>> {
+        let statuses = statuses.map(serde_json::to_string).transpose()?;
         let conn = self.conn.lock();
         let mut stmt = conn.prepare("SELECT record FROM cards WHERE (?1 IS NULL OR source=?1)
-            AND (?2 IS NULL OR external_id=?2) AND (?3 IS NULL OR status=?3) AND (?4 IS NULL OR project=?4)
+            AND (?2 IS NULL OR external_id=?2) AND (?3 IS NULL OR status IN (SELECT value FROM json_each(?3)))
+            AND (?4 IS NULL OR project=?4)
             ORDER BY id DESC LIMIT ?5")?;
-        let rows = stmt.query_map(params![source,external,status,project,limit], |r| r.get::<_, String>(0))?;
+        let rows = stmt.query_map(params![source,external,statuses,project,limit], |r| r.get::<_, String>(0))?;
         rows.map(|r| Ok(serde_json::from_str(&r?)?)).collect()
     }
 
@@ -5879,6 +5886,23 @@ impl Store {
         }
         tx.commit()?;
         Ok(claimed)
+    }
+
+    /// Read, edit and save a card in one transaction. `edit` returns false to leave it as it is.
+    pub fn update_card(&self, id: i64, edit: impl FnOnce(&mut crate::cards::Card) -> anyhow::Result<bool>)
+        -> anyhow::Result<(crate::cards::Card, bool)> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        let record: String = tx.query_row("SELECT record FROM cards WHERE id=?1", [id], |r| r.get(0))
+            .with_context(|| format!("unknown action card {id}"))?;
+        let mut c: crate::cards::Card = serde_json::from_str(&record)?;
+        let revision = c.updated_at;
+        let changed = edit(&mut c)?;
+        if changed {
+            Self::write_card(&tx, &mut c, Some(revision), |_| Ok(()))?;
+            tx.commit()?;
+        }
+        Ok((c, changed))
     }
 
     /// Compare the revision inside the transaction. A delayed app sync must never undo a click.

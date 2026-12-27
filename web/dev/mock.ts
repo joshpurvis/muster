@@ -1990,7 +1990,9 @@ async function handle(method: string, p: any, ws?: WebSocket): Promise<unknown> 
   }
   if (method.startsWith("schedule.") || method.startsWith("trigger.")) return sched.handle(method, p);
   if (method === "mock.rail_seed") return seedRail(p.resume_schedule_id);
-  if (method === "card.list") return { cards: [...actions.values()].filter(c=>!p.status||p.status===c.status) };
+  if (method === "card.list") {
+    return { cards: [...actions.values()].filter(c=>c.status!=="writing"&&(!p.status||p.status===c.status)) };
+  }
   if (method === "mock.expire_video") return videoTickets.delete(p.url);
   if (method === "card.video") {
     let file = "checkout.webm";
@@ -2018,7 +2020,15 @@ async function handle(method: string, p: any, ws?: WebSocket): Promise<unknown> 
   if (method.startsWith("card.")) {
     const c=actions.get(p.id);
     if (!c) throw new Error("Unknown action");
-    if(method==="card.get")return c;
+    // Card-writer took the card, or is finished with it: the window gets a stub meanwhile.
+    const shown=()=>c.status==="writing"?{id:c.id,updated_at:c.updated_at,status:c.status} as ActionCard:c;
+    if(method==="card.get")return shown();
+    if(method==="card.mock_writing"){
+      c.status=p.on?"writing":"open";
+      c.updated_at=Math.max(c.updated_at+1,now());
+      broadcast("card_upserted",shown());
+      return {};
+    }
     if(method==="card.toggle_step"&&c.steps)c.steps[p.index].done=!c.steps[p.index].done;
     let resumed_schedule;
     if (method === "card.complete") {
@@ -3011,21 +3021,73 @@ function seedRail(resume_schedule_id?: number) {
       due_at: t + 3 * h,
       est_minutes: 2,
       primary_action: { label: "Mark as sent", url: "https://beacon.example/invite" },
-      steps: ["Copy the subject", "Copy the body", "Send to the beta list"].map((text) => ({
-        text,
+      steps: [{
+        text: "Open a new campaign for the beta list",
         done: false,
-      })),
-      copy_blocks: [{ label: "Subject", text: "Beacon is open. Your invite is inside." }, {
+        links: [{ label: "New campaign", url: "https://mail.example/campaigns/new?list=beta" }],
+      }, {
+        text: "Fill in the header",
+        done: false,
+        copy: [{ label: "Subject", text: "Beacon is open. Your invite is inside." }, {
+          label: "Reply-to",
+          hint: "Under Sender",
+          mono: true,
+          text: "hello@beacon.example",
+        }],
+      }, {
+        text: "Paste the body from Ready to copy below",
+        done: false,
+      }, {
+        text: "Send a test, then send it to all 42",
+        done: false,
+        copy: [{ label: "Test address", mono: true, text: "test@beacon.example" }],
+      }],
+      links: [{ label: "Beta list", url: "https://mail.example/lists/beta" }, {
+        label: "Launch plan",
+        url: "https://beacon.example/plan",
+      }],
+      details: "The list was exported this morning. Two testers asked to be removed and are already gone.",
+      rewritten: { by: "card-writer", at: t },
+      asked_as: {
+        title: "Beacon beta email",
+        summary: "Draft done, needs sending.",
+        steps: [{ text: "Send the email (links and subject are in the details)" }],
+        details: "Campaign: https://mail.example/campaigns/new?list=beta. Reply-to hello@beacon.example.",
+      },
+      copy_blocks: [{
         label: "Body",
         hint: "Launch email",
         text:
           "Hi {first_name},\n\nThanks for waiting. Beacon opens today for everyone on the beta list. Your first three projects are free.\n\nReply if you have any questions. A person reads every reply.\n\nThe Beacon team",
-      }, { label: "Link", mono: true, text: "https://beacon.example/invite" }],
+      }],
     },
     {
       project: "Pebble",
       title: "List Pebble in the Toolshelf directory",
       summary: "The listing text and three screenshots are ready to paste into the form.",
+      steps: [{
+        text: "Open the form and sign in",
+        done: true,
+        links: [{ label: "Submit a tool", url: "https://toolshelf.example/submit" }],
+      }, {
+        text: "Paste the addresses",
+        done: false,
+        copy: [
+          { label: "Website", mono: true, text: "https://pebble.example" },
+          { label: "Pricing", mono: true, text: "https://pebble.example/pricing" },
+          { label: "Privacy", mono: true, text: "https://pebble.example/legal/privacy?from=directory&lang=en" },
+          { label: "Tagline", text: "Small notes that stay where you left them." },
+        ],
+      }, {
+        text: "Check the listing from a terminal once it’s live",
+        done: false,
+        copy: [{
+          label: "Command",
+          hint: "Prints 200",
+          mono: true,
+          text: "curl -s -o /dev/null -w '%{http_code}\\n' \\\n  https://toolshelf.example/tools/pebble",
+        }],
+      }],
       due_at: t + 51 * h,
     },
     {

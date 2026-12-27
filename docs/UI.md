@@ -442,8 +442,16 @@ Click a picture to zoom. Video uses the desktop’s native controls and installe
 **Copy** shows **Copied** on success. Text can also be selected directly. A sandboxed panel
 can ask the host to copy plain text using `mk.copy(text)` from a click in its focused frame.
 
-Action cards can have a checklist and a link to the work. Opening the link leaves the card
-pending. Use **Mark as done** or the poster’s completion button to report the outcome.
+Action cards can have a numbered checklist, **Your steps**. The pages a step opens and the text
+it pastes sit right under it: a button for each page and a **Copy** button for each value.
+Longer text follows under **Ready to copy**, then the links for the whole card. **Details** is
+folded and holds background only. Opening a link or copying text leaves the step unticked and
+the card pending. Use **Mark as done** or the poster’s completion button to report the outcome.
+
+With [card-writer](MCP.md#optional-card-writing) on, an agent’s action card appears once it is
+reworded, like its questions and PRs. **Details** then has the **Asker's own words**. If the agent changes
+the words of a card you have open, the card leaves the list and its tab says that card-writer is
+rewording it, until the new version arrives.
 
 ### Questions
 

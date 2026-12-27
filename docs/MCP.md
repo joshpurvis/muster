@@ -1321,10 +1321,11 @@ The owner can run `muster config card-writer <agent-name>` in a terminal outside
 the setting with `muster config card-writer`. Its initial value is `off`. Both enabling and
 disabling it require the owner's terminal or window.
 
-With a writer configured, `post_question` and `post_pr` return the card number with status
-`writing` as soon as Muster accepts the facts. The asker can use `list_questions mine=true`
-or withdraw a pending card. Muster sends the writer the facts and picture paths. The asker's
-private `note_to_self` stays with the question. The writer uses `reply` on the message from
+With a writer configured, `post_question`, `post_pr` and `post_card` return the card number
+(`Q<n>`, `P<n>` or `A<n>`) with status `writing` as soon as Muster accepts the facts. The asker
+can use `list_questions mine=true` or `list_cards mine=true`, or withdraw a pending card. Muster
+sends the writer the facts and picture paths. The asker's private `note_to_self` stays with the
+card. The writer uses `reply` on the message from
 `muster`, with `CARD` on the first line, a JSON object of written fields and an optional
 `CHECK:` line. Missing fields keep their posted values. Options and pictures keep their order. To change a single caption, send e.g.
 `"pictures":[{"index":0,"caption":"The Friday order form"}]`.
@@ -1338,6 +1339,23 @@ backend restart Muster can resend a pending job once. Answers and merge results 
 the original poster. When the writer is resting, Muster starts a fresh conversation before
 its next card after ten delivered jobs or a reported context above 60,000 tokens.
 
+For action cards:
+
+- Only cards from agents and sessions go through the writer. Cards from apps
+  (`source: "app:<slug>"`) post directly.
+- The writer gets the whole card, `copy_blocks` included, without `note_to_self`,
+  `external_id`, `callback_url`, `resume_schedule_id` and the alert settings.
+- It can reword the title, summary, steps, `copy_blocks`, link labels, `changes`,
+  `worked_example`, `details`, picture captions and the primary action's label. It can split
+  or merge steps, and move an address or a command out of `details` into a step's `links` or
+  `copy`. Everything else is fixed, and it can't tick a step.
+- Every address and number it writes must be in the posted facts. Other copy text isn't
+  compared word for word. The poster's words stay under **Details**, in **Asker's own words**.
+- `update_card` applies to the poster's own words. New words take back a pending job and hide
+  an open card until it is reworded. A new deadline, reminder or tick keeps the written card.
+- The opening alert waits until the card is open. A card the human was already told about
+  doesn't alert again after an update.
+
 ### Action cards
 
 Use an action card for work the human can finish, such as sending a prepared invitation.
@@ -1346,7 +1364,7 @@ Use a question for a decision and a PR card for a merge. The three appear in **N
 | Tool | Arguments and behavior |
 | --- | --- |
 | `post_card` | Supply `title` (4–200 characters), `summary` (10–1200) and `project` (1–80). An optional `external_id` replaces your open card with the same key. |
-| `list_cards` | Returns `{cards}`, newest id first. Filter by `project`, `mine` and `status` (`open` by default, `done`, `rejected`, `withdrawn` or `all`). The default limit is 50, maximum 200. Unnamed sessions see their own cards. |
+| `list_cards` | Returns `{cards}`, newest id first. Filter by `project`, `mine` and `status` (`open` by default, `writing`, `done`, `rejected`, `withdrawn` or `all`). With `mine`, the default also lists your cards that [card-writer](#optional-card-writing) still has; nobody else sees those. The default limit is 50, maximum 200. Unnamed sessions see their own cards. |
 | `update_card` | Supply the `id` of your open card and just the fields to change. Arrays replace the previous array. The source and external id stay fixed. |
 | `withdraw_card` | Supply `id` and a short `reason` to retire your open card. |
 
@@ -1361,14 +1379,38 @@ optional reason and `note_to_self` to the poster or its lead.
   "kind": "outreach",
   "title": "Send the beta invitation",
   "summary": "The invitation is ready for the twelve people on the waiting list.",
-  "steps": [{"text": "Check the recipients"}, {"text": "Send the invitation"}],
-  "copy_blocks": [{"label": "Subject", "text": "Your Beacon invitation"}],
+  "steps": [
+    {
+      "text": "Check the recipients",
+      "links": [{"label": "Waiting list", "url": "https://beacon.example/waiting"}]
+    },
+    {
+      "text": "Fill in the header",
+      "copy": [
+        {"label": "Subject", "text": "Your Beacon invitation"},
+        {"label": "Reply-to", "text": "hello@beacon.example", "mono": true}
+      ]
+    },
+    {"text": "Send the invitation"}
+  ],
   "primary_action": {"label": "Mark as sent", "url": "https://beacon.example/invites"}
 }
 ```
 
 Optional `kind` is `action` by default, or `outreach`, `review` or `approval`. A step has
-`text` and optional `done`. A primary action has a `label`, optional `style` and an optional
+`text` and these optional fields:
+
+- `links`: the pages this step opens, as `{label, url}`. They show as buttons under the step.
+- `copy`: the values this step pastes, as `{label, text, hint?, mono?}`. Each gets its own row
+  with a **Copy** button. Give every address, command or form field its own entry. `mono`
+  shows it as code.
+- `done`: leave it out to keep the human's tick when you repost a step with the same text.
+
+Use the card's own `copy_blocks` for long text, such as an email body, and its own `links` for
+pages about the whole card. A card or a step takes up to 20 links and 20 copy entries.
+`details` is folded, so nothing the human must copy, open or do belongs there.
+
+A primary action has a `label`, optional `style` and an optional
 HTTPS or loopback HTTP URL. The link opens separately from completion. Use `changes`
 and `worked_example` as on a PR, `pictures` and `links` as on a question, and `details` for
 technical context. See [local callbacks](PROTOCOL.md#action-cards) for `callback_url`.

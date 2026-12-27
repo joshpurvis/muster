@@ -2,10 +2,10 @@
 //! one attempt at one post, including across a restart or a replacement of the same PR card.
 use crate::{
     agents::{self, Origin, Route},
-    agy_guard,
+    agy_guard, cards,
     hub::Hub,
     model::{EventKind, SessionKind, now_ms},
-    prs, questions, relay,
+    notify, prs, questions, relay,
 };
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -50,10 +50,11 @@ pub struct Job {
     return_text: Option<String>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum Kind {
     Question,
     Pr,
+    Action,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -91,10 +92,10 @@ pub fn prepare(hub: &Hub, mut fields: Value) -> Result<Rewrite> {
     Ok(rewrite)
 }
 
-pub fn take_back(hub: &Hub, pr: bool, id: i64, post: u32, rewrite: &Rewrite) -> Result<()> {
+pub fn take_back(hub: &Hub, kind: Kind, id: i64, post: u32, rewrite: &Rewrite) -> Result<()> {
     if let Some(job) = &rewrite.writing {
         let source = Source::Card {
-            kind: if pr { Kind::Pr } else { Kind::Question },
+            kind,
             id,
             post,
             resumed: job.resumed,
@@ -116,21 +117,27 @@ pub fn post_note(label: &str) -> String {
 enum Card {
     Question(questions::Question),
     Pr(prs::Pr),
+    Action(cards::Card),
 }
 
 impl Card {
-    fn load(hub: &Hub, pr: bool, id: i64) -> Result<Self> {
-        if pr {
-            Ok(Self::Pr(hub.store().pr(id)?.context("PR card removed")?))
-        } else {
-            Ok(Self::Question(hub.store().question(id)?.context("question removed")?))
-        }
+    fn load(hub: &Hub, kind: Kind, id: i64) -> Result<Self> {
+        Ok(match kind {
+            Kind::Question => Self::Question(hub.store().question(id)?.context("question removed")?),
+            Kind::Pr => Self::Pr(hub.store().pr(id)?.context("PR card removed")?),
+            Kind::Action => {
+                let c = hub.store().card(id)?;
+                anyhow::ensure!(c.poster.is_some(), "A{id} has no poster to write for");
+                Self::Action(c)
+            }
+        })
     }
 
     fn rewrite(&self) -> &Rewrite {
         match self {
             Self::Question(q) => &q.rewrite,
             Self::Pr(p) => &p.rewrite,
+            Self::Action(c) => &c.rewrite,
         }
     }
 
@@ -142,6 +149,7 @@ impl Card {
         let (kind, id, post) = match self {
             Self::Question(q) => (Kind::Question, q.id, 1),
             Self::Pr(p) => (Kind::Pr, p.id, p.post),
+            Self::Action(c) => (Kind::Action, c.id, c.post),
         };
         Source::Card {
             kind,
@@ -156,6 +164,7 @@ impl Card {
         match self {
             Self::Question(q) => q.status == questions::Status::Writing,
             Self::Pr(p) => p.status == prs::Status::Writing,
+            Self::Action(c) => c.status == "writing",
         }
     }
 
@@ -163,6 +172,7 @@ impl Card {
         match self {
             Self::Question(q) => format!("Q{}", q.id),
             Self::Pr(p) => format!("P{}", p.id),
+            Self::Action(c) => format!("A{}", c.id),
         }
     }
 
@@ -170,12 +180,14 @@ impl Card {
         match self {
             Self::Question(q) => &q.asker,
             Self::Pr(p) => &p.poster,
+            Self::Action(c) => c.poster.as_ref().expect("checked on load"),
         }
     }
     fn route(&self) -> Route {
         let (origin, hop) = match self {
             Self::Question(q) => (q.origin, q.hop),
             Self::Pr(p) => (p.origin, p.hop),
+            Self::Action(c) => c.prov.map_or((Origin::Human, 0), |p| (p.origin, p.hop)),
         };
         Route {
             origin,
@@ -189,6 +201,8 @@ impl Card {
         let at = match self {
             Self::Question(q) => q.created_at,
             Self::Pr(p) => p.created_at,
+            // A recurring card keeps the time it was first created.
+            Self::Action(c) => c.updated_at,
         };
         pack["posted_at"] = json!(jiff::Timestamp::from_millisecond(at).unwrap().to_string());
         pack
@@ -197,6 +211,7 @@ impl Card {
         match self {
             Self::Question(_) => "mcp__muster__post_question",
             Self::Pr(_) => "mcp__muster__post_pr",
+            Self::Action(_) => "mcp__muster__post_card",
         }
     }
 
@@ -287,6 +302,32 @@ impl Card {
                 }
                 Ok(changed)
             }
+            Self::Action(before) => {
+                let hold = cards::hold_alert(hub, now);
+                let mut alert = false;
+                let (c, changed) = hub.store().update_card(before.id, |c| {
+                    if c.status != before.status || c.post != before.post || c.rewrite != before.rewrite {
+                        return Ok(false);
+                    }
+                    if let Outcome::Written(Words::Action(written)) = &outcome {
+                        c.fields.reword(written);
+                    }
+                    next_rewrite(&mut c.rewrite);
+                    if let Some(reason) = reason() {
+                        c.return_to_poster(reason);
+                    } else if c.rewrite.writing.is_none() {
+                        alert = c.finish_writing(now, hold);
+                    }
+                    Ok(true)
+                })?;
+                if changed && c.status != "writing" {
+                    c.publish(hub);
+                }
+                if alert && notify::has_sink(hub) {
+                    c.alert(hub, now, "open");
+                }
+                Ok(changed)
+            }
         }
     }
 }
@@ -294,6 +335,7 @@ impl Card {
 enum Words {
     Question(questions::Checked),
     Pr(prs::Checked, Vec<String>),
+    Action(Box<cards::Fields>),
 }
 enum Outcome {
     Written(Words),
@@ -513,14 +555,68 @@ fn guard_config(card: &Card, hub: &Hub) -> agy_guard::Config {
     agy_guard::load(&cwd)
 }
 
-fn checked(card: &Card, patch: Value, config: &agy_guard::Config) -> Result<Words, Vec<String>> {
+fn checked(card: &Card, mut patch: Value, config: &agy_guard::Config) -> Result<Words, Vec<String>> {
     let mut fields = card.job().facts.clone();
     let mut errors = vec![];
+    let action = match card {
+        Card::Action(c) => {
+            crate::mcp::tools::clean_card_input(&mut patch);
+            Some((c.view(), card.pack()))
+        }
+        _ => None,
+    };
     let Some(obj) = patch.as_object() else {
         return Err(vec!["CARD requires a JSON object".into()]);
     };
     for (key, value) in obj {
         match key.as_str() {
+            k if let Some((stored, pack)) = &action && !cards::WRITABLE.contains(&k) => {
+                if k == "note_to_self" || (value != &stored[k] && value != &pack[k]) {
+                    errors.push(format!("{k} is fixed by the post"));
+                }
+            }
+            "steps" if action.is_some() => {
+                let mut steps = value.clone();
+                // As many steps: each keeps the copy and links the reply leaves out of it.
+                if let (Some(new), Some(old)) = (steps.as_array_mut(), fields[key].as_array())
+                    && new.len() == old.len()
+                {
+                    for (new, old) in new.iter_mut().zip(old) {
+                        if let (Some(new), Some(old)) = (new.as_object_mut(), old.as_object()) {
+                            for (k, v) in old {
+                                new.entry(k).or_insert_with(|| v.clone());
+                            }
+                        }
+                    }
+                }
+                fields[key] = steps;
+            }
+            "links" if action.is_some() => {
+                // Links can move into steps, or here from the details. A new label alone keeps
+                // the address posted in its place.
+                let mut links = value.clone();
+                for (i, link) in links.as_array_mut().into_iter().flatten().enumerate() {
+                    if let Some(link) = link.as_object_mut() {
+                        link.entry("url").or_insert_with(|| fields[key][i]["url"].clone());
+                    }
+                }
+                fields[key] = links;
+            }
+            "primary_action" if action.is_some() => {
+                let Some(new) = value.as_object().filter(|_| fields[key].is_object()) else {
+                    if value != &fields[key] {
+                        errors.push("only the label of the posted primary_action can change".into());
+                    }
+                    continue;
+                };
+                for (k, v) in new {
+                    if k == "label" {
+                        fields[key][k] = v.clone();
+                    } else if v != &fields[key][k] {
+                        errors.push(format!("primary_action's {k} is fixed by the post"));
+                    }
+                }
+            }
             "note_to_self" | "asker" | "origin" | "hop" | "kind" | "repo" | "number" | "head_sha" | "poster" => {
                 let original = match (key.as_str(), card) {
                     ("asker" | "poster", _) => json!(card.asker().label),
@@ -663,6 +759,7 @@ fn checked(card: &Card, patch: Value, config: &agy_guard::Config) -> Result<Word
                         .collect(),
                 )
             }),
+        Card::Action(c) => c.fields.written(&fields).map(|w| Words::Action(Box::new(w))),
     };
     let words = match result {
         Ok(words) => words,
@@ -671,8 +768,17 @@ fn checked(card: &Card, patch: Value, config: &agy_guard::Config) -> Result<Word
             return Err(errors);
         }
     };
+    // The guards read an action card as its poster would post it, private settings included.
+    let mut guarded = None;
     // Use exactly the cleaned fields the card will display, mapped back to the MCP input shape.
     let canonical = match (card, &words) {
+        (Card::Action(c), Words::Action(w)) => {
+            let mut written = c.fields.clone();
+            written.reword(w);
+            guarded = Some(written.input());
+            fields = written.facts();
+            fields.clone()
+        }
         (Card::Question(q), Words::Question(c)) => {
             let mut q = q.clone();
             apply_question(&mut q, c);
@@ -707,42 +813,46 @@ fn checked(card: &Card, patch: Value, config: &agy_guard::Config) -> Result<Word
     for url in written.difference(&supplied) {
         errors.push(format!("link {url} is missing from the fact pack"));
     }
-    for n in missing_numbers(&pack, &fields) {
+    let worded: &[&str] = if action.is_some() { &cards::WRITABLE } else { &NUMBERED };
+    for n in missing_numbers(&pack, &fields, worded) {
         errors.push(format!("number {n} is missing from the fact pack"));
     }
-    errors.extend(agy_guard::card_problems(config, card.tool(), &fields));
+    errors.extend(agy_guard::card_problems(config, card.tool(), guarded.as_ref().unwrap_or(&fields)));
     if errors.is_empty() { Ok(words) } else { Err(errors) }
 }
 
-fn missing_numbers(pack: &Value, fields: &Value) -> Vec<String> {
+/// The question and PR fields whose numbers must come from the facts.
+const NUMBERED: [&str; 10] = [
+    "question",
+    "context",
+    "example",
+    "options",
+    "summary",
+    "who_notices",
+    "changes",
+    "worked_example",
+    "subject",
+    "costs",
+];
+
+fn missing_numbers(pack: &Value, fields: &Value, keys: &[&str]) -> Vec<String> {
     let mut facts = BTreeSet::from([String::from("0")]);
     collect(pack, &mut facts, true);
-    for key in ["options", "pictures"] {
+    for key in ["options", "pictures", "steps", "copy_blocks"] {
         if let Some(items) = pack[key].as_array() {
             facts.insert(items.len().to_string());
         }
     }
     let mut written = BTreeSet::new();
-    for k in [
-        "question",
-        "context",
-        "example",
-        "options",
-        "summary",
-        "who_notices",
-        "changes",
-        "worked_example",
-        "subject",
-        "costs",
-    ] {
-        collect(&fields[k], &mut written, false);
+    for k in keys {
+        collect(&fields[*k], &mut written, false);
     }
     written.difference(&facts).cloned().collect()
 }
 
 pub fn receipt(hub: &Hub, source: &Source, msg: i64, at: i64) -> Result<String> {
     let Source::Card { kind, id, .. } = source;
-    let card = Card::load(hub, *kind == Kind::Pr, *id)?;
+    let card = Card::load(hub, *kind, *id)?;
     let label = card.label();
     let overdue = hub
         .store()
@@ -833,6 +943,11 @@ fn available(hub: &Hub, writer: &str, now: i64) -> Result<agents::Agent> {
     Ok(agent)
 }
 
+const ACTION_RULES: &str = "Write steps the owner can follow from top to bottom: one short action each, with \
+what it pastes in the step's copy [{label, text, hint?, mono?}] and what it opens in the step's links [{label, url}]. \
+Move addresses and text to copy out of details into the step that needs them. You can reorder, split or join steps. \
+Take every address and number from the facts. Keep pictures in order.";
+
 async fn send(hub: &Arc<Hub>, card: &Card, now: i64) -> Result<()> {
     let job = card.job();
     let posted = card.route();
@@ -844,12 +959,13 @@ async fn send(hub: &Arc<Hub>, card: &Card, now: i64) -> Result<()> {
         .daily_cap_usage_for(agent.id, now - crate::mcp::guard::AGENT_CAP_WINDOW_MS, None)?;
     crate::mcp::guard::check_agent_delivery(&agent.name, &agent.accepts_origins, route.origin, route.hop, count, None)
         .map_err(anyhow::Error::msg)?;
-    let kind = match card {
-        Card::Question(_) => "question",
-        Card::Pr(_) => "PR",
+    let (kind, order) = match card {
+        Card::Question(_) => ("question", "Keep options and pictures in order."),
+        Card::Pr(_) => ("PR", "Keep options and pictures in order."),
+        Card::Action(_) => ("action", ACTION_RULES),
     };
     let mut text = format!(
-        "write {kind} card {}\n{}\nReply with CARD on its own line and one JSON object of written fields, optionally followed by CHECK:. Keep options and pictures in order. Or reply MISSING:, SPLIT: or NOT A CARD: with the reason.",
+        "write {kind} card {}\n{}\nReply with CARD on its own line and one JSON object of written fields, optionally followed by CHECK:. {order} Or reply MISSING:, SPLIT: or NOT A CARD: with the reason.",
         card.label(),
         card.pack()
     );
@@ -871,6 +987,7 @@ async fn send(hub: &Arc<Hub>, card: &Card, now: i64) -> Result<()> {
             .iter()
             .map(|pic| (!pic.file.is_empty()).then(|| hub.store().pr_dir(p.id).join(&pic.file)))
             .collect(),
+        Card::Action(c) => c.picture_files(hub).into_iter().map(Some).collect(),
     };
     if !images.is_empty() {
         text.push_str(&format!(
@@ -882,7 +999,7 @@ async fn send(hub: &Arc<Hub>, card: &Card, now: i64) -> Result<()> {
     let current = hub.agents().by_id(agent.id).context("card-writer was removed")?;
     // A withdrawal or repost may have won while the agent was starting another job.
     let Source::Card { kind, id, .. } = card.source();
-    let current_card = Card::load(hub, kind == Kind::Pr, id)?;
+    let current_card = Card::load(hub, kind, id)?;
     if !current_card.active() || current_card.source() != card.source() {
         return Ok(());
     }
@@ -905,7 +1022,7 @@ async fn send(hub: &Arc<Hub>, card: &Card, now: i64) -> Result<()> {
         return Ok(());
     }
     let delivery = result?;
-    let current = Card::load(hub, kind == Kind::Pr, id)?;
+    let current = Card::load(hub, kind, id)?;
     if !current.active() || current.source() != card.source() {
         crate::inject::take_back_message(hub, delivery.msg_id)?;
     }
@@ -1011,8 +1128,10 @@ fn reply_outcome(card: &Card, text: &str, config: &agy_guard::Config) -> Outcome
 
 fn fallback(card: &Card, reason: String, config: &agy_guard::Config) -> Outcome {
     let mut original = card.job().facts.clone();
-    if let Card::Question(q) = card {
-        original["note_to_self"] = json!(q.note_to_self);
+    match card {
+        Card::Question(q) => original["note_to_self"] = json!(q.note_to_self),
+        Card::Pr(_) => {}
+        Card::Action(c) => original = c.fields.input(),
     }
     Outcome::Fallback(reason, agy_guard::card_problems(config, card.tool(), &original))
 }
@@ -1132,8 +1251,8 @@ fn resume_one(hub: &Hub, card: &Card, now: i64) -> Result<()> {
 }
 
 pub fn resume(hub: &Hub) -> Result<()> {
-    for (pr, id) in hub.store().writing_cards()? {
-        resume_one(hub, &Card::load(hub, pr, id)?, now_ms())?;
+    for (kind, id) in hub.store().writing_cards()? {
+        resume_one(hub, &Card::load(hub, kind, id)?, now_ms())?;
     }
     Ok(())
 }
@@ -1155,13 +1274,13 @@ pub fn start(hub: &Arc<Hub>) {
             let waiting = !cards.is_empty();
             // Poll new jobs in post order. A slow guard on one card leaves the other cards'
             // send, reply and expiration checks free to run. Each card has one transition in flight.
-            for key @ (pr, id) in cards {
+            for key @ (kind, id) in cards {
                 if !busy.insert(key) {
                     continue;
                 }
                 let hub = &hub;
                 running.push(async move {
-                    let result = match Card::load(hub, pr, id) {
+                    let result = match Card::load(hub, kind, id) {
                         Ok(card) => advance(hub, card, now_ms(), None).await,
                         Err(e) => Err(e),
                     };
@@ -1183,11 +1302,11 @@ pub fn start(hub: &Arc<Hub>) {
 }
 
 #[cfg(test)]
-pub(crate) async fn step(hub: &Arc<Hub>, pr: bool, id: i64, now: i64, resume: bool, guards: agy_guard::Config) {
+pub(crate) async fn step(hub: &Arc<Hub>, kind: Kind, id: i64, now: i64, resume: bool, guards: agy_guard::Config) {
     if resume {
-        resume_one(hub, &Card::load(hub, pr, id).unwrap(), now).unwrap();
+        resume_one(hub, &Card::load(hub, kind, id).unwrap(), now).unwrap();
     }
-    advance(hub, Card::load(hub, pr, id).unwrap(), now, Some(guards))
+    advance(hub, Card::load(hub, kind, id).unwrap(), now, Some(guards))
         .await
         .unwrap()
 }
@@ -1197,7 +1316,7 @@ mod tests {
     use super::*;
 
     fn missing(pack: Value, summary: &str) -> Vec<String> {
-        missing_numbers(&pack, &json!({ "summary": summary }))
+        missing_numbers(&pack, &json!({ "summary": summary }), &NUMBERED)
     }
 
     #[test]

@@ -2,9 +2,9 @@ import { computed, effect, signal } from "@preact/signals";
 import { rpc } from "./rpc.ts";
 import { applyQuestion, notDelivered, questions } from "./questions.ts";
 import { applyPr, prs, resultNotDelivered, stillWaits } from "./prs.ts";
-import { type Item, item, type Sort } from "./cards_model.ts";
+import { type Item, readyItems, type Sort } from "./cards_model.ts";
 import type { ActionCard, Pr, Question } from "./types.ts";
-import type { CardKind } from "./layout/tree.ts";
+import { type CardKind, parseCardTab } from "./layout/tree.ts";
 
 const cards = signal(new Map<number, ActionCard>());
 export const railType = signal<CardKind | "all">("all");
@@ -12,15 +12,19 @@ export const railProject = signal("");
 export const railSort = signal<Sort>("deadline");
 export const sleeping = signal(false);
 export const clock = signal(Date.now());
-export const allItems = computed(() => {
-  const items = new Map<number, Item>();
-  for (const row of [...questions.value.values(), ...prs.value.values(), ...cards.value.values()]) {
-    if (row.status === "writing") continue;
-    const c = item(row);
-    items.set(c.tab, c);
-  }
-  return items;
-});
+export const allItems = computed(() =>
+  readyItems([...questions.value.values(), ...prs.value.values(), ...cards.value.values()])
+);
+/** Card-writer has this tab's card, so `allItems` leaves it out until the new words are in. */
+export function withCardWriter(tab: number) {
+  const { kind, id } = parseCardTab(tab)!;
+  const rows: Map<number, { status: string }> = kind === "pr"
+    ? prs.value
+    : kind === "question"
+    ? questions.value
+    : cards.value;
+  return rows.get(id)?.status === "writing";
+}
 export const openItems = computed(() =>
   Array.from(allItems.value.values()).filter((c) =>
     c.pr
@@ -53,7 +57,7 @@ export async function loadCards() {
     }
     cards.value = next;
     for (const c of next.values()) {
-      if (c.status === "open" && !listed.has(c.id)) await fetchItem("card", c.id);
+      if ((c.status === "open" || c.status === "writing") && !listed.has(c.id)) await fetchItem("card", c.id);
     }
   } catch (e) {
     console.warn("Could not load action cards", e);

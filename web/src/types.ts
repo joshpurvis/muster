@@ -863,6 +863,21 @@ export interface CardRewrite {
   rewritten?: { by: string; at: number } | { fallback: string; problems?: string[] };
 }
 
+/** Text a card offers with a Copy button. */
+export interface CopyItem {
+  label: string;
+  text: string;
+  hint?: string;
+  mono?: boolean;
+}
+export interface ActionStep {
+  text: string;
+  done: boolean;
+  /** What this step opens and pastes, shown right under it. */
+  links?: Question["links"];
+  copy?: CopyItem[];
+}
+
 export interface CardExtra {
   due_at?: number;
   due_label?: string;
@@ -871,10 +886,10 @@ export interface CardExtra {
   channel_id?: number;
   snoozed_until?: number;
   rejected?: { reason?: string; at: number };
-  copy_blocks?: { label: string; text: string; hint?: string; mono?: boolean }[];
+  copy_blocks?: CopyItem[];
   videos?: { path?: string; caption: string; duration_s?: number }[];
 }
-export interface ActionCard extends CardExtra {
+export interface ActionCard extends CardRewrite, CardExtra {
   opened_at?: number;
   alert?: boolean;
   nag_every_min?: number;
@@ -886,11 +901,14 @@ export interface ActionCard extends CardExtra {
   created_at: number;
   updated_at: number;
   kind: "action" | "approval" | "outreach" | "review";
-  status: "open" | "rejected" | "done" | "withdrawn";
+  /** `writing`: card-writer has it. The window gets its id, status and updated_at alone. */
+  status: "writing" | "open" | "rejected" | "done" | "withdrawn";
+  /** Counts its posts, updates and reopenings. */
+  post?: number;
   poster?: QuestionWho;
   source: string;
   external_id?: string;
-  steps?: { text: string; done: boolean }[];
+  steps?: ActionStep[];
   resume_schedule_id?: number;
   primary_action?: { label: string; url?: string; style?: string };
   changes?: Pr["comparison_rows"];

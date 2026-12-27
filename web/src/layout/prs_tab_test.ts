@@ -16,7 +16,7 @@ import {
   sig,
   splitPane,
 } from "./tree.ts";
-import type { Channel } from "../types.ts";
+import type { ActionCard, Channel } from "../types.ts";
 import {
   channelFor,
   completionLabel,
@@ -26,6 +26,7 @@ import {
   item,
   type Item,
   morning,
+  readyItems,
   reminderLabel,
   sections,
   waitingSince,
@@ -79,6 +80,26 @@ Deno.test("Discuss uses the question channel and includes the reminder without a
   equal(channelFor(reminder, [{ id: 7 } as Channel], new Map(), 2), 7);
   equal(channelFor(reminder, [], new Map(), 2), 2);
   equal(discussion(reminder).includes("Please check Q538."), true);
+});
+
+Deno.test("Discuss gives an agent each step with what it opens and pastes, before the details", () => {
+  const card = item({
+    id: 8, status: "open", source: "agent:1", kind: "action", project: "Shop", title: "Rotate the key",
+    summary: "The key expires on Friday.", created_at: 1, updated_at: 1,
+    steps: [{ text: "Create a key", done: false, links: [{ label: "Keys", url: "https://shop.example/keys" }] },
+      { text: "Save it", done: false, copy: [{ label: "Command", text: "shop secrets set KEY" }] }],
+    links: [{ label: "Staff", url: "https://shop.example/staff" }], details: "Background. ".repeat(600),
+  });
+  const text = discussion(card);
+  equal(text.includes("1. Create a key\n   Keys: https://shop.example/keys\n2. Save it\n   Command: shop secrets set KEY"), true);
+  equal(text.includes("Staff: https://shop.example/staff"), true);
+  equal(text.includes("Background."), true);
+});
+
+Deno.test("a card in writing stays out of the rail, also when the window has only its id", () => {
+  const open = { id: 8, status: "open", source: "agent:1", title: "Rotate the key" } as ActionCard;
+  const stub = { id: 9, status: "writing", updated_at: 2 } as ActionCard;
+  equal([...readyItems([open, stub]).keys()], [cardTab("card", 8)]);
 });
 
 Deno.test("completion labels keep the card action and only offer resume for paused schedules", () => {

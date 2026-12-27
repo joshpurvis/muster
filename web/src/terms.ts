@@ -170,8 +170,10 @@ export function themeFromCss() {
     foreground: cssVar("--term-fg", "#e4e4e8"),
     cursor: cssVar("--term-cursor", "#e4e4e8"),
     cursorAccent: cssVar("--term-bg", "#1a1a1e"),
-    selectionBackground: cssVar("--term-selection", "#8b7cf655"),
-    selectionInactiveBackground: cssVar("--term-selection-inactive", "#8b7cf630"),
+    selectionBackground: cssVar("--term-selection", "#7060ea"),
+    selectionInactiveBackground: cssVar("--term-selection-inactive", "#544c86"),
+    // Without it, ANSI-coloured text keeps its colour on the violet (blue on it is under 2:1).
+    selectionForeground: cssVar("--selection-fg", "#ffffff"),
     scrollbarSliderBackground: cssVar("--term-scrollbar", "#ffffff20"),
     scrollbarSliderHoverBackground: cssVar("--term-scrollbar-hover", "#ffffff38"),
     scrollbarSliderActiveBackground: cssVar("--term-scrollbar-hover", "#ffffff48"),
@@ -711,7 +713,7 @@ export function searchNext(sid: number, q: string, prev = false) {
   const opts = {
     incremental: !prev,
     decorations: {
-      matchBackground: "#5a4fb0",
+      matchBackground: cssVar("--term-match", "#6b4f10"),
       matchOverviewRuler: "#8b7cf6",
       activeMatchBackground: "#f0a020",
       activeMatchColorOverviewRuler: "#f0a020",

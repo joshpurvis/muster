@@ -55,7 +55,10 @@
   --mk-context: #6b6b78;                     /* de-emphasised series: 3.6:1 on canvas */
   --mk-shadow: 0 1px 0 var(--mk-hi) inset, 0 10px 28px -14px rgba(0, 0, 0, .7);
   --mk-pop: 0 18px 44px -12px rgba(0, 0, 0, .75), 0 0 0 1px rgba(255, 255, 255, .08);
-  --mk-select: rgba(161, 148, 255, .32);
+  /* Selected text: white on violet ≥ 4.5:1, the violet ≥ 3:1 on every surface. Not fully opaque:
+     WebKitGTK would make it translucent, and it turns navy on dark surfaces. */
+  --mk-select: rgba(112, 96, 234, .99); --mk-on-select: #fff;
+  --mk-select-media: rgba(112, 96, 234, .45); /* selected pictures and charts stay visible */
 }
 
 /* ---------- light ---------- */
@@ -87,7 +90,8 @@
   --mk-context: #a3a3b0;                     /* 2.5:1: recessive on purpose; series that matter get a colour */
   --mk-shadow: 0 1px 2px rgba(20, 20, 40, .05), 0 8px 24px -14px rgba(20, 20, 40, .18);
   --mk-pop: 0 18px 44px -12px rgba(20, 20, 40, .26), 0 0 0 1px rgba(20, 20, 40, .08);
-  --mk-select: rgba(90, 72, 216, .2);
+  --mk-select: rgba(90, 72, 216, .99);
+  --mk-select-media: rgba(90, 72, 216, .4);
 }
 
 /* ---------- base ---------- */
@@ -101,7 +105,9 @@
   scrollbar-color: var(--mk-line-3) transparent;
   scrollbar-width: thin;
 }
-.mk ::selection { background: var(--mk-select); color: inherit; }
+.mk ::selection { background: var(--mk-select); color: var(--mk-on-select); fill: var(--mk-on-select); /* svg text */ }
+/* .mk-chart and its figure: WebKitGTK fills the space around a selected svg, over it, in their colour. */
+.mk :is(img, video, canvas, svg, iframe, .mk-chart, .mk-chart figure)::selection { background: var(--mk-select-media); }
 .mk ::-webkit-scrollbar { width: 10px; height: 10px; }
 .mk ::-webkit-scrollbar-thumb { background: var(--mk-line-3); border-radius: 10px; border: 3px solid transparent; background-clip: content-box; }
 .mk ::-webkit-scrollbar-thumb:hover { background-color: var(--mk-text-3); }

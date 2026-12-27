@@ -22,6 +22,13 @@
   --accent-soft: rgba(139, 124, 246, 0.14);
   --accent-softer: rgba(139, 124, 246, 0.08);
   --on-accent: #ffffff;
+  /* Selected text (the ::selection rules below): white on violet, >= 4.5:1, and the violet >= 3:1 on
+     every surface up to --bg-4. Keep the alpha just under 1: WebKitGTK (the desktop window) makes a
+     fully opaque ::selection colour translucent, which turns this violet navy on dark surfaces. */
+  --selection-bg: rgba(112, 96, 234, 0.99);
+  --selection-fg: #ffffff;
+  /* Selected pictures: a tint they stay visible through. */
+  --selection-media: rgba(112, 96, 234, 0.45);
   --shadow: 0 12px 40px rgba(0, 0, 0, 0.5), 0 2px 8px rgba(0, 0, 0, 0.35);
   --shadow-sm: 0 4px 14px rgba(0, 0, 0, 0.35);
   --backdrop: rgba(5, 5, 8, 0.7);
@@ -63,8 +70,11 @@
   --term-bg: #19191d;
   --term-fg: #dcdce2;
   --term-cursor: #c9c2ff;
-  --term-selection: #8b7cf650;
-  --term-selection-inactive: #8b7cf628;
+  /* Selected terminal text is --selection-fg on these (xterm blends them itself: plain hex). */
+  --term-selection: #7060ea;
+  --term-selection-inactive: #544c86;
+  /* Find in terminal: the other matches. xterm draws the current one as the selection, so not violet. */
+  --term-match: #6b4f10;
   --term-scrollbar: #ffffff1a;
   --term-scrollbar-hover: #ffffff33;
   --ansi-0: #25252b;
@@ -103,6 +113,8 @@
   --accent-strong: #5a48d8;
   --accent-soft: rgba(109, 92, 232, 0.12);
   --accent-softer: rgba(109, 92, 232, 0.06);
+  --selection-bg: rgba(90, 72, 216, 0.99);
+  --selection-media: rgba(90, 72, 216, 0.4);
   --shadow: 0 12px 40px rgba(20, 20, 40, 0.16), 0 2px 8px rgba(20, 20, 40, 0.08);
   --shadow-sm: 0 4px 14px rgba(20, 20, 40, 0.1);
   --backdrop: rgba(24, 24, 36, 0.45);
@@ -136,8 +148,9 @@
   --term-bg: #ffffff;
   --term-fg: #26262c;
   --term-cursor: #6d5ce8;
-  --term-selection: #6d5ce840;
-  --term-selection-inactive: #6d5ce820;
+  --term-selection: #5a48d8;
+  --term-selection-inactive: #746ca3;
+  --term-match: #ffd980;
   --term-scrollbar: #00000020;
   --term-scrollbar-hover: #00000038;
   --ansi-0: #26262c;
@@ -265,7 +278,12 @@ kbd {
 }
 
 ::selection {
-  background: var(--accent-soft);
+  background: var(--selection-bg);
+  color: var(--selection-fg);
+  fill: var(--selection-fg); /* svg text */
+}
+:is(img, video, canvas, svg, iframe)::selection {
+  background: var(--selection-media);
 }
 
 /* Thin, quiet scrollbars */
@@ -5373,7 +5391,6 @@ body.dragging .panel-view { pointer-events: none; }
   overflow-wrap: anywhere;
   overflow-y: auto;
 }
-.note-text::selection { background: var(--term-selection); }
 .note-text::placeholder { color: var(--text-faint); }
 .note-text.on-link { cursor: pointer; }
 /* The link under the pointer while Ctrl (⌘) is down, underlined over the textarea's own text. */

@@ -43,7 +43,10 @@ function theme() {
     background: color("--term-bg"),
     foreground: color("--term-fg"),
     cursor: color("--accent"),
+    // No selectionInactiveBackground: this terminal never takes focus (docs/ANDROID.md), so the muted
+    // colour would always win.
     selectionBackground: color("--term-selection"),
+    selectionForeground: color("--selection-fg"),
   };
   const ansi = [
     "black",

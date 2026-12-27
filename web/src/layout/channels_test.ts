@@ -4,7 +4,7 @@ import {
   savedChannel, sidebarWidth, type TabHome, type WindowLayoutState,
 } from "./channels.ts";
 import {
-  addTab, allPanes, allSessions, emptyLayout, findPane, noteTab, panelTab,
+  addTab, allPanes, allSessions, emptyLayout, findPane, moveTab, noteTab, panelTab,
   setSizes, sig, splitPane, toggleZoom,
 } from "./tree.ts";
 import type { Channel } from "../types.ts";
@@ -63,7 +63,25 @@ Deno.test("background arrivals go to their channel without changing the visible 
   equal(next.active, 10);
   equal(next.layouts[10], before);
   equal(allSessions(next.layouts[20].root).sort((a, b) => a - b), [-2, 2, 3]);
-  equal(allPanes(next.layouts[20].root).length, 2);
+  equal(sig(next.layouts[20].root), "[2,-2,3]");
+});
+
+Deno.test("arrivals beside a terminal keep a one-group channel at one group, and use the neighbour in a split one", () => {
+  const sessions = [{ id: 1, channel: 10 }, { id: 2, channel: 20 }, { id: 3, channel: 20 }];
+  let s = loadChannelLayout(null, [10, 20], sessions);
+  s = changeChannelLayout(s, 20, (l) => splitPane(l, "right", 3));
+  const opened = [...sessions, { id: panelTab(1), channel: 10, beside: 1 }, { id: noteTab(1), channel: 10, beside: 1 },
+    { id: panelTab(2), channel: 20, beside: 2 }, { id: noteTab(2), channel: 20, beside: 2 }];
+  s = reconcileChannels(s, [10, 20], opened);
+  equal(sig(s.layouts[10].root), `[1,${panelTab(1)},${noteTab(1)}]`);
+  equal(sig(s.layouts[20].root), `row([2] [3,${panelTab(2)},${noteTab(2)}])`);
+  // Dragged out, a panel keeps its own group through later arrivals and a reload.
+  s = changeChannelLayout(s, 10, (l) => moveTab(l, panelTab(1), l.focus, "right"));
+  equal(sig(s.layouts[10].root), `row([1,${noteTab(1)}] [${panelTab(1)}])`);
+  const reloaded = loadChannelLayout(JSON.parse(JSON.stringify(s)), [10, 20], opened);
+  equal(sig(reloaded.layouts[10].root), sig(s.layouts[10].root));
+  equal(sig(reconcileChannels(reloaded, [10, 20], [...opened, { id: panelTab(3), channel: 10, beside: 1 }]).layouts[10].root),
+    `row([1,${noteTab(1)}] [${panelTab(1)},${panelTab(3)}])`);
 });
 
 Deno.test("a late spawn result updates its captured channel after selection changed", () => {
@@ -324,7 +342,7 @@ Deno.test("a dragged Questions tab stays where it is dropped and the window reme
   equal(sig(one.layouts[20].root), `[3,4,${QTAB}]`);
 });
 
-Deno.test("Questions dragged into a new split along the right edge gets that split in each channel", async () => {
+Deno.test("Questions dragged into a new split along the right edge gets that split in other channels with two groups", async () => {
   const { moveTab, paneRects } = await import("./tree.ts");
   let w = twoGroups();
   // Onto the right edge of the right group: a third, full-height group with Questions alone.
@@ -336,21 +354,25 @@ Deno.test("Questions dragged into a new split along the right edge gets that spl
   const size = w.questionsAt!.size!;
   assert(Math.abs(size - 0.25) < 1e-9, `share ${size}`);
 
-  // Channel 20 (one group) gets Questions in a group of its own on the right, the same share,
-  // without moving focus or selection there.
+  // Channel 20 with one group keeps one: Questions joins it, first in its strip.
+  const one = reconcileChannels({ ...w, active: 20 }, [10, 20], qTabs(20));
+  equal(sig(one.layouts[20].root), `[${QTAB},3,4]`);
+  // With two, Questions gets a group of its own on the right, the same share, without moving focus
+  // or selection there.
+  w = changeChannelLayout(w, 20, (l) => splitPane(l, "right", 4));
   const focus = w.layouts[20].focus;
   w = reconcileChannels({ ...w, active: 20 }, [10, 20], qTabs(20));
   const l20 = w.layouts[20];
-  equal(sig(l20.root), `row([3,4] [${QTAB}])`);
+  equal(sig(l20.root), `row([3] [4] [${QTAB}])`);
   equal(l20.focus, focus);
-  const q = allPanes(l20.root)[1];
+  const q = allPanes(l20.root)[2];
   assert(Math.abs(paneRects(l20.root).get(q.id)!.w - size) < 1e-9, "same share of the window");
   // Channel 10, left behind, closes the group it had: no empty group, no copy of the tab.
   equal(sig(w.layouts[10].root), "row([1] [2])");
   // Back in channel 10, its own group on the right again.
   w = reconcileChannels({ ...w, active: 10 }, [10, 20], qTabs(10));
   equal(sig(w.layouts[10].root), `row([1] [2] [${QTAB}])`);
-  equal(sig(w.layouts[20].root), "[3,4]");
+  equal(sig(w.layouts[20].root), "row([3] [4])");
 });
 
 Deno.test("the remembered Questions place survives a save and reload; old saves load as before", async () => {
@@ -552,13 +574,13 @@ Deno.test("each channel keeps its own Questions place: set in one, set in anothe
 
 Deno.test("Questions places: old saves load, bad ones are ignored, gone channels are forgotten", () => {
   // A save from PR 9 (one place for the window, no per-channel places): that place in every
-  // channel, as before, until it is put somewhere in a channel.
+  // channel until it is put somewhere in one, except that a channel with one group keeps one.
   const pr9 = JSON.parse(JSON.stringify({ ...twoGroups(), questionsAt: { group: -1, index: 0, alone: "right", size: 0.25 } }));
   let w = loadChannelLayout(pr9, [10, 20], qTabs(10));
   equal(w.questionsIn, undefined);
   equal(sig(w.layouts[10].root), `row([${QTAB},1] [2])`);
   w = reconcileChannels({ ...w, active: 20 }, [10, 20], qTabs(20));
-  equal(sig(w.layouts[20].root), `row([3,4] [${QTAB}])`);
+  equal(sig(w.layouts[20].root), `[${QTAB},3,4]`);
   // 10 now has its own place (first in its first group, where it was when it left).
   equal(w.questionsIn?.[10].pane, allPanes(w.layouts[10].root)[0].id);
   w = reconcileChannels({ ...w, active: 10 }, [10, 20], qTabs(10));
@@ -597,8 +619,8 @@ Deno.test("a migrated window whose channels share group ids gets no other channe
 
 Deno.test("a channel Questions only passed through follows where it was last put; a resize there sticks", async () => {
   const { moveTab, paneRects } = await import("./tree.ts");
-  // Shown in 20 first (at the default place), then in 10, where it is put in a right split.
-  let w = twoGroups();
+  // Shown in 20 (two groups) first, at the default place, then in 10, where it is put in a right split.
+  let w = changeChannelLayout(twoGroups(), 20, (l) => splitPane(l, "right", 4));
   w = show(w, 20);
   w = show(w, 10);
   equal(w.questionsIn, undefined);
@@ -606,10 +628,10 @@ Deno.test("a channel Questions only passed through follows where it was last put
   w = rememberPlace(changeChannelLayout(w, 10, (l) => moveTab(l, QTAB, right, "right")), QTAB);
   // 20 was never given a place: it gets 10's, a right split of its own.
   w = show(w, 20);
-  equal(sig(w.layouts[20].root), `row([3,4] [${QTAB}])`);
+  equal(sig(w.layouts[20].root), `row([3] [4] [${QTAB}])`);
   equal(Object.keys(w.questionsIn ?? {}), ["10"]);
   // Widened there, without moving it: that width is 20's from now on.
-  w = changeChannelLayout(w, 20, (l) => setSizes(l, [], [0.6, 0.4]));
+  w = changeChannelLayout(w, 20, (l) => setSizes(l, [], [0.3, 0.3, 0.4]));
   w = show(w, 10);
   equal(Object.keys(w.questionsIn ?? {}).sort(), ["10", "20"]);
   w = show(w, 20);

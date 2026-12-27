@@ -5,8 +5,8 @@ import { type ChannelFolder, readFolders } from "./channelFolders.ts";
 import { addonTab, parseCardTab } from "./tree.ts";
 import {
   allPanes, allSessions, emptyLayout, FIRST_PLACE, findPane, generalPlace, type LayoutState, parseLayout,
-  joinGroupOf, parseTabPlace, placeBeside, placeOf, putAt, QUESTIONS_TAB, reconcile, removeSession, sameGeneralPlace,
-  type TabPlace,
+  isPinnedTab, joinGroupOf, parseTabPlace, placeBeside, placeOf, putAt, QUESTIONS_TAB, reconcile, removeSession,
+  sameGeneralPlace, type TabPlace,
 } from "./tree.ts";
 import { type Channel, DEFAULT_PERMISSIONS, type Permissions, type SessionKind, storedPermissions } from "../types.ts";
 
@@ -89,7 +89,10 @@ export function drawerHeight(value: number): number {
 export interface PinnedPlace {
   tab: number;
   hidden?: true;
+  /** Where the human last put it, in any channel: where it goes in a channel without its own place
+   * (`inheritedPlace`). */
   at?: TabPlace;
+  /** Its own place in each channel, by channel id. */
   in?: Record<string, TabPlace>;
 }
 export interface Rail {
@@ -160,12 +163,23 @@ export function savedChannel(s: WindowLayoutState, tab: number): number | null {
   return null;
 }
 
-function reconcileChannel(s: LayoutState, tabs: TabHome[], places: Map<number, TabPlace>): LayoutState {
+/** Where pinned tab `pin` goes in `l`, the layout of a channel without a place of its own for it:
+ * where it was last put in any channel. A group of its own there never splits a channel that shows
+ * one group (not counting groups of pinned tabs): it joins that group. */
+function inheritedPlace(l: LayoutState, pin: PinnedPlace): TabPlace {
+  const first = pin.tab === QUESTIONS_TAB ? FIRST_PLACE : { group: 0, index: -1 };
+  if (!pin.at?.alone) return pin.at ? generalPlace(pin.at) : first;
+  const own = allPanes(l.root).filter((p) => p.tabs.some((t) => !isPinnedTab(t)));
+  return own.length > 1 ? generalPlace(pin.at) : { ...first, ...(own[0] ? { pane: own[0].id } : {}) };
+}
+
+/** `pins`: the pinned tabs' places, by tab; `channel`: whose layout `s` is. */
+function reconcileChannel(s: LayoutState, tabs: TabHome[], pins: Map<number, PinnedPlace>, channel: number): LayoutState {
   // Card tabs are window-local. Their presence in the saved tree is their open state.
   const ids = [...tabs.map((t) => t.id), ...allSessions(s.root).filter(parseCardTab)];
   const existing = allSessions(s.root).filter((id) => ids.includes(id));
-  // Existing panels/notes keep their places; new ones go beside their opener, when present, and
-  // ones a link click shows go into the clicked tab's group.
+  // Existing panels/notes keep their places; new ones are placed by their opener (`placeBeside`: a
+  // tab of the only group, else beside it), and ones a link click shows go into the clicked tab's group.
   const placed = (t: TabHome) => t.into != null || t.beside != null;
   let next = reconcile(s, [...new Set([...tabs.filter((t) => !placed(t)).map((t) => t.id), ...existing])]);
   for (const t of tabs) {
@@ -173,13 +187,13 @@ function reconcileChannel(s: LayoutState, tabs: TabHome[], places: Map<number, T
     else if (t.beside != null) next = placeBeside(next, t.id, t.beside);
   }
   // Arriving (another channel was shown, it was hidden, or its group went): at its place.
-  const arrivals = tabs.filter((t) => (t.questions || t.pinned) && !existing.includes(t.id));
-  const index = (t: TabHome) => {
-    const i = (places.get(t.id) ?? FIRST_PLACE).index;
-    return i < 0 ? Infinity : i;
-  };
+  const arrivals = tabs.filter((t) => (t.questions || t.pinned) && !existing.includes(t.id)).map((t) => {
+    const pin = pins.get(t.id)!;
+    return { id: t.id, place: pin.in?.[channel] ?? inheritedPlace(next, pin) };
+  });
+  const order = (p: TabPlace) => p.index < 0 ? Infinity : p.index;
   // Put earlier tabs in first, so inserting another pin cannot displace a restored one.
-  for (const t of arrivals.sort((a, b) => index(a) - index(b))) next = putAt(next, t.id, places.get(t.id) ?? FIRST_PLACE);
+  for (const { id, place } of arrivals.sort((a, b) => order(a.place) - order(b.place))) next = putAt(next, id, place);
   return next;
 }
 
@@ -213,22 +227,20 @@ export function reconcileChannels(s: WindowLayoutState, channels: number[], tabs
     questions: { tab: QUESTIONS_TAB, at: s.questionsAt, in: s.questionsIn } };
   for (const t of tabs) if (t.pinned && !pins[t.pinned]) pins[t.pinned] = { tab: t.id };
   for (const [key, pin] of Object.entries(pins)) {
-    const fallback = pin.at ? generalPlace(pin.at) : pin.tab === QUESTIONS_TAB ? FIRST_PLACE : { group: 0, index: -1 };
     const within: Record<string, TabPlace> = {};
     for (const [id, at] of Object.entries(pin.in ?? {})) if (groups.has(Number(id))) within[id] = at;
     for (const [id, l] of Object.entries(s.layouts)) {
       if (!groups.has(Number(id)) || groups.get(Number(id))!.some((t) => t.id === pin.tab)) continue;
       const at = placeOf(l, pin.tab);
-      const given = at && !within[id] ? arrivedAt(l, fallback, pin.tab) : null;
-      if (at && (within[id] || !given || !sameGeneralPlace(at, given))) within[id] = at;
+      if (at && (within[id] || !untouched(l, pin, at))) within[id] = at;
     }
     const { in: _, ...rest } = pin;
     pins[key] = { ...rest, ...(Object.keys(within).length ? { in: within } : {}) };
   }
   const layouts: Record<string, LayoutState> = {};
+  const byTab = new Map(Object.values(pins).map((p) => [p.tab, p]));
   for (const [id, items] of groups) {
-    const places = new Map(Object.values(pins).map((p) => [p.tab, p.in?.[id] ?? (p.at ? generalPlace(p.at) : p.tab === QUESTIONS_TAB ? FIRST_PLACE : { group: 0, index: -1 })]));
-    layouts[id] = reconcileChannel(s.layouts[id] ?? emptyLayout(), items.filter((t) => !t.pinned || !pins[t.pinned]?.hidden), places);
+    layouts[id] = reconcileChannel(s.layouts[id] ?? emptyLayout(), items.filter((t) => !t.pinned || !pins[t.pinned]?.hidden), byTab, id);
   }
   const { questions, ...pinned } = pins;
   const questionsIn = questions.in ?? {};
@@ -242,9 +254,18 @@ export function reconcileChannels(s: WindowLayoutState, channels: number[], tabs
   };
 }
 
-/** Where Questions would be in layout `l` if it arrived there now at `place` (its own group, if it
+/** `pin`, at `at` in layout `l`, is where Muster put it, not the human: its inherited place, or the
+ * split that place made in a channel with one group before those kept one. */
+function untouched(l: LayoutState, pin: PinnedPlace, at: TabPlace): boolean {
+  return [inheritedPlace(l, pin), ...(pin.at?.alone ? [generalPlace(pin.at)] : [])].some((place) => {
+    const given = arrivedAt(l, place, pin.tab);
+    return !!given && sameGeneralPlace(at, given);
+  });
+}
+
+/** Where tab `tab` would be in layout `l` if it arrived there now at `place` (its own group, if it
  * has one there, closes first, as it does when it leaves). */
-function arrivedAt(l: LayoutState, place: TabPlace, tab = QUESTIONS_TAB): TabPlace | null {
+function arrivedAt(l: LayoutState, place: TabPlace, tab: number): TabPlace | null {
   const away = removeSession(l, tab);
   const back = reconcile(away, [...allSessions(away.root), tab]);
   return placeOf(putAt(back, tab, place), tab);

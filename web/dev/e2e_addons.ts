@@ -144,6 +144,10 @@ try {
     l.type === "pane" ? JSON.stringify(l.tabs) : `${l.dir}(${l.children.map(shape).join(",")})`;
   const firstShape = shape(await root());
   await selectChannel(second);
+  check(
+    allPanes(await root()).length === 1,
+    `The add-on's split in the first channel must not split the second: ${shape(await root())}`,
+  );
   const target = allPanes(await root()).find((p) => p.tabs.some((id) => id > 0))!;
   const tab = (await b.rect("[data-addon]"))!,
     strip = (await b.rect(`[data-tabstrip="${target.id}"] .tabs`))!;

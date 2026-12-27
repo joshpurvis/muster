@@ -516,9 +516,10 @@ function TabStrip(
         {tabs.map((id, i) => {
           if(parseCardTab(id)){
             const title=allItems.value.get(id)?.title ?? "Card";
-            return <div role="tab" key={id} class={cx("tab","panel-tab",id===pane.active&&"active",focused&&id===pane.active&&"focused")}
+            return <div role="tab" key={id} class={cx("tab","panel-tab",id===pane.active&&"active",focused&&id===pane.active&&"focused",d?.sid===id&&"dragging")}
               aria-selected={id===pane.active} aria-label={title} data-tab-sid={id} tabIndex={id===pane.active?0:-1}
-              onClick={()=>A.revealSession(id)} onAuxClick={e=>{if(e.button===1)A.closeTab(id)}} data-tip={title}>
+              onPointerDown={e=>{if(!(e.target as HTMLElement).closest("button"))startTabDrag(e,{id,kind:"card"},title,()=>A.revealSession(id))}}
+              onAuxClick={e=>{if(e.button===1)A.closeTab(id)}} data-tip={title}>
               <TabIcon index={i} focused={focused}><IconPanel size={13}/></TabIcon>
               <span class="tab-name"><span class="tab-task">{title}</span></span>
               <button type="button" class="tab-close" aria-label={"Close "+title} onClick={e=>{e.stopPropagation();A.closeTab(id)}}><IconX size={12}/></button>
@@ -585,7 +586,7 @@ function TabStrip(
         </button>
       </div>
       <div class="strip-spacer" />
-      {d && focused && d.kind !== "questions" && <MoveTargets over={d.win} />}
+      {d && focused && d.kind !== "questions" && d.kind !== "card" && <MoveTargets over={d.win} />}
       {zoomed && (
         <button
           type="button"

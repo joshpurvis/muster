@@ -1,7 +1,8 @@
 // Pointer-based tab drag & drop. Dragging a tab over a group shows where it will land: the body's
 // edges split that group, its center joins the group's tabs, a strip inserts at the marker. The
 // "→ Window N / → New window" targets in the focused strip move it to another window (not the
-// Questions tab: every window and channel has its own, so it only moves among the groups).
+// Questions tab: every window and channel has its own, so it only moves among the groups; nor a
+// card's tab, which belongs to its window and channel).
 
 import { signal } from "@preact/signals";
 import { useLayoutEffect, useRef, useState } from "preact/hooks";
@@ -24,7 +25,7 @@ export interface Target {
 interface DragState {
   sid: number;
   label: string;
-  kind: SessionInfo["kind"] | "panel" | "note" | "questions" | "prs" | "addon";
+  kind: SessionInfo["kind"] | "panel" | "note" | "questions" | "prs" | "addon" | "card";
   x: number;
   y: number;
   target: Target | null;
@@ -50,7 +51,7 @@ export function startTabDrag(e: PointerEvent, s: { id: number; kind: DragState["
       document.body.classList.add("dragging");
     }
     ev.preventDefault();
-    const groupsOnly = s.kind === "questions" || s.kind === "prs" || s.kind === "addon";
+    const groupsOnly = s.kind === "questions" || s.kind === "prs" || s.kind === "addon" || s.kind === "card";
     const win = groupsOnly ? null : windowTarget(ev.clientX, ev.clientY);
     const row = groupsOnly ? null : document.elementFromPoint(ev.clientX, ev.clientY)?.closest<HTMLElement>("[data-channel-id]");
     const channel = row ? Number(row.dataset.channelId) : null;
@@ -228,7 +229,7 @@ function Ghost({ x, y, kind, label }: { x: number; y: number; kind: DragState["k
   top = Math.max(4, Math.min(top, innerHeight - size.h - 4));
   return (
     <div ref={ref} class="drag-ghost" style={{ left: left + "px", top: top + "px" }}>
-      {kind === "panel" ? <IconPanel size={13} /> : kind === "note" ? <IconNote size={13} />
+      {kind === "panel" || kind === "card" ? <IconPanel size={13} /> : kind === "note" ? <IconNote size={13} />
         : (kind === "questions" || kind === "prs" || kind === "addon") ? <IconPin size={13} /> : <KindIcon kind={kind} size={13} />}
       <span>{label}</span>
     </div>

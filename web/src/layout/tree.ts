@@ -564,18 +564,41 @@ export function pinFirst(s: LayoutState, tab: number): LayoutState {
   return putAt(s, tab, FIRST_PLACE);
 }
 
-/** A new panel joins the group immediately to its opener's right, or splits there. */
+/** A new panel, placed as `placeBeside` says. */
 export function placePanel(s: LayoutState, id: number, opener: number): LayoutState {
   return placeBeside(s, panelTab(id), opener);
 }
 
-/** Tab `tab` (a panel's or a note's) joins the group to the right of session `opener`'s, or
- * splits there; without the opener in the layout, beside the focused group. */
+/** Tab `tab` (a panel's or a note's) opens without the human choosing where. The only group stays
+ * the only one: the tab joins it. With two or more, it joins the group to the right of session
+ * `opener`'s, or splits there; without the opener in the layout, beside the focused group. */
 export function placeBeside(s: LayoutState, tab: number, opener: number): LayoutState {
   if (paneOfSession(s.root, tab)) return s;
+  if (allPanes(s.root).length === 1) return addTab(s, tab);
   const origin = paneOfSession(s.root, opener)?.id ?? s.focus;
   const right = neighbour(s.root, origin, "right");
   return right ? addTab(s, tab, right) : splitPane(s, "right", tab, origin);
+}
+
+/** Card tab `tab` opens in the last group (the only one, when there is one: it never splits), or is
+ * selected where it already is. */
+export function placeCard(s: LayoutState, tab: number): LayoutState {
+  if (paneOfSession(s.root, tab)) return activateTab(s, tab);
+  return addTab(s, tab, allPanes(s.root).at(-1)!.id);
+}
+
+/** The group where Discuss starts its agent: one without card `tab`, so both show, else the only one. */
+export function discussGroup(root: Layout, tab: number): string {
+  const panes = allPanes(root);
+  return (panes.find((p) => !p.tabs.includes(tab)) ?? panes[0]).id;
+}
+
+/** The terminal a new tab in group `p` follows (its folder, its Claude profile): the open one, or,
+ * with a panel, note or card open over it, the nearest one to the left in the strip, else to the
+ * right. */
+export function terminalOf(p: PaneNode): number | null {
+  const at = p.active === null ? -1 : p.tabs.indexOf(p.active);
+  return p.tabs.slice(0, at + 1).findLast(isSessionTab) ?? p.tabs.slice(at + 1).find(isSessionTab) ?? null;
 }
 
 /** Tab `tab` joins the group that holds tab `origin` (a Muster link clicked there), selected; without

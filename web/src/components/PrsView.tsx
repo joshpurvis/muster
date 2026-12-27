@@ -41,6 +41,7 @@ import { CardCtx, CardPeek } from "./CardPeek.tsx";
 import { cx } from "../util.ts";
 import { costSlots, LinkedText, MatrixBand, MatrixPictures, MatrixRow, MatrixTable, peekTab } from "./QuestionsView.tsx";
 import { cardTab, PRS_TAB } from "../layout/tree.ts";
+import { askDraft, setAskDraft } from "../card_drafts.ts";
 
 const NARROW_PX = 760;
 /** Below this height the dock stops sticking to the bottom (it would leave no room for the card). */
@@ -575,14 +576,13 @@ function Ticks({ list }: { list: Rule[] }) {
   );
 }
 
-type Phase = { kind: "idle" } | { kind: "ask" };
-
 export function Dock({ p, now, order, onPick, compact }: { compact?:import('preact').ComponentChildren; p: Pr; now: number; order: string; onPick: (p: Pr) => void }) {
-  const [phase, setPhase] = useState<Phase>({ kind: "idle" });
   const [busy, setBusy] = useState(false);
   const [reading, setReading] = useState(false);
   const [hint, setHint] = useState("");
-  const [words, setWords] = useState("");
+  // The "Ask for changes" form, when open: its words outlive this view (card_drafts.ts).
+  const words = askDraft(cardTab("pr", p.id), p.post);
+  const setWords = (next: string | null) => setAskDraft(cardTab("pr", p.id), p.post, next);
   const [mergeWidth, setMergeWidth] = useState(0);
   const guard = useRef(performance.now());
   const hintTimer = useRef<ReturnType<typeof setTimeout>>();
@@ -682,17 +682,18 @@ export function Dock({ p, now, order, onPick, compact }: { compact?:import('prea
   };
 
   const back = () => {
-    setPhase({ kind: "idle" });
+    setWords(null);
     requestAnimationFrame(() => ref.current?.querySelector<HTMLElement>(".pm-ask-btn")?.focus());
   };
 
   const sendAsk = async () => {
-    const w = words.trim();
+    const w = words?.trim();
     if (!w || busy) return;
     setBusy(true);
     const before = waitingPrs.peek();
     try {
       await askChanges(p, w);
+      setWords(null);
       toast("success", `Your words are on their way to ${who}; ${target(p)} left the list until it is posted again`, 6000);
       const next = before.find((x) => x.id !== p.id);
       selectedPr.value = next?.id ?? null;
@@ -734,7 +735,7 @@ export function Dock({ p, now, order, onPick, compact }: { compact?:import('prea
     );
   }
 
-  if (phase.kind === "ask") {
+  if (words !== null) {
     return (
       <div class="pb-dock" ref={ref}>
         <div class="pb-dock-in pb-one">
@@ -807,7 +808,6 @@ export function Dock({ p, now, order, onPick, compact }: { compact?:import('prea
             onClick={() => {
               if (busy || going) return;
               setWords("");
-              setPhase({ kind: "ask" });
               requestAnimationFrame(() => ref.current?.querySelector<HTMLElement>(".pm-ask textarea")?.focus());
             }}>
             Ask for changes

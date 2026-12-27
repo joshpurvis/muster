@@ -467,15 +467,39 @@ fn a_burst_claims_every_card_but_dispatches_one_summary() {
 fn no_sink_leaves_due_cards_unclaimed() {
     let dir = tempfile::tempdir().unwrap();
     let hub = agent_hub_without_sinks(&dir.path().join("cards.db"));
-    quiet_now(&hub);
-    let mut args = order();
-    args["alert"] = json!(true);
-    tool(&hub, 1, "post_card", args).unwrap();
-    quiet(&hub, "00:00", "00:00");
+    // Posted in quiet hours, then outside them.
+    for id in [1, 2] {
+        if id == 1 { quiet_now(&hub) } else { quiet(&hub, "00:00", "00:00") }
+        let mut args = order();
+        args["external_id"] = json!(id.to_string());
+        args["alert"] = json!(true);
+        tool(&hub, 1, "post_card", args).unwrap();
+    }
     let now = now_ms();
-    assert_eq!(hub.store().due_card_nags(now).unwrap().len(), 1);
+    assert_eq!(hub.store().due_card_nags(now).unwrap().len(), 2);
     nag_tick(&hub, now).unwrap();
-    assert!(hub.store().card(1).unwrap().pending_alert);
+    for id in [1, 2] {
+        let c = hub.store().card(id).unwrap();
+        assert!(c.pending_alert && c.last_nagged_at.is_none());
+    }
+}
+
+#[test]
+fn an_update_keeps_links_from_before_they_were_checked() {
+    let dir = tempfile::tempdir().unwrap();
+    let (hub, _notes) = agent_hub(&dir.path().join("cards.db"));
+    tool(&hub, 1, "post_card", order()).unwrap();
+    let mut old = hub.store().card(1).unwrap();
+    old.fields.links = vec![Link { label: "x".repeat(121), url: "https://shop.example/orders".into() }; 21];
+    old.save(&hub).unwrap();
+
+    let update = |args| tool(&hub, 1, "update_card", args);
+    let after = update(json!({"id":1,"summary":"Check the monthly order.","est_minutes":5})).unwrap();
+    assert_eq!((&after["links"], &after["est_minutes"]), (&json!(old.fields.links), &json!(5)));
+    // Links the update brings are checked, also the same ones.
+    let error = update(json!({"id":1,"links":old.fields.links})).unwrap_err().to_string();
+    assert!(error.contains("invalid link"), "{error}");
+    update(json!({"id":1,"links":[{"label":"Order","url":"https://shop.example/orders"}]})).unwrap();
 }
 
 #[test]

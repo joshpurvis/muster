@@ -1612,7 +1612,8 @@ user and terminal settings. The hook receives `tool_name` set to `mcp__muster__<
 an object as `tool_input` (only the supplied patch for an update). In string values, CR and
 CRLF become newlines and other control characters except newline and tab are removed.
 Only the optional card writer sets
-`muster_card_writer: true`. Both `deny` and `ask` return a tool error with the reasons before
+`muster_card_writer: true`; its guards run in the writer's folder with the daemon's environment.
+A guard that can't start, times out or exits with a code other than 0 or 2 refuses the card. Both `deny` and `ask` return a tool error with the reasons before
 any store write or publication. A client hook can also run the same command locally.
 
 **Prompt attribution** (`muster-prompt` in `antigravity-workspace/.agents/hooks.json`). At every
@@ -2212,7 +2213,8 @@ daemon identified by its VAPID key (RFC 8292). `MUSTER_NO_NOTIFY=1` turns off de
 notifications only. Schedule alerts stay on the desktop.
 
 [Action cards](MCP.md#action-cards) can request an opening alert and repeating reminders.
-Quiet hours defer opening alerts with `pending_alert`, and so does card-writer until the card is open. Each check records `last_nagged_at`
+An opening alert waits as `pending_alert` during quiet hours, until card-writer is finished with
+the card, and while no desktop or phone alert can show it. Each check records `last_nagged_at`
 and clears pending alerts before dispatch, preserving the interval across restarts without
 changing `updated_at` or emitting `card_upserted`. More than two cards due on one check
 produce one summary. The current wait starts at `opened_at` or, for older records, `created_at`.

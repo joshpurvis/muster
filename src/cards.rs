@@ -23,7 +23,7 @@ mod tests;
 mod writing;
 pub(crate) use media::name as video_file;
 pub use media::{Tickets, copy_question_videos, copy_videos, video};
-pub(crate) use writing::{WRITABLE, hold_alert};
+pub(crate) use writing::{Seen, WRITABLE, hold_alert};
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Extra {
@@ -139,7 +139,7 @@ pub fn enrichment(hub: &Hub, caller: SessionId, mut args: Value) -> Result<(Extr
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-struct Step {
+pub(crate) struct Step {
     text: String,
     #[serde(default)]
     done: bool,
@@ -278,8 +278,9 @@ fn local(hub: &Hub, url: &str) -> Result<crate::web_preview::Target> {
     ensure!(!target.https, "use a local http URL");
     Ok(target)
 }
-/// Every problem with the words on a card, whoever wrote them.
-fn problems(f: &Fields) -> Vec<String> {
+/// Every problem with the words on a card, whoever wrote them. `new_links`: false for links an
+/// older card already had, from before their number and labels were checked.
+fn problems(f: &Fields, new_links: bool) -> Vec<String> {
     let mut found: Vec<String> = f.extra.validate().err().map(|e| e.to_string()).into_iter().collect();
     let mut need = |ok: bool, why: &str| {
         if !ok {
@@ -308,7 +309,7 @@ fn problems(f: &Fields) -> Vec<String> {
                 .all(|p| length(&p.caption, 1, 200) && Path::new(&p.path).is_absolute()),
         "use up to six captioned pictures with absolute paths",
     );
-    need(valid_links(&f.links), "invalid link");
+    need(!new_links || valid_links(&f.links), "invalid link");
     need(
         f.primary_action.as_ref().is_none_or(|a| length(&a.label, 1, 60)),
         "invalid button label",
@@ -319,8 +320,8 @@ fn problems(f: &Fields) -> Vec<String> {
     );
     found
 }
-fn validate(hub: &Hub, f: &Fields) -> Result<()> {
-    let found = problems(f);
+fn validate(hub: &Hub, f: &Fields, new_links: bool) -> Result<()> {
+    let found = problems(f, new_links);
     ensure!(found.is_empty(), "{}", found.join("\n"));
     ensure!(
         f.nag_every_min.is_none_or(|m| (15..=1440).contains(&m)),
@@ -451,7 +452,7 @@ fn post(hub: &Hub, source: &str, poster: Option<Who>, args: Value, patch: bool) 
         .as_ref()
         .and_then(|p| hub.session(p.session_id))
         .map(|s| s.channel_id);
-    validate(hub, &fields)?;
+    validate(hub, &fields, !patch || args.get("links").is_some())?;
     // Patches inherit omitted fields, even if a previously linked schedule is gone.
     if let Some(id) = fields.resume_schedule_id
         && (!patch || args.get("resume_schedule_id").is_some()
@@ -490,10 +491,21 @@ fn post(hub: &Hub, source: &str, poster: Option<Who>, args: Value, patch: bool) 
         ),
     };
     let next_post = old.as_ref().map_or(1, |c| c.post.saturating_add(1));
+    let seen = match (&old, &asked) {
+        (Some(old), Some(asked)) if !reopening => {
+            old.seen(asked, &fields, |i| patch || args["steps"][i].get("done").is_some())
+        }
+        _ => None,
+    };
     let (rewrite, revision) = match (&old, &asked) {
-        // Card-writer already has these facts: its job goes on.
-        (Some(old), Some(asked)) if old.status == "writing" && asked.facts() == fields.facts() => {
-            (old.rewrite.clone(), old.post)
+        // Card-writer already has these words: its job goes on, whatever the deadline or ticks.
+        (Some(old), Some(asked)) if old.status == "writing" && asked.words() == fields.words() => {
+            let mut rewrite = old.rewrite.clone();
+            if let Some(job) = &mut rewrite.writing {
+                job.facts = fields.facts();
+                job.seen = seen;
+            }
+            (rewrite, old.post)
         }
         // A new setting, deadline or tick needs no new words.
         (Some(old), Some(asked)) if old.status == "open" && asked.words() == fields.words() => {
@@ -503,7 +515,13 @@ fn post(hub: &Hub, source: &str, poster: Option<Who>, args: Value, patch: bool) 
             (old.rewrite.clone(), next_post)
         }
         // Card-writer works for agents. An app's feed shows its own words.
-        _ if poster.is_some() => (crate::card_writer::prepare(hub, fields.facts())?, next_post),
+        _ if poster.is_some() => {
+            let mut rewrite = crate::card_writer::prepare(hub, fields.facts())?;
+            if let Some(job) = &mut rewrite.writing {
+                job.seen = seen;
+            }
+            (rewrite, next_post)
+        }
         _ => (Default::default(), next_post),
     };
     let writing = rewrite.writing.is_some();
@@ -572,7 +590,7 @@ fn post(hub: &Hub, source: &str, poster: Option<Who>, args: Value, patch: bool) 
     if shown || !writing {
         c.publish(hub);
     }
-    if alert && !pending_alert && notify::has_sink(hub) {
+    if alert && !pending_alert {
         c.alert(hub, now, "open");
     }
     Ok(c.posted())
@@ -611,10 +629,8 @@ pub(crate) fn spawn_nags(hub: Arc<Hub>) {
     });
 }
 
-fn nag_tick(hub: &Hub, now: i64) -> Result<()> {
-    if !reminders_enabled() || !notify::has_sink(hub)
-        || crate::schedules::quiet_of(&hub.schedules.settings()).contains(now)
-    {
+pub(crate) fn nag_tick(hub: &Hub, now: i64) -> Result<()> {
+    if hold_alert(hub, now) {
         return Ok(());
     }
     let due = hub.store().due_card_nags(now)?;
@@ -693,7 +709,7 @@ pub(crate) fn stall_card(hub: &Hub, q: &questions::Question, stage: questions::F
         "details": format!("Ask {} to check Q{id}. Marking this reminder done or rejecting it clears it until the next update.\n\n{nudge}", asker.label),
         "copy_blocks": [{"label": "Message for the agent", "text": nudge}]
     }))?;
-    validate(hub, &fields)?;
+    validate(hub, &fields, true)?;
     Ok(Card {
         id: 0, source: FOLLOW_THROUGH.into(), status: "open".into(), created_at: now,
         opened_at: Some(now), updated_at: now, poster: None, withdraw_reason: None,

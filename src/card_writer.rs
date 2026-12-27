@@ -5,7 +5,7 @@ use crate::{
     agy_guard, cards,
     hub::Hub,
     model::{EventKind, SessionKind, now_ms},
-    notify, prs, questions, relay,
+    prs, questions, relay,
 };
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -42,12 +42,15 @@ pub enum Mark {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Job {
     writer: String,
-    facts: Value,
+    pub(crate) facts: Value,
     retry: Vec<String>,
     resumed: bool,
     since: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     return_text: Option<String>,
+    /// An action card's steps as the human saw them before this job.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) seen: Option<cards::Seen>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -87,6 +90,7 @@ pub fn prepare(hub: &Hub, mut fields: Value) -> Result<Rewrite> {
             resumed: false,
             since: now_ms(),
             return_text: None,
+            seen: None,
         });
     }
     Ok(rewrite)
@@ -310,7 +314,7 @@ impl Card {
                         return Ok(false);
                     }
                     if let Outcome::Written(Words::Action(written)) = &outcome {
-                        c.fields.reword(written);
+                        c.take_words(written);
                     }
                     next_rewrite(&mut c.rewrite);
                     if let Some(reason) = reason() {
@@ -323,7 +327,7 @@ impl Card {
                 if changed && c.status != "writing" {
                     c.publish(hub);
                 }
-                if alert && notify::has_sink(hub) {
+                if alert {
                     c.alert(hub, now, "open");
                 }
                 Ok(changed)
@@ -399,21 +403,24 @@ fn merge_fields(base: &mut Value, changes: &Value) {
     }
 }
 
+/// Each number as it is written, so $1.50 is no source for $150, nor 12:30 for 1230. Only the
+/// commas between thousands go: 1,200 is 1200.
 fn numbers(text: &str, out: &mut BTreeSet<String>) {
-    let mut chars = text.chars().peekable();
-    while let Some(c) = chars.next() {
-        if !c.is_ascii_digit() {
-            continue;
-        }
-        let mut n = String::from(c);
-        while let Some(&next) = chars.peek() {
-            if next.is_ascii_digit() {
-                n.push(chars.next().unwrap());
-            } else if ",.:/".contains(next) && chars.clone().nth(1).is_some_and(|v| v.is_ascii_digit()) {
-                chars.next();
-            } else {
-                break;
+    let digits = |s: &str| s.bytes().take_while(u8::is_ascii_digit).count();
+    let mut rest = text;
+    while let Some(start) = rest.find(|c: char| c.is_ascii_digit()) {
+        rest = &rest[start..];
+        let mut n = String::new();
+        loop {
+            let (run, after) = rest.split_at(digits(rest));
+            n.push_str(run);
+            rest = after;
+            match rest.chars().next() {
+                Some(',') if digits(&rest[1..]) == 3 && digits(&n) == n.len() => {}
+                Some(c @ ('.' | ':' | '/')) if digits(&rest[1..]) > 0 => n.push(c),
+                _ => break,
             }
+            rest = &rest[1..];
         }
         out.insert(n);
     }
@@ -575,22 +582,9 @@ fn checked(card: &Card, mut patch: Value, config: &agy_guard::Config) -> Result<
                     errors.push(format!("{k} is fixed by the post"));
                 }
             }
-            "steps" if action.is_some() => {
-                let mut steps = value.clone();
-                // As many steps: each keeps the copy and links the reply leaves out of it.
-                if let (Some(new), Some(old)) = (steps.as_array_mut(), fields[key].as_array())
-                    && new.len() == old.len()
-                {
-                    for (new, old) in new.iter_mut().zip(old) {
-                        if let (Some(new), Some(old)) = (new.as_object_mut(), old.as_object()) {
-                            for (k, v) in old {
-                                new.entry(k).or_insert_with(|| v.clone());
-                            }
-                        }
-                    }
-                }
-                fields[key] = steps;
-            }
+            // The reply's steps can come in another order, so each has just the copy and links it
+            // brings. One of the posted steps' own could land on the wrong step.
+            "steps" if action.is_some() => fields[key] = value.clone(),
             "links" if action.is_some() => {
                 // Links can move into steps, or here from the details. A new label alone keeps
                 // the address posted in its place.
@@ -946,6 +940,7 @@ fn available(hub: &Hub, writer: &str, now: i64) -> Result<agents::Agent> {
 const ACTION_RULES: &str = "Write steps the owner can follow from top to bottom: one short action each, with \
 what it pastes in the step's copy [{label, text, hint?, mono?}] and what it opens in the step's links [{label, url}]. \
 Move addresses and text to copy out of details into the step that needs them. You can reorder, split or join steps. \
+Your steps replace the posted ones, so repeat the copy and links each one keeps. \
 Take every address and number from the facts. Keep pictures in order.";
 
 async fn send(hub: &Arc<Hub>, card: &Card, now: i64) -> Result<()> {
@@ -1340,7 +1335,22 @@ mod tests {
     fn time_range_supplies_both_times() {
         let pack = json!({"context": "03:00-04:30"});
         assert!(missing(pack.clone(), "03:00 to 04:30").is_empty());
-        assert_eq!(missing(pack, "03:30"), ["0330"]);
+        assert_eq!(missing(pack, "03:30"), ["03:30"]);
+    }
+
+    #[test]
+    fn a_number_keeps_its_point_colon_and_slash() {
+        let pack = json!({"costs": "$1.50 at 12:30 on 3/14, then $10,000.25 for rooms 1,2"});
+        assert!(missing(pack.clone(), "$1.50, 12:30, 3/14, $10000.25, room 2").is_empty());
+        for invented in ["150", "1230", "314", "1.5025", "1000025", "12"] {
+            assert_eq!(missing(pack.clone(), &format!("${invented}")), [invented]);
+        }
+        assert_eq!(missing(json!({"costs": "$150"}), "$1.50"), ["1.50"]);
+        // Thousands read the same with and without their commas.
+        for (posted, written) in [("1,200", "1200"), ("1200", "1,200"), ("1,200,000", "1200000")] {
+            assert!(missing(json!({"costs": posted}), written).is_empty(), "{written}");
+        }
+        assert_eq!(missing(json!({"costs": "1,50"}), "150"), ["150"]);
     }
 
     #[test]

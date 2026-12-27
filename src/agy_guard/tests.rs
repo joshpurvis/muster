@@ -179,23 +179,30 @@ fn mcp_card_guard_settings_only_allow_missing_defaults() {
 }
 
 #[test]
-fn mcp_card_guards_fail_closed_on_spawn_exit_and_timeout() {
+fn card_guards_fail_closed_on_spawn_exit_and_timeout() {
     let dir = tempfile::tempdir().unwrap();
     let tool = "mcp__muster__post_card";
-    let mut config = Config {
-        cwd: dir.path().join("removed").to_string_lossy().into_owned(),
-        guards: vec![guard(tool, "exit 0")],
-        ..Default::default()
-    };
-    let errors = check_card(&config, tool, &json!({}), false);
-    assert!(errors[0].contains("could not start"), "{errors:?}");
-    config.cwd = dir.path().to_string_lossy().into_owned();
-    config.guards = vec![
-        guard(tool, "exit 1"),
-        Guard { timeout_s: 1, ..guard(tool, "sleep 30") },
-    ];
-    let errors = check_card(&config, tool, &json!({}), false);
-    assert!(errors[0].contains("failed") && errors[1].contains("timed out"), "{errors:?}");
+    // A card an agent posts, and card-writer's words for one.
+    for writer in [false, true] {
+        let mut config = Config {
+            cwd: dir.path().join("removed").to_string_lossy().into_owned(),
+            guards: vec![guard(tool, "exit 0")],
+            ..Default::default()
+        };
+        let errors = check_card(&config, tool, &json!({}), writer);
+        assert!(errors[0].contains("could not start"), "{errors:?}");
+        config.cwd = dir.path().to_string_lossy().into_owned();
+        config.guards = vec![
+            guard(tool, "exit 1"),
+            guard(tool, "kill -9 $$"),
+            guard(tool, "/nonexistent/guard"),
+            Guard { timeout_s: 1, ..guard(tool, "sleep 30") },
+            guard(tool, "exit 0"),
+        ];
+        let errors = check_card(&config, tool, &json!({}), writer);
+        assert_eq!(errors.len(), 4, "{errors:?}");
+        assert!(errors[..3].iter().all(|e| e.contains("failed")) && errors[3].contains("timed out"), "{errors:?}");
+    }
 }
 
 #[test]

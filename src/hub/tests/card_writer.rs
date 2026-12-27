@@ -703,8 +703,12 @@ async fn exhausted_gemini_quota_publishes_original() {
 use crate::cards;
 use crate::notify::{Note, Sink};
 
-struct Alerts(std::sync::mpsc::Sender<Note>);
+/// A sink that can be off, as phone alerts are before a phone turns them on.
+struct Alerts(std::sync::mpsc::Sender<Note>, Arc<std::sync::atomic::AtomicBool>);
 impl Sink for Alerts {
+    fn active(&self) -> bool {
+        self.1.load(std::sync::atomic::Ordering::SeqCst)
+    }
     fn send(&self, note: &Note) {
         let _ = self.0.send(note.clone());
     }
@@ -749,6 +753,11 @@ impl Fx {
     fn a(&self) -> Value {
         json!(self.hub.store.card(1).unwrap())
     }
+    /// Its steps and their ticks.
+    fn ticked(&self) -> Vec<(String, bool)> {
+        self.a()["steps"].as_array().unwrap().iter()
+            .map(|s| (s["text"].as_str().unwrap().into(), s["done"] == true)).collect()
+    }
     async fn a_tick(&self, now: i64) {
         writer::step(&self.hub, writer::Kind::Action, 1, now, false, Default::default()).await
     }
@@ -762,8 +771,11 @@ impl Fx {
         self.a_tick(now_ms()).await;
     }
     fn alerts(&self) -> std::sync::mpsc::Receiver<Note> {
+        self.alerts_when(Arc::new(true.into()))
+    }
+    fn alerts_when(&self, on: Arc<std::sync::atomic::AtomicBool>) -> std::sync::mpsc::Receiver<Note> {
         let (tx, rx) = std::sync::mpsc::channel();
-        assert!(self.hub.notification_sinks.set(vec![Box::new(Alerts(tx))]).is_ok());
+        assert!(self.hub.notification_sinks.set(vec![Box::new(Alerts(tx, on))]).is_ok());
         crate::schedules::set_settings(&self.hub, crate::schedules::SettingsChange {
             quiet_start: Some("00:00".into()), quiet_end: Some("00:00".into()), ..Default::default()
         }, true).unwrap();
@@ -867,15 +879,18 @@ async fn action_card_refuses_new_addresses_numbers_and_settings_then_shows_the_o
 }
 
 #[tokio::test]
-async fn as_many_steps_keep_the_copy_a_reply_leaves_out() {
+async fn reordered_steps_never_get_another_steps_copy_or_links() {
     let f = Fx::new();
     let mut args = chore();
-    args["steps"][1]["copy"] = json!([{"label":"Command","text":"bakery secrets set OVEN_KEY"}]);
+    let copy = json!([{"label":"Command","text":"bakery secrets set OVEN_KEY","hint":"One line","mono":true}]);
+    args["steps"][0]["links"] = json!([{"label":"Key page","url":KEY_PAGE}]);
+    args["steps"][1]["copy"] = copy.clone();
     f.act("post_card", args);
-    f.a_write("CARD\n{\"steps\":[{\"text\":\"Create a key\"},{\"text\":\"Save the key\"}]}").await;
-    let card = f.a();
-    assert_eq!(card["steps"][1]["text"], "Save the key");
-    assert_eq!(card["steps"][1]["copy"][0]["text"], "bakery secrets set OVEN_KEY");
+    // As many steps as were posted, the other way round. The first brings nothing along.
+    f.a_write(&format!("CARD\n{}", json!({"steps":[{"text":"Store it"},
+        {"text":"Make a key","copy":copy}]}))).await;
+    let steps = &f.a()["steps"];
+    assert_eq!(*steps, json!([{"text":"Store it","done":false}, {"text":"Make a key","done":false,"copy":copy}]));
 }
 
 #[tokio::test]
@@ -977,6 +992,128 @@ async fn only_new_words_send_an_open_action_card_back_to_writing() {
     let card = f.a();
     assert_eq!((&card["status"], &card["opened_at"]), (&json!("open"), &written["opened_at"]));
     assert_eq!(card["summary"], "The oven key expires on Thursday.");
+    // The human ticked a step the post doesn't have. It is on the card again, still ticked.
+    assert_eq!(f.ticked(), [("Create a new key", false), ("Save the key", true), ("Tell the shops", false)]
+        .map(|(text, done)| (text.to_owned(), done)));
+}
+
+#[tokio::test]
+async fn ticks_survive_rewrites_that_change_the_number_and_words_of_the_steps() {
+    let f = Fx::new();
+    let steps = |texts: &[&str]| format!("CARD\n{}",
+        json!({"steps":texts.iter().map(|t| json!({"text":t})).collect::<Vec<_>>()}));
+    let tick = |index: usize| cards::human(&f.hub, "card.toggle_step", json!({"id":1,"index":index})).unwrap();
+    let done = || f.ticked().into_iter().filter(|s| s.1).map(|s| s.0).collect::<Vec<_>>();
+    let summary = |day: &str| json!({"id":1,"summary":format!("The oven key expires on {day}.")});
+
+    // Two posted steps become three.
+    f.act("post_card", chore());
+    f.a_write(&steps(&["Create a new key", "Save the key", "Tell the shops"])).await;
+    tick(1);
+    // As many steps in other words, over two updates and a backend restart in the middle.
+    f.act("update_card", summary("Monday"));
+    f.act("update_card", summary("Tuesday"));
+    writer::resume(&f.hub).unwrap();
+    f.a_write(&steps(&["Make the key", "Put the key in the vault", "Tell every shop"])).await;
+    assert_eq!(done(), ["Put the key in the vault"]);
+    // More steps, and only the ticked one keeps its words.
+    f.act("update_card", summary("Wednesday"));
+    f.a_write(&steps(&["Sign in", "Make a key", "Put the key in the vault", "Call the shops"])).await;
+    assert_eq!(done(), ["Put the key in the vault"]);
+    // A posted step in the poster's words, which the human saw split up: its place decides.
+    f.act("update_card", summary("Thursday"));
+    f.a_write(&steps(&["Open the site", "Create it", "Store it", "Ring the shops"])).await;
+    assert_eq!(done(), ["Store it"]);
+
+    // New steps from the poster in the same number get no ticks by their place.
+    f.act("update_card", json!({"id":1,"steps":[{"text":"Bake"},{"text":"Cool"},{"text":"Slice"},{"text":"Pack"}]}));
+    f.a_write(&steps(&["Bake it", "Cool it", "Slice it", "Pack it"])).await;
+    assert_eq!(done(), Vec::<String>::new());
+    // The poster's own tick, given with new words, holds against what the human saw.
+    tick(0);
+    f.act("update_card", json!({"id":1,"summary":"The bread is for Friday.",
+        "steps":[{"text":"Bake"},{"text":"Cool","done":true},{"text":"Slice"},{"text":"Pack"}]}));
+    f.a_write(&steps(&["Bake it", "Cool it", "Slice it", "Pack it"])).await;
+    assert_eq!(done(), ["Cool it"]);
+}
+
+#[tokio::test]
+async fn a_new_deadline_setting_or_tick_leaves_the_job_in_writing_alone() {
+    let f = Fx::new();
+    f.act("post_card", chore());
+    let msg = f.a_dispatch().await;
+    let since = f.a()["writing"]["since"].clone();
+    let due = now_ms() + 3_600_000;
+    for change in [
+        json!({"due_at":due}), json!({"due_label":"before Monday"}), json!({"est_minutes":9}),
+        json!({"alert":true}), json!({"nag_every_min":30}),
+        json!({"steps":[{"text":"Make a key (see below)","done":true},{"text":"Store it"}]}),
+    ] {
+        let mut args = change.clone();
+        args["id"] = json!(1);
+        let card = f.act("update_card", args);
+        assert_eq!((&card["status"], &card["post"]), (&json!("writing"), &json!(1)), "{change}");
+        assert_eq!(f.a()["writing"]["since"], since, "{change}");
+        assert_eq!(f.a_dispatch().await, msg, "{change}");
+        assert!(crate::inject::holds_message(&f.hub, msg), "{change}");
+    }
+    assert_eq!(f.rows(f.writer).len(), 1);
+
+    f.reply(msg, "CARD\n{\"steps\":[{\"text\":\"Create a key\"},{\"text\":\"Save the key\"}]}").await;
+    f.a_tick(now_ms()).await;
+    let card = f.a();
+    assert_eq!(card["status"], "open");
+    assert_eq!((&card["due_at"], &card["due_label"], &card["est_minutes"], &card["nag_every_min"]),
+        (&json!(due), &json!("before Monday"), &json!(9), &json!(30)));
+    assert_eq!(f.ticked(), [("Create a key".into(), true), ("Save the key".into(), false)]);
+    assert_eq!(card["asked_as"]["due_label"], "before Monday");
+}
+
+#[tokio::test]
+async fn older_links_stay_when_card_writer_leaves_them_alone() {
+    let f = Fx::new();
+    f.act("post_card", chore());
+    let links = json!(vec![json!({"label":"", "url":STAFF_PAGE}); 21]);
+    f.hub.store.update_card(1, |c| {
+        let mut raw = json!(c);
+        raw["links"] = links.clone();
+        *c = serde_json::from_value(raw)?;
+        Ok(true)
+    }).unwrap();
+    f.act("update_card", json!({"id":1,"summary":"The oven key expires on Thursday."}));
+    f.a_write("CARD\n{\"title\":\"Replace the oven key\"}").await;
+    let card = f.a();
+    assert_eq!((&card["title"], &card["links"]), (&json!("Replace the oven key"), &links));
+    assert_eq!(card["rewritten"]["by"], "card-writer");
+}
+
+#[tokio::test]
+async fn a_guard_that_cannot_run_blocks_card_writers_words() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().to_str().unwrap().to_owned();
+    for (cwd, command, why) in [
+        (cwd.clone(), "exit 1", "a card guard failed"),
+        (cwd.clone(), "sleep 30", "a card guard timed out"),
+        (format!("{cwd}/removed"), "exit 0", "could not start a card guard"),
+    ] {
+        let f = Fx::new();
+        f.act("post_card", chore());
+        let guards = agy_guard::Config {
+            cwd,
+            guards: vec![agy_guard::Guard { matcher: "mcp__muster__post_card".into(), command: command.into(), timeout_s: 1 }],
+            stop: vec![],
+        };
+        for _ in 0..2 {
+            assert_eq!(f.a()["status"], "writing");
+            let msg = f.a_dispatch().await;
+            f.reply(msg, &chore_reply()).await;
+            writer::step(&f.hub, writer::Kind::Action, 1, now_ms(), false, guards.clone()).await;
+        }
+        let card = f.a();
+        assert_eq!((&card["status"], &card["title"]), (&json!("open"), &chore()["title"]), "{command}");
+        assert!(card["rewritten"]["fallback"].as_str().unwrap().contains(why), "{card}");
+        assert!(card["rewritten"]["problems"][0].as_str().unwrap().contains(why), "{card}");
+    }
 }
 
 #[tokio::test]
@@ -1025,6 +1162,32 @@ async fn the_opening_alert_waits_for_card_writer_and_sounds_once() {
     f.a_write(&chore_reply()).await;
     assert_eq!(f.a()["status"], "open");
     assert!(alerts.try_recv().is_err(), "the human was told about this card already");
+}
+
+#[tokio::test]
+async fn the_opening_alert_waits_until_something_can_show_it() {
+    let f = Fx::new();
+    let on = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let alerts = f.alerts_when(on.clone());
+    let mut args = chore();
+    args["alert"] = json!(true);
+    f.act("post_card", args);
+    f.a_write(&chore_reply()).await;
+    let card = f.a();
+    assert_eq!((&card["status"], &card["pending_alert"]), (&json!("open"), &json!(true)));
+    assert!(card.get("last_nagged_at").is_none());
+    let now = now_ms();
+    cards::nag_tick(&f.hub, now).unwrap();
+    assert_eq!(f.a()["pending_alert"], true);
+    assert!(alerts.try_recv().is_err());
+
+    on.store(true, std::sync::atomic::Ordering::SeqCst);
+    for _ in 0..2 {
+        cards::nag_tick(&f.hub, now).unwrap();
+    }
+    assert!(alerts.try_recv().unwrap().summary.contains("Replace the oven key before Friday"));
+    assert!(alerts.try_recv().is_err());
+    assert_eq!((f.a().get("pending_alert"), &f.a()["last_nagged_at"]), (None, &json!(now)));
 }
 
 #[tokio::test]

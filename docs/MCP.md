@@ -1332,7 +1332,9 @@ card. The writer uses `reply` on the message from
 Use `MISSING:`, `SPLIT:` or `NOT A CARD:` to send the post back to its asker.
 
 Muster checks the rewritten fields, compares numbers against the facts and runs the matching
-PreToolUse guards. The writer gets one retry. The owner's card shows the original words if
+PreToolUse guards. A guard that can't start, fails or times out counts as a refusal. Numbers
+compare as written (`$1.50` doesn't support `$150`), except that `1,200` and `1200` are the
+same. The writer gets one retry. The owner's card shows the original words if
 delivery fails, the writer fails the checks twice, the reply takes ten minutes after delivery
 or the job waits thirty minutes in the queue. A late reply stays in the message log. After a
 backend restart Muster can resend a pending job once. Answers and merge results still go to
@@ -1347,12 +1349,17 @@ For action cards:
   `external_id`, `callback_url`, `resume_schedule_id` and the alert settings.
 - It can reword the title, summary, steps, `copy_blocks`, link labels, `changes`,
   `worked_example`, `details`, picture captions and the primary action's label. It can split
-  or merge steps, and move an address or a command out of `details` into a step's `links` or
+  or merge steps, and move a link or a command out of `details` into a step's `links` or
   `copy`. Everything else is fixed, and it can't tick a step.
-- Every address and number it writes must be in the posted facts. Other copy text isn't
+- The steps it sends replace the posted ones. Each has only the `copy` and `links` sent with it.
+- URLs and Muster links (`muster://…`) it writes must match one in the posted facts exactly, and
+  its numbers must be in them. Other copy text, such as a command or an email address, isn't
   compared word for word. The poster's words stay under **Details**, in **Asker's own words**.
 - `update_card` applies to the poster's own words. New words take back a pending job and hide
-  an open card until it is reworded. A new deadline, reminder or tick keeps the written card.
+  an open card until it is reworded. A new deadline, reminder or tick keeps the written card, or
+  the pending job and its time limit.
+- The human's ticks stay through a rewrite: on steps with the same text, else on the step in the
+  same place when there are as many.
 - The opening alert waits until the card is open. A card the human was already told about
   doesn't alert again after an update.
 
@@ -1436,7 +1443,8 @@ an open card keeps its snooze and matching step progress.
 Both `post_card` and `update_card` accept `alert` (default false) and `nag_every_min`
 (an integer from 15 to 1440). Either `alert: true` or an interval requests a desktop
 and phone alert where enabled on creation or reopening. Schedule quiet hours defer
-this alert until the first check afterward. Snoozing or closing cancels a pending
+this alert until the first check afterward. With desktop and phone alerts both off, it
+waits until one is on. Snoozing or closing cancels a pending
 opening alert.
 
 An interval also repeats the reminder while the card is open. Editing or reposting an

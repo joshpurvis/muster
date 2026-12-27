@@ -87,15 +87,20 @@ export async function linkChecks(a: Browser, shots: string, ok: (m: string) => v
   await shot("links-2-note-opened");
   ok("a click on a hyperlinked title (OSC 8) opened the closed note in the terminal's own group, no new split; mouse reporting was on");
 
-  // ---- the text form Claude Code and Codex print: the address in the text is a link too. With a
-  // second group to the right (a note an agent opened beside the terminal), the link's note still
-  // joins the terminal's group, not that one.
+  // ---- an agent's note keeps the only group the only one; dragged to its edge, it has its own.
+  // The text form Claude Code and Codex print: the address in the text is a link too. With that
+  // second group to the right, the link's note still joins the terminal's group, not that one.
   await R("note.close", { id: note.id });
   await a.wait(`${M}.notes.value.get(${note.id})?.window_id == null && !document.querySelector('${tab}')`, 4000);
   const side = await R("note.create", { title: "Side note", body: "opened by an agent\n" });
   await R("note.open", { id: side.id, window_id: await a.eval(`${M}.windowId.value`), beside: sid });
-  await a.wait(`document.querySelectorAll('.pane').length === 2 && !!document.querySelector('[data-tab-sid="${noteTab(side.id)}"]')`, 4000);
-  check(!(await inTerminalGroup(noteTab(side.id))), "the agent's note sits in its own group, right of the terminal");
+  const sideTab = `[data-tab-sid="${noteTab(side.id)}"]`;
+  await a.wait(`!!document.querySelector('.tab.active${sideTab}')`, 4000);
+  check((await groups()) === 1 && await inTerminalGroup(noteTab(side.id)), "the agent's note opened as a tab of the only group");
+  const from = (await a.rect(sideTab))!, only = (await a.rect("[data-pane-body]"))!;
+  await a.drag([from.x + 20, from.y + from.h / 2], [only.x + only.w - 20, only.y + only.h / 2]);
+  await a.wait(`document.querySelectorAll('.pane').length === 2`, 4000);
+  check(!(await inTerminalGroup(noteTab(side.id))), "dragged out, the agent's note sits in its own group, right of the terminal");
   await clickLink("Codex:", "muster://note/", "links-1b-hover-text-link");
   await a.wait(`${M}.notes.value.get(${note.id})?.window_id != null && !!document.querySelector('${tab}.active')`, 4000);
   check(await inTerminalGroup(noteTab(note.id)), "the note joined the terminal's group, not the group beside it");
@@ -120,11 +125,11 @@ export async function linkChecks(a: Browser, shots: string, ok: (m: string) => v
   // ---- the clicks made no call but showing the note
   const calls: string[] = await a.eval(`globalThis.__calls`);
   check((await a.eval(`globalThis.__input`)) === 0, "no click reached the program, though it asked for mouse reports");
-  // Showing a note: open it (in this window, beside the terminal), save the layout, mark
-  // the task read, fit the terminals. Nothing that types, approves, starts or stops.
+  // Showing a note: open it (in this window, from the terminal), save the layout and the recent
+  // items, mark the task read, fit the terminals. Nothing that types, approves, starts or stops.
   const showing = new Set([
     "note.open", "note.set_channel", "window.raise", "window.focused", "note.get",
-    "window.set_layout", "channel.mark_read", "session.resize",
+    "window.set_layout", "prefs.set", "channel.mark_read", "session.resize",
   ]);
   check(calls.every((m) => showing.has(m)), `only calls that show something: ${calls.join(", ")}`);
   check(calls.includes("note.open"), `the note was opened: ${calls.join(", ")}`);
@@ -364,7 +369,7 @@ export async function noteLinkChecks(a: Browser, shots: string, ok: (m: string) 
   ].join("\n");
   const note = await R("note.create", { title: "Release links", body });
   const here = await a.eval(`${M}.windowId.value`);
-  // Opened as an agent's `note_open` does: in its own group beside the terminal.
+  // Opened as an agent's `note_open` does: a tab of the window's only group.
   const shell: number = await a.eval(`${M}.windowSessions.value.find((s) => s.kind === 'shell')?.id ?? null`);
   await R("note.open", { id: note.id, window_id: here, beside: shell });
   const tab = `.note-tab[data-tab-sid="${noteTab(note.id)}"]`;
@@ -530,9 +535,9 @@ export async function noteLinkChecks(a: Browser, shots: string, ok: (m: string) 
   ok("an agent's change under the pointer updates what the status line says opens");
 
   // ---- a narrow window: the instruction stays whole, the address is cut short
-  // The task rail takes 310px. Leave the guide on one row for at(), but
+  // The sidebar and the task rail take 550px. Leave the guide on one row for at(), but
   // keep the editor itself narrower than 420px (asserted below).
-  await a.size(1240, 700);
+  await a.size(940, 700);
   await a.sleep(400);
   const [nx, ny] = await at(1, "- Guide: https://".length + 2);
   await move(nx - 4, ny);
@@ -589,8 +594,11 @@ if (import.meta.main) {
       window.ipc = { postMessage(body) { const m = JSON.parse(body); if (m.open) window.__messages.push(m); } };
     ` });
     await a.send("Page.reload");
-    await a.wait(`!!window.__messages && !!${M}?.windowSessions.value.length && !!document.querySelector('.pane .xterm-screen')`);
+    await a.wait(`!!window.__messages && !!${M}?.windowSessions.value.length && !!document.querySelector('.tab')`);
     const sid = await a.eval(`${M}.windowSessions.value.find(s => s.kind === "shell").id`);
+    // The notes share the terminal's group: its tab comes back to the front.
+    await a.click(`.tab[data-tab-sid="${sid}"]`);
+    await a.wait("!!document.querySelector('.pane .xterm-screen')");
     await a.wait(`!!${M}.term(${sid})?.element?.getBoundingClientRect().width`);
     await a.eval(`(() => {
       const r = ${M}.rpc, call = r.call.bind(r);

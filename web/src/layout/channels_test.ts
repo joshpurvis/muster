@@ -4,7 +4,7 @@ import {
   savedChannel, sidebarWidth, type TabHome, type WindowLayoutState,
 } from "./channels.ts";
 import {
-  addTab, allPanes, allSessions, emptyLayout, findPane, noteTab, panelTab,
+  addTab, allPanes, allSessions, emptyLayout, findPane, moveTab, noteTab, panelTab,
   setSizes, sig, splitPane, toggleZoom,
 } from "./tree.ts";
 import type { Channel } from "../types.ts";
@@ -63,7 +63,25 @@ Deno.test("background arrivals go to their channel without changing the visible 
   equal(next.active, 10);
   equal(next.layouts[10], before);
   equal(allSessions(next.layouts[20].root).sort((a, b) => a - b), [-2, 2, 3]);
-  equal(allPanes(next.layouts[20].root).length, 2);
+  equal(sig(next.layouts[20].root), "[2,-2,3]");
+});
+
+Deno.test("arrivals beside a terminal keep a one-group channel at one group, and use the neighbour in a split one", () => {
+  const sessions = [{ id: 1, channel: 10 }, { id: 2, channel: 20 }, { id: 3, channel: 20 }];
+  let s = loadChannelLayout(null, [10, 20], sessions);
+  s = changeChannelLayout(s, 20, (l) => splitPane(l, "right", 3));
+  const opened = [...sessions, { id: panelTab(1), channel: 10, beside: 1 }, { id: noteTab(1), channel: 10, beside: 1 },
+    { id: panelTab(2), channel: 20, beside: 2 }, { id: noteTab(2), channel: 20, beside: 2 }];
+  s = reconcileChannels(s, [10, 20], opened);
+  equal(sig(s.layouts[10].root), `[1,${panelTab(1)},${noteTab(1)}]`);
+  equal(sig(s.layouts[20].root), `row([2] [3,${panelTab(2)},${noteTab(2)}])`);
+  // Dragged out, a panel keeps its own group through later arrivals and a reload.
+  s = changeChannelLayout(s, 10, (l) => moveTab(l, panelTab(1), l.focus, "right"));
+  equal(sig(s.layouts[10].root), `row([1,${noteTab(1)}] [${panelTab(1)}])`);
+  const reloaded = loadChannelLayout(JSON.parse(JSON.stringify(s)), [10, 20], opened);
+  equal(sig(reloaded.layouts[10].root), sig(s.layouts[10].root));
+  equal(sig(reconcileChannels(reloaded, [10, 20], [...opened, { id: panelTab(3), channel: 10, beside: 1 }]).layouts[10].root),
+    `row([1,${noteTab(1)}] [${panelTab(1)},${panelTab(3)}])`);
 });
 
 Deno.test("a late spawn result updates its captured channel after selection changed", () => {

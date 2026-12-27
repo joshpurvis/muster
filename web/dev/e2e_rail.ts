@@ -9,6 +9,15 @@ if (
 const b = await launch(Number(port), profile);
 const wait = (sel: string) => b.wait("document.querySelector(" + JSON.stringify(sel) + ") != null");
 const count = (n: number) => b.wait("document.querySelectorAll('.a-card').length===" + n);
+/** The window's groups: each one's tabs (terminals as t, a Discuss agent included; cards as c), the open one in capitals. */
+const groups = () =>
+  b.eval<string>(`(() => { const walk = n => n.type === 'pane' ? [n] : n.children.flatMap(walk);
+    return walk(globalThis.__muster.layout.value.root).map(p => p.tabs.map(t => {
+      const k = t > 0 ? 't' : 'c'; return t === p.active ? k.toUpperCase() : k; }).join('')).join(' | '); })()`);
+const expectGroups = async (want: string, what: string) => {
+  const got = await groups();
+  if (got !== want) throw new Error(what + ": expected " + want + ", got " + got);
+};
 const dismiss = () => b.eval("document.querySelectorAll('.toast-x').forEach(e=>e.click())");
 try {
   await b.size(1440, 900);
@@ -59,6 +68,7 @@ try {
   console.log("Rail filters, keyboard, snooze, wake and automatic return passed");
   await b.click("[data-kind=pr] .a-start");
   await wait(".card-panel-view video");
+  await expectGroups("tC", "Start in a channel with one group opens the card as its tab");
   await b.wait("document.querySelector('video')?.duration>2");
   await b.eval("const clip=document.querySelector('video');clip.muted=true;clip.play()");
   await b.wait("clip.currentTime>0.1");
@@ -90,6 +100,8 @@ try {
   await b.click(".rh-btn");
   await wait(".action-rail.left");
   await b.click("[data-kind=card] .a-start");
+  await wait(".a-dock");
+  await expectGroups("tccC", "later cards share the only group");
   const rpc = (method: string, params: unknown) =>
     b.eval(`globalThis.__muster.rpc.call('${method}', ${JSON.stringify(params)})`);
   const combined =
@@ -99,7 +111,7 @@ try {
   await wait(only);
   await b.wait("document.querySelector('.a-resume')?.textContent.includes('Daily launch digest')");
   await b.wait("document.querySelector('.a-dock .btn.primary')?.dataset.tip.includes('Daily launch digest')");
-  await b.size(1100, 800);
+  await b.size(940, 800);
   await b.wait(`document.querySelector('.a-dock').clientWidth < 410`);
   const fits = await b.eval(`(() => {
     const dock = document.querySelector('.a-dock');
@@ -134,10 +146,38 @@ try {
   await b.wait("document.querySelector('.step:has(:checked)') && !document.querySelector('.toast-action')");
   await dismiss();
   const n = await b.eval("globalThis.__muster.windowSessions.value.length");
+  // One group: the agent opens as its tab, in the terminal's folder although the card covers it.
+  await b.eval(`(() => { const r = globalThis.__muster.rpc, call = r.call.bind(r);
+    globalThis.spawns = []; r.call = (m, p) => { if (m === 'session.spawn') spawns.push(p); return call(m, p); }; })()`);
   await b.click(".a-dock [aria-label=Discuss]");
   await b.wait("globalThis.__muster.windowSessions.value.length===" + (n + 1));
+  await b.wait("globalThis.__muster.focusedSession.value?.id > 0");
+  await expectGroups("tcccT", "Discuss in the only group opens the agent as its tab");
+  if (!await b.eval("spawns.length === 1 && !!spawns[0].cwd")) {
+    throw new Error("Discuss did not follow the terminal under the card: " + await b.eval("JSON.stringify(spawns)"));
+  }
+  await dismiss();
+  // Dragged to the edge, the card has a group of its own, and Discuss uses the other one.
+  const cardTab = `[data-tab-sid="${await b.eval("globalThis.__muster.layout.value.root.tabs.at(-2)")}"]`;
+  await b.eval(`document.querySelector('${cardTab}').scrollIntoView({ inline: 'center' })`);
+  await b.click(cardTab);
+  await b.wait(combined);
+  const from = await b.rect(cardTab), body = await b.rect("[data-pane-body]");
+  if (!from || !body) throw new Error("No card tab to drag");
+  await b.drag([from.x + 20, from.y + from.h / 2], [body.x + body.w - 20, body.y + body.h / 2]);
+  await b.wait("document.querySelectorAll('.pane').length === 2");
+  await expectGroups("tccT | C", "dragging the card out splits the group");
+  await b.click(".a-dock [aria-label=Discuss]");
+  await b.wait("globalThis.__muster.windowSessions.value.length===" + (n + 2));
+  await b.wait("globalThis.__muster.focusedSession.value?.id > 0");
+  await expectGroups("tcctT | C", "with two groups, Discuss opens beside the card");
+  // Two thirds for the card: the pictures and clips checked below fit without scrolling.
+  const gutter = await b.rect(".gutter");
+  if (!gutter) throw new Error("No divider between the groups");
+  await b.drag([gutter.x + gutter.w / 2, body.y + 300], [body.x + body.w / 3, body.y + 300]);
   await dismiss();
   await b.wait(combined);
+  console.log("One group stays one for Start and Discuss; a dragged-out card keeps its own group");
   await b.click(".a-dock .btn.primary");
   await count(7);
   await b.wait(

@@ -16,7 +16,8 @@ kills it, and reopening restores the window's channel selection, layouts and sid
   port block and name. New tab adds a terminal to the selected channel; New channel creates a
   separate workspace, except that a New channel without a new worktree, in a folder where this
   window already has a channel with sessions, joins that channel as a new tab (see New channel). New terminals and splits inherit the active terminal’s current directory,
-  falling back to its launch directory; an empty channel uses its own folder. Changing directory
+  falling back to its launch directory; with a panel, note or card open over it, the nearest terminal
+  in that group's strip counts (left first). An empty channel uses its own folder. Changing directory
   does not automatically change channel membership. Closing the last terminal leaves the channel
   available to launch again.
 - **Group**: one tile in a channel's split tree, with its own tab strip and one visible tab.
@@ -221,8 +222,10 @@ launch offers Try again. Archiving the channel stops its drawer shell along with
 ### Agent panel tabs
 
 Agents open built-in apps (Markdown, Image, Chart, Table, PR decision, PR overview) or custom MCP Apps
-beside their terminal; the strip above the frame names which ("Panel · Chart"). A new panel joins the group
-to the opener's right, or creates that split. Its tab has a panel icon, title and close button;
+from their terminal; the strip above the frame names which ("Panel · Chart"). **A channel with one group
+keeps one group**: a new panel opens there as the selected tab, over the terminal, and never splits it. Drag
+its tab to an edge to see both side by side. With two or more groups, a new panel joins the group to the
+opener's right, or creates that split. Notes, cards and Discuss keep a single group too. Its tab has a panel icon, title and close button;
 dragging, splitting, moving between windows, keyboard tab selection and group zoom work as
 for terminals. The menu includes Reload panel and Close panel. Closing sends `closed` to the
 opening agent; archiving the task removes all its panels. The phone UI ignores panels.
@@ -300,8 +303,9 @@ docs/MCP.md "Notes") and `muster note` (docs/CLI.md); the human types in it.
   edited it last and when: type to find one by its name or text, Enter opens it here (from
   closed, or pulled from another window), Ctrl+Enter makes a new note named after what was typed,
   Shift+Delete (or the row's bin) asks to delete it. Jump lists every note too, by its title and
-  by its text (two letters or more: the daemon searches, `note.search`, and the matching line is shown). An agent's `note_open` shows
-  the note in the group to its right, or a new split there, as a panel opens.
+  by its text (two letters or more: the daemon searches, `note.search`, and the matching line is shown). An agent's `note_open` places
+  the note as a panel opens: a tab of the channel's only group, else the group to the agent's right, or a
+  new split there.
 - **Editor**: a monospace `<textarea>` with line wrap on the terminal's background. Typing saves
   by itself half a second after it stops (Ctrl+S saves at once, and never opens the browser's
   "Save page"); leaving the editor, closing the tab, moving it to another window and reloading
@@ -415,11 +419,12 @@ the earliest deadlines first, followed by undated cards in order of longest wait
 also sort by age in either direction or group by project.
 
 - **Start** opens a detail tab in the posting channel if it’s in this window. Otherwise
-  Muster tries the project, repository or folder name, then the current channel. A single
-  terminal splits to make room on the right. In a split, the card opens in the last group.
+  Muster tries the project, repository or folder name, then the current channel. A channel with
+  one group stays that way: the card opens as a tab there; drag the tab to an edge to see it beside
+  the terminal. In a split, the card opens in the last group.
   An outlined card with **Open** already has a tab. Closing the tab leaves the work pending.
-- **Discuss** starts a fresh agent tab beside the card with its context and an instruction
-  to wait for your question. It uses your last agent choice, defaulting to Codex when the
+- **Discuss** starts a fresh agent tab with the card's context and an instruction
+  to wait for your question: in another group than the card's, or as a tab of the only group. It uses your last agent choice, defaulting to Codex when the
   last choice was a shell. It leaves existing conversations alone.
 - **Snooze** offers one or three hours, tomorrow at 09:00, next Monday at 09:00 or a duration
   such as `30m`, `2 hours` or `1w`. Use the **snoozed** filter to see wake times or **Wake now**.
@@ -525,8 +530,8 @@ transcripts and pasted elsewhere (src/links.rs, web/src/links.ts):
   button, the target opens in this window even with "Jump focuses the other window" on.
   A closed note or an item brought here opens in the originating tab's group when it can.
   A note opened from a terminal also joins that terminal's channel. An item already here is
-  selected in its own channel and group. An agent's `note_open` and `panel_open` open beside
-  its terminal.
+  selected in its own channel and group. An agent's `note_open` and `panel_open` open as
+  "Agent panel tabs" says.
 - Not yet: outside Muster's window (another terminal, a browser) the address isn't registered
   with the system, so it does nothing there; the phone UI and Markdown panels show it as plain
   text.
@@ -542,6 +547,7 @@ Pointer-based (not HTML5 DnD), with the v1 drop-zone overlay:
   while dragging: moves the session to that window (`session.set_window`), shown there (the
   daemon launches the window if no client shows it, `window.show`). A dropped tab becomes the
   active tab of its group, which takes focus.
+- A card's tab moves among its channel's groups only, not to other channels or windows.
 - Esc, window blur or pointercancel abort. Drops that change nothing show no overlay.
 
 ### Groups

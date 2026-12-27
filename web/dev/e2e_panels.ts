@@ -71,12 +71,33 @@ export async function panelChecks(a: Browser, { url, shots, hello, ok, check }: 
   };
 
   const message = (text: string) => `panelRequest('ui/message', {role:'user',content:{type:'text',text:${JSON.stringify(text)}}})`;
+  const groups = (): Promise<number> => a.eval(`document.querySelectorAll('.pane').length`);
+  /** Whether tabs `x` and `y` are in one group (page JavaScript). */
+  const together = (x: number, y: number) =>
+    `document.querySelector('[data-tab-sid="${x}"]')?.closest('.pane') === document.querySelector('[data-tab-sid="${y}"]').closest('.pane')`;
+  /** Drag tab `id` to its own group's right edge: a group of its own there. */
+  const dragOut = async (id: number) => {
+    const from = (await a.rect(`[data-tab-sid="${id}"]`))!;
+    const body = await a.eval(`(() => { const r = document.querySelector('[data-tab-sid="${id}"]').closest('.pane').querySelector('[data-pane-body]').getBoundingClientRect(); return { x: r.x, y: r.y, w: r.width, h: r.height }; })()`);
+    const n = await groups();
+    await a.drag([from.x + 20, from.y + from.h / 2], [body.x + body.w - 20, body.y + body.h / 2]);
+    await a.wait(`document.querySelectorAll('.pane').length === ${n + 1}`, 3000);
+  };
+  const groupsBefore = await groups();
   const pid = await open({
     title: "Panel review", app: "markdown",
     data: { markdown: "# Sandbox review\n\n**Safe** text and `<script>` literals, and [a link](https://example.com/docs).\n\n| Check | Result |\n| --- | --- |\n| Bridge | Ready |" },
   });
   const tab = -pid - 1;
   await ready(pid);
+  if (groupsBefore === 1) {
+    check(await groups() === 1 && await a.eval(`${together(tab, opener)} && !!document.querySelector('.tab.active[data-tab-sid="${tab}"]')`),
+      "a panel opened in a channel with one group is that group's open tab, no new split");
+    await shot("panel-01-one-group");
+    await dragOut(tab);
+    check(!(await a.eval(together(tab, opener))), "dragged to the edge, the panel has a group beside the terminal");
+    ok("a panel opened in the only group joins it as its open tab; dragged to the edge, it sits beside the terminal");
+  }
   const { inApp, click } = await appOf(pid);
   check(await inApp(`document.querySelector('h1')?.textContent`) === "Sandbox review", "markdown heading renders");
   check(await inApp(`document.querySelectorAll('table tr').length`) === 2, "simple table renders");
@@ -169,8 +190,7 @@ export async function panelChecks(a: Browser, { url, shots, hello, ok, check }: 
   const strip = (await a.eval(`(() => { const r = document.querySelector('[data-tab-sid="${opener}"]').closest('[data-tabstrip]').getBoundingClientRect(); return {x: r.right - 30, y: r.y + r.height / 2}; })()`));
   await shot("panel-09-draft-before-move");
   await a.drag([tabRect.x + 20, tabRect.y + tabRect.h / 2], [strip.x, strip.y]);
-  const sameStrip = `document.querySelector('[data-tab-sid="${tab}"]')?.closest('[data-tabstrip]') === document.querySelector('[data-tab-sid="${opener}"]').closest('[data-tabstrip]')`;
-  await a.wait(sameStrip, 3000);
+  await a.wait(together(tab, opener), 3000);
   check(await sigOf() !== before, "the panel moved into the terminal's group");
   await a.click(`[data-tab-sid="${tab}"] .tab-name`);
   await a.sleep(200);
@@ -180,11 +200,8 @@ export async function panelChecks(a: Browser, { url, shots, hello, ok, check }: 
   check(Math.abs(slot.x - view.x) < 1 && Math.abs(slot.y - view.y) < 1 && Math.abs(slot.w - view.w) < 1 && Math.abs(slot.h - view.h) < 1, `the app sits over its new slot: ${JSON.stringify({ slot, view })}`);
   await shot("panel-10-draft-after-move");
   // And back out into a split of its own.
-  const body = await a.eval(`(() => { const r = document.querySelector('[data-tab-sid="${tab}"]').closest('.pane').querySelector('[data-pane-body]').getBoundingClientRect(); return { x: r.x, y: r.y, w: r.width, h: r.height }; })()`);
-  const t2 = (await a.rect(`[data-tab-sid="${tab}"]`))!;
-  const panes = await a.eval(`document.querySelectorAll('.pane').length`);
-  await a.drag([t2.x + 20, t2.y + t2.h / 2], [body.x + body.w - 20, body.y + body.h / 2]);
-  await a.wait(`document.querySelectorAll('.pane').length === ${panes + 1} && !(${sameStrip})`, 3000);
+  await dragOut(tab);
+  check(!(await a.eval(together(tab, opener))), "the panel has its own group again");
   check(await inApp(`globalThis.__alive === true && document.querySelector('textarea').value`) === "Unsent review comment", "splitting it out again kept the app");
   ok("dragging a panel tab between groups and into a new split keeps its app, state and unsent draft");
 
@@ -230,6 +247,8 @@ export async function panelChecks(a: Browser, { url, shots, hello, ok, check }: 
 
   // ---- startup failures: an error with Reload, readable over the app, in both themes
   const broken = await open({ title: "Broken app", app: "custom", html: `<h1 style="color:#fff;background:#fff">Review controls</h1><script>throw new Error("boom before init")</script>` });
+  await a.wait(`!!document.querySelector('[data-tab-sid="${-broken - 1}"]')`, 3000);
+  check(await a.eval(together(-broken - 1, tab)), "with a group to the terminal's right, the next panel joins it");
   const silent = await open({ title: "Static page", app: "custom", html: `<body style="background:#fff"><h1>Review controls</h1></body>` });
   await a.wait(`document.querySelector('[data-panel-view="${silent}"] .panel-status[role="status"]')?.textContent.includes('Loading')`, 3000);
   await a.wait(`!!document.querySelector('[data-panel-view="${broken}"] .panel-status-detail')`, 4000);

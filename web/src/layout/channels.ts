@@ -164,8 +164,8 @@ function reconcileChannel(s: LayoutState, tabs: TabHome[], places: Map<number, T
   // Card tabs are window-local. Their presence in the saved tree is their open state.
   const ids = [...tabs.map((t) => t.id), ...allSessions(s.root).filter(parseCardTab)];
   const existing = allSessions(s.root).filter((id) => ids.includes(id));
-  // Existing panels/notes keep their places; new ones go beside their opener, when present, and
-  // ones a link click shows go into the clicked tab's group.
+  // Existing panels/notes keep their places; new ones are placed by their opener (`placeBeside`: a
+  // tab of the only group, else beside it), and ones a link click shows go into the clicked tab's group.
   const placed = (t: TabHome) => t.into != null || t.beside != null;
   let next = reconcile(s, [...new Set([...tabs.filter((t) => !placed(t)).map((t) => t.id), ...existing])]);
   for (const t of tabs) {

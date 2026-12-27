@@ -93,7 +93,7 @@ import {
 import { drawerHeight, folderChannel, rememberPlace, type TerminalDrawerState } from "./layout/channels.ts";
 import type { ScheduleOverlay } from "./state.ts";
 import * as native from "./native.ts";
-import { isAddonTab, noteId, noteTab, panelId, panelTab, cardTab, parseCardTab, removeSession, allPanes } from "./layout/tree.ts";
+import { isAddonTab, noteId, noteTab, panelId, panelTab, cardTab, parseCardTab, removeSession, discussGroup, placeCard, terminalOf } from "./layout/tree.ts";
 import { refreshPrs, seenPr } from "./prs.ts";
 import { railSettings, type Rail } from "./layout/channels.ts";
 import { allItems, railProject, railType, sleeping } from "./cards.ts";
@@ -652,27 +652,17 @@ export function startCard(c: Item, discuss = false) {
   );
   if (!channel) return toast("info", "Open a channel to view this card.");
   selectChannel(channel);
-  updateLayout((l) => {
-    if (paneOfSession(l.root, c.tab)) return activateTabTree(l, c.tab);
-    const panes = allPanes(l.root);
-    if (panes.length > 1) return addTab(l, c.tab, panes.at(-1)!.id);
-    if (!panes[0].tabs.length) return addTab(l, c.tab);
-    const split = splitPane(l, "right", c.tab);
-    if (split.root.type === "split") split.root = { ...split.root, sizes: [0.33, 0.67] };
-    return split;
-  });
+  updateLayout((l) => placeCard(l, c.tab));
   if (c.pr) {
     seenPr(c.pr.id);
     refreshPrs(c.pr.id).catch((e) => toast("error", errText(e)));
   }
   if (discuss) {
-    const l = layout.peek()!;
-    const other = allPanes(l.root).find((p) => !p.tabs.includes(c.tab));
     const kind = lastKind();
     void spawn(
       channel,
       kind === "shell" ? "codex" : kind,
-      other ? { type: "tab", group: other.id } : { type: "split", side: "left" },
+      { type: "tab", group: discussGroup(layout.peek()!.root, c.tab) },
       discussion(c),
     );
   } else focusActiveTerminalSoon();
@@ -1454,10 +1444,11 @@ function taskOfGroup(group?: string): Channel | null {
   return s ? channelById.value.get(s.channel_id) ?? null : focusedTask.value;
 }
 
+/** The terminal new tabs of group `group` follow (default: the focused one). */
 function sessionOfGroup(group?: string): SessionInfo | undefined {
   const l = layout.value;
   const p = group && l ? findPane(l.root, group) : null;
-  const sid = p?.active ?? focusedSession.value?.id ?? null;
+  const sid = p && p.active !== null ? terminalOf(p) : focusedSession.value?.id ?? null;
   return sid !== null ? sessions.value.get(sid) : undefined;
 }
 

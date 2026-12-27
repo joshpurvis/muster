@@ -3,7 +3,9 @@ import {
   activateTab,
   addTab,
   allPanes,
+  cardTab,
   cycleTab,
+  discussGroup,
   dragGutter,
   emptyLayout,
   equalize,
@@ -26,6 +28,7 @@ import {
   noteTab,
   joinGroupOf,
   placeBeside,
+  placeCard,
   placePanel,
   parseLayout,
   reconcile,
@@ -36,6 +39,7 @@ import {
   sig,
   splitFits,
   splitPane,
+  terminalOf,
   toggleZoom,
   topRightPane,
 } from "./tree.ts";
@@ -65,7 +69,7 @@ Deno.test("panel tabs preserve old numeric layouts and avoid the empty sentinel"
   assertEquals(panelId(-1), null);
   assertEquals(panelId(1), null);
   const next = placePanel(loaded, 1, 1);
-  assertEquals(sig(next.root), "row([1,2] [-2])");
+  assertEquals(sig(next.root), "[1,-2,2]");
   assertEquals(sig(parseLayout(JSON.parse(JSON.stringify(next)))!.root), sig(next.root));
 });
 
@@ -97,8 +101,70 @@ Deno.test("new panels join the opener's right group and move like terminal tabs"
   assertEquals(sig(s.root), "row([1] [2])");
 });
 
+Deno.test("one group stays one group when a panel, note, card or Discuss opens", () => {
+  const one = { ...emptyLayout([1, 2]) };
+  for (const [what, s, tab] of [
+    ["panel", placePanel(one, 10, 1), panelTab(10)],
+    ["note", placeBeside(one, noteTab(7), 1), noteTab(7)],
+    ["note whose opener has no tab here", placeBeside(one, noteTab(7), 99), noteTab(7)],
+    ["card", placeCard(one, cardTab("pr", 3)), cardTab("pr", 3)],
+  ] as const) {
+    assertEquals(sig(s.root), `[1,${tab},2]`, what);
+    assertEquals(allPanes(s.root)[0].active, tab, `${what}: selected`);
+    assertEquals(s.focus, one.focus, `${what}: the same group`);
+  }
+  // More of them, and a Discuss agent, still share it.
+  let s = placeCard(placeBeside(placePanel(one, 10, 1), noteTab(7), 1), cardTab("question", 4));
+  assertEquals(discussGroup(s.root, cardTab("question", 4)), one.focus);
+  s = addTab(s, 3, discussGroup(s.root, cardTab("question", 4)));
+  assertEquals(allPanes(s.root).length, 1);
+  assertEquals(allPanes(s.root)[0].tabs.length, 6);
+  // An empty channel has one (empty) group: it fills that one.
+  assertEquals(sig(placePanel(emptyLayout(), 10, 1).root), "[-11]");
+  assertEquals(sig(placeCard(emptyLayout(), cardTab("card", 5)).root), `[${cardTab("card", 5)}]`);
+});
+
+Deno.test("two or more groups: panels and notes open to the opener's right, cards in the last group, Discuss in another", () => {
+  const two = splitPane(emptyLayout([1]), "right", 2);
+  assertEquals(sig(placePanel(two, 10, 1).root), "row([1] [2,-11])");
+  assertEquals(sig(placeBeside(two, noteTab(7), 1).root), `row([1] [2,${noteTab(7)}])`);
+  // Nothing to the opener's right: a group of its own there, as before.
+  assertEquals(sig(placePanel(two, 10, 2).root), "row([1] [2] [-11])");
+  const card = cardTab("card", 5);
+  const s = placeCard(two, card);
+  assertEquals(sig(s.root), `row([1] [2,${card}])`);
+  assertEquals(discussGroup(s.root, card), paneOfSession(s.root, 1)!.id, "Discuss: the group without the card");
+  // A card already open is selected where it is, not moved to the last group.
+  const moved = activateTab(moveTab(s, card, paneOfSession(s.root, 1)!.id, "center"), 2);
+  const again = placeCard(moved, card);
+  assertEquals(sig(again.root), `row([1,${card}] [2])`);
+  assertEquals(findActive(again), card);
+  assertEquals(discussGroup(again.root, card), paneOfSession(again.root, 2)!.id);
+});
+
+Deno.test("a panel dragged out of the only group splits it, and the next one follows it there", () => {
+  let s = placePanel(emptyLayout([1]), 10, 1);
+  const only = s.focus;
+  s = moveTab(s, panelTab(10), only, "right");
+  assertEquals(sig(s.root), "row([1] [-11])");
+  assertEquals(findActive(s), panelTab(10));
+  assertEquals(sig(placePanel(s, 11, 1).root), "row([1] [-11,-12])");
+  // Dragged back, it is one group again, and stays one.
+  s = moveTab(s, panelTab(10), only, "center");
+  assertEquals(sig(placePanel(s, 11, 1).root), "[1,-11,-12]");
+});
+
+Deno.test("a new tab follows the group's open terminal, else the nearest one under a panel, note or card", () => {
+  const p = (tabs: number[], active: number | null) => ({ ...pane(tabs), active });
+  assertEquals(terminalOf(p([1, 2], 2)), 2);
+  assertEquals(terminalOf(p([1, 2, panelTab(3), 4], panelTab(3))), 2, "the left one: a panel opens after its terminal");
+  assertEquals(terminalOf(p([noteTab(7), cardTab("pr", 3), 4], noteTab(7))), 4);
+  assertEquals(terminalOf(p([panelTab(3)], panelTab(3))), null);
+  assertEquals(terminalOf(p([], null)), null);
+});
+
 Deno.test("a tab shown from a link joins the clicked tab's group, never a new split", () => {
-  // One group: the note joins it (beside the terminal would split the window).
+  // One group: the note joins it.
   let s = joinGroupOf(emptyLayout([1]), noteTab(7), 1);
   assertEquals(sig(s.root), `[1,${noteTab(7)}]`);
   assertEquals(paneOfSession(s.root, 1)?.active, noteTab(7), "selected");

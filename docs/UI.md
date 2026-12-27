@@ -432,6 +432,11 @@ also sort by age in either direction or group by project.
 - **Reject** closes the card. Pick a reason or write one if useful. The poster receives the
   decision. Rejecting a PR card leaves the pull request on GitHub unchanged.
 
+What you typed on a card and haven't sent stays with it while you drag its tab to another group or
+look at another tab or channel: an answer, the words for **Ask for changes**, a reason for **Reject**.
+Sending clears it. **Back**, **Cancel**, Esc and closing the card's tab drop the words for **Ask for
+changes** and the reason; an answer stays until you send it. Reloading the window drops all three.
+
 A card can include a comparison, screenshots, video, ready-to-copy text and technical details.
 Click a picture to zoom. Video uses the desktop’s native controls and installed codecs.
 **Copy** shows **Copied** on success. Text can also be selected directly. A sandboxed panel
@@ -548,7 +553,8 @@ Pointer-based (not HTML5 DnD), with the v1 drop-zone overlay:
   daemon launches the window if no client shows it, `window.show`). A dropped tab becomes the
   active tab of its group, which takes focus.
 - A card's tab moves among its channel's groups only, not to other channels or windows.
-- Esc, window blur or pointercancel abort. Drops that change nothing show no overlay.
+- Esc, window blur or pointercancel abort. Drops that change nothing show no overlay. Neither selects
+  the dragged tab.
 
 ### Groups
 - Everything in v1 "Panes" carries over for groups: gutters (5px hit area, accent on hover,
@@ -1294,7 +1300,10 @@ Pin a local app such as a test dashboard in the desktop window. Open **Add-on ta
 command palette or window settings menu, enter a name and loopback address, choose an icon and tick
 the named agents it may message. **Save** reloads the window; terminal sessions keep running.
 
-Each add-on remembers its place in each channel. Its tab menu's **Hide** removes it from this window;
+Each add-on remembers its place in each channel. In a channel where you haven't placed it, it goes where
+you last put it in any channel, with one exception: a channel with one group keeps one group. The add-on
+joins that group as its last tab, even when it has its own split elsewhere; split it off there and that
+channel keeps the split. Its tab menu's **Hide** removes it from this window;
 **Show Counter** in the palette restores the demo. Moving or hiding it keeps its page running.
 Its badge is separate from “needs you”. The phone page is unchanged.
 

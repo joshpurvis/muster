@@ -33,6 +33,7 @@ import {
 import { notDelivered } from "../questions.ts";
 import { AnswerActions } from "./QuestionsView.tsx";
 import { queuedMerges } from "../prs_merges.ts";
+import { rejectDraft, setRejectDraft } from "../card_drafts.ts";
 
 export function SymbolIcon({ name }: { name: string }) {
   const path: Record<string, string> = {
@@ -61,7 +62,8 @@ export function SymbolIcon({ name }: { name: string }) {
     </svg>
   );
 }
-export async function update(c: Item, action: string, args?: Record<string, unknown>) {
+/** True once the change is made; a failure is said in a toast. */
+export async function update(c: Item, action: string, args?: Record<string, unknown>): Promise<boolean> {
   try {
     const resumed = await changeItem(c, action, args);
     if (action === "complete" && args?.resume_schedule != null) {
@@ -70,15 +72,27 @@ export async function update(c: Item, action: string, args?: Record<string, unkn
         resumed ? `Marked done and resumed “${resumed}”.` : "Marked done. Schedule unchanged.",
       );
     }
+    return true;
   } catch (e) {
     toast("error", e instanceof Error ? e.message : String(e));
+    return false;
   }
 }
 function CardPopover(
   { c, button, reject, close }: { c: Item; button: HTMLElement; reject: boolean; close: () => void },
 ) {
   const ref = useRef<HTMLDivElement>(null);
-  const [value, setValue] = useState("");
+  const [value, show] = useState(reject ? rejectDraft(c.tab) : "");
+  // A reason outlives the popover, which any click outside closes (dragging the card's tab, say),
+  // until it is sent or dropped with Cancel or Esc.
+  const setValue = (next: string) => {
+    show(next);
+    if (reject) setRejectDraft(c.tab, next);
+  };
+  const cancel = () => {
+    if (reject) setRejectDraft(c.tab, "");
+    close();
+  };
   const now = Date.now();
   useLayoutEffect(() => {
     const el = ref.current!;
@@ -101,7 +115,7 @@ function CardPopover(
     const escape = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         e.stopPropagation();
-        close();
+        cancel();
         button.focus();
       }
     };
@@ -150,13 +164,14 @@ function CardPopover(
               />
             </div>
             <div class="row">
-              <button type="button" class="pb1" onClick={close}>Cancel</button>
+              <button type="button" class="pb1" onClick={cancel}>Cancel</button>
               <button
                 type="button"
                 class="pb1 danger"
                 onClick={() => {
                   close();
-                  void update(c, "reject", { reason: value.trim() || undefined });
+                  void update(c, "reject", { reason: value.trim() || undefined })
+                    .then((sent) => sent && setRejectDraft(c.tab, ""));
                 }}
               >
                 Reject

@@ -95,6 +95,7 @@ import type { ScheduleOverlay } from "./state.ts";
 import * as native from "./native.ts";
 import { isAddonTab, noteId, noteTab, panelId, panelTab, cardTab, parseCardTab, removeSession, discussGroup, placeCard, terminalOf } from "./layout/tree.ts";
 import { refreshPrs, seenPr } from "./prs.ts";
+import { dropCardDrafts } from "./card_drafts.ts";
 import { railSettings, type Rail } from "./layout/channels.ts";
 import { allItems, railProject, railType, sleeping } from "./cards.ts";
 import { type Item, channelFor, discussion } from "./cards_model.ts";
@@ -1080,6 +1081,7 @@ export function splitFocused(side: Side, kind: SessionKind = "shell") {
  */
 export function closeTab(sid: SessionId, force = false) {
   if (parseCardTab(sid)) {
+    dropCardDrafts(sid);
     updateLayout(l=>removeSession(l,sid));
     focusActiveTerminalSoon();
     return;

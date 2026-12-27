@@ -1911,10 +1911,15 @@ async function handle(method: string, p: any, ws?: WebSocket): Promise<unknown> 
     return pf;
   }
   if (method === "mock.session_state") {
-    // Pretend a session's run changed state ({id, state}): a turn starting, say.
+    // Pretend a session's run changed state ({id, state}): a turn starting, say; or that its
+    // program went to another folder ({id, live_cwd}).
     const s = sessions.get(p.id);
     if (!s) throw new Error("no such session");
-    setState(s, p.state);
+    if (p.live_cwd) {
+      s.live_cwd = p.live_cwd;
+      upsert(s);
+    }
+    if (p.state) setState(s, p.state);
     return {};
   }
   if (method === "account_usage.get") return accountUsage();

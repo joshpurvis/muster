@@ -19,6 +19,35 @@ const expectGroups = async (want: string, what: string) => {
   if (got !== want) throw new Error(what + ": expected " + want + ", got " + got);
 };
 const dismiss = () => b.eval("document.querySelectorAll('.toast-x').forEach(e=>e.click())");
+/** The open card's tab: its selector and box. */
+const openCard = async () => {
+  const sel = `[data-tab-sid="${await b.eval("document.querySelector('.pane.focused .tab.active').dataset.tabSid")}"]`;
+  await b.eval(`document.querySelector('${sel}').scrollIntoView({ inline: 'center' })`);
+  const r = await b.rect(sel);
+  if (!r) throw new Error("No tab for the open card");
+  return { sel, x: r.x + 20, y: r.y + r.h / 2 };
+};
+/** Drag the open card out of the only group to its right edge, or back into the first group. */
+const dragCard = async (to: "split" | "back") => {
+  const from = await openCard(), body = await b.rect("[data-pane-body]");
+  if (!body) throw new Error("No group to drop on");
+  await b.drag([from.x, from.y], [body.x + (to === "split" ? body.w - 20 : body.w / 2), body.y + body.h / 2]);
+  await b.wait("document.querySelectorAll('.pane').length === " + (to === "split" ? 2 : 1));
+};
+/** Do `move`, which must build the card's view anew (else it proves nothing about its drafts). */
+const rebuilt = async (move: () => Promise<unknown>, what: string) => {
+  const card = `[data-card-tab="${await b.eval("document.querySelector('.pane.focused .tab.active').dataset.tabSid")}"]`;
+  await b.eval(`globalThis.oldCard = document.querySelector('${card}')`);
+  await move();
+  await wait(card);
+  if (await b.eval(`oldCard === document.querySelector('${card}')`)) {
+    throw new Error(what + " kept the same view: this check no longer covers a rebuilt one");
+  }
+};
+const expectValue = async (sel: string, want: string, what: string) => {
+  const got = await b.eval(`document.querySelector('${sel}')?.value ?? null`);
+  if (got !== want) throw new Error(what + ": expected " + JSON.stringify(want) + ", got " + JSON.stringify(got));
+};
 try {
   await b.size(1440, 900);
   await b.goto(url);
@@ -89,9 +118,96 @@ try {
   await b.click(".pm-cancel");
   await wait(".pm-merge");
   console.log("Video playback and seeking, zoom and merge cancellation passed");
+  // Unsent words stay with the card when its tab is dragged into a split and back.
+  const ask = ".a-dock .pm-ask textarea", askButton = ".a-dock .pm-ask-btn";
+  await b.click(askButton);
+  await wait(ask);
+  await b.type("Keep the old label");
+  await rebuilt(() => dragCard("split"), "Dragging the card into a split");
+  await expectGroups("T | C", "the card with an open Ask for changes form is dragged into a split");
+  await expectValue(ask, "Keep the old label", "Ask for changes after dragging the card into a split");
+  await b.eval(`(() => { const e = document.querySelector('${ask}'); e.focus(); e.setSelectionRange(e.value.length, e.value.length); })()`);
+  await b.type(" on phones");
+  await rebuilt(() => dragCard("back"), "Dragging the card back");
+  await expectGroups("tC", "the card is dragged back");
+  await expectValue(ask, "Keep the old label on phones", "Ask for changes after dragging the card back");
+  await rebuilt(async () => {
+    const card = await openCard();
+    await b.click('.pane [role="tab"]:first-child');
+    await expectGroups("Tc", "the terminal is shown");
+    await b.click(card.sel);
+  }, "Showing the terminal and the card again");
+  await expectValue(ask, "Keep the old label on phones", "Ask for changes after showing another tab");
+  // Back drops them; so does closing the tab.
+  await b.click(".a-dock .pm-ask + .pb-btns .qv-btn:not(.primary)");
+  await wait(askButton);
+  await b.click(askButton);
+  await wait(ask);
+  await expectValue(ask, "", "Ask for changes after Back");
+  await b.type("Never mind");
+  await b.click((await openCard()).sel + " .tab-close");
+  await expectGroups("T", "the card's tab is closed");
+  await b.click("[data-kind=pr] .a-start");
+  await wait(askButton);
+  await expectGroups("tC", "the card is opened again");
+  if (await b.eval(`!!document.querySelector('${ask}')`)) throw new Error("Closing the card's tab must drop its unsent words");
+  // A reason for Reject, although the press that starts the drag closes its popover.
+  const reject = ".a-dock [aria-label=Reject]", reason = ".card-pop textarea";
+  await b.click(reject);
+  await wait(reason);
+  await b.type("Wrong branch");
+  await rebuilt(() => dragCard("split"), "Dragging the card into a split");
+  await b.wait("!document.querySelector('.card-pop')");
+  await b.click(reject);
+  await wait(reason);
+  await expectValue(reason, "Wrong branch", "Reject reason after dragging the card into a split");
+  await b.click(".card-pop .row .pb1:not(.danger)");
+  await b.click(reject);
+  await wait(reason);
+  await expectValue(reason, "", "Reject reason after Cancel");
+  await b.key("Escape");
+  await b.wait("!document.querySelector('.card-pop')");
+  await dragCard("back");
+  await expectGroups("tC", "the card is dragged back");
+  console.log("Unsent Ask for changes words and Reject reasons survive dragging the card into a split and back");
   await b.click("[data-kind=question] .a-start");
   await wait(".answer .qv-opt");
+  // Words first: typing them unpicks an option, picking one keeps them.
+  await b.click(".answer textarea");
+  await b.type("After the weekend");
   await b.click(".answer .qv-opt:nth-child(2)");
+  await rebuilt(() => dragCard("split"), "Dragging the question into a split");
+  await expectGroups("tC | C", "the question is dragged into a split");
+  await expectValue(".answer textarea", "After the weekend", "The answer after dragging the question into a split");
+  await wait('.answer .qv-opt:nth-child(2)[aria-pressed="true"]');
+  await dragCard("back");
+  await expectGroups("tcC", "the question is dragged back");
+  await expectValue(".answer textarea", "After the weekend", "The answer after dragging the question back");
+  // A drag of the card that isn't open, dropped where it was or cancelled with Esc, selects nothing.
+  const idle = await b.rect('.pane [role="tab"]:nth-child(2)');
+  if (!idle) throw new Error("No second tab to drag");
+  const ix = idle.x + 20, iy = idle.y + idle.h / 2;
+  const mouse = (type: string, x: number) => b.send("Input.dispatchMouseEvent", { type, x, y: iy, button: "left", buttons: type === "mouseReleased" ? 0 : 1, clickCount: 1 });
+  for (const escape of [false, true]) {
+    await b.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: ix, y: iy });
+    await mouse("mousePressed", ix);
+    await mouse("mouseMoved", ix + 6);
+    await mouse("mouseMoved", ix + 12);
+    await wait(".drag-ghost");
+    if (escape) {
+      await b.key("Escape");
+      await b.wait("!document.querySelector('.drag-ghost')");
+    }
+    await mouse("mouseReleased", ix + 12);
+    await b.sleep(150);
+    await expectGroups("tcC", escape ? "a card drag cancelled with Esc" : "a card dropped where it was");
+  }
+  await b.click('.pane [role="tab"]:nth-child(2)');
+  await expectGroups("tCc", "a click selects the card");
+  await b.click('.pane [role="tab"]:nth-child(3)');
+  await expectGroups("tcC", "a click selects the question");
+  await wait(".answer .qv-opt");
+  console.log("An answer in progress survives the drag; a cancelled drag of another card selects nothing");
   await b.click(".answer .qv-btn.primary");
   await wait(".toast-action");
   await b.click(".toast-action");
@@ -146,6 +262,10 @@ try {
   await b.wait("document.querySelector('.step:has(:checked)') && !document.querySelector('.toast-action')");
   await dismiss();
   const n = await b.eval("globalThis.__muster.windowSessions.value.length");
+  // The terminal's program is in another folder than its channel (/tmp): the agent must follow it there.
+  const terminal = await b.eval<number>("globalThis.__muster.windowSessions.value[0].id");
+  await rpc("mock.session_state", { id: terminal, live_cwd: "/usr" });
+  await b.wait(`globalThis.__muster.sessions.value.get(${terminal})?.live_cwd === "/usr"`);
   // One group: the agent opens as its tab, in the terminal's folder although the card covers it.
   await b.eval(`(() => { const r = globalThis.__muster.rpc, call = r.call.bind(r);
     globalThis.spawns = []; r.call = (m, p) => { if (m === 'session.spawn') spawns.push(p); return call(m, p); }; })()`);
@@ -153,7 +273,7 @@ try {
   await b.wait("globalThis.__muster.windowSessions.value.length===" + (n + 1));
   await b.wait("globalThis.__muster.focusedSession.value?.id > 0");
   await expectGroups("tcccT", "Discuss in the only group opens the agent as its tab");
-  if (!await b.eval("spawns.length === 1 && !!spawns[0].cwd")) {
+  if (!await b.eval('spawns.length === 1 && spawns[0].cwd === "/usr"')) {
     throw new Error("Discuss did not follow the terminal under the card: " + await b.eval("JSON.stringify(spawns)"));
   }
   await dismiss();

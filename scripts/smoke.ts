@@ -2310,12 +2310,12 @@ async function schedules(c: Client, d: Daemon): Promise<{ c: Client; d: Daemon }
 
   // A shell tab an agent spawned (or typed into) carries the agent's chain: the CLI there (which
   // sends that shell's session id) can't make or change schedules; the agent itself can't either.
-  const spawnRes = await fetch(`http://127.0.0.1:${PORT}/mcp`, {
+  const spawnShell = async (args: Json = {}) => await mcpReply(await fetch(`http://127.0.0.1:${PORT}/mcp`, {
     method: "POST", headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json", Accept: "application/json, text/event-stream" },
-    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "spawn_session", arguments: { kind: "shell" } } }),
-  });
-  const spawned = await mcpReply(spawnRes);
-  ok(spawnRes.ok && !spawned.result?.isError, `the agent spawns a shell (${JSON.stringify(spawned).slice(0, 200)})`);
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "spawn_session", arguments: { kind: "shell", ...args } } }),
+  }));
+  const spawned = await spawnShell();
+  ok(spawned.result && !spawned.result.isError, `the agent spawns a shell (${JSON.stringify(spawned).slice(0, 200)})`);
   const spawnOut = JSON.parse(spawned.result.content[0].text);
   const sh = { id: Number(spawnOut.session_id ?? spawnOut.session?.id ?? spawnOut.id) };
   const fromShell = await cli(["schedule", "add", "sched", "--daily", "09:00", "more work"], { ...env, MUSTER_SESSION_ID: String(sh.id) });
@@ -2325,6 +2325,29 @@ async function schedules(c: Client, d: Daemon): Promise<{ c: Client; d: Daemon }
   ok(!fromAgent.success && dec.decode(fromAgent.stderr).includes("agent's session"), "and from the agent's own session");
   ok((await sch("ls")).ok, "reading schedules is still fine");
   await c.call("session.kill", { id: sh.id });
+
+  // `cwd`: once the owner makes the agent a lead, it starts sessions in a worktree of a registered
+  // repository, never in its main checkout; the process really runs there.
+  const wt = `${REPO}/.claude/worktrees/smoke-cwd`;
+  await git(REPO, "worktree", "add", "-q", "--detach", wt);
+  const unknown = await spawnShell({ cwd: wt });
+  ok(unknown.result.isError && unknown.result.content[0].text.includes("is not allowed"), "spawn_session cwd: the worktree of a repository that isn't a workspace is refused");
+  const repoWs = await c.call("workspace.add", { path: REPO });
+  const notLead = await spawnShell({ cwd: wt });
+  ok(notLead.result.isError && notLead.result.content[0].text.includes("May start sessions in"), "spawn_session cwd: another repository's worktree is refused without the owner's leave");
+  await w.call("agent.update", { name: "sched", lead: true });
+  const main = await spawnShell({ cwd: REPO });
+  ok(main.result.isError && main.result.content[0].text.includes("main folder of the workspace"), "spawn_session cwd: a main checkout is refused, also for a lead");
+  const there = await spawnShell({ cwd: wt });
+  ok(!there.result.isError, `spawn_session cwd: a lead starts a session in a worktree (${there.result.content[0].text.slice(0, 200)})`);
+  const inWt = (await c.call("hello")).sessions.find((s: Json) => s.id === JSON.parse(there.result.content[0].text).session.id);
+  const procCwd = await new Deno.Command("python3", { args: ["-c", "import os,sys; print(os.readlink(f'/proc/{int(sys.argv[1])}/cwd'))", String(inWt.pid)] }).output();
+  ok(inWt.cwd === wt && dec.decode(procCwd.stdout).trim() === wt, `the process runs in the worktree (${dec.decode(procCwd.stdout).trim()})`);
+  await c.call("session.kill", { id: inWt.id });
+  await c.call("session.remove", { id: inWt.id });
+  await w.call("agent.update", { name: "sched", lead: false });
+  await c.call("workspace.remove", { id: repoWs.id });
+  await git(REPO, "worktree", "remove", "--force", wt);
 
   // `muster close` from the agent's session (`session.close` -> MCP `close_session`): it closes a
   // tab it started and files it under Archived sessions; a tab it didn't start, or its own, stays.

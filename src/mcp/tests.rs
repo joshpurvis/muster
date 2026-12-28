@@ -8,6 +8,8 @@ use parking_lot::Mutex;
 use serde_json::{Value, json};
 use tokio::sync::broadcast;
 
+mod spawn_cwd;
+
 use super::McpState;
 use super::backend::Backend;
 use super::protocol::{self, Reply, ReqHeaders};
@@ -228,6 +230,12 @@ impl Backend for Arc<Mock> {
         d.last_args = req.extra_args.clone();
         let mut s = session(d.next_session, req.channel_id, req.kind, req.parent_id);
         s.delegated_by = req.delegated_by;
+        // As the hub does (`Hub::spawn_session`).
+        s.cwd = match (req.checked_cwd, req.cwd) {
+            (Some(p), _) => p.to_str().unwrap().into(),
+            (None, Some(c)) => c,
+            (None, None) => d.channels[&req.channel_id].cwd.clone(),
+        };
         if let Some(p) = req.prov {
             d.prov.insert(s.id, p);
         }

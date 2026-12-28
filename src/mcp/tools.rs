@@ -148,7 +148,7 @@ pub fn tool_definitions() -> Vec<Value> {
         tool(
             "spawn_session",
             "Spawn session",
-            "Start a new agent (claude, codex or antigravity) or shell session, recorded as your child. By default it starts in YOUR channel (same working directory). Pass channel_id to use another existing channel of your workspace (or, in a workspace you may start sessions in, one holding a session you started there), or new_channel to create a fresh channel (a new tab in your channel's window; by default with its own git worktree + branch, so parallel work doesn't collide; without a name it is named after the agent's task). A new_channel is in your workspace unless you name another with new_channel.workspace: only a named agent the human allowed to start sessions there may (whoami shows them as may_start_sessions_in); the child then starts in that repository, so its CLAUDE.md, AGENTS.md and hooks load; you can wait for it, read it and message it as one of your own workspace, and it reaches what your other children reach, not the human's sessions there. A sharing rule doesn't let you start sessions in another workspace. A Claude child inherits the calling Claude session's account profile, including Default; otherwise the workspace default applies. The agent runs with the target channel's permission profile (Codex sandbox, Claude permission mode, Antigravity mode; see whoami/list_channels), which only the human can change; a new_channel gets your channel's profile. There is no way to request more: a channel_id whose profile would give this kind of agent more than your channel has is refused. The prompt, if given, is delivered once the agent is ready (an antigravity session can't be started at all while the human has automated messages to Antigravity turned off, the default). A shell can't be given a prompt unless the human allowed it. A Claude session can't be started while you handle scheduled or triggered work (origin schedule or webhook), unless you are a lead agent handling scheduled work (not a trigger's). Returns immediately; use wait_for_state to wait for it. When you no longer need it, close its tab with close_session. Limits: spawn depth 3, 32 live children per caller, 32 agent-spawned sessions in total, 10 spawns per 10 minutes per caller, 10 open agent-created channels.",
+            "Start a new agent (claude, codex or antigravity) or shell session, recorded as your child. By default it starts in YOUR channel (same working directory). Pass channel_id to use another existing channel of your workspace (or, in a workspace you may start sessions in, one holding a session you started there), or new_channel to create a fresh channel (a new tab in your channel's window; by default with its own git worktree + branch, so parallel work doesn't collide; without a name it is named after the agent's task). Pass cwd to start it in another folder while its tab stays in that existing channel, e.g. in a git worktree you made, so that repository's CLAUDE.md, AGENTS.md and hooks load. A new_channel is in your workspace unless you name another with new_channel.workspace: only a named agent the human allowed to start sessions there may (whoami shows them as may_start_sessions_in); the child then starts in that repository, so its CLAUDE.md, AGENTS.md and hooks load; you can wait for it, read it and message it as one of your own workspace, and it reaches what your other children reach, not the human's sessions there. A sharing rule doesn't let you start sessions in another workspace. A Claude child inherits the calling Claude session's account profile, including Default; otherwise the workspace default applies. The agent runs with the target channel's permission profile (Codex sandbox, Claude permission mode, Antigravity mode; see whoami/list_channels), which only the human can change; a new_channel gets your channel's profile. There is no way to request more: a channel_id whose profile would give this kind of agent more than your channel has is refused. The prompt, if given, is delivered once the agent is ready (an antigravity session can't be started at all while the human has automated messages to Antigravity turned off, the default). A shell can't be given a prompt unless the human allowed it. A Claude session can't be started while you handle scheduled or triggered work (origin schedule or webhook), unless you are a lead agent handling scheduled work (not a trigger's). Returns immediately; use wait_for_state to wait for it. When you no longer need it, close its tab with close_session. Limits: spawn depth 3, 32 live children per caller, 32 agent-spawned sessions in total, 10 spawns per 10 minutes per caller, 10 open agent-created channels.",
             json!({
                 "type": "object",
                 "properties": {
@@ -159,6 +159,7 @@ pub fn tool_definitions() -> Vec<Value> {
                     "effort": {"type": "string", "description": "Reasoning effort, e.g. 'low', 'medium', 'high' (claude --effort), 'xhigh' (codex model_reasoning_effort), 'high' (antigravity --effort; agy refuses a level the model lacks, e.g. claude-opus-5-5 has low, medium and high)."},
                     "args": {"type": "array", "items": {"type": "string"}, "description": "Extra CLI arguments for the agent. Only an allowlist is accepted (claude: --model, --effort, --fallback-model, --append-system-prompt, --continue, --resume, --verbose, --debug; codex: -m, -c with model/model_reasoning_* keys, -i, --no-alt-screen; antigravity: --model, --effort, --conversation, --continue/-c); permissions always come from the channel's profile."},
                     "channel_id": {"type": "integer", "description": "Existing channel to spawn in. Mutually exclusive with new_channel."},
+                    "cwd": {"type": "string", "description": "Absolute path of the folder to start in (default: the channel's). Mutually exclusive with new_channel. Either the channel's folder or one inside it, or the top folder of a linked git worktree (git worktree add) of a repository registered as a workspace in Muster: your own workspace's, the worktree you run in, or, for a named agent, one in a workspace it may start sessions in (a lead agent: in any), unless it is the folder of a channel you started nothing in. Never a repository's main checkout."},
                     "new_channel": {
                         "type": "object",
                         "description": "Create a new channel and spawn there: in your workspace, or in the one named by workspace.",
@@ -644,6 +645,7 @@ fn session_json(s: &SessionInfo, caller: SessionId) -> Value {
         "kind": s.kind,
         "account_profile_id": s.account_profile_id,
         "name": s.name,
+        "cwd": s.cwd,
         "state": s.state,
         "detail": s.state_detail,
         "state_since_ms": s.state_since,
@@ -1057,7 +1059,7 @@ fn in_reach<B: Backend>(st: &McpState<B>, caller: SessionId, ch: &Channel) -> bo
 }
 
 /// The named agent whose current session `caller` is.
-fn caller_agent<B: Backend>(st: &McpState<B>, caller: SessionId) -> Option<crate::agents::Agent> {
+pub(super) fn caller_agent<B: Backend>(st: &McpState<B>, caller: SessionId) -> Option<crate::agents::Agent> {
     st.backend.agents().into_iter().find(|a| a.session_id == Some(caller))
 }
 
@@ -1077,7 +1079,7 @@ fn acting_agent<B: Backend>(st: &McpState<B>, caller: SessionId) -> Option<crate
 /// sessions there (`Agent::spawn_workspaces`, set only in Muster's window): its own session, or
 /// one started under that grant while the grant holds. A sharing rule is not enough: it lets
 /// sessions message or read each other, not start new agents.
-fn check_start_in<B: Backend>(st: &McpState<B>, caller: SessionId, ws: WorkspaceId) -> Result<(), String> {
+pub(super) fn check_start_in<B: Backend>(st: &McpState<B>, caller: SessionId, ws: WorkspaceId) -> Result<(), String> {
     if caller_workspace(st, caller) == Some(ws) {
         return Ok(());
     }
@@ -1111,7 +1113,7 @@ pub(super) fn started_there<B: Backend>(st: &McpState<B>, caller: SessionId, s: 
 }
 
 /// Does channel `ch` hold a session `started_there` for `caller`?
-fn channel_started_there<B: Backend>(st: &McpState<B>, caller: SessionId, ch: &Channel) -> bool {
+pub(super) fn channel_started_there<B: Backend>(st: &McpState<B>, caller: SessionId, ch: &Channel) -> bool {
     acting_agent(st, caller).is_some_and(|a| a.spawn_workspaces.contains(&ch.workspace_id))
         && st.backend.sessions().iter().any(|s| s.channel_id == ch.id && started_there(st, caller, s))
 }
@@ -1320,6 +1322,10 @@ async fn spawn_session<B: Backend>(st: &McpState<B>, caller: SessionId, a: &Args
     if channel_id.is_some() && new_channel.is_some() {
         return Err("pass either channel_id or new_channel, not both".into());
     }
+    let cwd = a.str("cwd")?;
+    if cwd.is_some() && new_channel.is_some() {
+        return Err("pass either cwd or new_channel, not both: a new channel comes with its own folder".into());
+    }
     // Arguments to a shell are a command too (`-c ...`, a script path): the same rule.
     if kind == SessionKind::Shell && !extra_args.is_empty() && !st.limits.allow_shell {
         return Err(format!(
@@ -1375,6 +1381,11 @@ async fn spawn_session<B: Backend>(st: &McpState<B>, caller: SessionId, a: &Args
 
     // Serialize spawns so concurrent calls can't overshoot the limits.
     let _lock = st.spawn_lock.lock().await;
+    // Under the lock, so a spawn that waited for it is judged by what holds now.
+    let checked_cwd = match (cwd, &target_channel) {
+        (Some(raw), Some(ch)) => super::spawn_cwd::check(st, caller, &me, ch, raw).await?,
+        _ => None,
+    };
     let b = budget(st, caller);
     check_spawn(&b)?;
     let open_mcp_channels = {
@@ -1480,6 +1491,7 @@ async fn spawn_session<B: Backend>(st: &McpState<B>, caller: SessionId, a: &Args
         prov: Some(route.prov(None)),
         agent_id: None,
         delegated_by,
+        checked_cwd,
     };
     let info = match st.backend.spawn_session(req).await {
         Ok(info) => info,

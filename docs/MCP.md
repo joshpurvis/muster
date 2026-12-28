@@ -124,8 +124,8 @@ and targets in them are refused.
 |---|---|---|
 | `whoami` | — | Caller session, cwd, channel (id, name, branch, base branch, cwd, `permissions`), workspace (id, name, path), spawn budget, `policy: {shell_commands, sharing_rules, may_start_sessions_in}`. `may_start_sessions_in`: the names of the workspaces besides its own that the caller's agent may start sessions in (empty for a session that isn't a named agent). |
 | `list_channels` | — | Non-archived channels: id, name, workspace, cwd, branch, base_branch, `permissions`, `state` (aggregate), `sessions`, `live_sessions`. |
-| `list_sessions` | `channel_id?` | All sessions (including exited): id, channel_id, kind, name, state, detail, state_since_ms, queued, quiet_waiting (quiet messages waiting for a later turn, see "Quiet messages" below), parent_id, title, exit_code, is_me, `link`, `mention` (see "Links" below). With `queued` above 0 also `queue_waits`: why those prompts are not typed yet, in plain words, or null when the next is about to be typed (docs/PROTOCOL.md `session.queue`, `waiting`). |
-| `spawn_session` (alias `spawn_agent`, its old name: still accepted, not listed) | `kind` (`claude`\|`codex`\|`antigravity`\|`shell`), `prompt?`, `name?`, `model?`, `effort?`, `args?: string[]`, `channel_id?` **or** `new_channel?: {name?, workspace?, worktree? = true, base?}` | New session (`parent_id` = caller) plus its channel. Default: caller's channel. The new session is a tab in the caller's window. `new_channel` is created in the caller's workspace (or in the one `workspace` names, exactly, if the human lets the caller's agent start sessions there: see "Starting sessions in another workspace"), in the caller's window (else its channel's), with the caller's channel's permission profile. Without a `name` it is auto-named like any unnamed channel (docs/PROTOCOL.md), usually from the agent's title or the `prompt`. Unlike `channel.create`, `worktree` defaults to `true` here, so parallel agents don't share a checkout. `kind: shell` with a `prompt` or any `args` is refused unless shell commands are allowed (arguments to a shell are a command too). `model`/`effort` become `--model`/`--effort` (claude) or `-m`/`-c model_reasoning_effort=` (codex); `args` are extra CLI arguments; all of them go through the agent-argument allowlist (docs/PROTOCOL.md, "Channel permissions"), so they can't widen the profile. |
+| `list_sessions` | `channel_id?` | All sessions (including exited): id, channel_id, kind, name, cwd (the folder it was started in), state, detail, state_since_ms, queued, quiet_waiting (quiet messages waiting for a later turn, see "Quiet messages" below), parent_id, title, exit_code, is_me, `link`, `mention` (see "Links" below). With `queued` above 0 also `queue_waits`: why those prompts are not typed yet, in plain words, or null when the next is about to be typed (docs/PROTOCOL.md `session.queue`, `waiting`). |
+| `spawn_session` (alias `spawn_agent`, its old name: still accepted, not listed) | `kind` (`claude`\|`codex`\|`antigravity`\|`shell`), `prompt?`, `name?`, `model?`, `effort?`, `args?: string[]`, `channel_id?` **or** `new_channel?: {name?, workspace?, worktree? = true, base?}`, `cwd?` (not with `new_channel`) | New session (`parent_id` = caller) plus its channel. Default: caller's channel. The new session is a tab in the caller's window. It starts in the channel's folder, or in `cwd`: an absolute path, limited to what "Starting a session in a worktree" allows. `new_channel` is created in the caller's workspace (or in the one `workspace` names, exactly, if the human lets the caller's agent start sessions there: see "Starting sessions in another workspace"), in the caller's window (else its channel's), with the caller's channel's permission profile. Without a `name` it is auto-named like any unnamed channel (docs/PROTOCOL.md), usually from the agent's title or the `prompt`. Unlike `channel.create`, `worktree` defaults to `true` here, so parallel agents don't share a checkout. `kind: shell` with a `prompt` or any `args` is refused unless shell commands are allowed (arguments to a shell are a command too). `model`/`effort` become `--model`/`--effort` (claude) or `-m`/`-c model_reasoning_effort=` (codex); `args` are extra CLI arguments; all of them go through the agent-argument allowlist (docs/PROTOCOL.md, "Channel permissions"), so they can't widen the profile. |
 | `close_session` | `session_id` | `{closed, name, was_running, exit_code, archived}`. Closes the tab of a session the caller started: its child, or a child of one (the `parent_id` chain; a removed session in the chain ends it). Stops it if it still runs and removes it as the tab's own close does (`Hub::remove_session`, docs/PROTOCOL.md `session.remove`), so it is listed under Archived sessions (name, channel, folder, how it ended, conversation id; never its output). Its channel stays open. Refused for the caller itself, a named agent's session, and any session the caller didn't start. `muster close` runs it from inside a session (docs/CLI.md). |
 | `send_message` | `session_id`, `text`, `interrupt? = false`, `wake? = true` | `{delivered, queued, sent_at_ms}`. Goes through the injection queue (`inject::send`, `from = "session:<caller>"`). With `wake: false` it is kept for the session's next turn that can take it instead (`{session_id, quiet_id, wake: false, status: "waiting", note, sent_at_ms}`; Claude sessions only, not with `interrupt`; see "Quiet messages" below). A named agent's session is refused: it takes messages through `ask_agent`, or `tell_agent` for a note that doesn't need an answer. Like any first prompt, it names an auto-named channel. Shell targets are refused unless shell commands are allowed; when allowed, the text is preceded by a line clear (Ctrl-E Ctrl-U) so it doesn't append to a half-typed command. |
 | `read_screen` | `session_id` | `[session N (kind) state=S]` header, then the visible screen. |
@@ -1924,6 +1924,51 @@ in the sidebar) > More options > **May start sessions in**, one tick per workspa
   sessions started under the grant); the sessions already running keep running. `whoami` shows
   the current list as `policy.may_start_sessions_in`.
 - The usual spawn limits apply (depth, live children, rate, agent-created channels).
+
+### Starting a session in a worktree (`cwd`)
+
+`spawn_session` with `cwd` starts the child in another folder while its tab stays in the target
+channel (the caller's, or `channel_id`). A lead agent that lives in its own folder can so make a
+worktree in a repository (`git worktree add`) and start a builder there, with that repository's
+CLAUDE.md, AGENTS.md and hooks, without a new channel. The folder is the process's working
+directory, so it is also what Codex's `workspace_write` sandbox lets the child write to, and
+`whoami` and `list_sessions` show it as `cwd`.
+
+Symbolic links are followed first, and the path they lead to is what is judged, used and
+recorded. It must be one of:
+
+1. **The target channel's folder, or a folder inside it.** Not one in a `.git`, `.codex`,
+   `.agents` or `.aws` folder: Codex keeps those read-only at the top of a session's folder, but a
+   session started inside one could write there (a git hook, for example). Another registered
+   workspace inside the channel's folder follows rule 2.
+2. **The top folder of a linked git worktree of a workspace registered in Muster**, if one of
+   these holds:
+   - the workspace is the caller's own;
+   - the caller runs in that same worktree (a builder starting its reviewer);
+   - the human lets the caller's agent start sessions in that workspace ("May start sessions in");
+   - the caller is a lead agent's own session. The role, which only the human gives, covers the
+     worktrees of every registered workspace. The sessions a lead starts don't get this.
+
+   Under the last two, a worktree that is an open channel's folder (or holds one) is refused
+   unless the agent started a session in that channel: the human's channels stay theirs.
+
+Everything else is refused, with the reason: a repository's main checkout (unless it is the
+channel's own folder), a folder inside a worktree that isn't the channel's, a repository that isn't
+registered and its worktrees, any other folder (`/`, `/tmp`, the home folder), a path that is
+relative, contains `..`, doesn't exist or isn't a folder, and `cwd` together with `new_channel`.
+A refused `cwd` uses no rate-limit slot.
+
+- "Linked worktree" is read from git's own records, which must agree on both sides: the folder's
+  `.git` file names `<repository>/.git/worktrees/<name>`, and that record names the folder. A
+  `.git` file copied elsewhere is therefore not enough. The workspace must be registered on the
+  repository's main checkout.
+- `cwd` changes the folder only. The child keeps the target channel's permission profile, workspace
+  and reach: it can't read or message the sessions of the workspace whose repository it works in.
+  `get_diff` still shows the channel's folder, not the child's.
+- The child's own children start in the channel's folder unless they are given `cwd` too.
+- The session starts and restarts only while the path is still that same folder. If it is gone, or
+  a symbolic link has taken its place, the start is refused. What remains is the moment between
+  that check and the process entering the folder.
 
 Text from agents (`send_message` text, `spawn_session` prompt) is typed into a terminal, so it
 is cleaned first: ESC and all other control characters except newline and tab are removed (CR

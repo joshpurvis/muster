@@ -210,6 +210,11 @@ pub struct SpawnSession {
     /// `SessionInfo::delegated_by`: set only by MCP `spawn_session`, never from a request.
     #[serde(skip)]
     pub delegated_by: Option<i64>,
+    /// The folder MCP `spawn_session` was given as `cwd`, resolved and allowed by
+    /// src/mcp/spawn_cwd.rs. Wins over `cwd` and is used exactly as it is: resolving it again
+    /// could follow a symbolic link put there since the check.
+    #[serde(skip)]
+    pub checked_cwd: Option<PathBuf>,
 }
 
 /// `spawn_session` failed with an unconfirmed launch outcome. The session and its prepared
@@ -2783,6 +2788,7 @@ impl Hub {
                 prov: req.prov,
                 agent_id: None,
                 delegated_by: None,
+                checked_cwd: None,
             };
             if let Err(e) = self.spawn_session(spawn).await {
                 let text = format!("Could not start {}: {e:#}", kind.as_str());
@@ -3599,15 +3605,16 @@ impl Hub {
         if ch.archived {
             anyhow::bail!("channel {} is archived", ch.id);
         }
-        let cwd = match req.cwd.as_deref().map(str::trim).filter(|c| !c.is_empty()) {
-            Some(c) => {
+        let cwd = match (&req.checked_cwd, req.cwd.as_deref().map(str::trim).filter(|c| !c.is_empty())) {
+            (Some(checked), _) => checked.clone(),
+            (None, Some(c)) => {
                 let p = paths::expand_tilde(c);
                 let p = if p.is_relative() { Path::new(&ch.cwd).join(p) } else { p };
                 tokio::fs::canonicalize(&p)
                     .await
                     .map_err(|e| anyhow::anyhow!("{}: {e}", p.display()))?
             }
-            None => PathBuf::from(&ch.cwd),
+            (None, None) => PathBuf::from(&ch.cwd),
         };
         if !cwd.is_dir() {
             anyhow::bail!("{} is not a directory", cwd.display());
@@ -3843,6 +3850,27 @@ impl Hub {
         }
     }
 
+    /// A session another one started in a folder of its own (MCP `spawn_session` `cwd`) starts, and
+    /// restarts, only while that path is still the real folder that was allowed
+    /// (src/mcp/spawn_cwd.rs). Its folder is what a Codex sandbox lets it write to, so a symbolic
+    /// link put in its place later must not move it elsewhere. Sessions in a channel's own folder,
+    /// and the human's own, are not checked.
+    fn check_spawned_folder(&self, id: SessionId) -> anyhow::Result<()> {
+        let cwd = {
+            let g = self.inner.lock();
+            let Some(info) = g.sessions.get(&id).map(|e| &e.info) else { return Ok(()) };
+            // Any channel's: a session moved to another tab keeps its folder.
+            if info.parent_id.is_none() || g.channels.values().any(|c| c.cwd == info.cwd) {
+                return Ok(());
+            }
+            PathBuf::from(&info.cwd)
+        };
+        let real = std::fs::canonicalize(&cwd).with_context(|| format!("session {id}'s folder {}", cwd.display()))?;
+        anyhow::ensure!(real == cwd, "session {id}'s folder {} now leads to {}, which isn't the folder it was allowed to start in",
+            cwd.display(), real.display());
+        Ok(())
+    }
+
     /// Start a process for an existing session entry. Returns the updated info and whether
     /// the adapter consumed the initial prompt.
     /// The caller logs SessionStarted, then reports `early_exit` via `pty_exited`.
@@ -3863,6 +3891,7 @@ impl Hub {
                 anyhow::ensure!(!record.pending, "session {id}'s previous launch is unconfirmed; retry after it is reconciled");
             }
         }
+        self.check_spawned_folder(id)?;
         let generation = self.store.next_terminal_generation(self.generation_floor)?;
         // A new run: quiet messages kept for an ordinary session's previous run are dropped with
         // it (src/quiet.rs), even when its exit is never reported (a restart replacing it).
@@ -6029,6 +6058,7 @@ mod tests {
     mod last_launch;
     mod quiet_depth;
     mod reply_loss;
+    mod spawn_cwd;
     use super::*;
 
     #[test]

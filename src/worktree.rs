@@ -159,6 +159,46 @@ pub async fn is_git_repo(path: &Path) -> bool {
     )
 }
 
+/// Is `dir` the top folder of a linked worktree (`git worktree add`) of the repository whose main
+/// checkout is `repo`? Both paths must be canonical. Git keeps the link in two files, and both
+/// must agree:
+/// - `<dir>/.git`, a regular file, names `<repo>/.git/worktrees/<name>`;
+/// - `<repo>/.git/worktrees/<name>/gitdir` names `<dir>/.git`.
+///
+/// Whoever can write in a folder can put a `.git` file there, so the first alone proves nothing;
+/// the second takes write access to the repository's own `.git`. A main checkout (its `.git` is a
+/// folder), a submodule (`.git/modules/...`) and a separate clone are not linked worktrees. Read
+/// without running git, so no repository's config has a say. Blocking.
+pub fn is_linked_worktree(repo: &Path, dir: &Path) -> bool {
+    // `symlink_metadata`: a link in the place of any of these is refused, not followed.
+    let is_dir = |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir());
+    let (dot_git, repo_git) = (dir.join(".git"), repo.join(".git"));
+    let worktrees = repo_git.join("worktrees");
+    if !is_dir(&repo_git) || !is_dir(&worktrees) {
+        return false;
+    }
+    let Some(admin) = pointed_at(&dot_git, "gitdir: ") else { return false };
+    admin.parent() == Some(worktrees.as_path()) && pointed_at(&admin.join("gitdir"), "") == Some(dot_git)
+}
+
+/// The existing path a one-line git pointer file names after `prefix`, canonical. A relative one
+/// (`worktree.useRelativePaths`) counts from the file's folder. None unless `file` is a regular
+/// file of that form.
+fn pointed_at(file: &Path, prefix: &str) -> Option<PathBuf> {
+    use std::io::Read;
+    if !std::fs::symlink_metadata(file).ok()?.is_file() {
+        return None;
+    }
+    let mut text = String::new();
+    // Longer than any path (PATH_MAX is 4096), and never a whole large file.
+    std::fs::File::open(file).ok()?.take(8192).read_to_string(&mut text).ok()?;
+    let target = text.strip_prefix(prefix)?.trim_end_matches(['\n', '\r']);
+    if target.is_empty() {
+        return None;
+    }
+    std::fs::canonicalize(file.parent()?.join(target)).ok()
+}
+
 /// Current branch name, or the commit sha when HEAD is detached.
 pub async fn current_head(repo: &Path) -> anyhow::Result<String> {
     let name = run(repo, &["rev-parse", "--abbrev-ref", "HEAD"]).await?;
@@ -347,9 +387,103 @@ pub async fn diff(cwd: &Path, base: Option<&str>) -> anyhow::Result<String> {
     Ok(out)
 }
 
+/// Real repositories in a temp folder of their own, removed when dropped.
+#[cfg(test)]
+pub(crate) mod testing {
+    use std::path::{Path, PathBuf};
+
+    pub(crate) struct Repos(pub PathBuf);
+
+    impl Repos {
+        pub fn new(name: &str) -> Self {
+            let base = std::env::temp_dir().join(format!("muster-{name}-{}-{}", std::process::id(), rand::random::<u64>()));
+            std::fs::create_dir(&base).unwrap();
+            Self(base.canonicalize().unwrap())
+        }
+
+        pub fn git(&self, cwd: &Path, args: &[&str]) {
+            let out = std::process::Command::new("git").arg("-C").arg(cwd)
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"]).args(args)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_NOSYSTEM", "1")
+                .output().unwrap();
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        }
+
+        /// A folder `path` (created).
+        pub fn dir(&self, path: &str) -> PathBuf {
+            let dir = self.0.join(path);
+            std::fs::create_dir_all(&dir).unwrap();
+            dir
+        }
+
+        /// A repository at `path` with one commit.
+        pub fn repo(&self, path: &str) -> PathBuf {
+            let dir = self.dir(path);
+            self.git(&dir, &["init", "-q", "-b", "main"]);
+            self.git(&dir, &["commit", "-q", "--allow-empty", "-m", "init"]);
+            dir
+        }
+
+        /// A linked worktree of `repo` at `path`.
+        pub fn worktree(&self, repo: &Path, path: &str) -> PathBuf {
+            let dir = self.0.join(path);
+            self.git(repo, &["worktree", "add", "-q", "--detach", dir.to_str().unwrap()]);
+            dir
+        }
+    }
+
+    impl Drop for Repos {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_linked_worktree_is_one_both_sides_name() {
+        use std::os::unix::fs::symlink;
+        let t = testing::Repos::new("linked-worktree");
+        let (repo, other) = (t.repo("repo"), t.repo("other"));
+        let wt = t.worktree(&repo, "repo/.claude/worktrees/build");
+        let outside = t.worktree(&repo, "elsewhere");
+        assert!(is_linked_worktree(&repo, &wt) && is_linked_worktree(&repo, &outside));
+        assert!(!is_linked_worktree(&other, &wt), "another repository's");
+        assert!(!is_linked_worktree(&repo, &repo), "the main checkout");
+        assert!(!is_linked_worktree(&repo, &other), "a separate repository");
+        assert!(!is_linked_worktree(&repo, &t.dir("repo/.claude/worktrees/build/src")), "a folder inside a worktree");
+        assert!(!is_linked_worktree(&repo, &t.dir("plain")), "no .git");
+
+        // Relative links (`worktree.useRelativePaths`), on both sides.
+        let relative = t.worktree(&repo, "relative");
+        std::fs::write(relative.join(".git"), "gitdir: ../repo/.git/worktrees/relative\n").unwrap();
+        std::fs::write(repo.join(".git/worktrees/relative/gitdir"), "../../../../relative/.git\n").unwrap();
+        assert!(is_linked_worktree(&repo, &relative));
+
+        // A forged pointer: the repository's record names another folder.
+        let forged = t.dir("forged");
+        std::fs::copy(wt.join(".git"), forged.join(".git")).unwrap();
+        assert!(!is_linked_worktree(&repo, &forged));
+        // A pointer that is a symbolic link, one at another place in the repository, and junk.
+        let linked = t.dir("linked");
+        symlink(wt.join(".git"), linked.join(".git")).unwrap();
+        assert!(!is_linked_worktree(&repo, &linked));
+        for text in [format!("gitdir: {}/.git/modules/x\n", repo.display()), format!("gitdir: {}/.git\n", repo.display()),
+            "gitdir: \n".into(), "".into(), "junk".into(), "x".repeat(20_000)] {
+            std::fs::create_dir_all(repo.join(".git/modules/x")).unwrap();
+            std::fs::write(forged.join(".git"), text).unwrap();
+            assert!(!is_linked_worktree(&repo, &forged));
+        }
+        // A repository whose own record is a link to one made elsewhere.
+        let fake = t.dir("fake-admin");
+        std::fs::write(fake.join("gitdir"), format!("{}\n", forged.join(".git").display())).unwrap();
+        symlink(&fake, repo.join(".git/worktrees/fake")).unwrap();
+        std::fs::write(forged.join(".git"), format!("gitdir: {}/.git/worktrees/fake\n", repo.display())).unwrap();
+        assert!(!is_linked_worktree(&repo, &forged));
+    }
 
     fn sh(dir: &Path, script: &str) {
         let ok = std::process::Command::new("sh")

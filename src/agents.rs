@@ -456,15 +456,24 @@ and once you have it answer with the muster MCP tool `reply` (`msg_id` from the 
 delivered to the sender.";
 
 /// The generated "## Memory" section: memory folders grow large, so an agent reads at start only
-/// the files its persona names (all of them when it names none) and searches the rest.
+/// the files its persona names (when it names none, the start of `memory/now.md`, or else only what
+/// the task needs) and searches the rest. Never the whole folder: that can fill its context.
 pub(crate) const MEMORY_INSTRUCTION: &str = "Keep durable notes (facts, decisions, open threads) in `memory/` in \
-this folder, one topic per file. When a conversation starts, read the files your persona names (all of `memory/` if it \
-names none); search the rest when a task needs it. Conversations get compacted or restarted; `memory/` is what survives.";
+this folder, one topic per file. When a conversation starts, read the files your persona names. If it names none, read \
+the first 4 KB of `memory/now.md`; without that file, list `memory/` and read only the files the task needs. Never load \
+all of `memory/` at once: search the rest when a task needs it. Conversations get compacted or restarted; `memory/` is \
+what survives.";
 
-/// What the "## Memory" section said before agents read only named files (`update_memory_sentence`).
-const OLD_MEMORY_INSTRUCTION: &str = "Keep durable notes (facts, decisions, open threads) in `memory/` in this \
+/// What the "## Memory" section said before (`update_memory_sentence`): first to read everything,
+/// then to read everything when the persona named no files.
+const OLD_MEMORY_INSTRUCTIONS: [&str; 2] = [
+    "Keep durable notes (facts, decisions, open threads) in `memory/` in this \
 folder, one topic per file, and read them when a conversation starts. Conversations get compacted or restarted; \
-`memory/` is what survives.";
+`memory/` is what survives.",
+    "Keep durable notes (facts, decisions, open threads) in `memory/` in \
+this folder, one topic per file. When a conversation starts, read the files your persona names (all of `memory/` if it \
+names none); search the rest when a task needs it. Conversations get compacted or restarted; `memory/` is what survives.",
+];
 
 pub fn persona_text(name: &str, kind: SessionKind, persona: &str) -> String {
     let persona = persona.trim();
@@ -729,11 +738,11 @@ fn update_answer_sentence(text: &str, kind: SessionKind) -> String {
     format!("{}{new}{}", &text[..at], &text[at + old.len()..])
 }
 
-/// An agent made before named memory files was told to read all of `memory/` at every start. At
-/// its next start Muster replaces that sentence with `MEMORY_INSTRUCTION` once, in the
-/// "## Memory" section of a file it generated (`add_quiet_sentence`'s rules, a "bot" file too: the last such
-/// heading, since the human's persona comes before it); a file changed there by hand is left
-/// alone. Best effort.
+/// Older generated files told the agent to read all of `memory/`, at every start or when its
+/// persona named no files. At its next start Muster replaces that paragraph
+/// (`OLD_MEMORY_INSTRUCTIONS`) with `MEMORY_INSTRUCTION` once, in the "## Memory" section of a file
+/// it generated (`add_quiet_sentence`'s rules, a "bot" file too: the last such heading, since the
+/// human's persona comes before it); a file changed there by hand is left alone. Best effort.
 fn update_memory_sentence(text: &str) -> String {
     // Files generated before agents were called agents say "bot" and carry the same paragraph.
     if !text.contains("a persistent muster agent") && !text.contains("a persistent muster bot") {
@@ -741,9 +750,9 @@ fn update_memory_sentence(text: &str) -> String {
     }
     let Some(start) = text.rfind("\n## Memory\n").map(|i| i + 1) else { return text.to_owned() };
     let end = text[start + 1..].find("\n## ").map_or(text.len(), |i| start + 1 + i);
-    let Some(i) = text[start..end].find(OLD_MEMORY_INSTRUCTION) else { return text.to_owned() };
-    let at = start + i;
-    format!("{}{MEMORY_INSTRUCTION}{}", &text[..at], &text[at + OLD_MEMORY_INSTRUCTION.len()..])
+    let found = OLD_MEMORY_INSTRUCTIONS.iter().find_map(|old| text[start..end].find(old).map(|i| (start + i, old.len())));
+    let Some((at, len)) = found else { return text.to_owned() };
+    format!("{}{MEMORY_INSTRUCTION}{}", &text[..at], &text[at + len..])
 }
 
 /// An agent made before links (src/links.rs) has a persona file without "## Links". At its next
@@ -2498,7 +2507,7 @@ fn only_generated_changes(actual: &str, generated: &str, persona: &str, kind: Se
 
 fn historical_section(heading: &str, body: &str, current: &str, kind: SessionKind) -> bool {
     match heading {
-        "Memory" => body == OLD_MEMORY_INSTRUCTION,
+        "Memory" => OLD_MEMORY_INSTRUCTIONS.contains(&body),
         "Schedules" => kind != SessionKind::Antigravity && body == current.replace("Muster's sidebar", "the Agents panel"),
         "Links" => body == current.replace(" in your replies,", ",").replace(" in Muster's terminal", ""),
         // The first development build appended these words to the lead section itself.
@@ -3262,6 +3271,7 @@ async fn run_agent(hub: &Arc<Hub>, mut agent: Agent, fresh: bool, window: Option
             // Linked before the process starts (see link_session).
             agent_id: Some(agent.id),
             delegated_by: None,
+            checked_cwd: None,
         })
         .await?;
     agent.session_id = Some(session.id);
@@ -6148,38 +6158,54 @@ mod tests {
         let section = &now[now.find("## Memory").unwrap()..now.find("## Links").unwrap()];
         assert_eq!(section, format!("## Memory\n\n{MEMORY_INSTRUCTION}\n\n"));
         assert!(section.contains("read the files your persona names") && !section.contains("and read them when"));
+        // Without named files: one bounded file, else a listing; never the whole folder.
+        assert!(section.contains("the first 4 KB of `memory/now.md`") && section.contains("list `memory/`")
+            && section.contains("Never load all of `memory/`") && !section.contains("(all of `memory/`"), "{section}");
         let dir = scratch("memory-sentence");
-        for kind in [SessionKind::Claude, SessionKind::Codex, SessionKind::Antigravity] {
-            let p = dir.join(persona_file(kind));
-            // The persona (the human's words) quotes the old sentence too: only Muster's section changes.
-            let persona = format!("Reads `memory/state.md` first. Old rule: {OLD_MEMORY_INSTRUCTION}");
-            let current = persona_text("ada", kind, &persona);
-            let old = current.replacen(&format!("## Memory\n\n{MEMORY_INSTRUCTION}"), &format!("## Memory\n\n{OLD_MEMORY_INSTRUCTION}"), 1);
-            assert_ne!(old, current);
-            std::fs::write(&p, &old).unwrap();
+        for before in OLD_MEMORY_INSTRUCTIONS {
+            for kind in [SessionKind::Claude, SessionKind::Codex, SessionKind::Antigravity] {
+                let p = dir.join(persona_file(kind));
+                // The persona (the human's words) quotes the old sentence too: only Muster's section changes.
+                let persona = format!("Reads `memory/state.md` first. Old rule: {before}");
+                let current = persona_text("ada", kind, &persona);
+                let old = current.replacen(&format!("## Memory\n\n{MEMORY_INSTRUCTION}"), &format!("## Memory\n\n{before}"), 1);
+                assert_ne!(old, current);
+                // An unedited older file counts as generated: a persona edit may rewrite it.
+                assert!(only_generated_changes(&old, &current, &persona, kind), "{kind:?}");
+                std::fs::write(&p, &old).unwrap();
+                upgrade_file(&p, update_memory_sentence).unwrap();
+                let once = std::fs::read_to_string(&p).unwrap();
+                assert_eq!(once, current, "{kind:?}: back to what Muster writes now, the persona's quote kept");
+                upgrade_file(&p, update_memory_sentence).unwrap();
+                assert_eq!(std::fs::read_to_string(&p).unwrap(), once, "{kind:?}: only once");
+            }
+            let p = dir.join("CLAUDE.md");
+            // Words the human added around the paragraph stay.
+            let added = persona_text("ada", SessionKind::Claude, "x")
+                .replace(MEMORY_INSTRUCTION, &format!("Mine before.\n\n{before} Mine after."));
+            std::fs::write(&p, &added).unwrap();
             upgrade_file(&p, update_memory_sentence).unwrap();
-            let once = std::fs::read_to_string(&p).unwrap();
-            assert_eq!(once, current, "{kind:?}: back to what Muster writes now, the persona's quote kept");
+            assert_eq!(std::fs::read_to_string(&p).unwrap(), added.replace(before, MEMORY_INSTRUCTION));
+            // A persona from before agents were called agents gets it too.
+            let bot = format!("# tess\n\nYou are tess, a persistent muster bot (claude). This folder is your home.\n\n\
+                ## Persona\n\nTests.\n\n## Memory\n\n{before}\n\n## Messages\n\nAnswer.\n");
+            std::fs::write(&p, &bot).unwrap();
             upgrade_file(&p, update_memory_sentence).unwrap();
-            assert_eq!(std::fs::read_to_string(&p).unwrap(), once, "{kind:?}: only once");
+            assert_eq!(std::fs::read_to_string(&p).unwrap(), bot.replace(before, MEMORY_INSTRUCTION));
+            // A file the human wrote is left as it is.
+            let mine = format!("# Mine\n\n## Memory\n\n{before}\n");
+            std::fs::write(&p, &mine).unwrap();
+            upgrade_file(&p, update_memory_sentence).unwrap();
+            assert_eq!(std::fs::read_to_string(&p).unwrap(), mine);
         }
-        // A section changed by hand, or a file the human wrote, is left as it is.
+        // So is a section changed by hand.
         let p = dir.join("CLAUDE.md");
         let edited = persona_text("ada", SessionKind::Claude, "x")
             .replace(MEMORY_INSTRUCTION, "Read every file in `memory/`, always.");
         std::fs::write(&p, &edited).unwrap();
         upgrade_file(&p, update_memory_sentence).unwrap();
         assert_eq!(std::fs::read_to_string(&p).unwrap(), edited);
-        // A persona from before agents were called agents gets it too.
-        let bot = format!("# tess\n\nYou are tess, a persistent muster bot (claude). This folder is your home.\n\n\
-            ## Persona\n\nTests.\n\n## Memory\n\n{OLD_MEMORY_INSTRUCTION}\n\n## Messages\n\nAnswer.\n");
-        std::fs::write(&p, &bot).unwrap();
-        upgrade_file(&p, update_memory_sentence).unwrap();
-        assert_eq!(std::fs::read_to_string(&p).unwrap(), bot.replace(OLD_MEMORY_INSTRUCTION, MEMORY_INSTRUCTION));
-        let mine = format!("# Mine\n\n## Memory\n\n{OLD_MEMORY_INSTRUCTION}\n");
-        std::fs::write(&p, &mine).unwrap();
-        upgrade_file(&p, update_memory_sentence).unwrap();
-        assert_eq!(std::fs::read_to_string(&p).unwrap(), mine);
+        assert!(!only_generated_changes(&edited, &persona_text("ada", SessionKind::Claude, "x"), "x", SessionKind::Claude));
     }
 
     #[tokio::test]
@@ -6304,11 +6330,13 @@ mod tests {
         let p = dir.join("AGENTS.md");
         prepare_persona(&dir, &a).unwrap();
         assert_eq!(std::fs::read_to_string(&p).unwrap(), persona_text_for(&a));
-        let old = persona_text_for(&a).replace(MEMORY_INSTRUCTION, OLD_MEMORY_INSTRUCTION)
-            .replace(ANSWER_FINAL_MESSAGE, OLD_ANSWER_FINAL_MESSAGE);
-        std::fs::write(&p, &old).unwrap();
-        prepare_persona(&dir, &a).unwrap();
-        assert_eq!(std::fs::read_to_string(&p).unwrap(), persona_text_for(&a));
+        for memory in OLD_MEMORY_INSTRUCTIONS {
+            let old = persona_text_for(&a).replace(MEMORY_INSTRUCTION, memory)
+                .replace(ANSWER_FINAL_MESSAGE, OLD_ANSWER_FINAL_MESSAGE);
+            std::fs::write(&p, &old).unwrap();
+            prepare_persona(&dir, &a).unwrap();
+            assert_eq!(std::fs::read_to_string(&p).unwrap(), persona_text_for(&a));
+        }
         assert_eq!(differing_persona(&p, &persona_text_for(&a), a.kind, Some(&a.persona)).unwrap(), None);
         let next = Agent { persona: "Updated.".into(), home_dir: dir.to_string_lossy().into_owned(), ..a.clone() };
         rewrite_persona(&Agent { home_dir: next.home_dir.clone(), ..a }, &next, false, false).unwrap();

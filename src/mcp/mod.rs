@@ -5,6 +5,7 @@
 //! - `protocol`: JSON-RPC parsing, era/version handling, header validation, method dispatch.
 //! - `tools`: tool schemas and implementations.
 //! - `guard`: spawn/rate-limit guardrails (pure).
+//! - `spawn_cwd`: which folders `spawn_session`'s `cwd` takes (the security boundary).
 //! - `wait`: wait_for_state staleness rules (pure) + event waiting.
 //! - `backend`: the `Backend` trait (hub surface we use) and `HubBackend`.
 
@@ -34,6 +35,7 @@ pub mod backend;
 pub mod communication;
 pub mod guard;
 pub mod protocol;
+mod spawn_cwd;
 pub mod tools;
 pub mod wait;
 

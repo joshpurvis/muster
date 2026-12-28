@@ -1125,6 +1125,8 @@ sends only what changed (`schedule.settings.set`). The dialog scrolls in a short
   covers scheduled messages from other agents.
   Each message still counts one step and a chain stops after 8. Webhook and add-on turns keep
   the usual rules, and nothing scheduled work reaches can set reminders or schedules.
+  A lead can also start sessions in a git worktree of any registered workspace, other than your
+  own channels' (docs/MCP.md "Starting a session in a worktree").
   Only the owner can turn it on. The change applies immediately. The agent's card shows
   a "lead" tag. Switching among supported CLIs preserves the lead role.
 - **Merge plumbing PRs** appears under Lead agent when the role is on. Only the owner can

@@ -852,8 +852,10 @@ pub(crate) mod testing {
     pub(crate) struct Received {
         pub inputs: Mutex<Vec<(RunId, Vec<u8>)>>,
         pub stall: std::sync::atomic::AtomicBool,
-        /// Launches it was asked for (each refused as unsupported).
+        /// Launches it was asked for (each refused as unsupported, unless `launches`).
         pub spawns: Mutex<Vec<muster_terminal_protocol::SpawnSpec>>,
+        /// Report each launch as running.
+        pub launches: std::sync::atomic::AtomicBool,
         /// The screen it answers with (empty by default), and what each input does to it: a
         /// scripted terminal, for delivery tests.
         pub screen: Mutex<ScreenSnapshot>,
@@ -906,7 +908,16 @@ pub(crate) mod testing {
                             }
                         }
                         command => {
-                            if let Command::Spawn(spec) = command { received.spawns.lock().push(spec) }
+                            if let Command::Spawn(spec) = command {
+                                received.spawns.lock().push(spec.clone());
+                                if received.launches.load(std::sync::atomic::Ordering::SeqCst) {
+                                    let status = TerminalStatus { run: spec.run, pid: Some(1), alive: true, drained: false,
+                                        has_processes: true, exit_code: None, title: None, cols: spec.cols, rows: spec.rows,
+                                        output_seq: 0, last_output_at: 0, application_cursor: false, log_persisted: true, cwd: spec.cwd };
+                                    let _ = wire::write(&mut stream, &Frame::json(&Response::Status(status)).unwrap());
+                                    return;
+                                }
+                            }
                             let _ = wire::write(&mut stream, &Frame::json(&Response::Error { code: "operation".into(), message: "unsupported by the fixture".into() }).unwrap());
                         }
                     }

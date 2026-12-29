@@ -1574,8 +1574,21 @@ conversation passes no `--prompt-interactive`: before any other prompt Muster ty
 prompt and anything queued. It does this only on an unused startup screen with an empty input
 box; once a turn shows (the human typed first), the step is dropped. The input box is read with
 "? for shortcuts" under it, with only the status line under it (agy hides the hint while the box
-holds text), or with agy's command menu under it (a typed `/command`); the accept-edits
-placeholder counts as empty, like the auto and plan ones. Between the box and its footer agy can draw ruled blocks of status rows (`● [00:52:20] 25m
+holds text), or with agy's command menu under it (a typed `/command`). The accept-edits
+placeholder counts as empty, like the auto and plan ones.
+
+Both a running turn and the command menu can show `esc to cancel`. Muster treats it as the
+menu's footer only when the complete `↑/↓ Navigate · enter Select` hint (optionally followed
+by `· tab Complete`) ends immediately above it and a slash command is visible in the box or
+in the results above the hint. Both screen readers allow the results and hint to wrap across
+the space between the last rule and the footer. A Working callback still blocks delivery.
+
+When the box shows a slash command, Muster checks it against the queued text (ignoring
+whitespace for line wrapping) and checks for human input since the paste. It checks the
+same input sequence again under the terminal queue lock before enqueueing Enter, including
+on a retry. A human edit that gets there first stops Enter.
+
+Between the box and its footer agy can draw ruled blocks of status rows (`● [00:52:20] 25m
 timer running` while a timer runs): the box is the nearest ruled block above them with a `>`
 prompt line; at most four such blocks are passed, each one to three indented rows that start with
 a symbol, and above them a draft's further lines must be indented or blank (a paragraph break),

@@ -336,6 +336,8 @@ pub struct Queues {
     /// terminal since, so text that reads as `last_sent` is Muster's, cursor at its end
     /// (`untouched_since_typed`). A backend restart forgets it: then nothing is taken back.
     typed: Mutex<HashMap<SessionId, Option<u64>>>,
+    #[cfg(test)]
+    before_enter: std::sync::OnceLock<fn(&Hub, SessionId)>,
 }
 
 impl Queues {
@@ -363,7 +365,13 @@ impl Queues {
         }
         store.save_runtime("prompt-queues", &queues)?;
         let (settled, settlements) = tokio::sync::mpsc::unbounded_channel();
-        Ok(Self { settled, settlements: Mutex::new(Some(settlements)), inner: Mutex::new(queues), store: store.clone(), retry_at: Mutex::new(HashMap::new()), view_noticed: Mutex::default(), stalls: Mutex::default(), held: Mutex::default(), returns: Mutex::default(), opening: Mutex::default(), typed: Mutex::default() })
+        Ok(Self {
+            settled, settlements: Mutex::new(Some(settlements)), inner: Mutex::new(queues), store: store.clone(),
+            retry_at: Mutex::default(), view_noticed: Mutex::default(), stalls: Mutex::default(), held: Mutex::default(),
+            returns: Mutex::default(), opening: Mutex::default(), typed: Mutex::default(),
+            #[cfg(test)]
+            before_enter: std::sync::OnceLock::new(),
+        })
     }
 
     fn edit<T>(&self, id: SessionId, change: impl FnOnce(&mut SessQ) -> T) -> anyhow::Result<T> {
@@ -1635,6 +1643,7 @@ async fn load_antigravity_mcp(hub: &Arc<Hub>, id: SessionId, item: &Item, adapte
     let loaded = || screen().is_some_and(|s| mcp_panel_loaded(&s));
     let cleared = || box_is("");
     for &command in item.mcp_commands() {
+        let human_seq = hub.human_input_of(id).map(|(seq, _)| seq);
         // On a fresh run the conversation must still be unused before `/clear` too: an answer can
         // show while the panel was up.
         if !clear_to_type(&|s| item.mcp_screen_ok(s) && adapter.composer_text(s).as_deref() == Some("")) {
@@ -1649,7 +1658,7 @@ async fn load_antigravity_mcp(hub: &Arc<Hub>, id: SessionId, item: &Item, adapte
         }
         // `/mcp` harms no conversation, and left in the box it would hold the queue as a draft.
         if !clear_to_type(&|s| command != "/clear" || item.mcp_screen_ok(s)) { return Ok(true) }
-        hub.write_input_generation(id, generation, b"\r")?;
+        if !hub.write_if_untouched(id, generation, b"\r", human_seq)? { return Ok(true) }
         if command == "/mcp" {
             let ok = until(&loaded, Duration::from_secs(15)).await;
             // Closed whether or not the servers showed as loaded (the next prompt needs the input box),
@@ -2041,10 +2050,20 @@ fn dialog_blocks_input(adapter: &dyn Adapter, screen: &crate::adapters::ScreenSn
 #[derive(Clone, Copy)]
 enum PromptKey<'a> { Interrupt, Paste, Submit(Option<&'a Item>) }
 
+/// Keep the sequence checked against the screen through to the input queue.
+/// None means the human has never typed in this session.
+struct SlashCommand { human_seq: Option<u64> }
+
+fn owned_slash_command(hub: &Hub, id: SessionId, current: &str) -> Option<SlashCommand> {
+    let last = hub.injection.inner.lock().get(&id)?.last_sent.clone()?;
+    let human_seq = *hub.injection.typed.lock().get(&id)?;
+    (same_text(current, &last) && no_key_since(hub, id, human_seq)).then_some(SlashCommand { human_seq })
+}
+
 /// Order queued Antigravity input against even a pending, undrained state callback.
 fn write_prompt_input(hub: &Hub, id: SessionId, generation: Option<u64>, adapter: &dyn Adapter,
     bytes: &[u8], key: PromptKey<'_>) -> anyhow::Result<bool> {
-    let write = || {
+    let write = |command: Option<SlashCommand>| {
         if let PromptKey::Submit(Some(item)) = key {
             let now = crate::model::now_ms();
             hub.note_prompt_delivery(id, generation, item.source, now)?;
@@ -2054,6 +2073,8 @@ fn write_prompt_input(hub: &Hub, id: SessionId, generation: Option<u64>, adapter
                 hub.note_cold_send(id, prov, item.panel.is_some(), &delivery_identity(item), idle);
             }
             mark_stage(hub, id, generation, Stage::Submitting)?;
+            #[cfg(test)]
+            if let Some(hook) = hub.injection.before_enter.get() { hook(hub, id); }
         } else if matches!(key, PromptKey::Paste) {
             mark_stage(hub, id, generation, Stage::Typing)?;
         }
@@ -2062,31 +2083,39 @@ fn write_prompt_input(hub: &Hub, id: SessionId, generation: Option<u64>, adapter
             hub.drain_antigravity_callbacks(id);
             if !hub.session(id).is_some_and(|s| adapter.is_ready(s.state)) { return Ok(false); }
         }
+        if let Some(command) = command {
+            return hub.write_if_untouched(id, generation, bytes, command.human_seq);
+        }
         hub.write_input_generation(id, generation, bytes)?;
         Ok(true)
     };
     if adapter.kind() == SessionKind::Antigravity {
         return write_antigravity_input(hub, id, adapter, key, || hub.screen(id), write);
     }
-    write()
+    write(None)
 }
 
 fn write_antigravity_input(hub: &Hub, id: SessionId, adapter: &dyn Adapter, key: PromptKey<'_>,
     read_screen: impl FnOnce() -> Option<crate::adapters::ScreenSnapshot>,
-    write: impl FnOnce() -> anyhow::Result<bool>) -> anyhow::Result<bool> {
+    write: impl FnOnce(Option<SlashCommand>) -> anyhow::Result<bool>) -> anyhow::Result<bool> {
     let Some(screen) = read_screen() else { return Ok(false) };
     hub.drain_antigravity_callbacks(id);
     let Some(info) = hub.session(id) else { return Ok(false) };
     if dialog_blocks_input(adapter, &screen, info.state) { return Ok(false); }
     // The box reads while agy works too: typing and Enter wait for its turn to end.
     let at_rest = adapter.is_ready(info.state) && !antigravity_working(adapter, &screen, info.state);
-    let ready = match key {
-        PromptKey::Interrupt => matches!(info.state, AgentState::Working | AgentState::Stuck),
-        PromptKey::Paste => at_rest && composer_on_screen(hub, id, adapter, &screen).is_some_and(|s| s.trim().is_empty()),
-        PromptKey::Submit(_) => at_rest && adapter.composer_text(&screen).is_some(),
-    };
-    if !ready { return Ok(false); }
-    write()
+    match key {
+        PromptKey::Interrupt if matches!(info.state, AgentState::Working | AgentState::Stuck) => write(None),
+        PromptKey::Paste if at_rest && composer_on_screen(hub, id, adapter, &screen).is_some_and(|s| s.trim().is_empty()) => write(None),
+        PromptKey::Submit(_) if at_rest => {
+            let Some(text) = adapter.composer_text(&screen) else { return Ok(false) };
+            if !text.trim_start().starts_with('/') { return write(None) }
+            // Enter runs the command on screen. Only submit our own, even on retry.
+            let Some(command) = owned_slash_command(hub, id, &text) else { return Ok(false) };
+            write(Some(command))
+        }
+        _ => Ok(false),
+    }
 }
 
 /// What to do after typing a prompt, before pressing Enter.
@@ -2698,7 +2727,7 @@ mod tests {
         let pasted = write_antigravity_input(&hub, 1, adapter_for(SessionKind::Antigravity), PromptKey::Paste, || {
             writer.enqueue("another-session", "state", br#"{"agent_state":"idle"}"#).unwrap();
             Some(crate::adapters::tui::testutil::snap(include_str!("adapters/fixtures/antigravity_idle_auto.txt")))
-        }, || Ok(true)).unwrap();
+        }, |_| Ok(true)).unwrap();
         assert!(pasted);
         assert_eq!(writer.next(None).unwrap().unwrap().token, "another-session");
         // An approval committed for this run during the screen read blocks either key,
@@ -2708,7 +2737,7 @@ mod tests {
             let wrote = write_antigravity_input(&hub, 1, adapter_for(SessionKind::Antigravity), key, || {
                 writer.enqueue("run-token", "state", br#"{"tool_confirmation_pending":true}"#).unwrap();
                 Some(crate::adapters::tui::testutil::snap(include_str!("adapters/fixtures/antigravity_idle_auto.txt")))
-            }, || panic!("input into an approval")).unwrap();
+            }, |_| panic!("input into an approval")).unwrap();
             assert!(!wrote);
             assert_eq!(hub.session(1).unwrap().state, AgentState::NeedsApproval);
         }
@@ -2725,6 +2754,54 @@ mod tests {
     /// and Enter pressed; and a turn that resumes between typing and Enter is never submitted
     /// into nor paused for review: Muster takes its own text back out (Ctrl-U per line, checked)
     /// and puts the message back in the queue.
+    /// #95: a queued slash command opens agy's command menu, whose own footer line starts with
+    /// `esc to cancel`. That is the menu's hint, not a running turn: Enter must go, not a take-back.
+    #[test]
+    fn antigravity_queued_slash_command_is_submitted_through_its_command_menu() {
+        use crate::adapters::tui::testutil::snap;
+        let agy = adapter_for(SessionKind::Antigravity);
+        let hub = hub_fixture();
+        hub.test_unconfirmed_launch(1, true, "");
+        hub.edit_session_for_test(1, |s| { s.kind = SessionKind::Antigravity; s.state = AgentState::Idle; });
+        let key = |key: PromptKey<'_>, screen: &crate::adapters::ScreenSnapshot| {
+            write_antigravity_input(&hub, 1, agy, key, || Some(screen.clone()), |_| Ok(true)).unwrap()
+        };
+        // Captured (agy 1.5.13, `/clear`); 5 Dec 2026 agy 1.5.21 drew the same menu for `/exit`.
+        let clear = include_str!("adapters/fixtures/antigravity_slash_menu.txt");
+        let exit = clear.replace("> /clear  Clear conversation and start a new one", "> /exit  Exit the CLI")
+            .replace("> /clear", "> /exit");
+        // What Muster typed, as `send_inner` records it: the text, and the human's key count then.
+        let typed = |text: &str| {
+            hub.injection.edit(1, |q| q.last_sent = Some(text.into())).unwrap();
+            hub.injection.typed.lock().insert(1, hub.human_input_of(1).map(|(seq, _)| seq));
+        };
+        // The captured hint reflowed for a phone, with only "tab Complete" above the footer.
+        let mut narrow = snap(include_str!("adapters/fixtures/antigravity_slash_menu_34_cols.txt"));
+        narrow.cols = 34;
+        for (text, screen) in [("/clear", snap(clear)), ("/exit", snap(&exit)), ("/exit", narrow)] {
+            assert_eq!(agy.composer_text(&screen).as_deref(), Some(text));
+            assert_ne!(agy.detect_from_screen(&screen, AgentState::Idle).map(|u| u.state), Some(AgentState::Working), "{text}");
+            assert_eq!(screen_unsafe(agy, &screen, AgentState::Idle), None, "{text}");
+            assert_eq!(after_typing(screen_unsafe(agy, &screen, AgentState::Idle), 1), AfterTyping::Submit, "{text}");
+            typed(text);
+            assert!(key(PromptKey::Submit(None), &screen), "Enter refused on the menu for {text}");
+        }
+        // Muster typed `/exit` and the human replaced it with `/clear` before Enter: Enter would run
+        // the human's command, so it isn't pressed. The same once any key of theirs arrived since.
+        typed("/exit");
+        assert!(!key(PromptKey::Submit(None), &snap(clear)), "Enter ran a slash command Muster didn't type");
+        hub.note_human_keys(1, b"x");
+        assert!(!key(PromptKey::Submit(None), &snap(&exit)), "Enter after a key of the human's");
+        // An ordinary message keeps today's check: a readable box is enough.
+        let message = include_str!("adapters/fixtures/antigravity_typed_34_cols.txt");
+        assert!(key(PromptKey::Submit(None), &snap(message)));
+        // A turn that really runs still reads as working, menu or not: agy's own footer, with no
+        // menu hint above it, and the callback's state.
+        let running = snap(&clear.replace("  ↑/↓ Navigate · enter Select · tab Complete", ""));
+        assert_eq!(screen_unsafe(agy, &running, AgentState::Idle), Some(Unsafe::Working));
+        assert_eq!(screen_unsafe(agy, &snap(clear), AgentState::Working), Some(Unsafe::Working));
+    }
+
     #[test]
     fn a_turn_that_resumes_between_typing_and_enter_takes_the_text_back() {
         use crate::adapters::tui::testutil::snap;
@@ -2739,7 +2816,7 @@ mod tests {
         let waiting = fixture(&include_str!("adapters/fixtures/antigravity_task_wait_typed.txt").replace(in_box, ">"));
         assert_eq!(screen_unsafe(agy, &waiting, AgentState::Idle), None);
         let key = |key: PromptKey<'_>, screen: &crate::adapters::ScreenSnapshot| {
-            write_antigravity_input(&hub, 1, agy, key, || Some(screen.clone()), || Ok(true)).unwrap()
+            write_antigravity_input(&hub, 1, agy, key, || Some(screen.clone()), |_| Ok(true)).unwrap()
         };
         assert!(key(PromptKey::Paste, &waiting));
         // Right after the paste, 34 columns wide (captured): the check before Enter lets it go.

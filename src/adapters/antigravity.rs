@@ -401,13 +401,71 @@ fn composer_rules(lines: &[String], mut bottom: usize) -> Option<(usize, usize, 
     Some((top, bottom, walked))
 }
 
+/// The prompt and its continuation rows, independent of which footer is showing.
+fn composer_rows(lines: &[String], bottom: usize) -> Option<(&str, &[String])> {
+    let (top, bottom, walked) = composer_rules(lines, bottom)?;
+    // Muster's copy of the screen can lose the box's top border (24 Nov: agy redrew a wrapped
+    // line with a file link over it). The border found is then an older one, above an earlier
+    // prompt in the transcript, and that prompt and its answer read as unsent text that held
+    // the queue for hours. The box starts at its last prompt line, `>` in column 0: a draft's
+    // further lines are indented, and so is everything agy prints between prompts.
+    let start = (top + 1..bottom).rev().find(|&i| lines[i].starts_with('>')).unwrap_or(top + 1);
+    let (first, rest) = lines[start..bottom].split_first()?;
+    // Above status rows, the box is only taken as it is drawn: a draft's further lines are
+    // indented or blank (a paragraph break), and its last line is not blank. A submitted
+    // prompt in the transcript is followed by agy's column-0 `○`/`●` rows or by the blank line
+    // before the next box, so a box whose own `>` line was lost never borrows the prompt of
+    // the turn above.
+    if walked
+        && (rest.iter().any(|l| !l.trim().is_empty() && !l.starts_with(char::is_whitespace))
+            || rest.last().is_some_and(|l| l.trim().is_empty()))
+    {
+        return None;
+    }
+    let first = if first.trim_end() == ">" {
+        ""
+    } else {
+        first.strip_prefix("> ")?
+    };
+    Some((first, rest))
+}
+
+const FOOTER_ROWS: usize = 15;
+const MENU_HINT: &str = "↑/↓ Navigate · enter Select · tab Complete";
+
+/// Index below the last rule of the menu's cancel row. Only the footer has
+/// a distance limit. The results and wrapped hint can fill the visible area
+/// between the box and that row.
+fn menu_cancel(lines: &[String], bottom: usize) -> Option<usize> {
+    let below = &lines[bottom + 1..];
+    let cancel = tui::rfind(below, |l| l.starts_with("esc to cancel"))?;
+    if below.len() - cancel > FOOTER_ROWS { return None }
+    let above = &below[..cancel];
+    let start = tui::rfind(above, |l| l.trim_start().starts_with("↑/↓"))?;
+    let rows = above[start..].iter().map(String::as_str);
+    if !tui::hint_lines(rows.clone(), MENU_HINT) && !tui::hint_lines(rows, "↑/↓ Navigate · enter Select") {
+        return None;
+    }
+    // The navigation hint alone can survive a partial redraw of a running turn.
+    let candidate = above[..start].iter().any(|l| l.trim_start_matches([' ', '>']).starts_with('/'));
+    let draft = composer_rows(lines, bottom).is_some_and(|(first, _)| first.trim_start().starts_with('/'));
+    (candidate || draft).then_some(cancel)
+}
+
 /// agy's footer says it works: `esc to cancel` (or `esc to interrupt`) heads a line, in column 0,
 /// below the last solid rule (under the input box and any status rows), within the last 15 lines.
 /// Only there: a prompt in the box that mentions it ("The UI says esc to cancel") is indented
 /// under its `> ` and above that rule, and read as working it took itself back out forever.
+/// agy's command menu (a typed slash command) ends with its own `esc to cancel` line, right under
+/// `↑/↓ Navigate · enter Select · tab Complete`: that one closes the menu and says nothing about a
+/// turn (#95: read as working, a queued `/exit` was taken back until the queue stopped).
 fn working_footer(lines: &[String]) -> bool {
-    let below = tui::rfind(lines, tui::is_solid_rule).map_or(0, |i| i + 1);
-    lines[below..].iter().rev().take(15).any(|l| WORKING.iter().any(|hint| l.starts_with(hint)))
+    let bottom = tui::rfind(lines, tui::is_solid_rule);
+    let menu = bottom.and_then(|i| menu_cancel(lines, i));
+    let tail = &lines[bottom.map_or(0, |i| i + 1)..];
+    tail.iter().enumerate().rev().take(FOOTER_ROWS).any(|(i, line)| {
+        Some(i) != menu && WORKING.iter().any(|hint| line.starts_with(hint))
+    })
 }
 
 // The composer and modal content are separated from past turns by a solid rule.
@@ -618,43 +676,20 @@ impl Adapter for AntigravityAdapter {
         let under = lines.get(bottom + 1).map(String::as_str);
         let status_only = under.filter(|l| {
             let t = l.trim_start();
-            l.len() > t.len() && t.split(" · ").count() >= 2
+            // Even a single surviving fragment like "Select · tab Complete" is indented.
+            l.len() > t.len() && t.contains(" · ") && !MENU_HINT.contains(t)
         });
         let working = under.and_then(|l| WORKING.iter().find_map(|hint| l.strip_prefix(hint)))
             .filter(|rest| rest.split(" · ").count() >= 2);
         // A typed slash command opens agy's command menu under the box instead.
-        let menu = lines[bottom + 1..].iter().take(12).any(|l| l.contains("enter Select"))
-            && lines.get(bottom + 1).is_some_and(|l| l.trim_start_matches([' ', '>']).starts_with('/'));
-        let footer = lines[bottom + 1..]
+        let below = &lines[bottom + 1..];
+        let footer = below
             .iter()
             .find_map(|l| l.trim_start().strip_prefix("? for shortcuts"))
             .or(status_only)
             .or(working)
-            .or(menu.then_some(""))?;
-        let (top, bottom, walked) = composer_rules(lines, bottom)?;
-        // Muster's copy of the screen can lose the box's top border (24 Nov: agy redrew a wrapped
-        // line with a file link over it). The border found is then an older one, above an earlier
-        // prompt in the transcript, and that prompt and its answer read as unsent text that held
-        // the queue for hours. The box starts at its last prompt line, `>` in column 0: a draft's
-        // further lines are indented, and so is everything agy prints between prompts.
-        let start = (top + 1..bottom).rev().find(|&i| lines[i].starts_with('>')).unwrap_or(top + 1);
-        let (first, rest) = lines[start..bottom].split_first()?;
-        // Above status rows, the box is only taken as it is drawn: a draft's further lines are
-        // indented or blank (a paragraph break), and its last line is not blank. A submitted
-        // prompt in the transcript is followed by agy's column-0 `○`/`●` rows or by the blank line
-        // before the next box, so a box whose own `>` line was lost never borrows the prompt of
-        // the turn above.
-        if walked
-            && (rest.iter().any(|l| !l.trim().is_empty() && !l.starts_with(char::is_whitespace))
-                || rest.last().is_some_and(|l| l.trim().is_empty()))
-        {
-            return None;
-        }
-        let first = if first.trim_end() == ">" {
-            ""
-        } else {
-            first.strip_prefix("> ")?
-        };
+            .or_else(|| menu_cancel(lines, bottom).map(|_| ""))?;
+        let (first, rest) = composer_rows(lines, bottom)?;
         let text = std::iter::once(first)
             .chain(rest.iter().map(|s| s.trim_end()))
             .collect::<Vec<_>>()
@@ -830,6 +865,69 @@ mod tests {
             );
         }
         assert_eq!(AntigravityAdapter.interrupt_bytes(), [0x1b]);
+    }
+
+    #[test]
+    fn a_slash_menu_hint_alone_cannot_hide_a_working_turn_or_identify_the_box() {
+        let rule = "─".repeat(34);
+        for hint in [
+            "  ↑/↓ Navigate · enter Select · tab Complete",
+            "  ↑/↓ Navigate · enter Select ·\n  tab Complete",
+            "  ↑/↓ Navigate · enter\n  Select · tab Complete",
+            "  Select · tab Complete",
+        ] {
+            for draft in ["> ordinary draft", ">"] {
+                let mut screen = snap(&format!("{rule}\n{draft}\n{rule}\n{hint}\nesc to cancel"));
+                screen.cols = 34;
+                assert!(working_footer(&screen.lines), "{draft}, {hint}");
+                assert_eq!(AntigravityAdapter.composer_text(&screen), None, "{draft}, {hint}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_slash_menu_needs_a_visible_command_in_the_box_or_results() {
+        let rule = "─".repeat(34);
+        let hint = "  ↑/↓ Navigate · enter Select ·\n  tab Complete\nesc to cancel";
+        for (draft, results) in [("/exit", ""), ("", "  /exit  Exit the CLI\n")] {
+            let screen = snap(&format!("{rule}\n> {draft}\n{rule}\n{results}{hint}"));
+            assert!(!working_footer(&screen.lines));
+            assert_eq!(AntigravityAdapter.composer_text(&screen).as_deref(), Some(draft));
+        }
+    }
+
+    #[test]
+    fn a_long_slash_menu_can_wrap_between_enter_and_select() {
+        let rule = "─".repeat(34);
+        let results = "  another result row\n".repeat(8);
+        let hint = "  ↑/↓ Navigate · enter\n  Select · tab Complete\nesc to cancel";
+        let mut screen = snap(&format!("{rule}\n> /exit\n{rule}\n> /exit  Exit the CLI\n{results}\n{hint}"));
+        screen.cols = 34;
+        assert!(!working_footer(&screen.lines));
+        assert_eq!(AntigravityAdapter.composer_text(&screen).as_deref(), Some("/exit"));
+    }
+
+    #[test]
+    fn wrapped_slash_menu_hint_must_end_at_the_cancel_line() {
+        let menu = include_str!("fixtures/antigravity_slash_menu_34_cols.txt");
+        let hint = "  ↑/↓ Navigate · enter Select ·\n  tab Complete";
+        for wrapped in [
+            "  ↑/↓ Navigate ·\n  enter Select · tab Complete",
+            "  ↑/↓ Navigate · enter\n  Select · tab Complete",
+            "  ↑/↓ Navigate · enter Select · tab Comp\n  lete",
+        ] {
+            let mut screen = snap(&menu.replace(hint, wrapped));
+            screen.cols = 40;
+            assert!(!working_footer(&screen.lines), "{wrapped}");
+            assert_eq!(AntigravityAdapter.composer_text(&screen).as_deref(), Some("/exit"), "{wrapped}");
+        }
+        for other in [
+            menu.replace("enter Select", "enter Pick"),
+            menu.replace("esc to cancel", "esc to interrupt"),
+            menu.replace("esc to cancel", "  unrelated row\nesc to cancel"),
+        ] {
+            assert!(working_footer(&snap(&other).lines), "{other}");
+        }
     }
 
     #[test]

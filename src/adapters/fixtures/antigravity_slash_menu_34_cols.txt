@@ -1,0 +1,8 @@
+──────────────────────────────────
+> /exit
+──────────────────────────────────
+> /exit  Exit the CLI
+
+  ↑/↓ Navigate · enter Select ·
+  tab Complete
+esc to cancel

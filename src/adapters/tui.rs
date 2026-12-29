@@ -140,8 +140,12 @@ pub fn is_solid_rule(line: &str) -> bool {
 pub fn full_hint(text: &str, hint: &str, cols: u16) -> bool {
     if text == hint { return true }
     if !text.contains('\n') || hint.len() + 2 <= usize::from(cols) { return false }
-    let mut left = hint;
-    for line in text.lines() {
+    hint_lines(text.lines(), hint)
+}
+
+/// Match a complete hint across consecutive rows, allowing a wrap even inside a word.
+pub fn hint_lines<'a>(lines: impl IntoIterator<Item = &'a str>, mut left: &str) -> bool {
+    for line in lines {
         let line = line.trim_start();
         if line.is_empty() { return false }
         let Some(rest) = left.strip_prefix(line) else { return false };

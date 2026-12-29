@@ -58,19 +58,21 @@ export function useTabStrip(order: TabOrder, dragging: boolean) {
   useLayoutEffect(() => {
     // A drop into another pane also removes a tab from this one.
     previous.current = dragging ? null : order;
-    const el = tabsRef.current!;
+    const el = tabsRef.current;
+    if (!el) return;
     if (saved) {
       el.style.width = saved.width + "px";
       el.style.paddingLeft = saved.leading + "px";
       el.style.setProperty("--tab-tail", saved.trailing + "px");
       saved.slots.forEach((r, i) => {
-        (el.children[i] as HTMLElement).style.flex = `0 0 ${r.width}px`;
+        const tab = el.children[i] as HTMLElement | undefined;
+        if (tab) tab.style.flex = `0 0 ${r.width}px`;
       });
       el.scrollLeft = saved.scroll;
       clearTimeout(held.current?.timer);
       // Keep the close button under a stationary pointer. Alt+W with the
       // pointer elsewhere has no pointerleave, so settle after a pause.
-      const timer = el.parentElement!.matches(":hover") ? 0 : setTimeout(() => settle(), 1000);
+      const timer = el.parentElement?.matches(":hover") ? 0 : setTimeout(() => settle(), 1000);
       held.current = { scroll: el.scrollLeft, timer };
     } else if (changed || dragging || (held.current && el.querySelector(".confirm, .renaming"))) {
       settle();
@@ -79,8 +81,9 @@ export function useTabStrip(order: TabOrder, dragging: boolean) {
   });
 
   useLayoutEffect(() => {
-    const el = tabsRef.current!;
-    const strip = el.parentElement!;
+    const el = tabsRef.current;
+    const strip = el?.parentElement;
+    if (!el || !strip) return;
     let width = strip.clientWidth;
     const ro = new ResizeObserver(() => {
       if (width !== strip.clientWidth) settle();
@@ -89,20 +92,25 @@ export function useTabStrip(order: TabOrder, dragging: boolean) {
     });
     ro.observe(strip);
     ro.observe(el);
-    return () => {
-      ro.disconnect();
-      clearTimeout(held.current?.timer);
-    };
+    return () => ro.disconnect();
+  }, []);
+
+  // Holding the slots can move scrollLeft, which queues a scroll event for the next
+  // frame. If the strip unmounts first (a channel switch), the browser still sends
+  // that event to the detached element, so drop the hold along with its timer.
+  useLayoutEffect(() => () => {
+    clearTimeout(held.current?.timer);
+    held.current = null;
   }, []);
 
   useLayoutEffect(() => {
-    if (!held.current) reveal(tabsRef.current!);
+    if (!held.current && tabsRef.current) reveal(tabsRef.current);
   }, [order.active, order.tabs.length, overflow]);
 
   const onWheel = (e: WheelEvent) => {
     settle(false);
-    const el = tabsRef.current!;
-    if (el.scrollWidth <= el.clientWidth) return;
+    const el = tabsRef.current;
+    if (!el || el.scrollWidth <= el.clientWidth) return;
     // Vertical wheels scroll the strip sideways.
     if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
       e.preventDefault();
@@ -110,7 +118,8 @@ export function useTabStrip(order: TabOrder, dragging: boolean) {
     }
   };
   const onScroll = () => {
-    if (held.current && tabsRef.current!.scrollLeft !== held.current.scroll) settle(false);
+    const el = tabsRef.current;
+    if (el && held.current && el.scrollLeft !== held.current.scroll) settle(false);
   };
   return { tabsRef, overflow, onWheel, onScroll, onPointerLeave: () => settle() };
 }

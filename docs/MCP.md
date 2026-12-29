@@ -1982,8 +1982,9 @@ for example `MUSTER_MCP_ALLOW_SHELL=1 muster daemon`. The daemon logs a warning 
 either is on. Agents can see the current setting in `whoami`'s `policy`.
 
 `spawn_session` calls run one at a time, so parallel requests can't overshoot the limits.
-If `spawn_session` created a new channel and the spawn then fails, the channel (and its
-worktree) is archived again.
+If a launch fails in an existing channel, the channel stays open. If `spawn_session` created
+a channel for the failed launch, Muster archives it and attempts to remove its worktree
+only if the channel still has no sessions, panels, notes or saved layout.
 Spawn limits apply to MCP spawns only. Humans can start any number of sessions from the UI.
 
 MCP guard state is durable application state. Rate-limit reservations are saved before

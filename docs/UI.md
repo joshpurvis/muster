@@ -818,8 +818,8 @@ dialog has it, then Cancel and one primary button.
   Claude profile chosen here, opens as a tab in that channel's own folder and layout, so
   sessions on different accounts share one channel. A different name, or permissions other
   than that channel's (it says so), still create a separate channel; joining never changes a
-  session's permissions. Channels with no sessions are not joined, because a failed start
-  there would close them. Picking a folder from the switcher follows the same rule. Ctrl+Shift+N skips the dialog (see Worktrees). It has no model choice, so
+  session's permissions. Channels with no sessions are skipped. Picking a folder from the
+  switcher follows the same rule. Ctrl+Shift+N skips the dialog (see Worktrees). It has no model choice, so
   no provider choice either: running on OpenRouter is a named agent's setting (below).
 - **Rename window…** (palette, `⋯`, the window chip): a small dialog; the title follows.
 - **Switch window…** (palette, `⋯`, the window chip): see "Windows".

@@ -31,7 +31,7 @@ export interface FolderJoin {
   anyPermissions?: boolean;
   /** Preferred among several matches (the selected channel). */
   prefer?: number | null;
-  /** Whether a channel has sessions: a failed start in a channel without any archives it. */
+  /** Only join channels that already have sessions. */
   live?: (id: number) => boolean;
 }
 

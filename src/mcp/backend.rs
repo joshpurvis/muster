@@ -249,7 +249,8 @@ impl Backend for HubBackend {
         self.0.remove_session(id)
     }
     async fn archive_channel(&self, id: ChannelId, remove_worktree: bool) -> anyhow::Result<()> {
-        self.0.archive_channel(id, remove_worktree).await
+        anyhow::ensure!(self.0.rollback_new_channel(id, remove_worktree).await?, "channel {id} is no longer unused");
+        Ok(())
     }
     fn agents(&self) -> Vec<Agent> {
         self.0.agents().list()

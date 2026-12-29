@@ -3844,6 +3844,17 @@ impl Store {
         Ok(())
     }
 
+    /// A failed first launch may only roll back a channel that is still unused.
+    pub fn archive_unused_channel(&self, id: ChannelId) -> anyhow::Result<bool> {
+        Ok(self.conn.lock().execute(
+            "UPDATE channels SET archived=1 WHERE id=?1 AND archived=0 AND layout IS NULL
+             AND NOT EXISTS (SELECT 1 FROM sessions WHERE channel_id=?1)
+             AND NOT EXISTS (SELECT 1 FROM panels WHERE channel_id=?1)
+             AND NOT EXISTS (SELECT 1 FROM notes WHERE channel_id=?1)",
+            [id],
+        )? == 1)
+    }
+
     /// Forget a channel row (only for one that never went live: a failed create).
     pub fn delete_channel(&self, id: ChannelId) -> anyhow::Result<()> {
         self.conn.lock().execute("DELETE FROM channels WHERE id = ?1", [id])?;

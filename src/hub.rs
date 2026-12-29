@@ -3396,9 +3396,7 @@ impl Hub {
         Ok(ch)
     }
 
-    /// Kills and removes the channel's sessions, marks it archived, optionally removes the
-    /// worktree (the branch is kept).
-    pub async fn archive_channel(self: &Arc<Self>, id: ChannelId, remove_worktree: bool) -> anyhow::Result<()> {
+    fn check_archive_worktree(&self, id: ChannelId, remove_worktree: bool) -> anyhow::Result<()> {
         if remove_worktree
             && let Some(ch) = self.channel(id).filter(|c| c.owns_worktree)
             && let Some(user) = self.worktree_user(&ch)
@@ -3409,6 +3407,32 @@ impl Hub {
                 user
             );
         }
+        Ok(())
+    }
+
+    /// Only for a caller that created this channel for a failed launch. The channel was
+    /// already visible, so someone may have started using it while the launch was pending.
+    pub(crate) async fn rollback_new_channel(self: &Arc<Self>, id: ChannelId, remove_worktree: bool) -> anyhow::Result<bool> {
+        self.check_archive_worktree(id, remove_worktree)?;
+        let ch = {
+            // Serialize with the final channel checks in panel and note writes, then with
+            // session starts and moves. Never remove sessions or panels during rollback.
+            let _panels = self.panels.operations.lock();
+            let _notes = self.notes.lock.lock();
+            let mut g = self.inner.lock();
+            let Some(ch) = g.channels.get_mut(&id).filter(|c| !c.archived) else { return Ok(false) };
+            if !self.store.archive_unused_channel(id)? { return Ok(false) }
+            ch.archived = true;
+            ch.clone()
+        };
+        self.finish_archive(ch, &[], remove_worktree).await;
+        Ok(true)
+    }
+
+    /// Kills and removes the channel's sessions, marks it archived, optionally removes the
+    /// worktree (the branch is kept).
+    pub async fn archive_channel(self: &Arc<Self>, id: ChannelId, remove_worktree: bool) -> anyhow::Result<()> {
+        self.check_archive_worktree(id, remove_worktree)?;
         let ch = self.update_channel(id, false, |c| c.archived = true)?;
         let sids: Vec<SessionId> = self
             .inner
@@ -3430,6 +3454,12 @@ impl Hub {
             return Err(error.context(format!("channel {id} was not archived")));
         }
         crate::panels::archive(self, id)?;
+        self.finish_archive(ch, &sids, remove_worktree).await;
+        Ok(())
+    }
+
+    async fn finish_archive(self: &Arc<Self>, ch: Channel, sids: &[SessionId], remove_worktree: bool) {
+        let id = ch.id;
         self.emit(ServerEvent::ChannelRemoved { id });
         if let Some(wid) = ch.window_id {
             let mut events = Vec::new();
@@ -3480,7 +3510,6 @@ impl Hub {
                 }
             }
         }
-        Ok(())
     }
 
     /// A running session outside `ch` whose cwd is inside `ch`'s worktree (it moved out of `ch`,
@@ -3796,6 +3825,8 @@ impl Hub {
                 Err(e.context(SpawnRetained(id)))
             }
             Err(e) => {
+                // Roll back only this session. As in remove_session, a channel outlives its
+                // last terminal. Only the caller knows if it created a channel for this launch.
                 if let Some(agent) = req.agent_id.filter(|_| self.agents.by_session(id).is_some()) {
                     let _ = self.agents.link_session(&self.store, agent, None);
                 }
@@ -3804,11 +3835,6 @@ impl Hub {
                 let _ = self.store.delete_session(id);
                 let _ = std::fs::remove_dir_all(paths::session_dir(id));
                 self.emit(ServerEvent::SessionRemoved { id });
-                // Its task's last other session may have been removed while this start was
-                // pending (that removal kept the task open for it): close it now if empty.
-                if let Err(err) = self.archive_if_empty(ch.id) {
-                    tracing::warn!(channel = ch.id, "closing an emptied task: {err}");
-                }
                 Err(e)
             }
         }
@@ -8887,6 +8913,75 @@ mod tests {
         assert_eq!(hub.cache_cold(1, i64::MAX), None);
     }
 
+    // Run with private settings and session directories without changing other tests' environment.
+    fn run_codex_guard_test(home: &Path, source: Option<&std::ffi::OsStr>) {
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        child.args(["--exact", std::thread::current().name().unwrap()])
+            .env_clear().env("HOME", home).env("TMPDIR", home).env("MUSTER_TEST_CODEX_HOME", home)
+            .env("MUSTER_RUNTIME_DIR", home.join("run"))
+            .env("MUSTER_DATA_DIR", home.join("data")).env("MUSTER_PORT", "0");
+        if let Some(source) = source { child.env("MUSTER_CODEX_GUARDS", source); }
+        let output = child.output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+    }
+
+    #[tokio::test]
+    async fn refused_codex_launch_keeps_the_panel_and_channel_for_retry() {
+        use crate::panels;
+        use serde_json::json;
+        use std::fs;
+
+        let Some(home) = std::env::var_os("MUSTER_TEST_CODEX_HOME") else {
+            let temp = tempfile::tempdir().unwrap();
+            run_codex_guard_test(temp.path(), Some(temp.path().join("settings.json").as_os_str()));
+            return;
+        };
+        let settings = PathBuf::from(home).join("settings.json");
+        let (host, cwd, received) = crate::terminal::testing::serving_host("panel-retry");
+        received.launches.store(true, std::sync::atomic::Ordering::SeqCst);
+        let hub = fixture_with(Some(host), |store| store.delete_session(2).unwrap());
+        hub.update_channel(1, false, |c| c.cwd = cwd.to_string_lossy().into_owned()).unwrap();
+        let id = panels::open(&hub, 1, panels::Open {
+            title: "Plan".into(), app: "markdown".into(), data: Some(json!({"markdown": "# Plan"})),
+            html: None, html_path: None, csp: None, kit: None, notify_on_close: None,
+        }).unwrap();
+        let snapshot = || {
+            let dir = panels::dir(&hub, id);
+            (json!(hub.store.load_panels().unwrap()), fs::read(dir.join("app-1.html")).unwrap(),
+                fs::read(dir.join("data-1.json")).unwrap())
+        };
+        let before = snapshot();
+        hub.remove_session(1).unwrap();
+        let check_panel = || {
+            assert!(!hub.channel(1).unwrap().archived);
+            assert!(!hub.store.load_channels().unwrap()[0].archived);
+            assert_eq!(snapshot(), before);
+        };
+        check_panel();
+        assert!(hub.sessions().is_empty());
+
+        let req: SpawnSession = serde_json::from_value(json!({"channel_id": 1, "kind": "codex"})).unwrap();
+        let hooks = vec![json!({"type": "command", "command": "check"}); 33];
+        let excessive = json!({"hooks": {"PreToolUse": [{"hooks": hooks}]}});
+        for (contents, expected) in [
+            ("{".to_string(), "could not read Codex guard settings"),
+            (excessive.to_string(), "more than 32 Codex PreToolUse guards"),
+        ] {
+            fs::write(&settings, contents).unwrap();
+            let error = hub.spawn_session(req.clone()).await.unwrap_err();
+            assert!(error.to_string().contains(expected), "{error:#}");
+            assert!(received.spawns.lock().is_empty());
+            assert!(hub.sessions().is_empty() && hub.store.load_sessions().unwrap().is_empty());
+            check_panel();
+        }
+
+        fs::write(&settings, "{}").unwrap();
+        let retry = hub.spawn_session(req).await.unwrap();
+        assert_eq!(retry.channel_id, 1);
+        assert_eq!(received.spawns.lock().len(), 1);
+        check_panel();
+    }
+
     #[test]
     fn codex_guard_launch_uses_only_the_selected_settings() {
         use std::fs;
@@ -8896,14 +8991,7 @@ mod tests {
             let settings = temp.path().join("custom.json");
             fs::write(&settings, r#"{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"command":"check"}]}],"Stop":[{"hooks":[{"command":"finish"}]}]}}"#).unwrap();
             for source in [None, Some(settings.as_os_str()), Some(std::ffi::OsStr::new("off"))] {
-                let mut child = std::process::Command::new(std::env::current_exe().unwrap());
-                child.args(["--exact", std::thread::current().name().unwrap()])
-                    .env_clear().env("HOME", temp.path()).env("MUSTER_TEST_CODEX_HOME", temp.path())
-                    .env("MUSTER_RUNTIME_DIR", temp.path().join("run"))
-                    .env("MUSTER_DATA_DIR", temp.path().join("data")).env("MUSTER_PORT", "0");
-                if let Some(source) = source { child.env("MUSTER_CODEX_GUARDS", source); }
-                let output = child.output().unwrap();
-                assert!(output.status.success(), "{output:?}");
+                run_codex_guard_test(temp.path(), source);
             }
             return;
         };

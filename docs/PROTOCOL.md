@@ -147,7 +147,7 @@ All ids are numbers. Types (`Workspace`, `Channel`, `SessionInfo`, `Event`) are 
 | `channel.create` | `CreateChannel` (src/hub.rs): `{workspace_id, name? , worktree? = false, base?, agent?, prompt?, extra_args?: string[], permissions?: Permissions, window_id?, cols? = 120, rows? = 32, from_session?, account_profile?}` | `Channel` (plus sessions arrive via `session_upserted`). No `name` (or blank) = auto-named (see Windows, tabs and naming). `extra_args` (alias `args`) go to the first agent's CLI after the permission flags, as `session.spawn`'s `extra_args` do, and are kept for that session's restarts; they need `agent` (else an error). `window_id` must name an existing window (else an error); without it, see "Where new channels go". `cols`/`rows` size the first agent's terminal. `from_session` (`muster new` passes `$MUSTER_SESSION_ID`): the first session starts with that session's provenance one hop on (docs/MCP.md "Agents"), and a Claude agent is refused while it is on a non-human chain. `permissions` uses [Muster's channel permission defaults](#channel-permissions) when omitted. The first session is shown in the channel's window. |
 | `channel.rename` | `{id, name}` | `Channel` (sets `auto_named: false`; renames a muster-owned worktree branch without upstream to `muster/<slug>`) |
 | `channel.archive` | `{id, remove_worktree: bool}` | `{}` (kills sessions; emits `channel_removed`). With `remove_worktree`, refused (error, nothing closed) while a running or starting session in another channel has its cwd inside this worktree (it was moved out, see `session.move`); if one moves out while the close runs, the worktree is kept and a notice says why. From that re-check until the delete finishes, the directory is reserved: starting or restarting a session whose cwd is inside it fails. |
-| `channel.close_if_empty` | `{id}` | `{closed: bool}`. Archives the channel (keeping any worktree) only if it has no sessions, checked and marked in one step, so a session spawned or moved into it meanwhile is never closed with it. |
+| `channel.close_if_empty` | `{id, failed_launch? = false}` | `{closed: bool}`. Archives the channel (keeping any worktree) only if it has no sessions, checked and marked in one step. Set `failed_launch` only when cleaning up a channel created for a failed first launch. This also keeps the channel open if it has panels, notes or a saved channel layout. |
 | `channel.set_permissions` | `{id, permissions: {codex_sandbox, claude_mode, antigravity_mode?}}` (first two required) | `Channel` (emits `channel_upserted`). Human only: the MCP server has no way to call it. Applies to sessions started or restarted afterwards; running sessions keep the permissions they started with. |
 | `channel.set_layout` | `{id, layout}` | `{}` (opaque JSON; no event echo to avoid fights) |
 | `channel.mark_read` | `{id, at?}` | `{}` (`last_read_at` = max(current, `at` or now); `at` is capped at now) |
@@ -1453,9 +1453,9 @@ legacy Questions and PR pins and collapses empty splits. Open detail tabs use
 - `window.claim` without an id takes the lowest-id unheld window with sessions, open panels
   or non-archived channels, including channels whose last terminal was closed; a released window is deleted only when it has no sessions and no
   non-archived channels (also at daemon start, for every window).
-- Removing a channel's last session (`session.remove`) leaves the channel open, along with
-  its panels and notes. `channel.close_if_empty` remains explicit cleanup, for example after a
-  failed launch. `channel.archive` closes the channel and all sessions and removes its panels;
+- Removing a channel's last session (`session.remove`) or failing to start a new session
+  (`session.spawn`) leaves the channel open, along with its panels and notes.
+  `channel.archive` closes the channel and all sessions and removes its panels;
   notes remain accessible through Notes. While sessions remain, the channel's default window
   follows them as above; after the last one is removed, it retains its current default window.
 - `session.move` (between channels) doesn't change the session's window.

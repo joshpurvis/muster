@@ -2640,6 +2640,8 @@ async function handle(method: string, p: any, ws?: WebSocket): Promise<unknown> 
       if (!c || c.archived || [...sessions.values()].some((s) => s.channel_id === c.id)) {
         return { closed: false };
       }
+      if (p.failed_launch && (c.layout != null || [...panels.values()].some((r) => r.panel.channel_id === c.id)
+        || [...notes.values()].some((n) => n.channel_id === c.id))) return { closed: false };
       await handle("channel.archive", { id: c.id });
       return { closed: true };
     }

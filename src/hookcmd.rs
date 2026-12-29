@@ -85,41 +85,69 @@ fn run_to(agent: &str, event: &str, payload_arg: Option<String>, out: &mut impl 
 }
 
 fn run_inner(agent: &str, event: &str, payload_arg: Option<String>, out: &mut impl Write) -> i32 {
-    use crate::guards::codex;
-    // Include stdin and the bounded inbox/HTTP wait in the same budget.
-    let deadline = (agent == "codex" && matches!(event, "PreToolUse" | "Stop"))
-        .then(|| std::time::Instant::now() + codex::BUDGET);
-    let transport = std::env::var("MUSTER_URL").ok().filter(|s| !s.is_empty()).zip(session_token());
-    if !valid_name(event) || (transport.is_none() && deadline.is_none()) {
+    if agent == "codex" && matches!(event, "PreToolUse" | "Stop") {
+        return guarded_codex(event, payload_arg, out);
+    }
+    let (Ok(url), Some(token)) = (std::env::var("MUSTER_URL"), session_token()) else {
+        return 0;
+    };
+    if !valid_name(event) || url.is_empty() || token.is_empty() {
         return 0;
     }
-    let raw = payload_arg.map(String::into_bytes).unwrap_or_else(read_stdin);
-    let code = if let Some((url, token)) = transport {
-        // Antigravity's context and plan quota go together, beside the state (src/antigravity_usage.rs).
-        let usage = (agent == "antigravity" && event == "state")
-            .then(|| {
-                let id: crate::model::SessionId = std::env::var("MUSTER_SESSION_ID").ok()?.parse().ok()?;
-                let last = crate::paths::session_dir(id).join(crate::antigravity_usage::LAST_REPORT);
-                antigravity_usage(&url, &token, &raw, last)
-            })
-            .flatten();
-        let code = forward(agent, event, url, token, &raw, out);
-        if let Some(usage) = usage {
-            let _ = usage.recv_timeout(USAGE_WAIT);
-        }
-        code
-    } else {
-        0
+    let raw = match payload_arg {
+        Some(p) => p.into_bytes(),
+        None => read_stdin(),
     };
-    // Check the full input, independent of forwarding or its log-size limits.
-    if let Some(until) = deadline {
-        let dir = std::env::var("MUSTER_SESSION_ID").ok().and_then(|s| s.parse().ok()).map(crate::paths::session_dir);
-        let required = std::env::var(codex::REQUIRED).as_deref() == Ok("1");
-        if let Some(answer) = codex::decide(dir.as_deref(), required, event, &raw, until) {
-            let _ = writeln!(out, "{answer}").and_then(|()| out.flush());
-        }
+    // Antigravity's context and plan quota go together, beside the state (src/antigravity_usage.rs).
+    let usage = (agent == "antigravity" && event == "state")
+        .then(|| {
+            let id: crate::model::SessionId = std::env::var("MUSTER_SESSION_ID").ok()?.parse().ok()?;
+            let last = crate::paths::session_dir(id).join(crate::antigravity_usage::LAST_REPORT);
+            antigravity_usage(&url, &token, &raw, last)
+        })
+        .flatten();
+    let code = forward(agent, event, url, token, &raw, out);
+    if let Some(usage) = usage {
+        let _ = usage.recv_timeout(USAGE_WAIT);
     }
     code
+}
+
+/// Codex waits ten seconds for the process to exit. Bound the entire guard
+/// phase (including preparation and cleanup), then spend only remaining time
+/// on best-effort telemetry, including token lookup and payload truncation.
+fn guarded_codex(event: &str, payload_arg: Option<String>, out: &mut impl Write) -> i32 {
+    use crate::guards::codex;
+    use std::time::Instant;
+    let start = Instant::now();
+    let raw = std::sync::Arc::new(payload_arg.map(String::into_bytes).unwrap_or_else(read_stdin));
+    let decision = codex::evaluate(event, &raw, start + codex::BUDGET);
+    if let Some(answer) = &decision {
+        let _ = writeln!(out, "{answer}").and_then(|()| out.flush());
+    }
+    let until = (start + Duration::from_millis(9250)).min(Instant::now() + OVERALL);
+    let event = event.to_owned();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let _ = std::thread::Builder::new().spawn(move || {
+        let (Ok(url), Some(token)) = (std::env::var("MUSTER_URL"), session_token()) else { return };
+        if url.is_empty() { return }
+        let observation;
+        let body = if event == "Stop" && decision.is_some() {
+            // Keep the observation, never the rejected reply, in the durable inbox.
+            let mut payload = serde_json::from_slice::<serde_json::Map<String, serde_json::Value>>(&raw)
+                .unwrap_or_default();
+            payload.remove("last_assistant_message");
+            payload.insert("guard_blocked".into(), true.into());
+            observation = serde_json::Value::Object(payload).to_string();
+            observation.as_bytes()
+        } else {
+            raw.as_slice()
+        };
+        forward("codex", &event, url, token, body, &mut std::io::sink());
+        let _ = tx.send(());
+    });
+    let _ = rx.recv_timeout(until.saturating_duration_since(Instant::now()));
+    0
 }
 
 /// How long the title callback still waits for its quota report once the state is handled.
@@ -164,7 +192,7 @@ pub(crate) fn forward(agent: &str, event: &str, url: String, token: String, raw:
     if let Some(path) = std::env::var_os("MUSTER_HOOK_DB") {
         let (tx, rx) = std::sync::mpsc::channel();
         let event = event.to_string();
-        std::thread::spawn(move || {
+        let _ = std::thread::Builder::new().spawn(move || {
             let saved = crate::hook_inbox::Inbox::open(std::path::Path::new(&path))
                 .and_then(|mut inbox| inbox.enqueue(&token, &event, &body));
             let _ = tx.send(saved);
@@ -183,7 +211,7 @@ pub(crate) fn forward(agent: &str, event: &str, url: String, token: String, raw:
     let (tx, rx) = std::sync::mpsc::channel();
     let path = format!("/hook/{event}");
     let agent = agent.to_string();
-    std::thread::spawn(move || {
+    let _ = std::thread::Builder::new().spawn(move || {
         let _ = tx.send(post(&url, &path, &token, &agent, &body));
     });
     let r = rx
@@ -313,13 +341,10 @@ pub(crate) fn read_stdin() -> Vec<u8> {
         return Vec::new();
     }
     let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = std::io::stdin()
-            .lock()
-            .take(MAX_STDIN as u64)
-            .read_to_end(&mut buf);
-        let _ = tx.send(buf);
+    let _ = std::thread::Builder::new().spawn(move || {
+        if let Some(buf) = crate::paths::read_capped(std::io::stdin().lock(), MAX_STDIN) {
+            let _ = tx.send(buf);
+        }
     });
     rx.recv_timeout(STDIN_WAIT).unwrap_or_default()
 }

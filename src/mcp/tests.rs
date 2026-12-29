@@ -411,15 +411,22 @@ async fn mcp_card_guards() {
 
     // Each child gets its own guard override without changing the parallel test process.
     let Some(root) = std::env::var_os("MUSTER_TEST_CARD_ROOT") else {
-        let dir = tempfile::tempdir().unwrap();
-        for source in [dir.path().join("settings.json"), "off".into()] {
-            let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", std::thread::current().name().unwrap()])
+        for (global, codex) in [
+            ("settings.json", None), ("off", None), ("off", Some("codex.json")),
+            ("settings.json", Some("codex.json")), ("settings.json", Some("off")),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let source = |name: &str| if name == "off" { "off".into() } else { dir.path().join(name) };
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child.args(["--exact", std::thread::current().name().unwrap()])
                 .env("MUSTER_TEST_CARD_ROOT", dir.path())
-                .env("MUSTER_ANTIGRAVITY_GUARDS", source)
+                .env("MUSTER_ANTIGRAVITY_GUARDS", source(global))
+                .env_remove("MUSTER_CODEX_GUARDS")
+                .env("MUSTER_CODEX_HOOKS", "0")
                 .env("MUSTER_TEST_DAEMON_SECRET", "private")
-                .env("DENO_DIR", dir.path().join("deno"))
-                .output().unwrap();
+                .env("DENO_DIR", dir.path().join("deno"));
+            if let Some(name) = codex { child.env("MUSTER_CODEX_GUARDS", source(name)); }
+            let output = child.output().unwrap();
             assert!(output.status.success(), "{output:?}");
         }
         return;
@@ -468,6 +475,26 @@ async fn mcp_card_guards() {
     let seen = cwd.join("input.json");
     let deny = "cat > input.json; echo 'Check the wording' >&2; exit 2";
     let off = std::env::var("MUSTER_ANTIGRAVITY_GUARDS").unwrap() == "off";
+    let over_limit = || {
+        let mut hooks = vec![json!({"command":"exit 0"}); 32];
+        hooks.push(json!({"command":"exit 2"}));
+        json!({"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":hooks}]}}).to_string()
+    };
+    if let Some(path) = std::env::var_os("MUSTER_CODEX_GUARDS").filter(|v| v != "off") {
+        let before = changes();
+        configure("echo global >&2; exit 2");
+        let settings = json!({"hooks":{"PreToolUse":[{"matcher":"mcp__muster__post_card",
+            "hooks":[{"command":"echo codex-only >&2; exit 2"}]}]}});
+        fs::write(&path, settings.to_string()).unwrap();
+        let (text, error) = call_as(&st, "tok", "post_card", calls[2].1.clone()).await;
+        assert!(error && text.contains("codex-only"), "{text}");
+        assert_eq!(text.contains("global"), !off, "{text}");
+        fs::write(&path, over_limit()).unwrap();
+        let (text, error) = call_as(&st, "tok", "post_card", calls[2].1.clone()).await;
+        assert!(error && text.contains("32"), "{text}");
+        assert_eq!(changes(), before);
+        return;
+    }
     if !off {
         let before = changes();
         for invalid in [None, Some("{"), Some(r#"{"hooks":{"PreToolUse":"invalid"}}"#)] {
@@ -478,6 +505,11 @@ async fn mcp_card_guards() {
             assert!(error && text.contains("guard settings"), "{text}");
             assert_eq!(changes(), before);
         }
+
+        fs::write(root.join("settings.json"), over_limit()).unwrap();
+        let (text, error) = call_as(&st, "tok", "post_card", calls[2].1.clone()).await;
+        assert!(error && text.contains("32"), "{text}");
+        assert_eq!(changes(), before);
 
         // Check allowlisted values, the channel folder and removal of arbitrary daemon variables.
         configure(r#"

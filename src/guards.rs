@@ -207,10 +207,11 @@ impl GuardMode {
 }
 
 /// Read without letting a descendant holding a pipe open outlive the hook deadline.
-fn read_pipe(pipe: Option<impl Read + Send + 'static>) -> std::sync::mpsc::Receiver<std::io::Result<(Vec<u8>, bool)>> {
+type Pipe = std::sync::mpsc::Receiver<std::io::Result<(Vec<u8>, bool)>>;
+fn read_pipe(pipe: Option<impl Read + Send + 'static>) -> std::io::Result<Pipe> {
     let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || { let _ = tx.send(capped(pipe)); });
-    rx
+    std::thread::Builder::new().spawn(move || { let _ = tx.send(capped(pipe)); })?;
+    Ok(rx)
 }
 
 /// Run one guard with Claude Code's input on stdin, in `cwd`, for at most its timeout.
@@ -244,12 +245,16 @@ fn run_guard(g: &Guard, input: &[u8], cwd: &Path, mode: GuardMode, until: Option
     };
     let pid = child.id() as i32;
     let (mut stdin, out, err) = (child.stdin.take(), child.stdout.take(), child.stderr.take());
-    let stdout = read_pipe(out);
-    let stderr = read_pipe(err);
     let data = input.to_vec();
-    std::thread::spawn(move || {
+    let writer = std::thread::Builder::new().spawn(move || {
         if let Some(mut w) = stdin.take() { let _ = w.write_all(&data); }
     });
+    let (Ok(_), Ok(stdout), Ok(stderr)) = (writer, read_pipe(out), read_pipe(err)) else {
+        // SAFETY: this guard leads its own process group.
+        unsafe { libc::kill(-pid, libc::SIGKILL) };
+        let _ = child.wait();
+        return mode.failure("could not start a card guard I/O thread");
+    };
     let deadline = Instant::now() + Duration::from_secs(g.timeout_s.clamp(1, MAX_TIMEOUT_S));
     let deadline = until.map_or(deadline, |limit| deadline.min(limit));
     let code = loop {
@@ -305,12 +310,22 @@ pub(crate) fn card_problems(config: &Config, tool: &str, fields: &Value) -> Vec<
 }
 
 /// Direct calls carry the asking agent's fields, including only the patch for update_card.
-pub(crate) fn mcp_card_problems(cwd: &Path, name: &str, args: &Value) -> Vec<String> {
-    let Some((file, explicit)) = settings_file(std::env::var_os("MUSTER_ANTIGRAVITY_GUARDS")) else { return Vec::new() };
-    let Some(guards) = mcp_guards(&file, explicit) else {
-        tracing::warn!(path = %file.display(), "could not read or parse MCP card guard settings");
-        return vec!["could not read or parse card guard settings. Check the settings file and its PreToolUse hooks.".into()];
-    };
+pub(crate) fn mcp_card_problems(kind: crate::model::SessionKind, cwd: &Path, name: &str, args: &Value) -> Vec<String> {
+    // The global backstop remains independent of whether the caller trusts client hooks.
+    // A Codex override can add policy, never turn off a global check.
+    let global = settings_file(std::env::var_os("MUSTER_ANTIGRAVITY_GUARDS"));
+    let codex = std::env::var_os("MUSTER_CODEX_GUARDS")
+        .filter(|_| kind == crate::model::SessionKind::Codex)
+        .and_then(|v| settings_file(Some(v)));
+    let mut guards = Vec::new();
+    let global = global.filter(|(path, _)| codex.as_ref().is_none_or(|(other, _)| other != path));
+    for (file, explicit) in codex.into_iter().chain(global) {
+        let Some(commands) = mcp_guards(&file, explicit).filter(|cmds| guards.len() + cmds.len() <= MAX_GUARDS) else {
+            tracing::warn!(path = %file.display(), "invalid, unreadable or over-limit MCP card guard settings");
+            return vec![format!("Check card guard settings and the limit of {MAX_GUARDS} PreToolUse commands.")];
+        };
+        guards.extend(commands);
+    }
     let config = Config { cwd: cwd.to_string_lossy().into_owned(), guards, ..Default::default() };
     check_card(&config, &format!("mcp__muster__{name}"), args, false)
 }
@@ -318,7 +333,9 @@ pub(crate) fn mcp_card_problems(cwd: &Path, name: &str, args: &Value) -> Vec<Str
 /// Don't let a broken symlink, unreadable file or malformed command list silently disable checks.
 fn mcp_guards(file: &Path, explicit: bool) -> Option<Vec<Guard>> {
     let settings = checked_settings(file, explicit)?;
-    validate_event(&settings, "PreToolUse")?;
+    if validate_event(&settings, "PreToolUse")? > MAX_GUARDS {
+        return None;
+    }
     Some(from_claude_settings(&settings, "PreToolUse"))
 }
 
@@ -369,8 +386,13 @@ fn check_card(config: &Config, tool: &str, fields: &Value, writer: bool) -> Vec<
 
 pub fn run_guards(guards: Vec<&Guard>, input: &[u8], cwd: &Path, mode: GuardMode, until: Option<Instant>) -> Vec<GuardAnswer> {
     std::thread::scope(|s| {
-        let runs: Vec<_> = guards.into_iter().map(|g| s.spawn(move || run_guard(g, input, cwd, mode, until))).collect();
-        runs.into_iter().map(|r| r.join().unwrap_or_else(|_| mode.failure("a card guard stopped unexpectedly"))).collect()
+        let runs: Vec<_> = guards.into_iter().map(|g| {
+            std::thread::Builder::new().spawn_scoped(s, move || run_guard(g, input, cwd, mode, until))
+        }).collect();
+        runs.into_iter().map(|r| match r {
+            Ok(thread) => thread.join().unwrap_or_else(|_| mode.failure("a card guard stopped unexpectedly")),
+            Err(_) => mode.failure("could not start a card guard thread"),
+        }).collect()
     })
 }
 
@@ -380,8 +402,7 @@ pub fn read_config(file: impl AsRef<Path>) -> Option<Config> {
     if !f.metadata().ok()?.is_file() {
         return None;
     }
-    let mut data = Vec::new();
-    f.take(MAX_CONFIG as u64).read_to_end(&mut data).ok()?;
+    let data = crate::paths::read_capped(f, MAX_CONFIG)?;
     let config: Config = serde_json::from_slice(&data).ok()?;
     (config.guards.len() <= MAX_GUARDS && config.stop.len() <= MAX_GUARDS).then_some(config)
 }

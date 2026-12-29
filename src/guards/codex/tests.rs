@@ -205,14 +205,110 @@ fn patch_additions_and_updates_also_reach_claude_file_guards() {
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
-    assert_eq!(seen.len(), 2);
+    assert_eq!(seen.len(), 5);
     assert_eq!(seen[0]["tool_name"], "Write");
     assert_eq!(seen[0]["tool_input"], json!({"file_path":root.join("demo.txt"),"content":"sample\n"}));
-    assert_eq!(seen[1]["tool_name"], "Edit");
+    for (pair, path) in seen[1..].as_chunks::<2>().0.iter().zip(["original.md", "moved.md"]) {
+        assert_eq!(pair[0]["tool_name"], "Edit");
+        assert_eq!(pair[1]["tool_name"], "Write");
+        for call in pair {
+            assert_eq!(call["tool_input"]["file_path"], json!(root.join(path)));
+        }
+    }
     assert_eq!(
-        seen[1]["tool_input"],
+        seen[3]["tool_input"],
         json!({"file_path":root.join("moved.md"),"old_string":"old\n","new_string":"new\n","replace_all":false})
     );
     setup(root, "Write", "echo refused >&2; exit 2", "exit 0");
     assert_eq!(call(root, capture(2)), Some(denied("refused")));
+}
+
+#[test]
+fn a_file_policy_can_refuse_each_path_and_each_hunk() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut patch = capture(2);
+    patch["tool_input"]["command"] = json!(concat!(
+        "*** Begin Patch\n*** Add File: added.md\n+new\n*** Delete File: gone.md\n",
+        "*** Update File: source.md\n*** Move to: target.md\n@@\n-before\n+after\n",
+        "*** Update File: final.md\n@@ first\n-one\n+first\n@@\n-two\n+second\n*** End of File\n*** End Patch"
+    ));
+    for (matcher, needle) in [
+        ("Write", "added.md"),
+        ("Edit", "gone.md"),
+        ("Write", "gone.md"),
+        ("Edit", "source.md"),
+        ("Write", "source.md"),
+        ("Edit", "target.md"),
+        ("Write", "target.md"),
+        ("Edit", r#""new_string":"second\n""#),
+    ] {
+        let script = format!("if grep -Fq '{needle}'; then echo refused >&2; exit 2; fi");
+        setup(root, matcher, &script, "exit 0");
+        assert_eq!(call(root, patch.clone()), Some(denied("refused")), "{matcher} {needle}");
+    }
+    patch["tool_input"]["command"] = json!("*** Begin Patch\n*** Unknown: example\n*** End Patch");
+    assert_eq!(call(root, patch.clone()).unwrap()["hookSpecificOutput"]["permissionDecision"], "deny");
+    setup(root, "Bash", "exit 2", "exit 0");
+    assert_eq!(call(root, patch), None);
+}
+
+// Paired raw 0.180.0 captures. Only redirect the rollout path to the checked-in
+// item_completed lines. The failure messages, ids and paths are verbatim.
+fn action(i: usize) -> Value {
+    serde_json::from_str(include_str!("../../fixtures/codex_0.180.0/action-hooks.jsonl").lines().nth(i).unwrap())
+        .unwrap()
+}
+
+#[test]
+fn agent_alias_covers_plain_and_namespaced_spawns() {
+    let dir = tempfile::tempdir().unwrap();
+    setup(dir.path(), "Agent", r#"if grep -Fq '"tool_name":"Agent"'; then echo refused >&2; exit 2; fi"#, "exit 0");
+    let mut p = action(0);
+    assert_eq!(call(dir.path(), p.clone()), Some(denied("refused")));
+    p["tool_name"] = json!("spawn_agent");
+    assert_eq!(call(dir.path(), p), Some(denied("refused")));
+}
+
+#[test]
+fn captured_file_attempts_and_mcp_results_have_paired_text_outcomes() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut p = action(1);
+    p["transcript_path"] =
+        json!(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/fixtures/codex_0.180.0/actions.jsonl"));
+    let file = stop::prepare(dir.path(), &mut p).unwrap();
+    let blocks: Vec<_> = fs::read_to_string(file.path())
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap()["message"]["content"][0].clone())
+        .collect();
+    assert_eq!(blocks.len(), 14);
+    assert_eq!(blocks[0]["text"], "probe");
+    assert_eq!(blocks[13]["text"], "Finished 5");
+    let mut ids = std::collections::HashSet::new();
+    let mut paths = Vec::new();
+    for [call, result] in blocks[1..13].as_chunks::<2>().0 {
+        assert_eq!(call["type"], "tool_use");
+        assert!(ids.insert(call["id"].as_str().unwrap()));
+        assert_eq!(result["type"], "tool_result");
+        assert_eq!(result["tool_use_id"], call["id"]);
+        let text = result["content"].as_str().unwrap();
+        if call["name"] == "mcp__muster__post_card" {
+            if call["input"]["title"] == "Sample card" {
+                assert_eq!(text, "posted");
+                assert_eq!(result["is_error"], false);
+            } else {
+                assert!(text.ends_with("Example error"));
+                assert_eq!(result["is_error"], true);
+            }
+        } else {
+            let path = Path::new(call["input"]["file_path"].as_str().unwrap());
+            paths.push(path.file_name().unwrap().to_str().unwrap());
+            assert_eq!(call["name"], if path.ends_with("demo.txt") { "Write" } else { "Edit" });
+            assert!(text.starts_with("failed\nFailed to write file"));
+            assert_eq!(result["is_error"], true);
+        }
+    }
+    paths.sort();
+    assert_eq!(paths, ["deleted.txt", "demo.txt", "moved.txt", "old.txt"]);
 }

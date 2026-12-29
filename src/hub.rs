@@ -5230,8 +5230,9 @@ impl Hub {
             let is_agent = self.agents.by_session(entry.info.id).is_some();
             let change = conversation_after_hook(info.kind, entry.conversation.as_deref(), entry.conversation_sure,
                 &entry.extra_args, event, &payload);
-            // A sub-agent's turn ending says nothing about the session's own state.
-            if info.state != AgentState::Exited && !change.child {
+            // Checkpoint and log a refused Stop, without ending the current turn.
+            let blocked = info.kind == SessionKind::Codex && crate::adapters::codex::blocked_stop(event, &payload);
+            if info.state != AgentState::Exited && !change.child && !blocked {
                 let mut update = adapter_for(info.kind).on_hook(event, &payload);
                 let antigravity_status = info.kind == SessionKind::Antigravity && event == "state";
                 // Replayed callbacks count from when the helper captured them.
@@ -5324,7 +5325,7 @@ impl Hub {
             let fx = self.agents.on_hook_session_checkpoint(&self.store, &entry.info, event, &payload,
                 cursor, Some((&info, &runtime)), callback.as_ref(), arrival)?;
             if fx.duplicate { return Ok(()) }
-            if !change.child && !crate::quiet::subagent_hook(&payload)
+            if !blocked && !change.child && !crate::quiet::subagent_hook(&payload)
                 && (matches!(event, "UserPromptSubmit" | "SessionStart" | "SessionEnd" | "Stop" | "StopFailure")
                     || runtime.conversation != entry.conversation)
             {
@@ -5723,6 +5724,9 @@ fn hook_summary(payload: &serde_json::Value) -> serde_json::Value {
         "type",
     ];
     let mut out = serde_json::Map::new();
+    if payload["guard_blocked"] == true {
+        out.insert("guard_blocked".into(), true.into());
+    }
     if let Some(obj) = payload.as_object() {
         for k in KEYS {
             if let Some(v) = obj.get(*k).and_then(|v| v.as_str()) {
@@ -8869,6 +8873,49 @@ mod tests {
         hub.set_state_for_test(2, AgentState::Working);
         assert_eq!(hub.cache_cold(2, now), None);
         assert_eq!(hub.cache_cold(1, i64::MAX), None);
+    }
+
+    #[test]
+    fn codex_guard_launch_uses_only_the_selected_settings() {
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+        let Some(home) = std::env::var_os("MUSTER_TEST_CODEX_HOME") else {
+            let temp = tempfile::tempdir().unwrap();
+            let settings = temp.path().join("custom.json");
+            fs::write(&settings, r#"{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"command":"check"}]}],"Stop":[{"hooks":[{"command":"finish"}]}]}}"#).unwrap();
+            for source in [None, Some(settings.as_os_str()), Some(std::ffi::OsStr::new("off"))] {
+                let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+                child.args(["--exact", std::thread::current().name().unwrap()])
+                    .env_clear().env("HOME", temp.path()).env("MUSTER_TEST_CODEX_HOME", temp.path())
+                    .env("MUSTER_RUNTIME_DIR", temp.path().join("run"))
+                    .env("MUSTER_DATA_DIR", temp.path().join("data")).env("MUSTER_PORT", "0");
+                if let Some(source) = source { child.env("MUSTER_CODEX_GUARDS", source); }
+                let output = child.output().unwrap();
+                assert!(output.status.success(), "{output:?}");
+            }
+            return;
+        };
+        let (host, cwd, received) = crate::terminal::testing::serving_host("codex-guard-launch");
+        received.launches.store(true, std::sync::atomic::Ordering::SeqCst);
+        let hub = fixture(Some(host));
+        hub.set_session_kind(2, SessionKind::Codex, None).unwrap();
+        hub.edit_session_for_test(2, |s| s.cwd = cwd.to_string_lossy().into_owned());
+        let file = paths::session_dir(2).join("codex-guards.json");
+        paths::write_private(&file, b"stale").unwrap();
+        hub.start_process(2, None, None).unwrap();
+        let launches = received.spawns.lock();
+        let env = &launches[0].env;
+        if std::env::var_os("MUSTER_CODEX_GUARDS") == Some(PathBuf::from(home).join("custom.json").into_os_string()) {
+            assert_eq!(env[crate::guards::codex::REQUIRED], "1");
+            let config = crate::guards::read_config(&file).unwrap();
+            assert_eq!(config.cwd, cwd.to_string_lossy());
+            assert_eq!(config.guards[0].command, "check");
+            assert_eq!(config.stop[0].command, "finish");
+            assert_eq!(fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
+        } else {
+            assert_eq!(env[crate::guards::codex::REQUIRED], "0");
+            assert!(!file.exists());
+        }
     }
 
     #[test]

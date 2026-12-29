@@ -110,6 +110,27 @@ fn card_guards_fail_closed_on_spawn_exit_and_timeout() {
 #[test]
 fn mcp_card_guard_pipe_read_errors_are_reported() {
     let dir = tempfile::tempdir().unwrap();
-    let pipe = read_pipe(Some(std::fs::File::open(dir.path()).unwrap()));
+    let pipe = read_pipe(Some(std::fs::File::open(dir.path()).unwrap())).unwrap();
     assert!(pipe.recv().unwrap().is_err());
+}
+
+#[test]
+fn strict_guard_reads_reject_overflow_and_errors_after_complete_json() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("settings");
+    let mut data = serde_json::to_vec(&Config::default()).unwrap();
+    data.resize(MAX_CONFIG, b' ');
+    std::fs::write(&file, &data).unwrap();
+    assert_eq!(read_config(&file), Some(Config::default()));
+    data.push(b' ');
+    std::fs::write(&file, &data).unwrap();
+    assert!(read_config(&file).is_none());
+    data.resize(4 << 20, b' ');
+    std::fs::write(&file, &data).unwrap();
+    assert!(checked_settings(&file, true).is_some());
+    data.push(b' ');
+    std::fs::write(&file, &data).unwrap();
+    assert!(checked_settings(&file, true).is_none());
+    let failing = (&b"{}"[..]).chain(std::fs::File::open(dir.path()).unwrap());
+    assert!(crate::paths::read_capped(failing, 10).is_none());
 }

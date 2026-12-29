@@ -133,15 +133,20 @@ pub fn ensure_private_dir(p: &Path) -> std::io::Result<()> {
 
 /// A JSON file of the user's: a regular file of at most 4 MiB (never blocks on a FIFO).
 pub(crate) fn read_json(file: &Path) -> Option<serde_json::Value> {
-    use std::io::Read;
     use std::os::unix::fs::OpenOptionsExt;
     let file = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(file).ok()?;
     if !file.metadata().ok()?.is_file() {
         return None;
     }
-    let mut data = Vec::new();
-    file.take(4 << 20).read_to_end(&mut data).ok()?;
-    serde_json::from_slice(&data).ok()
+    serde_json::from_slice(&read_capped(file, 4 << 20)?).ok()
+}
+
+/// Never accept a complete-looking JSON prefix of a longer or failed read.
+pub(crate) fn read_capped(reader: impl std::io::Read, limit: usize) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    reader.take(limit as u64 + 1).read_to_end(&mut bytes).ok()?;
+    (bytes.len() <= limit).then_some(bytes)
 }
 
 /// chmod 0600, ignoring a missing file.

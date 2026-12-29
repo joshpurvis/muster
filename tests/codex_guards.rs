@@ -5,7 +5,7 @@ use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-fn hook(root: &Path, event: &str, payload: &Value, forward: bool) -> Vec<u8> {
+fn command(root: &Path, event: &str) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_muster"));
     command
         .env_clear()
@@ -18,14 +18,23 @@ fn hook(root: &Path, event: &str, payload: &Value, forward: bool) -> Vec<u8> {
         .args(["hook", "codex", event])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped());
+    command
+}
+
+fn hook(root: &Path, event: &str, payload: &Value, forward: bool) -> Vec<u8> {
+    let mut command = command(root, event);
     if forward {
         command
             .env("MUSTER_URL", "http://127.0.0.1:0")
             .env("MUSTER_TOKEN", "fixture")
             .env("MUSTER_HOOK_DB", root.join("inbox.sqlite"));
     }
+    run(command, payload.to_string().as_bytes())
+}
+
+fn run(mut command: Command, input: &[u8]) -> Vec<u8> {
     let mut child = command.spawn().unwrap();
-    child.stdin.take().unwrap().write_all(payload.to_string().as_bytes()).unwrap();
+    child.stdin.take().unwrap().write_all(input).unwrap();
     let result = child.wait_with_output().unwrap();
     assert!(result.status.success());
     result.stdout
@@ -64,6 +73,58 @@ fn forward_even_when_denied_and_guard_even_without_transport() {
     assert_eq!(rows[0].0, "PreToolUse");
     assert!(rows[0].1.contains("truncated") && !rows[0].1.contains("private-example"));
     assert_eq!(rows[1].0, "Stop");
-    assert_eq!(serde_json::from_str::<Value>(&rows[1].1).unwrap(), stop);
+    let mut observation = stop;
+    observation.as_object_mut().unwrap().remove("last_assistant_message");
+    observation["guard_blocked"] = json!(true);
+    assert_eq!(serde_json::from_str::<Value>(&rows[1].1).unwrap(), observation);
     assert_eq!(rows[2].0, "PostToolUse");
+}
+
+fn install(root: &Path, commands: &[&str]) {
+    let session = root.join("data/sessions/42");
+    fs::create_dir_all(&session).unwrap();
+    let guards: Vec<_> = commands.iter().map(|c| json!({"matcher":"*","command":c,"timeout_s":30})).collect();
+    fs::write(session.join("codex-guards.json"), json!({"cwd":root,"guards":guards}).to_string()).unwrap();
+}
+
+#[test]
+fn full_stdin_limit_is_checked_before_parsing() {
+    let temp = tempfile::tempdir().unwrap();
+    install(temp.path(), &["exit 0"]);
+    let mut input =
+        include_str!("../src/fixtures/codex_0.180.0/hooks.jsonl").lines().next().unwrap().as_bytes().to_vec();
+    input.resize(8 << 20, b' ');
+    assert!(run(command(temp.path(), "PreToolUse"), &input).is_empty());
+    input.push(b' ');
+    let answer: Value = serde_json::from_slice(&run(command(temp.path(), "PreToolUse"), &input)).unwrap();
+    assert_eq!(answer["hookSpecificOutput"]["permissionDecision"], "deny");
+}
+
+fn delayed_forwarding(call: usize, guards: &[&str], reason: &str) {
+    use std::time::{Duration, Instant};
+    let temp = tempfile::tempdir().unwrap();
+    install(temp.path(), guards);
+    let input = include_str!("../src/fixtures/codex_0.180.0/hooks.jsonl").lines().nth(call).unwrap();
+    // Leave the request unanswered. A telemetry-first hook would spend 1.5s
+    // waiting for the status line before starting the seven-second check.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut cmd = command(temp.path(), "PreToolUse");
+    cmd.env("MUSTER_URL", format!("http://{}", listener.local_addr().unwrap())).env("MUSTER_TOKEN", "fixture");
+    let start = Instant::now();
+    let answer: Value = serde_json::from_slice(&run(cmd, input.as_bytes())).unwrap();
+    assert!(start.elapsed() < Duration::from_secs(10), "hook took {:?}", start.elapsed());
+    listener.set_nonblocking(true).unwrap();
+    listener.accept().expect("telemetry was attempted");
+    assert_eq!(answer["hookSpecificOutput"]["permissionDecision"], "deny");
+    assert_eq!(answer["hookSpecificOutput"]["permissionDecisionReason"], reason);
+}
+
+#[test]
+fn slow_telemetry_cannot_starve_a_guard() {
+    delayed_forwarding(0, &["sleep 7; echo refused >&2; exit 2", "sleep 7"], "refused");
+}
+
+#[test]
+fn card_timeout_with_delayed_forwarding_still_refuses_within_ten_seconds() {
+    delayed_forwarding(1, &["sleep 30", "exit 0"], "a card guard timed out");
 }

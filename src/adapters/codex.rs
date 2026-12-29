@@ -31,6 +31,8 @@
 //!   (src/guards/codex.rs, verified with codex-cli 0.180.0). The hub saves a private snapshot
 //!   on each launch. MUSTER_CODEX_GUARDS selects another settings file or "off". Keep the
 //!   commands and ten-second timeouts stable so existing trust still applies.
+//!   Guards run before forwarding. A Stop with guard_blocked=true records the
+//!   attempt while Codex continues. Only an accepted Stop or notify ends the turn.
 //! - MCP: streamable HTTP server `muster` at `<daemon_url>/mcp`, bearer token read by Codex from
 //!   the session's `MUSTER_TOKEN` env var.
 //!
@@ -47,6 +49,11 @@ use crate::adapters::*;
 use crate::model::*;
 
 pub struct CodexAdapter;
+
+/// The hook ran, but Codex will continue the same turn.
+pub(crate) fn blocked_stop(event: &str, payload: &Value) -> bool {
+    event == "Stop" && payload["guard_blocked"] == true
+}
 
 pub const HOOK_EVENTS: &[&str] = &[
     "SessionStart",
@@ -340,6 +347,7 @@ impl Adapter for CodexAdapter {
             "PermissionRequest" => None,
             "PostToolUse" => Some(StateUpdate::new(Working)),
             "PreCompact" => Some(StateUpdate::with(Working, "Compacting conversation")),
+            "Stop" if blocked_stop(event, payload) => None,
             "Stop" => Some(
                 match first_line(payload.get("last_assistant_message"), 160) {
                     Some(m) => StateUpdate::with(Idle, m),

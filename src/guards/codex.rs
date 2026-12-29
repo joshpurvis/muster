@@ -7,8 +7,10 @@ use super::{
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::path::Path;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+mod patch;
 mod stop;
 
 const CONFIG: &str = "codex-guards.json";
@@ -59,7 +61,31 @@ fn refusal(event: &str, reason: &str) -> Value {
     }
 }
 
-pub fn decide(dir: Option<&Path>, required: bool, event: &str, raw: &[u8], until: Instant) -> Option<Value> {
+fn card(tool: &str) -> bool {
+    tool.strip_prefix("mcp__muster__").is_some_and(crate::mcp::tools::card_write)
+}
+
+/// A stalled file read, process startup or child wait must not consume the
+/// time needed to send Codex a decision. Leave a little time for reaping.
+pub fn evaluate(event: &str, raw: &Arc<Vec<u8>>, until: Instant) -> Option<Value> {
+    let dir = std::env::var("MUSTER_SESSION_ID").ok().and_then(|s| s.parse().ok()).map(crate::paths::session_dir);
+    let required = std::env::var(REQUIRED).as_deref() == Ok("1");
+    let (tx, rx) = std::sync::mpsc::channel();
+    let input = raw.clone();
+    let name = event.to_owned();
+    let _ = std::thread::Builder::new().spawn(move || {
+        let _ = tx.send(decide(dir.as_deref(), required, &name, &input, until));
+    });
+    let limit = until + Duration::from_millis(250);
+    rx.recv_timeout(limit.saturating_duration_since(Instant::now())).unwrap_or_else(|_| {
+        // The worker itself failed. Use the same failure policy as run_guards.
+        let p = serde_json::from_slice::<Value>(raw).unwrap_or_default();
+        (event == "PreToolUse" && p["tool_name"].as_str().is_none_or(card))
+            .then(|| refusal(event, "Muster could not complete the guard checks."))
+    })
+}
+
+fn decide(dir: Option<&Path>, required: bool, event: &str, raw: &[u8], until: Instant) -> Option<Value> {
     let path = dir.map(|d| d.join(CONFIG));
     if !required
         && path.as_ref().is_none_or(|p| p.symlink_metadata().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound))
@@ -104,8 +130,9 @@ fn check(dir: Option<&Path>, event: &str, payload: &mut Value, until: Instant) -
         ensure!(payload["tool_input"]["command"].is_string(), "missing command");
     }
     let patch = tool == "apply_patch";
-    let card = tool.strip_prefix("mcp__muster__").is_some_and(crate::mcp::tools::card_write);
-    let mode = if card {
+    // 0.180.0 concatenates the collaboration namespace and function name.
+    let spawn = matches!(tool, "spawn_agent" | "collaborationspawn_agent");
+    let mode = if card(tool) {
         crate::mcp::tools::clean_card_input(&mut payload["tool_input"]);
         GuardMode::Card { writer: false }
     } else {
@@ -114,58 +141,15 @@ fn check(dir: Option<&Path>, event: &str, payload: &mut Value, until: Instant) -
         })
     };
     let reason = run(&config, payload, mode, until);
-    if reason.is_some() || !patch {
+    if reason.is_some() {
         return Ok(reason);
     }
-    check_patch(&config, payload, mode, until)
-}
-
-/// Also give Claude Write/Edit matchers the changed text per file, without
-/// opening any path supplied by the model. All files share the same deadline.
-fn check_patch(config: &Config, payload: &mut Value, mode: GuardMode, until: Instant) -> Result<Option<String>> {
-    let write = !config.matching("Write").is_empty();
-    let edit = !config.matching("Edit").is_empty();
-    if !write && !edit {
-        return Ok(None);
+    if spawn {
+        payload["tool_name"] = json!("Agent");
+        return Ok(run(&config, payload, mode, until));
     }
-    let command = payload["tool_input"].take();
-    let mut lines = command["command"].as_str().context("missing patch")?.lines().peekable();
-    while let Some(header) = lines.next() {
-        let (tool, mut path) = if let Some(path) = header.strip_prefix("*** Add File: ") {
-            ("Write", path)
-        } else if let Some(path) = header.strip_prefix("*** Update File: ") {
-            ("Edit", path)
-        } else {
-            continue;
-        };
-        if (tool == "Write" && !write) || (tool == "Edit" && !edit) {
-            continue;
-        }
-        ensure!(Instant::now() < until, "patch guard deadline exceeded");
-        if let Some(dest) = lines.peek().and_then(|s| s.strip_prefix("*** Move to: ")) {
-            path = dest;
-            lines.next();
-        }
-        let (mut old, mut new) = (String::new(), String::new());
-        while let Some(line) = lines.next_if(|s| !s.starts_with("*** ")) {
-            if let Some(rest) = line.strip_prefix('+') {
-                new.push_str(rest);
-                new.push('\n');
-            } else if let Some(rest) = line.strip_prefix('-') {
-                old.push_str(rest);
-                old.push('\n');
-            }
-        }
-        let path = Path::new(&config.cwd).join(path.trim());
-        payload["tool_name"] = json!(tool);
-        payload["tool_input"] = if tool == "Write" {
-            json!({"file_path":path,"content":new})
-        } else {
-            json!({"file_path":path,"old_string":old,"new_string":new,"replace_all":false})
-        };
-        if let Some(reason) = run(config, payload, mode, until) {
-            return Ok(Some(reason));
-        }
+    if patch {
+        return patch::check(&config, payload, mode, until);
     }
     Ok(None)
 }

@@ -1057,6 +1057,7 @@ pub fn reply_from_hook(kind: SessionKind, event: &str, payload: &Value) -> Optio
     let text = match (kind, event) {
         // Its title callback carries no final message.
         (SessionKind::Antigravity, _) => return None,
+        (SessionKind::Codex, _) if crate::adapters::codex::blocked_stop(event, payload) => return None,
         (SessionKind::Claude | SessionKind::Codex, "Stop") => payload.get("last_assistant_message"),
         (SessionKind::Codex, "notify") => {
             if payload.get("type").and_then(|v| v.as_str()) != Some("agent-turn-complete")

@@ -27,6 +27,8 @@ pub(super) fn prepare(dir: &Path, payload: &mut Value) -> Result<NamedTempFile> 
                 continue;
             }
             let item = &p["item"];
+            let id = item["id"].as_str().unwrap_or_default();
+            let failed = matches!(item["status"].as_str(), Some("failed" | "declined" | "cancelled"));
             match item["type"].as_str() {
                 Some("UserMessage" | "AgentMessage") => {
                     let blocks: Vec<_> = item["content"]
@@ -44,12 +46,42 @@ pub(super) fn prepare(dir: &Path, payload: &mut Value) -> Result<NamedTempFile> 
                 }
                 Some("CommandExecution") => {
                     let command = item["command"].as_array().and_then(|args| args.last());
-                    tool(&mut out, item, "Bash", json!({"command":command}), &item["aggregated_output"])?;
+                    tool(&mut out, id, "Bash", json!({"command":command}), &text(&item["aggregated_output"]), failed)?;
                 }
                 Some("McpToolCall") => {
                     let (Some(server), Some(name)) = (item["server"].as_str(), item["tool"].as_str()) else { continue };
-                    let result = item.get("result").unwrap_or(&item["error"]);
-                    tool(&mut out, item, &format!("mcp__{server}__{name}"), item["arguments"].clone(), result)?;
+                    let result = &item["result"];
+                    let content = if let Some(error) = item.get("error").filter(|v| !v.is_null()) {
+                        text(error.get("message").unwrap_or(error))
+                    } else if let Some(parts) = result["content"].as_array().filter(|a| !a.is_empty()) {
+                        parts.iter().map(|p| text(p.get("text").unwrap_or(p))).collect::<Vec<_>>().join("\n")
+                    } else {
+                        text(result)
+                    };
+                    let error =
+                        failed || !item["error"].is_null() || result["isError"] == true || result["is_error"] == true;
+                    tool(&mut out, id, &format!("mcp__{server}__{name}"), item["arguments"].clone(), &content, error)?;
+                }
+                Some("FileChange") => {
+                    let Some(changes) = item["changes"].as_object() else { continue };
+                    let outcome =
+                        format!("{}\n{}{}", text(&item["status"]), text(&item["stdout"]), text(&item["stderr"]));
+                    // A single patch has one outcome but may describe several tool
+                    // uses. Give every path a unique id and a matching result.
+                    for (i, (path, change)) in changes.iter().enumerate() {
+                        if !change.is_object() {
+                            continue;
+                        }
+                        let name = if change["type"] == "add" { "Write" } else { "Edit" };
+                        for (j, target) in
+                            [Some(path.as_str()), change["move_path"].as_str()].into_iter().flatten().enumerate()
+                        {
+                            let mut input = change.clone();
+                            input["file_path"] = json!(target);
+                            let id = format!("{id}-{i}-{j}");
+                            tool(&mut out, &id, name, input, &outcome, failed)?;
+                        }
+                    }
                 }
                 _ => {}
             }
@@ -66,12 +98,15 @@ pub(super) fn prepare(dir: &Path, payload: &mut Value) -> Result<NamedTempFile> 
     Ok(file)
 }
 
-fn tool(out: &mut impl Write, item: &Value, name: &str, input: Value, result: &Value) -> Result<()> {
-    let id = &item["id"];
+fn text(value: &Value) -> String {
+    match value {
+        Value::String(s) => s.clone(),
+        Value::Null => String::new(),
+        other => other.to_string(),
+    }
+}
+
+fn tool(out: &mut impl Write, id: &str, name: &str, input: Value, result: &str, failed: bool) -> Result<()> {
     message(out, "assistant", vec![json!({"type":"tool_use","id":id,"name":name,"input":input})])?;
-    message(
-        out,
-        "user",
-        vec![json!({"type":"tool_result","tool_use_id":id,"content":result,"is_error":item["status"]=="failed"})],
-    )
+    message(out, "user", vec![json!({"type":"tool_result","tool_use_id":id,"content":result,"is_error":failed})])
 }

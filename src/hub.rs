@@ -1948,10 +1948,22 @@ impl Hub {
     }
 
     /// Bind delayed input to the process it was prepared for, even across a concurrent restart.
+    fn input_generation(&self, id: SessionId, generation: Option<u64>) -> anyhow::Result<Arc<PtySession>> {
+        self.input_handle(id).filter(|terminal| Some(terminal.generation) == generation)
+            .context("the terminal run changed before input delivery")
+    }
+
     pub(crate) fn write_input_generation(&self, id: SessionId, generation: Option<u64>, bytes: &[u8]) -> anyhow::Result<()> {
-        let terminal = self.input_handle(id).filter(|terminal| Some(terminal.generation) == generation)
-            .context("the terminal run changed before input delivery")?;
-        terminal.write(bytes)
+        self.input_generation(id, generation)?.write(bytes)
+    }
+
+    /// Human keys are noted before they join the same input queue. While its lock is
+    /// held, a key not yet visible to this check can only be enqueued after Enter.
+    pub(crate) fn write_if_untouched(&self, id: SessionId, generation: Option<u64>, bytes: &[u8],
+        human_seq: Option<u64>) -> anyhow::Result<bool> {
+        self.input_generation(id, generation)?.write_if(bytes, || {
+            self.human_input_of(id).map(|(seq, _)| seq) == human_seq
+        })
     }
 
     /// Typing into the session's current run is paused (`terminal::InputInterrupted`).

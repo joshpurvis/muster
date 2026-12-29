@@ -326,7 +326,14 @@ impl InputLink {
     /// part of it was admitted, or keystrokes that are refused at all (nobody waits for their
     /// outcome), interrupt the run.
     /// `hold` is kept until the last chunk has been settled (dropped at once if nothing is admitted).
-    fn send(&self, run: RunId, data: &[u8], wait: bool, mut hold: Option<Hold>) -> anyhow::Result<()> {
+    fn send(&self, run: RunId, data: &[u8], wait: bool, hold: Option<Hold>) -> anyhow::Result<()> {
+        self.send_if(run, data, wait, hold, || true).map(|_| ())
+    }
+
+    /// Check once under the admission lock, after any wait for space that could
+    /// let another writer go first. A failed check enqueues nothing.
+    fn send_if(&self, run: RunId, data: &[u8], wait: bool, mut hold: Option<Hold>,
+        allow: impl Fn() -> bool) -> anyhow::Result<bool> {
         let deadline = Instant::now() + INPUT_WAIT;
         let mut results = Vec::new();
         let mut state = self.shared.state.lock();
@@ -354,6 +361,7 @@ impl InputLink {
             if state.tx.is_none() {
                 return Err(self.refuse(state, run, gap, "the application backend is stopping"));
             }
+            if index == 0 && !allow() { return Ok(false) }
             let seq = state.admitted + 1;
             let job = InputJob { run, seq, data: chunk.to_vec(), done,
                 hold: if index + 1 == chunks { hold.take() } else { None } };
@@ -372,7 +380,7 @@ impl InputLink {
             // A timeout is not a gap: the input stays queued in order and later input follows it.
             result.recv_timeout(left).map_err(|_| anyhow::anyhow!("terminal input unconfirmed"))??;
         }
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -534,6 +542,11 @@ impl Terminal {
     /// Deliver input and wait for the host to accept it (prompt delivery, RPC input).
     pub fn write(&self, bytes: &[u8]) -> anyhow::Result<()> {
         self.input.send(self.run(), bytes, true, None)
+    }
+    /// Like `write`, if `allow` still holds when the input can be enqueued.
+    /// Runs under the input lock, so the check must be quick and never send input.
+    pub(crate) fn write_if(&self, bytes: &[u8], allow: impl Fn() -> bool) -> anyhow::Result<bool> {
+        self.input.send_if(self.run(), bytes, true, None, allow)
     }
     /// `write`, keeping `hold` until the input has been settled (even past a timeout).
     pub fn write_holding(&self, bytes: &[u8], hold: Hold) -> anyhow::Result<()> {

@@ -75,6 +75,30 @@ fn task_wait(with_text: bool) -> String {
     if with_text { screen.into() } else { screen.replace(IN_BOX, ">") }
 }
 
+/// The screen check saw Muster's /exit. Before Enter joins the input queue the
+/// human replaces it with /clear, while the session still reports Idle.
+#[tokio::test]
+async fn antigravity_human_edit_after_the_slash_menu_check_blocks_enter() {
+    const EDIT: &[u8] = b"\x15/clear";
+    let rig = Rig::new("rig-slash-edit", SessionKind::Antigravity, &task_wait(false));
+    rig.script(|data, screen| {
+        if is_paste(data) {
+            *screen = snap(include_str!("adapters/fixtures/antigravity_slash_menu_34_cols.txt"));
+        } else if data == EDIT {
+            *screen = snap(include_str!("adapters/fixtures/antigravity_slash_menu.txt"));
+        }
+    });
+    rig.hub.injection.before_enter.set(|hub, id| {
+        hub.note_human_keys(id, EDIT);
+        hub.write_input(id, EDIT).unwrap();
+    }).unwrap();
+    let result = rig.deliver(item("/exit")).await;
+    assert_eq!(rig.inputs(), [b"\x1b[200~/exit\x1b[201~".to_vec(), EDIT.to_vec()]);
+    let error = result.expect_err("leave the human's command for review");
+    assert!(error.to_string().contains("prompt typed but not submitted"), "{error:#}");
+    assert_eq!(rig.hub.injection.inner.lock()[&1].active.as_ref().unwrap().stage, Stage::Typing);
+}
+
 /// Review finding 1: the take-back's ownership check and its Ctrl-U were separate steps, so a key
 /// of the human's noted between them was deleted with Muster's text, and the empty box that
 /// followed was called a clean take-back. Here the agent's turn goes on right after the paste,
@@ -364,7 +388,7 @@ fn phone_width_status_only_clipped_hint_allows_paste_until_a_key_arrives() {
     hub.edit_session_for_test(1, |s| s.state_since = crate::model::now_ms() - 1000);
     rig.received.screen.lock().cols = 46;
     let paste = || write_antigravity_input(hub, 1, adapter_for(SessionKind::Antigravity),
-        PromptKey::Paste, || hub.screen(1), || Ok(true)).unwrap();
+        PromptKey::Paste, || hub.screen(1), |_| Ok(true)).unwrap();
     assert!(has_any_text(hub, 1));
     assert!(!has_draft(hub, 1));
     assert!(paste());

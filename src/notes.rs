@@ -22,7 +22,7 @@ const MAX_TITLE: usize = 200;
 /// Serializes read-modify-write of a note (revision checks, appends) and orders its events.
 #[derive(Default)]
 pub struct Notes {
-    lock: Mutex<()>,
+    pub(crate) lock: Mutex<()>,
 }
 
 /// Plain text only: CRLF and CR become LF; NUL, ESC and every other control character except
@@ -149,8 +149,8 @@ pub fn create_in_channel(hub: &Hub, title_in: Option<&str>, body: &str, by: Note
     let body = clean(body);
     check_size(&body)?;
     if let Some(w) = window { window_exists(hub, w)?; }
-    if let Some(c) = channel { channel_exists(hub, c)?; }
     let _g = hub.notes.lock.lock();
+    if let Some(c) = channel { channel_exists(hub, c)?; }
     ensure!(hub.store().count_notes()? < MAX_NOTES, "Muster already has {MAX_NOTES} notes; delete some first");
     let now = now_ms();
     let mut n = Note { id: 0, title: named.clone().unwrap_or_else(|| "Note".into()), body, rev: 1, created_at: now,
@@ -262,8 +262,8 @@ fn channel_exists(hub: &Hub, id: ChannelId) -> anyhow::Result<()> {
 
 /// Move a note between workspaces without changing its text, window or trigger permission.
 pub fn set_channel(hub: &Hub, id: NoteId, channel: ChannelId, version: Option<i64>) -> anyhow::Result<Note> {
-    channel_exists(hub, channel)?;
     let _g = hub.notes.lock.lock();
+    channel_exists(hub, channel)?;
     let mut n = get(hub, id)?;
     if let Some(v) = version { ensure!(n.version == v, "note {id} changed; try moving it again"); }
     if n.channel_id == Some(channel) { return Ok(n) }

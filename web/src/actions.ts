@@ -1424,7 +1424,7 @@ export async function createTab(req: NewTabReq): Promise<Channel> {
     if (req.agent === "none") return c;
     const first = await firstSessionOf(c.id, FIRST_SESSION_MS);
     if (!first) {
-      rpc.call("channel.close_if_empty", { id: c.id }).catch(() => {});
+      rpc.call("channel.close_if_empty", { id: c.id, failed_launch: true }).catch(() => {});
       throw new Error(`${req.agent} didn't start`);
     }
     place(first.id, at, c.id);

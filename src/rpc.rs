@@ -913,9 +913,16 @@ async fn dispatch_inner(hub: &Arc<Hub>, who: &Principal, method: &str, params: V
             #[derive(Deserialize)]
             struct P {
                 id: ChannelId,
+                #[serde(default)]
+                failed_launch: bool,
             }
             let p: P = parse(params)?;
-            Ok(json!({ "closed": hub.archive_if_empty(p.id)? }))
+            let closed = if p.failed_launch {
+                hub.rollback_new_channel(p.id, false).await?
+            } else {
+                hub.archive_if_empty(p.id)?
+            };
+            Ok(json!({ "closed": closed }))
         }
         "session.move" => {
             #[derive(Deserialize)]
@@ -3976,6 +3983,29 @@ mod tests {
         assert_eq!((&now["antigravity_messaging"], &now["viewer"]["font_size"]), (&json!(false), &json!(24)));
         assert_eq!(now["revision"].as_i64(), before["revision"].as_i64().map(|r| r + 1));
         assert_eq!(drain(&mut rx, "prefs_changed"), [now]);
+    }
+
+    #[tokio::test]
+    async fn failed_launch_cleanup_only_closes_an_unused_channel() {
+        use crate::mcp::backend::Backend;
+        let (hub, _st) = fixture();
+        let rollback = async || {
+            call(&hub, "channel.close_if_empty", json!({"id": 1, "failed_launch": true})).await.unwrap()["closed"] == true
+        };
+        assert!(!rollback().await, "another session is using the channel");
+        for id in 1..=3 { hub.remove_session(id).unwrap(); }
+        let note = crate::notes::create_in_channel(&hub, None, "Draft", crate::model::NoteAuthor::human(),
+            Some(1), None, Some(1)).unwrap();
+        assert!(!rollback().await, "a note was added during launch");
+        assert!(HubBackend(hub.clone()).archive_channel(1, true).await.is_err(), "MCP also keeps the note");
+        assert!(!hub.channel(1).unwrap().archived);
+        crate::notes::delete(&hub, note.id).unwrap();
+        hub.set_layout(1, json!({"focus": 1})).unwrap();
+        assert!(!rollback().await);
+        hub.set_layout(1, Value::Null).unwrap();
+        assert!(rollback().await);
+        assert!(hub.channel(1).unwrap().archived);
+        assert!(hub.store().load_channels().unwrap()[0].archived);
     }
 
     #[tokio::test]

@@ -1456,12 +1456,14 @@ mod tests {
         archive(&hub, 1).unwrap();
     }
 
-    #[test]
-    fn closing_the_last_terminal_keeps_its_workspace_and_panels() {
+    #[tokio::test]
+    async fn closing_the_last_terminal_keeps_its_workspace_and_panels() {
         let hub = fixture();
         let id = markdown(&hub);
         event(&hub, id, "approve".into(), json!({})).unwrap();
         hub.remove_session(1).unwrap();
+        // A delayed cleanup from a failed first launch must also leave this panel alone.
+        assert!(!hub.rollback_new_channel(1, false).await.unwrap());
         assert!(!hub.channel(1).unwrap().archived);
         assert_eq!(get(&hub, id).unwrap().channel_id, 1);
         assert!(dir(&hub, id).exists());

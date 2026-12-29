@@ -401,6 +401,17 @@ fn composer_rules(lines: &[String], mut bottom: usize) -> Option<(usize, usize, 
     Some((top, bottom, walked))
 }
 
+/// The command menu hint ends immediately above `esc to cancel`. On a phone even
+/// `enter Select` can span rows, or `tab Complete` can occupy the last row alone.
+fn menu_cancel(lines: &[String], i: usize) -> bool {
+    if !lines[i].starts_with("esc to cancel") { return false }
+    let lines = &lines[..i];
+    let Some(start) = tui::rfind(lines, |line| line.trim_start().starts_with("↑/↓")) else { return false };
+    let rows = lines[start..].iter().map(String::as_str);
+    tui::hint_lines(rows.clone(), "↑/↓ Navigate · enter Select · tab Complete")
+        || tui::hint_lines(rows, "↑/↓ Navigate · enter Select")
+}
+
 /// agy's footer says it works: `esc to cancel` (or `esc to interrupt`) heads a line, in column 0,
 /// below the last solid rule (under the input box and any status rows), within the last 15 lines.
 /// Only there: a prompt in the box that mentions it ("The UI says esc to cancel") is indented
@@ -411,9 +422,9 @@ fn composer_rules(lines: &[String], mut bottom: usize) -> Option<(usize, usize, 
 fn working_footer(lines: &[String]) -> bool {
     let below = tui::rfind(lines, tui::is_solid_rule).map_or(0, |i| i + 1);
     let tail = &lines[below..];
-    let menu_hint = |i: usize| i > 0 && tail[i - 1].contains("Navigate") && tail[i - 1].contains("enter Select");
-    tail.iter().enumerate().rev().take(15)
-        .any(|(i, l)| WORKING.iter().any(|hint| l.starts_with(hint)) && !menu_hint(i))
+    tail.iter().enumerate().rev().take(15).any(|(i, line)| {
+        WORKING.iter().any(|hint| line.starts_with(hint)) && !menu_cancel(tail, i)
+    })
 }
 
 // The composer and modal content are separated from past turns by a solid rule.
@@ -629,9 +640,10 @@ impl Adapter for AntigravityAdapter {
         let working = under.and_then(|l| WORKING.iter().find_map(|hint| l.strip_prefix(hint)))
             .filter(|rest| rest.split(" · ").count() >= 2);
         // A typed slash command opens agy's command menu under the box instead.
-        let menu = lines[bottom + 1..].iter().take(12).any(|l| l.contains("enter Select"))
-            && lines.get(bottom + 1).is_some_and(|l| l.trim_start_matches([' ', '>']).starts_with('/'));
-        let footer = lines[bottom + 1..]
+        let below = &lines[bottom + 1..];
+        let menu = under.is_some_and(|l| l.trim_start_matches([' ', '>']).starts_with('/'))
+            && below.iter().enumerate().take(12).any(|(i, line)| line.contains("enter Select") || menu_cancel(below, i));
+        let footer = below
             .iter()
             .find_map(|l| l.trim_start().strip_prefix("? for shortcuts"))
             .or(status_only)
@@ -836,6 +848,29 @@ mod tests {
             );
         }
         assert_eq!(AntigravityAdapter.interrupt_bytes(), [0x1b]);
+    }
+
+    #[test]
+    fn wrapped_slash_menu_hint_must_end_at_the_cancel_line() {
+        let menu = include_str!("fixtures/antigravity_slash_menu_34_cols.txt");
+        let hint = "  ↑/↓ Navigate · enter Select ·\n  tab Complete";
+        for wrapped in [
+            "  ↑/↓ Navigate ·\n  enter Select · tab Complete",
+            "  ↑/↓ Navigate · enter\n  Select · tab Complete",
+            "  ↑/↓ Navigate · enter Select · tab Comp\n  lete",
+        ] {
+            let mut screen = snap(&menu.replace(hint, wrapped));
+            screen.cols = 40;
+            assert!(!working_footer(&screen.lines), "{wrapped}");
+            assert_eq!(AntigravityAdapter.composer_text(&screen).as_deref(), Some("/exit"), "{wrapped}");
+        }
+        for other in [
+            menu.replace("enter Select", "enter Pick"),
+            menu.replace("esc to cancel", "esc to interrupt"),
+            menu.replace("esc to cancel", "  unrelated row\nesc to cancel"),
+        ] {
+            assert!(working_footer(&snap(&other).lines), "{other}");
+        }
     }
 
     #[test]

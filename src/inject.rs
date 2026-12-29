@@ -2755,7 +2755,10 @@ mod tests {
             hub.injection.edit(1, |q| q.last_sent = Some(text.into())).unwrap();
             hub.injection.typed.lock().insert(1, hub.human_input_of(1).map(|(seq, _)| seq));
         };
-        for (text, screen) in [("/clear", snap(clear)), ("/exit", snap(&exit))] {
+        // The captured hint reflowed for a phone, with only "tab Complete" above the footer.
+        let mut narrow = snap(include_str!("adapters/fixtures/antigravity_slash_menu_34_cols.txt"));
+        narrow.cols = 34;
+        for (text, screen) in [("/clear", snap(clear)), ("/exit", snap(&exit)), ("/exit", narrow)] {
             assert_eq!(agy.composer_text(&screen).as_deref(), Some(text));
             assert_ne!(agy.detect_from_screen(&screen, AgentState::Idle).map(|u| u.state), Some(AgentState::Working), "{text}");
             assert_eq!(screen_unsafe(agy, &screen, AgentState::Idle), None, "{text}");

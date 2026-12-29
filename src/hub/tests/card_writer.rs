@@ -2,7 +2,7 @@
 //! the fixture terminal host. Tests advance the card deadlines explicitly, without waiting.
 use super::*;
 use crate::terminal::testing::serving_host;
-use crate::{agent_reply, agents, agy_guard, card_writer as writer, prs, questions};
+use crate::{agent_reply, agents, guards, card_writer as writer, prs, questions};
 use serde_json::{Value, json};
 
 struct Fx {
@@ -428,9 +428,9 @@ async fn off_preserves_the_original_response_and_card_shape() {
 async fn guard_deny_twice_folds_original_guard_problems_into_details() {
     let f = Fx::new();
     f.post();
-    let guards = agy_guard::Config {
+    let guards = guards::Config {
         cwd: "/tmp".into(),
-        guards: vec![agy_guard::Guard {
+        guards: vec![guards::Guard {
             matcher: "mcp__muster__post_question".into(),
             command: "echo 'give a reason for the deadline' >&2; exit 2".into(),
             timeout_s: 2,
@@ -1098,9 +1098,9 @@ async fn a_guard_that_cannot_run_blocks_card_writers_words() {
     ] {
         let f = Fx::new();
         f.act("post_card", chore());
-        let guards = agy_guard::Config {
+        let guards = guards::Config {
             cwd,
-            guards: vec![agy_guard::Guard { matcher: "mcp__muster__post_card".into(), command: command.into(), timeout_s: 1 }],
+            guards: vec![guards::Guard { matcher: "mcp__muster__post_card".into(), command: command.into(), timeout_s: 1 }],
             stop: vec![],
         };
         for _ in 0..2 {
@@ -1230,9 +1230,9 @@ async fn action_guards_see_the_whole_card_and_the_poster_hears_its_own_words() {
     let f = Fx::new();
     f.act("post_card", chore());
     let dir = tempfile::tempdir().unwrap();
-    let guards = agy_guard::Config {
+    let guards = guards::Config {
         cwd: dir.path().to_str().unwrap().into(),
-        guards: vec![agy_guard::Guard {
+        guards: vec![guards::Guard {
             matcher: "mcp__muster__post_card".into(),
             command: "cat > seen.json".into(),
             timeout_s: 5,

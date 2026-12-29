@@ -1,5 +1,5 @@
 //! Client side of `muster hook <agent> <event> [payload]`: runs inside agent CLIs' hook
-//! callbacks, forwards the payload to the daemon, and must never block or fail the agent.
+//! callbacks and forwards the payload to the daemon. Transport failures never block the agent.
 //! OWNER: agents implementer.
 //!
 //! Wire contract (matches PROTOCOL.md `POST /hook/<event>`):
@@ -24,12 +24,13 @@
 //! without requiring a live backend. The backend replays it with transactional checkpoints.
 //! Legacy runs retain blocking HTTP/1.1 forwarding. Both paths have an absolute deadline.
 //! Always exits 0. Prints nothing on stdout (Claude/Codex treat hook stdout as context or
-//! decisions), except Claude's `UserPromptSubmit`: it first asks the backend for the quiet
+//! decisions), except Codex guard refusals (PreToolUse and Stop, src/guards/codex.rs), agy's
+//! prompt response above and Claude's `UserPromptSubmit`: it first asks the backend for the quiet
 //! messages waiting for this turn (`POST /quiet/take` with the prompt's envelope message id and
 //! the payload's `permission_mode`, src/quiet.rs; never for a subagent's prompt) and prints them
 //! as the turn's `additionalContext`, then names them in the payload it saves (`quiet::PAYLOAD_KEY`): the backend keeps them pending for the run, and marks
 //! them shown once a later hook of the run's main agent (`PreToolUse`, `PostToolUse`, `Stop`)
-//! shows the turn ran. No backend (a reload) means no context: they wait for a later turn. No-ops silently when MUSTER_URL / MUSTER_TOKEN are
+//! shows the turn ran. No backend (a reload) means no context: they wait for a later turn. Forwarding no-ops silently when MUSTER_URL / MUSTER_TOKEN are
 //! unset (and no token file stands in for MUSTER_TOKEN, see [`TOKEN_FILE`]).
 
 use std::io::{Read, Write};
@@ -84,6 +85,9 @@ fn run_to(agent: &str, event: &str, payload_arg: Option<String>, out: &mut impl 
 }
 
 fn run_inner(agent: &str, event: &str, payload_arg: Option<String>, out: &mut impl Write) -> i32 {
+    if agent == "codex" && matches!(event, "PreToolUse" | "Stop") {
+        return guarded_codex(event, payload_arg, out);
+    }
     let (Ok(url), Some(token)) = (std::env::var("MUSTER_URL"), session_token()) else {
         return 0;
     };
@@ -107,6 +111,43 @@ fn run_inner(agent: &str, event: &str, payload_arg: Option<String>, out: &mut im
         let _ = usage.recv_timeout(USAGE_WAIT);
     }
     code
+}
+
+/// Codex waits ten seconds for the process to exit. Bound the entire guard
+/// phase (including preparation and cleanup), then spend only remaining time
+/// on best-effort telemetry, including token lookup and payload truncation.
+fn guarded_codex(event: &str, payload_arg: Option<String>, out: &mut impl Write) -> i32 {
+    use crate::guards::codex;
+    use std::time::Instant;
+    let start = Instant::now();
+    let raw = std::sync::Arc::new(payload_arg.map(String::into_bytes).unwrap_or_else(read_stdin));
+    let decision = codex::evaluate(event, &raw, start + codex::BUDGET);
+    if let Some(answer) = &decision {
+        let _ = writeln!(out, "{answer}").and_then(|()| out.flush());
+    }
+    let until = (start + Duration::from_millis(9250)).min(Instant::now() + OVERALL);
+    let event = event.to_owned();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let _ = std::thread::Builder::new().spawn(move || {
+        let (Ok(url), Some(token)) = (std::env::var("MUSTER_URL"), session_token()) else { return };
+        if url.is_empty() { return }
+        let observation;
+        let body = if event == "Stop" && decision.is_some() {
+            // Keep the observation, never the rejected reply, in the durable inbox.
+            let mut payload = serde_json::from_slice::<serde_json::Map<String, serde_json::Value>>(&raw)
+                .unwrap_or_default();
+            payload.remove("last_assistant_message");
+            payload.insert("guard_blocked".into(), true.into());
+            observation = serde_json::Value::Object(payload).to_string();
+            observation.as_bytes()
+        } else {
+            raw.as_slice()
+        };
+        forward("codex", &event, url, token, body, &mut std::io::sink());
+        let _ = tx.send(());
+    });
+    let _ = rx.recv_timeout(until.saturating_duration_since(Instant::now()));
+    0
 }
 
 /// How long the title callback still waits for its quota report once the state is handled.
@@ -151,7 +192,7 @@ pub(crate) fn forward(agent: &str, event: &str, url: String, token: String, raw:
     if let Some(path) = std::env::var_os("MUSTER_HOOK_DB") {
         let (tx, rx) = std::sync::mpsc::channel();
         let event = event.to_string();
-        std::thread::spawn(move || {
+        let _ = std::thread::Builder::new().spawn(move || {
             let saved = crate::hook_inbox::Inbox::open(std::path::Path::new(&path))
                 .and_then(|mut inbox| inbox.enqueue(&token, &event, &body));
             let _ = tx.send(saved);
@@ -170,7 +211,7 @@ pub(crate) fn forward(agent: &str, event: &str, url: String, token: String, raw:
     let (tx, rx) = std::sync::mpsc::channel();
     let path = format!("/hook/{event}");
     let agent = agent.to_string();
-    std::thread::spawn(move || {
+    let _ = std::thread::Builder::new().spawn(move || {
         let _ = tx.send(post(&url, &path, &token, &agent, &body));
     });
     let r = rx
@@ -300,13 +341,10 @@ pub(crate) fn read_stdin() -> Vec<u8> {
         return Vec::new();
     }
     let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = std::io::stdin()
-            .lock()
-            .take(MAX_STDIN as u64)
-            .read_to_end(&mut buf);
-        let _ = tx.send(buf);
+    let _ = std::thread::Builder::new().spawn(move || {
+        if let Some(buf) = crate::paths::read_capped(std::io::stdin().lock(), MAX_STDIN) {
+            let _ = tx.send(buf);
+        }
     });
     rx.recv_timeout(STDIN_WAIT).unwrap_or_default()
 }

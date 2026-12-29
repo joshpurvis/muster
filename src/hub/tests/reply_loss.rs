@@ -372,3 +372,42 @@ async fn eight_waking_links_end_with_one_unanswerable_quiet_note() {
     assert!(replay.input.inputs.lock().is_empty());
     assert!(agent_reply::reply(hub, 2, note, "More?".into(), true).await.unwrap_err().to_string().contains("end-of-chain"));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn codex_blocked_stop_keeps_an_ask_active_until_the_accepted_reply() {
+    for via_notify in [false, true] {
+        let replay = Replay::with_sender_kind(SessionKind::Codex).await;
+        let hub = &replay.hub;
+        let alpha = hub.agents.get("alpha").unwrap();
+        let ask = agents::ask(hub, "alpha", "Status?".into(), Some(2), None, Duration::from_secs(10));
+        let (answer, id) = tokio::join!(ask, async {
+            replay.submitted_turn(&alpha).await;
+            let id = hub.agents.prov(1).unwrap().msg_id.unwrap();
+            let turn = || hub.inner.lock().sessions[&1].turn_seq;
+            let before = turn();
+            // Even an older sender that includes the rejected text must not deliver it.
+            hub.handle_hook("alpha", "Stop", json!({"guard_blocked":true, "last_assistant_message":"Rejected"})).unwrap();
+            assert_eq!(turn(), before);
+            let info = hub.session(1).unwrap();
+            assert_eq!(info.state, AgentState::Working);
+            assert!(hub.timeline(info.channel_id, None, 10).iter().any(|e| e.kind == EventKind::Hook
+                && e.data["event"] == "Stop" && e.data["summary"]["guard_blocked"] == true));
+            assert!(hub.agents.msg_status(&hub.store, id).active);
+            let row = hub.store.agent_message(id).unwrap().unwrap();
+            assert!(row.reply.is_none() && row.final_delivery.is_none());
+            hub.handle_hook("alpha", "PreToolUse", json!({"tool_name":"Bash"})).unwrap();
+            if !via_notify {
+                hub.handle_hook("alpha", "Stop", json!({"stop_hook_active":true,"last_assistant_message":"Accepted"})).unwrap();
+            }
+            hub.handle_hook("alpha", "notify", json!({"type":"agent-turn-complete","last-assistant-message":"Accepted"})).unwrap();
+            id
+        });
+        let answer = answer.unwrap();
+        assert_eq!(answer["msg_id"], id);
+        assert_eq!(answer["reply"], "Accepted");
+        assert_eq!(hub.session(1).unwrap().state, AgentState::Idle);
+        assert_eq!(replay.final_delivery(id).await, FinalDelivery::Returned);
+        assert_eq!(hub.store.agent_message(id).unwrap().unwrap().reply.as_deref(), Some("Accepted"));
+        assert_eq!(hub.store.quiet_count(None, 2, Some(2), 0).unwrap(), 0);
+    }
+}

@@ -19,6 +19,7 @@ mod detect;
 mod devices;
 mod executables;
 mod gui;
+mod guards;
 mod held;
 mod hookcmd;
 mod hook_inbox;

@@ -27,6 +27,12 @@
 //!   are identical for every session, so trusting them once (Trust all / `/hooks`) sticks
 //!   (guess: trust is keyed by the hook definition hash, per the Codex docs). Set
 //!   `MUSTER_CODEX_HOOKS=0` in the daemon's env to skip them and rely on notify + screen parsing.
+//!   With trusted hooks, PreToolUse and Stop also check the owner's Claude command guards
+//!   (src/guards/codex.rs, verified with codex-cli 0.180.0). The hub saves a private snapshot
+//!   on each launch. MUSTER_CODEX_GUARDS selects another settings file or "off". Keep the
+//!   commands and ten-second timeouts stable so existing trust still applies.
+//!   Guards run before forwarding. A Stop with guard_blocked=true records the
+//!   attempt while Codex continues. Only an accepted Stop or notify ends the turn.
 //! - MCP: streamable HTTP server `muster` at `<daemon_url>/mcp`, bearer token read by Codex from
 //!   the session's `MUSTER_TOKEN` env var.
 //!
@@ -44,6 +50,11 @@ use crate::model::*;
 
 pub struct CodexAdapter;
 
+/// The hook ran, but Codex will continue the same turn.
+pub(crate) fn blocked_stop(event: &str, payload: &Value) -> bool {
+    event == "Stop" && payload["guard_blocked"] == true
+}
+
 pub const HOOK_EVENTS: &[&str] = &[
     "SessionStart",
     "UserPromptSubmit",
@@ -60,7 +71,7 @@ fn toml_str(s: &str) -> String {
     serde_json::to_string(s).unwrap_or_else(|_| "\"\"".into())
 }
 
-fn hooks_enabled() -> bool {
+pub(crate) fn hooks_enabled() -> bool {
     !matches!(
         std::env::var("MUSTER_CODEX_HOOKS").as_deref(),
         Ok("0") | Ok("false") | Ok("off") | Ok("no")
@@ -336,6 +347,7 @@ impl Adapter for CodexAdapter {
             "PermissionRequest" => None,
             "PostToolUse" => Some(StateUpdate::new(Working)),
             "PreCompact" => Some(StateUpdate::with(Working, "Compacting conversation")),
+            "Stop" if blocked_stop(event, payload) => None,
             "Stop" => Some(
                 match first_line(payload.get("last_assistant_message"), 160) {
                     Some(m) => StateUpdate::with(Idle, m),
@@ -772,6 +784,8 @@ mod tests {
         );
         assert!(o.iter().any(|x| x
             == r#"hooks.Stop=[{hooks=[{type="command",command="'/opt/my apps/muster' hook codex Stop",timeout=10}]}]"#));
+        assert!(o.iter().any(|x| x
+            == r#"hooks.PreToolUse=[{hooks=[{type="command",command="'/opt/my apps/muster' hook codex PreToolUse",timeout=10}]}]"#));
         assert_eq!(o[3], "mcp_servers.muster.tool_timeout_sec=1900");
         let without_hooks = config_overrides("/m", "http://x", false);
         assert_eq!(without_hooks.len(), 7);

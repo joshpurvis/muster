@@ -727,7 +727,7 @@ pub fn truncate_args(v: &Value) -> Value {
 
 // ----- dispatch -----
 
-pub(super) fn card_write(name: &str) -> bool {
+pub(crate) fn card_write(name: &str) -> bool {
     matches!(name, "post_question" | "post_pr" | "post_card" | "update_card")
 }
 
@@ -760,7 +760,7 @@ async fn guard_card<B: Backend>(
         // Disconnecting the client must not release the slot while the guards still run.
         let _permit = permit;
         clean_card_input(&mut args);
-        crate::agy_guard::mcp_card_problems(std::path::Path::new(&cwd), &name, &args)
+        crate::guards::mcp_card_problems(me.kind, std::path::Path::new(&cwd), &name, &args)
     }).await.map_err(|error| {
         tracing::warn!(caller, %error, "MCP card guard task failed");
         "could not check card guards".to_string()

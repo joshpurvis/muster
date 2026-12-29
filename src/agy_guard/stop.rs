@@ -1,11 +1,11 @@
 //! Adapt agy 1.5.13's current turn and the replies of Claude Code Stop hooks.
-use super::{Config, Decision, MAX_STDIN, claude_call, run_guards};
+use super::claude_call;
+use crate::guards::{Config, Decision, GuardMode, message, run_guards, stop_answer, transcript_tail};
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use std::collections::VecDeque;
-use std::io::{Read, Seek, SeekFrom, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::io::Write;
 use std::path::Path;
 
 #[derive(Deserialize)]
@@ -29,22 +29,9 @@ struct Call {
 
 // Read from the end so old turns neither exhaust the budget nor reach a guard.
 fn current_turn(path: &Path) -> Result<Vec<Step>> {
-    let mut file = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)?;
-    let metadata = file.metadata()?;
-    ensure!(metadata.is_file(), "expected a transcript file");
-    let start = metadata.len().saturating_sub(MAX_STDIN as u64);
-    file.seek(SeekFrom::Start(start))?;
-    let mut tail = Vec::new();
-    file.take(metadata.len() - start).read_to_end(&mut tail)?;
-    let mut lines = tail.split(|&b| b == b'\n');
-    if start != 0 {
-        lines.next();
-    } // The first line may be partial.
+    let tail = transcript_tail(path)?;
     let mut turn = Vec::new();
-    for line in lines.rev().filter(|l| !l.is_empty()) {
+    for line in tail.split(|&b| b == b'\n').rev().filter(|l| !l.is_empty()) {
         let step: Step = serde_json::from_slice(line)?;
         let user = step.kind == "USER_INPUT" && step.source == "USER_EXPLICIT";
         turn.push(step);
@@ -54,17 +41,6 @@ fn current_turn(path: &Path) -> Result<Vec<Step>> {
         }
     }
     anyhow::bail!("missing user turn")
-}
-
-fn message(out: &mut impl Write, role: &str, blocks: Vec<Value>) -> Result<()> {
-    if !blocks.is_empty() {
-        serde_json::to_writer(
-            &mut *out,
-            &json!({"type": role, "message": {"role": role, "content": blocks}}),
-        )?;
-        out.write_all(b"\n")?;
-    }
-    Ok(())
 }
 
 fn convert(turn: Vec<Step>, compact: bool, out: &mut impl Write) -> Result<()> {
@@ -152,24 +128,6 @@ pub(super) fn transcript(path: &Path, out: &mut impl Write) -> Result<bool> {
     Ok(continued)
 }
 
-fn answer(code: Option<i32>, stdout: &[u8], stderr: &[u8]) -> (Decision, Option<String>) {
-    match code {
-        Some(2) => (
-            Decision::Deny,
-            Some(String::from_utf8_lossy(stderr).trim().into()),
-        ),
-        Some(0) => {
-            if let Ok(v) = serde_json::from_slice::<Value>(stdout)
-                && v["decision"] == "block"
-            {
-                return (Decision::Deny, v["reason"].as_str().map(str::to_owned));
-            }
-            (Decision::Allow, None)
-        }
-        _ => (Decision::Allow, None),
-    }
-}
-
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Payload {
@@ -200,7 +158,7 @@ pub(super) fn decide(payload: &[u8], config: Config, dir: &Path) -> Result<Value
         "hook_event_name": "Stop", "session_id": p.conversation_id, "cwd": p.cwd,
         "stop_hook_active": p.continuation_active, "transcript_path": file.path()
     }))?;
-    let answers = run_guards(config.stop.iter().collect(), &input, &p.cwd, super::GuardMode::Hook(answer));
+    let answers = run_guards(config.stop.iter().collect(), &input, &p.cwd, GuardMode::Hook(stop_answer), None);
     // The follow-up hook still sees the active flag. Even an unconditional blocker gets one retry.
     if !p.continuation_active && !continued && answers.iter().any(|a| a.0 == Decision::Deny) {
         Ok(json!({"decision": "continue", "reason": super::combine(&answers)["reason"]}))

@@ -1,5 +1,5 @@
 //! Client side of `muster hook <agent> <event> [payload]`: runs inside agent CLIs' hook
-//! callbacks, forwards the payload to the daemon, and must never block or fail the agent.
+//! callbacks and forwards the payload to the daemon. Transport failures never block the agent.
 //! OWNER: agents implementer.
 //!
 //! Wire contract (matches PROTOCOL.md `POST /hook/<event>`):
@@ -24,12 +24,13 @@
 //! without requiring a live backend. The backend replays it with transactional checkpoints.
 //! Legacy runs retain blocking HTTP/1.1 forwarding. Both paths have an absolute deadline.
 //! Always exits 0. Prints nothing on stdout (Claude/Codex treat hook stdout as context or
-//! decisions), except Claude's `UserPromptSubmit`: it first asks the backend for the quiet
+//! decisions), except Codex guard refusals (PreToolUse and Stop, src/guards/codex.rs), agy's
+//! prompt response above and Claude's `UserPromptSubmit`: it first asks the backend for the quiet
 //! messages waiting for this turn (`POST /quiet/take` with the prompt's envelope message id and
 //! the payload's `permission_mode`, src/quiet.rs; never for a subagent's prompt) and prints them
 //! as the turn's `additionalContext`, then names them in the payload it saves (`quiet::PAYLOAD_KEY`): the backend keeps them pending for the run, and marks
 //! them shown once a later hook of the run's main agent (`PreToolUse`, `PostToolUse`, `Stop`)
-//! shows the turn ran. No backend (a reload) means no context: they wait for a later turn. No-ops silently when MUSTER_URL / MUSTER_TOKEN are
+//! shows the turn ran. No backend (a reload) means no context: they wait for a later turn. Forwarding no-ops silently when MUSTER_URL / MUSTER_TOKEN are
 //! unset (and no token file stands in for MUSTER_TOKEN, see [`TOKEN_FILE`]).
 
 use std::io::{Read, Write};
@@ -84,27 +85,39 @@ fn run_to(agent: &str, event: &str, payload_arg: Option<String>, out: &mut impl 
 }
 
 fn run_inner(agent: &str, event: &str, payload_arg: Option<String>, out: &mut impl Write) -> i32 {
-    let (Ok(url), Some(token)) = (std::env::var("MUSTER_URL"), session_token()) else {
-        return 0;
-    };
-    if !valid_name(event) || url.is_empty() || token.is_empty() {
+    use crate::guards::codex;
+    // Include stdin and the bounded inbox/HTTP wait in the same budget.
+    let deadline = (agent == "codex" && matches!(event, "PreToolUse" | "Stop"))
+        .then(|| std::time::Instant::now() + codex::BUDGET);
+    let transport = std::env::var("MUSTER_URL").ok().filter(|s| !s.is_empty()).zip(session_token());
+    if !valid_name(event) || (transport.is_none() && deadline.is_none()) {
         return 0;
     }
-    let raw = match payload_arg {
-        Some(p) => p.into_bytes(),
-        None => read_stdin(),
+    let raw = payload_arg.map(String::into_bytes).unwrap_or_else(read_stdin);
+    let code = if let Some((url, token)) = transport {
+        // Antigravity's context and plan quota go together, beside the state (src/antigravity_usage.rs).
+        let usage = (agent == "antigravity" && event == "state")
+            .then(|| {
+                let id: crate::model::SessionId = std::env::var("MUSTER_SESSION_ID").ok()?.parse().ok()?;
+                let last = crate::paths::session_dir(id).join(crate::antigravity_usage::LAST_REPORT);
+                antigravity_usage(&url, &token, &raw, last)
+            })
+            .flatten();
+        let code = forward(agent, event, url, token, &raw, out);
+        if let Some(usage) = usage {
+            let _ = usage.recv_timeout(USAGE_WAIT);
+        }
+        code
+    } else {
+        0
     };
-    // Antigravity's context and plan quota go together, beside the state (src/antigravity_usage.rs).
-    let usage = (agent == "antigravity" && event == "state")
-        .then(|| {
-            let id: crate::model::SessionId = std::env::var("MUSTER_SESSION_ID").ok()?.parse().ok()?;
-            let last = crate::paths::session_dir(id).join(crate::antigravity_usage::LAST_REPORT);
-            antigravity_usage(&url, &token, &raw, last)
-        })
-        .flatten();
-    let code = forward(agent, event, url, token, &raw, out);
-    if let Some(usage) = usage {
-        let _ = usage.recv_timeout(USAGE_WAIT);
+    // Check the full input, independent of forwarding or its log-size limits.
+    if let Some(until) = deadline {
+        let dir = std::env::var("MUSTER_SESSION_ID").ok().and_then(|s| s.parse().ok()).map(crate::paths::session_dir);
+        let required = std::env::var(codex::REQUIRED).as_deref() == Ok("1");
+        if let Some(answer) = codex::decide(dir.as_deref(), required, event, &raw, until) {
+            let _ = writeln!(out, "{answer}").and_then(|()| out.flush());
+        }
     }
     code
 }

@@ -3945,6 +3945,10 @@ impl Hub {
             resume,
         };
         let mut spec = adapter_for(info.kind).command(&ctx)?;
+        if info.kind == SessionKind::Codex && crate::adapters::codex::hooks_enabled() {
+            let required = crate::guards::codex::install(&session_dir, &ctx.cwd, std::env::var_os("MUSTER_CODEX_GUARDS"))?;
+            spec.env.insert(crate::guards::codex::REQUIRED.into(), u8::from(required).to_string());
+        }
         if let Some(agent) = self.agents.by_session(id) {
             let handoff = crate::agents::handoff_for(self, &agent)?;
             crate::agents::configure_project_command(&agent, &info.cwd, permissions, handoff.as_ref(), &mut spec)?;

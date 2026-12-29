@@ -27,6 +27,10 @@
 //!   are identical for every session, so trusting them once (Trust all / `/hooks`) sticks
 //!   (guess: trust is keyed by the hook definition hash, per the Codex docs). Set
 //!   `MUSTER_CODEX_HOOKS=0` in the daemon's env to skip them and rely on notify + screen parsing.
+//!   With trusted hooks, PreToolUse and Stop also check the owner's Claude command guards
+//!   (src/guards/codex.rs, verified with codex-cli 0.180.0). The hub saves a private snapshot
+//!   on each launch. MUSTER_CODEX_GUARDS selects another settings file or "off". Keep the
+//!   commands and ten-second timeouts stable so existing trust still applies.
 //! - MCP: streamable HTTP server `muster` at `<daemon_url>/mcp`, bearer token read by Codex from
 //!   the session's `MUSTER_TOKEN` env var.
 //!
@@ -60,7 +64,7 @@ fn toml_str(s: &str) -> String {
     serde_json::to_string(s).unwrap_or_else(|_| "\"\"".into())
 }
 
-fn hooks_enabled() -> bool {
+pub(crate) fn hooks_enabled() -> bool {
     !matches!(
         std::env::var("MUSTER_CODEX_HOOKS").as_deref(),
         Ok("0") | Ok("false") | Ok("off") | Ok("no")
@@ -772,6 +776,8 @@ mod tests {
         );
         assert!(o.iter().any(|x| x
             == r#"hooks.Stop=[{hooks=[{type="command",command="'/opt/my apps/muster' hook codex Stop",timeout=10}]}]"#));
+        assert!(o.iter().any(|x| x
+            == r#"hooks.PreToolUse=[{hooks=[{type="command",command="'/opt/my apps/muster' hook codex PreToolUse",timeout=10}]}]"#));
         assert_eq!(o[3], "mcp_servers.muster.tool_timeout_sec=1900");
         let without_hooks = config_overrides("/m", "http://x", false);
         assert_eq!(without_hooks.len(), 7);

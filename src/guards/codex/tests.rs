@@ -1,0 +1,218 @@
+use super::*;
+use std::fs;
+use std::os::unix::fs::{PermissionsExt, symlink};
+
+// Captured with codex exec 0.180.0 against a local Responses API stub and
+// stdio MCP server. Temporary paths replaced. The rollout excerpt uses aligned
+// turn ids and a sample command result in place of the local sandbox error.
+fn capture(i: usize) -> Value {
+    serde_json::from_str(include_str!("../../fixtures/codex_0.180.0/hooks.jsonl").lines().nth(i).unwrap()).unwrap()
+}
+
+fn setup(root: &Path, matcher: &str, command: &str, stop: &str) {
+    let path = root.join("settings.json");
+    let settings = json!({"hooks":{
+        "PreToolUse":[{"matcher":matcher,"hooks":[{"type":"command","command":command}]}],
+        "Stop":[{"hooks":[{"command":stop}]}]
+    }});
+    fs::write(&path, settings.to_string()).unwrap();
+    assert!(install(&root.join("session"), root, Some(path.into())).unwrap());
+}
+
+fn call(root: &Path, p: Value) -> Option<Value> {
+    decide(
+        Some(&root.join("session")),
+        true,
+        p["hook_event_name"].as_str().unwrap(),
+        p.to_string().as_bytes(),
+        Instant::now() + BUDGET,
+    )
+}
+
+fn denied(reason: &str) -> Value {
+    json!({"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":reason}})
+}
+
+#[test]
+fn private_launch_snapshot_is_stable_until_restart_and_off_removes_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let session = root.join("session");
+    let path = session.join(CONFIG);
+    setup(root, "Bash|mcp__.*", "echo blocked >&2; exit 2", "exit 2");
+    assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+    fs::write(root.join("settings.json"), "{}").unwrap();
+    assert_eq!(call(root, capture(0)), Some(denied("blocked")));
+    assert!(!install(&session, root, Some("off".into())).unwrap());
+    assert!(!path.exists());
+    assert!(decide(Some(&session), false, "PreToolUse", b"{}", Instant::now()).is_none());
+    assert!(!install(&session, root, None).unwrap(), "unit tests never inherit the owner's hooks");
+}
+
+#[test]
+fn invalid_settings_and_unreadable_snapshots_cannot_disable_checks() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let session = root.join("session");
+    let source = root.join("settings.json");
+    let launch = || install(&session, root, Some(source.clone().into()));
+    assert!(launch().is_err());
+    for bad in ["{", "[]", r#"{"hooks":{"Stop":[{}]}}"#, r#"{"hooks":{"PreToolUse":[{"hooks":[{"command":""}]}]}}"#] {
+        fs::write(&source, bad).unwrap();
+        assert!(launch().is_err());
+    }
+    fs::create_dir(&session).unwrap();
+    let file = session.join(CONFIG);
+    for state in ["missing", "bad", "symlink"] {
+        match state {
+            "bad" => fs::write(&file, "{").unwrap(),
+            "symlink" => {
+                fs::remove_file(&file).unwrap();
+                symlink("absent", &file).unwrap();
+            }
+            _ => {}
+        }
+        let answer = call(root, capture(0)).unwrap();
+        assert_eq!(answer["hookSpecificOutput"]["permissionDecision"], "deny");
+        assert_eq!(call(root, capture(3)).unwrap()["decision"], "block");
+        assert_eq!(call(root, capture(4)), None);
+    }
+}
+
+#[test]
+fn captured_calls_reach_matching_commands_with_claude_fields() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    for (i, name) in ["Bash", "mcp__muster__post_card", "apply_patch"].iter().enumerate() {
+        setup(
+            root,
+            name,
+            r#"test "$CLAUDE_PROJECT_DIR" = "$PWD" && cat > seen; echo '{"hookSpecificOutput":{"permissionDecision":"deny","permissionDecisionReason":"private"}}'"#,
+            "exit 0",
+        );
+        assert_eq!(call(root, capture(i)), Some(denied("private")));
+        let mut expected = capture(i);
+        expected["cwd"] = json!(root);
+        let seen: Value = serde_json::from_slice(&fs::read(root.join("seen")).unwrap()).unwrap();
+        assert_eq!(seen, expected);
+        assert_eq!(call(root, capture((i + 1) % 3)), None);
+    }
+    assert!(decide(Some(&root.join("session")), true, "PreToolUse", b"not json", Instant::now()).is_some());
+}
+
+#[test]
+fn ask_denies_on_codex_and_still_asks_on_antigravity() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    setup(
+        root,
+        "Bash",
+        r#"echo '{"hookSpecificOutput":{"permissionDecision":"ask","permissionDecisionReason":"review"}}'"#,
+        "exit 0",
+    );
+    assert_eq!(call(root, capture(0)), Some(denied("review")));
+    let config = read_config(root.join("session").join(CONFIG));
+    assert_eq!(
+        crate::agy_guard::decide(br#"{"toolCall":{"name":"run_command","args":{"CommandLine":"echo hello"}}}"#, config),
+        json!({"decision":"force_ask","reason":"review"})
+    );
+    setup(root, "Bash", r#"echo '{"decision":"block","reason":"old"}'"#, "exit 0");
+    assert_eq!(call(root, capture(0)), Some(denied("old")));
+    setup(root, "Bash", r#"echo '{"hookSpecificOutput":{"permissionDecision":"allow","updatedInput":{}}}'"#, "exit 0");
+    assert_eq!(call(root, capture(0)).unwrap()["hookSpecificOutput"]["permissionDecision"], "deny");
+}
+
+#[test]
+fn cards_fail_closed_on_guard_errors_and_share_an_absolute_deadline() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    setup(root, "*", "exit 1", "exit 1");
+    assert_eq!(call(root, capture(0)), None);
+    assert_eq!(call(root, capture(3)), None);
+    for name in ["post_question", "post_pr", "post_card", "update_card"] {
+        let mut p = capture(1);
+        p["tool_name"] = json!(format!("mcp__muster__{name}"));
+        assert_eq!(call(root, p), Some(denied("a card guard failed")));
+    }
+    setup(root, "mcp__.*", "sleep 30", "exit 0");
+    let start = Instant::now();
+    let answer = decide(
+        Some(&root.join("session")),
+        true,
+        "PreToolUse",
+        capture(1).to_string().as_bytes(),
+        start + Duration::from_millis(120),
+    );
+    assert_eq!(answer, Some(denied("a card guard timed out")));
+    assert!(start.elapsed() < Duration::from_secs(2));
+}
+
+#[test]
+fn stop_translates_only_this_turn_and_continues_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    setup(
+        root,
+        "",
+        "exit 0",
+        r#"cat > stop; cat "$CLAUDE_PROJECT_DIR"/session/.codex-stop-*.jsonl > turn; echo '{"decision":"block","reason":"check"}'"#,
+    );
+    let path = root.join("rollout.jsonl");
+    let turn = include_str!("../../fixtures/codex_0.180.0/turn.jsonl");
+    let old = turn.replace(capture(3)["turn_id"].as_str().unwrap(), "previous");
+    fs::write(&path, format!("{old}{turn}")).unwrap();
+    let mut p = capture(3);
+    p["transcript_path"] = json!(path);
+    assert_eq!(call(root, p), Some(json!({"decision":"block","reason":"check"})));
+    let seen = || serde_json::from_slice::<Value>(&fs::read(root.join("stop")).unwrap()).unwrap();
+    assert_eq!(seen()["last_assistant_message"], "Finished 4");
+    assert!(!Path::new(seen()["transcript_path"].as_str().unwrap()).exists());
+    let blocks: Vec<_> = fs::read_to_string(root.join("turn"))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap()["message"]["content"][0].clone())
+        .collect();
+    assert_eq!(blocks.len(), 6);
+    assert_eq!(blocks[1]["name"], "Bash");
+    assert_eq!(blocks[1]["input"]["command"], "echo hello");
+    assert_eq!(blocks[2]["tool_use_id"], blocks[1]["id"]);
+    assert_eq!(blocks[2]["content"], "hello\n");
+    assert_eq!(blocks[3]["name"], "mcp__muster__post_card");
+    assert_eq!(blocks[3]["input"]["title"], "Sample card");
+    assert_eq!(blocks[5]["text"], "Finished 4");
+    let mut next = capture(4);
+    next["transcript_path"] = Value::Null;
+    assert_eq!(call(root, next), None);
+    assert_eq!(seen()["stop_hook_active"], true);
+    assert!(fs::read_to_string(root.join("turn")).unwrap().contains("Finished 5"));
+    setup(root, "", "exit 0", "echo retry >&2; exit 2");
+    assert_eq!(call(root, capture(3)), Some(json!({"decision":"block","reason":"retry"})));
+}
+
+#[test]
+fn patch_additions_and_updates_also_reach_claude_file_guards() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    setup(root, "Write|Edit", "cat >> edits; echo >> edits", "exit 0");
+    let mut patch = capture(2);
+    patch["tool_input"]["command"] = json!(patch["tool_input"]["command"].as_str().unwrap().replace(
+        "*** End Patch",
+        "*** Update File: original.md\n*** Move to: moved.md\n@@\n-old\n+new\n*** End Patch"
+    ));
+    assert_eq!(call(root, patch), None);
+    let seen: Vec<Value> = fs::read_to_string(root.join("edits"))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(seen.len(), 2);
+    assert_eq!(seen[0]["tool_name"], "Write");
+    assert_eq!(seen[0]["tool_input"], json!({"file_path":root.join("demo.txt"),"content":"sample\n"}));
+    assert_eq!(seen[1]["tool_name"], "Edit");
+    assert_eq!(
+        seen[1]["tool_input"],
+        json!({"file_path":root.join("moved.md"),"old_string":"old\n","new_string":"new\n","replace_all":false})
+    );
+    setup(root, "Write", "echo refused >&2; exit 2", "exit 0");
+    assert_eq!(call(root, capture(2)), Some(denied("refused")));
+}

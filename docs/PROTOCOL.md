@@ -1604,7 +1604,7 @@ when it can't read agy's input or the guard list it asks, and when a guard's ans
 past 1 MiB, or rewrites the call (`updatedInput`, which agy can't take). No guards configured: no
 guard list and no `muster-guards` entry; the hook file is still written for `muster-prompt`.
 
-**MCP card guards.** Independently of client hooks and Antigravity's launch snapshot, the
+**MCP card guards.** Independently of client hooks and launch snapshots, the
 daemon rereads the same settings for each `post_question`, `post_pr`, `post_card` and
 `update_card` call from any MCP client. Matching commands run in the caller's channel folder
 with `CLAUDE_PROJECT_DIR` set to that folder and a limited environment for paths, locale,
@@ -1650,6 +1650,48 @@ answer through `reply`, and that the agent can call `note_append` and `post_ques
 approval prompt. Older backends interpret
 an Antigravity session as a shell and an Antigravity agent as Codex. Avoid downgrading while
 these records exist.
+
+### Codex tool and Stop guards
+
+At each start or resume with hooks enabled, Muster snapshots the owner's Claude Code
+`hooks.PreToolUse` and `hooks.Stop` commands from `~/.claude/settings.json` into
+`<session>/codex-guards.json` (0600, outside the workspace). Set `MUSTER_CODEX_GUARDS`
+on the daemon to a different settings file or `off`. A missing default file or no commands
+also clears the previous snapshot. An unreadable or malformed settings file, a missing explicit
+file, more than 32 commands per event or a snapshot over 1 MiB prevents launch.
+Neither CLI's user settings are changed. Codex must trust Muster's hooks. Declining trust
+or setting `MUSTER_CODEX_HOOKS=0` skips these checks. The independent MCP card checks still apply.
+
+The existing PreToolUse and Stop commands stay `<bin> hook codex <Event>` with `timeout=10`.
+The helper forwards the event as usual, even for blocked calls. Guards see the input
+without log truncation, even when forwarding fails. Reading stdin, forwarding and running
+guards share an eight-second budget. Matching commands run in parallel in the launch
+folder with `CLAUDE_PROJECT_DIR` set, using the same matchers and answer rules as
+Antigravity (src/guards.rs). Ordinary command failures and timeouts are nonblocking.
+For Muster card writes, a matching guard that fails or times out refuses the call.
+Malformed input or a missing or unreadable required snapshot also blocks.
+
+Verified against codex-cli 0.180.0 with a local test provider (captures in
+`src/fixtures/codex_0.180.0/`). Both events send JSON on stdin with `session_id`, `turn_id`,
+`cwd`, `transcript_path` (null for ephemeral sessions), `model`, `permission_mode` and
+`hook_event_name`. Successful checks produce no stdout. Refusals print one JSON object
+and exit 0.
+
+- **PreToolUse** supplies `tool_use_id`, `tool_name` and `tool_input`. Codex reports
+  `exec_command` as `Bash` with `{command}`, and MCP as `mcp__<server>__<tool>` with
+  the argument object. `apply_patch` carries the patch in `tool_input.command`.
+  In addition to the native call, additions and updates reach `Write` and `Edit`
+  guards with the changed lines per file. A guard's exit 2, `decision: "block"`,
+  `deny`, `ask` or input rewrite produces
+  `{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"…"}}`.
+  Codex treats a literal `ask` as a failed hook and proceeds with normal tool handling.
+- **Stop** supplies `stop_hook_active` and `last_assistant_message`. The guard gets a
+  temporary private Claude-format transcript of this turn's messages, shell commands
+  and MCP calls with their results, from the last 16 MiB of the Codex rollout. When
+  the rollout is unavailable, the guard still sees the final message. The file is
+  removed after the checks. Exit 2 or `decision: "block"` produces
+  `{"decision":"block","reason":"…"}` and Codex continues. The scripts run again
+  with `stop_hook_active: true`, but Muster allows that stop to prevent a loop.
 
 ## Channel permissions
 
@@ -1748,8 +1790,9 @@ state in the same transaction. Restart resumes pending rows. The explicit `answe
 independent. `muster hook`
 cuts payload strings at 4000 bytes, those final-message fields at 64 KiB.
 
-`muster hook` prints nothing, with one exception: Claude's `UserPromptSubmit` with quiet
-messages waiting. It fetches them (`POST /quiet/take` with `{"msg": <id>}` when the prompt
+Besides the Antigravity responses and Codex refusals above, `muster hook` prints only
+Claude's `UserPromptSubmit` context when quiet messages are waiting.
+It fetches them (`POST /quiet/take` with `{"msg": <id>}` when the prompt
 starts with a Muster envelope, else `{"msg": null}`, and the payload's `permission_mode`; at most
 1 s; skipped for a prompt that starts with `/` and for a subagent's prompt, one with an
 `agent_id`), prints `{"hookSpecificOutput": {"hookEventName": "UserPromptSubmit",

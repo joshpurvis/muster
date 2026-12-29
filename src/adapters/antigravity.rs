@@ -1,7 +1,7 @@
 //! Antigravity launch and status, verified against agy 1.5.13 screens on 23 Nov 2026.
 
 use super::{Adapter, CommandSpec, ScreenSnapshot, SpawnCtx, claude, resumed_in_launch, tui};
-use crate::agy_guard::Config as GuardConfig;
+use crate::guards::Config as GuardConfig;
 use crate::model::{AgentState, AntigravityMode, Decision, SessionKind, StateUpdate};
 use serde_json::{Value, json};
 use std::path::Path;
@@ -89,25 +89,12 @@ pub fn user_settings_file() -> std::path::PathBuf {
 /// Muster adds its rule to the user's rather than in their place. A missing, unreadable or
 /// malformed file gives none (agy reports a malformed one itself).
 pub(crate) fn user_allow_rules(file: &Path) -> Vec<String> {
-    read_json(file)
+    crate::paths::read_json(file)
         .and_then(|v| v.pointer("/permissions/allow").and_then(Value::as_array).cloned())
         .unwrap_or_default()
         .into_iter()
         .filter_map(|r| r.as_str().map(str::to_string))
         .collect()
-}
-
-/// A JSON file of the user's: a regular file of at most 4 MiB (never blocks on a FIFO).
-pub(crate) fn read_json(file: &Path) -> Option<Value> {
-    use std::io::Read;
-    use std::os::unix::fs::OpenOptionsExt;
-    let file = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(file).ok()?;
-    if !file.metadata().ok()?.is_file() {
-        return None;
-    }
-    let mut data = Vec::new();
-    file.take(4 << 20).read_to_end(&mut data).ok()?;
-    serde_json::from_slice(&data).ok()
 }
 
 /// MCP config files that could name another server `muster`: agy keeps a duplicate name for the
@@ -118,7 +105,7 @@ pub fn other_server_files(cwd: &Path) -> [std::path::PathBuf; 2] {
 
 /// Any of `files` configures a server named `muster`. An unreadable file counts as none.
 pub(crate) fn names_muster(files: &[std::path::PathBuf]) -> bool {
-    files.iter().filter_map(|f| read_json(f)).any(|v| v.pointer("/mcpServers/muster").is_some())
+    files.iter().filter_map(|f| crate::paths::read_json(f)).any(|v| v.pointer("/mcpServers/muster").is_some())
 }
 
 /// The session's private settings: the title callback, and with `allow` the user's allow rules
@@ -530,7 +517,7 @@ impl Adapter for AntigravityAdapter {
             on("MUSTER_ANTIGRAVITY_MCP"),
             &user_settings_file(),
             &other_server_files(&ctx.cwd),
-            &crate::agy_guard::load(&ctx.cwd),
+            &crate::guards::load(&ctx.cwd),
             rules.as_deref(),
         )
     }
@@ -1221,7 +1208,7 @@ mod tests {
         assert_eq!(std::fs::metadata(&hooks).unwrap().permissions().mode() & 0o077, 0);
         // The owner's guards: their list in the session dir (out of the agent's workspace), and a
         // hook file in the workspace that runs them alongside muster-prompt.
-        let guards = GuardConfig { cwd: dir.to_string_lossy().into(), stop: vec![], guards: vec![crate::agy_guard::Guard { matcher: "Bash".into(), command: "demo-guard".into(), timeout_s: 10 }] };
+        let guards = GuardConfig { cwd: dir.to_string_lossy().into(), stop: vec![], guards: vec![crate::guards::Guard { matcher: "Bash".into(), command: "demo-guard".into(), timeout_s: 10 }] };
         launch(&ctx, true, true, &user, &[], &guards, None).unwrap();
         assert_eq!(read(&guard_list), json!({"cwd": dir.to_string_lossy(), "guards": [{"matcher": "Bash", "command": "demo-guard", "timeout_s": 10}]}));
         let hook = &read(&hooks)["muster-guards"]["PreToolUse"][0]["hooks"][0];

@@ -131,6 +131,19 @@ pub fn ensure_private_dir(p: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// A JSON file of the user's: a regular file of at most 4 MiB (never blocks on a FIFO).
+pub(crate) fn read_json(file: &Path) -> Option<serde_json::Value> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(file).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut data = Vec::new();
+    file.take(4 << 20).read_to_end(&mut data).ok()?;
+    serde_json::from_slice(&data).ok()
+}
+
 /// chmod 0600, ignoring a missing file.
 pub fn make_private_file(p: &Path) {
     use std::os::unix::fs::PermissionsExt;

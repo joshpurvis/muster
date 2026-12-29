@@ -2,7 +2,7 @@
 //! one attempt at one post, including across a restart or a replacement of the same PR card.
 use crate::{
     agents::{self, Origin, Route},
-    agy_guard, cards,
+    cards, guards,
     hub::Hub,
     model::{EventKind, SessionKind, now_ms},
     prs, questions, relay,
@@ -553,16 +553,16 @@ fn collect_links<'a>(value: &'a Value, links: &mut BTreeSet<&'a str>) {
     }
 }
 
-fn guard_config(card: &Card, hub: &Hub) -> agy_guard::Config {
+fn guard_config(card: &Card, hub: &Hub) -> guards::Config {
     let cwd = hub
         .agents()
         .get(&card.job().writer)
         .map(|a| std::path::PathBuf::from(a.home_dir))
         .unwrap_or_else(|| std::path::PathBuf::from("/"));
-    agy_guard::load(&cwd)
+    guards::load(&cwd)
 }
 
-fn checked(card: &Card, mut patch: Value, config: &agy_guard::Config) -> Result<Words, Vec<String>> {
+fn checked(card: &Card, mut patch: Value, config: &guards::Config) -> Result<Words, Vec<String>> {
     let mut fields = card.job().facts.clone();
     let mut errors = vec![];
     let action = match card {
@@ -811,7 +811,7 @@ fn checked(card: &Card, mut patch: Value, config: &agy_guard::Config) -> Result<
     for n in missing_numbers(&pack, &fields, worded) {
         errors.push(format!("number {n} is missing from the fact pack"));
     }
-    errors.extend(agy_guard::card_problems(config, card.tool(), guarded.as_ref().unwrap_or(&fields)));
+    errors.extend(guards::card_problems(config, card.tool(), guarded.as_ref().unwrap_or(&fields)));
     if errors.is_empty() { Ok(words) } else { Err(errors) }
 }
 
@@ -1082,7 +1082,7 @@ async fn send_return(hub: &Arc<Hub>, card: &Card, answer: &str) -> Result<()> {
 
 /// The message row already holds the writer's return across a restart. Keep the card in
 /// writing until the asker has the note, or publish the original if the note cannot be sent.
-async fn return_to_asker(hub: &Arc<Hub>, card: Card, text: String, now: i64, config: Option<agy_guard::Config>) -> Result<()> {
+async fn return_to_asker(hub: &Arc<Hub>, card: Card, text: String, now: i64, config: Option<guards::Config>) -> Result<()> {
     match send_return(hub, &card, &text).await {
         Ok(()) => { card.save(hub, Outcome::Return(text), now)?; }
         Err(e) if e.is::<crate::inject::DeliveryPending>() || hub.is_shutting_down() => {}
@@ -1094,7 +1094,7 @@ async fn return_to_asker(hub: &Arc<Hub>, card: Card, text: String, now: i64, con
     Ok(())
 }
 
-fn reply_outcome(card: &Card, text: &str, config: &agy_guard::Config) -> Outcome {
+fn reply_outcome(card: &Card, text: &str, config: &guards::Config) -> Outcome {
     let text = text.trim();
     let parsed = (|| {
         let (first, body) = text.split_once('\n').context("expected CARD then a JSON object")?;
@@ -1121,18 +1121,18 @@ fn reply_outcome(card: &Card, text: &str, config: &agy_guard::Config) -> Outcome
     }
 }
 
-fn fallback(card: &Card, reason: String, config: &agy_guard::Config) -> Outcome {
+fn fallback(card: &Card, reason: String, config: &guards::Config) -> Outcome {
     let mut original = card.job().facts.clone();
     match card {
         Card::Question(q) => original["note_to_self"] = json!(q.note_to_self),
         Card::Pr(_) => {}
         Card::Action(c) => original = c.fields.input(),
     }
-    Outcome::Fallback(reason, agy_guard::card_problems(config, card.tool(), &original))
+    Outcome::Fallback(reason, guards::card_problems(config, card.tool(), &original))
 }
 
 // 'now' is the test clock. Once published, a card can leave this loop only through a new post.
-async fn advance(hub: &Arc<Hub>, card: Card, now: i64, config: Option<agy_guard::Config>) -> Result<()> {
+async fn advance(hub: &Arc<Hub>, card: Card, now: i64, config: Option<guards::Config>) -> Result<()> {
     if !card.active() {
         // Older backends marked these withdrawn before attempting delivery.
         if let Some(text) = card.rewrite().writing.as_ref().and_then(|j| j.return_text.clone()) {
@@ -1210,7 +1210,7 @@ async fn advance(hub: &Arc<Hub>, card: Card, now: i64, config: Option<agy_guard:
     publish_fallback(hub, card, reason, now, config).await
 }
 
-async fn publish_fallback(hub: &Hub, card: Card, reason: String, now: i64, config: Option<agy_guard::Config>) -> Result<()> {
+async fn publish_fallback(hub: &Hub, card: Card, reason: String, now: i64, config: Option<guards::Config>) -> Result<()> {
     let config = config.unwrap_or_else(|| guard_config(&card, hub));
     let (card, outcome) = tokio::task::spawn_blocking(move || {
         let outcome = fallback(&card, reason, &config);
@@ -1297,7 +1297,7 @@ pub fn start(hub: &Arc<Hub>) {
 }
 
 #[cfg(test)]
-pub(crate) async fn step(hub: &Arc<Hub>, kind: Kind, id: i64, now: i64, resume: bool, guards: agy_guard::Config) {
+pub(crate) async fn step(hub: &Arc<Hub>, kind: Kind, id: i64, now: i64, resume: bool, guards: guards::Config) {
     if resume {
         resume_one(hub, &Card::load(hub, kind, id).unwrap(), now).unwrap();
     }

@@ -610,3 +610,17 @@ fn step_copy_and_links_follow_the_cards_own_rules() {
     card["steps"] = json!([{"text":"Export it","copy":vec![copy; 20],"links":link("https://shop.example")}]);
     tool(&hub, 1, "post_card", card).unwrap();
 }
+
+#[test]
+fn option_text_becomes_a_title_without_its_links() {
+    for (text, title) in [
+        ("Add the record", "Add the record"),
+        ("Follow [the plan](https://plans.example/a) or [note 7](muster://note/7) today", "Follow the plan or note 7 today"),
+        // Not links on a card, so they show as they were written.
+        ("Keep [x](y), [ ](https://a.example), [a [b](javascript:1) and [open", "Keep [x](y), [ ](https://a.example), [a [b](javascript:1) and [open"),
+        ("Use [é] then [ü](https://a.example)", "Use [é] then ü"),
+        ("[", "["), ("", ""),
+    ] {
+        assert_eq!(link_labels(text), title);
+    }
+}

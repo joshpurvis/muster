@@ -83,6 +83,8 @@ pub fn prepare(hub: &Hub, mut fields: Value) -> Result<Rewrite> {
             .as_object_mut()
             .context("card fields must be an object")?
             .remove("note_to_self");
+        // The steps an option opens a card with are the poster's own. The writer never sees them.
+        questions::drop_actions(&mut fields);
         rewrite.writing = Some(Job {
             writer,
             facts: fields,
@@ -684,7 +686,9 @@ fn checked(card: &Card, mut patch: Value, config: &guards::Config) -> Result<Wor
                         continue;
                     };
                     for (k, v) in obj {
-                        if key == "options" && matches!(k.as_str(), "pictures" | "video") {
+                        if key == "options" && questions::ACTION_FIELDS.contains(&k.as_str()) {
+                            errors.push(format!("option {i}: {k} is fixed by the post"));
+                        } else if key == "options" && matches!(k.as_str(), "pictures" | "video") {
                             if v != &fields[key][i][k] {
                                 errors.push(format!("option {i}: media is fixed by the post"));
                             }
@@ -764,7 +768,7 @@ fn checked(card: &Card, mut patch: Value, config: &guards::Config) -> Result<Wor
             return Err(errors);
         }
     };
-    // The guards read an action card as its poster would post it, private settings included.
+    // The guards read a post as its poster would send it, with what the writer doesn't get.
     let mut guarded = None;
     // Use exactly the cleaned fields the card will display, mapped back to the MCP input shape.
     let canonical = match (card, &words) {
@@ -800,6 +804,10 @@ fn checked(card: &Card, mut patch: Value, config: &guards::Config) -> Result<Wor
     };
     for (key, value) in fields.as_object_mut().unwrap() {
         *value = canonical[key].clone();
+    }
+    if matches!(card, Card::Question(_)) {
+        guarded = Some(fields.clone());
+        questions::drop_actions(&mut fields);
     }
     let pack = card.pack();
     let mut supplied = BTreeSet::new();
@@ -1030,8 +1038,7 @@ async fn send_return(hub: &Arc<Hub>, card: &Card, answer: &str) -> Result<()> {
     let label = card.label();
     let text = format!("Card-writer sent {label} back: {answer}");
     let prefix = format!("[muster card {label} returned ");
-    let envelope =
-        |from: &str, origin: Origin, hop: u32| format!("{prefix}from {from} origin={} hop={hop}]", origin.as_str());
+    let header = |from: &str, origin: Origin, hop: u32| format!("{prefix}from {from} origin={} hop={hop}]", origin.as_str());
     let posted = card.route();
     // Posting advanced the asker's chain once. This notice returns to the turn that posted it.
     let route = Route { hop: posted.hop.saturating_sub(1), ..posted };
@@ -1049,7 +1056,7 @@ async fn send_return(hub: &Arc<Hub>, card: &Card, answer: &str) -> Result<()> {
         prov: None,
         text: &|_| text.clone(),
         prefix: prefix.clone(),
-        envelope: &envelope,
+        envelope: &|_, from, origin, hop| header(from, origin, hop),
         fresh: None,
     };
     // No receipt for this notice: look for its message or prompt from when this writing job began.
@@ -1073,7 +1080,7 @@ async fn send_return(hub: &Arc<Hub>, card: &Card, answer: &str) -> Result<()> {
         relay::Target::Session(s, _) => {
             anyhow::ensure!(s.kind != SessionKind::Shell, "asking session is a shell");
             crate::mcp::guard::check_session_route(s.kind, route.origin, route.hop, hub.store().hop_sender(route).as_deref()).map_err(anyhow::Error::msg)?;
-            let header = envelope("muster", route.origin, route.hop);
+            let header = header("muster", route.origin, route.hop);
             crate::inject::send(hub, s.id, format!("{header}\n{text}"), crate::inject::SendMode::Queue,
                 "muster".into(), agents::Source::Chain(route.prov(None))).await?;
         }
@@ -1126,7 +1133,10 @@ fn reply_outcome(card: &Card, text: &str, config: &guards::Config) -> Outcome {
 fn fallback(card: &Card, reason: String, config: &guards::Config) -> Outcome {
     let mut original = card.job().facts.clone();
     match card {
-        Card::Question(q) => original["note_to_self"] = json!(q.note_to_self),
+        Card::Question(q) => {
+            original["note_to_self"] = json!(q.note_to_self);
+            questions::restore_actions(&mut original, &q.options);
+        }
         Card::Pr(_) => {}
         Card::Action(c) => original = c.fields.input(),
     }

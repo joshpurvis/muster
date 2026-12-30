@@ -518,7 +518,7 @@ fn question_definitions() -> Vec<Value> {
     let letters = json!({"description":"A letter (\"a\") or, for pick_several, a list of letters.","anyOf":[{"type":"string"},{"type":"array","items":{"type":"string"},"maxItems":6}]});
     vec![
         tool("post_question", "Post a question for the human",
-            "When enabled, card-writer rewords your facts before the owner sees the question. Ask the human something without waiting: Muster stores the question and this call returns at once, so your turn goes on and messages to you keep arriving. Use it instead of an interview box or a form. When the human answers, Muster sends you a message starting \"Answer to your question Q<n>\" that repeats the whole question and your note_to_self, addressed to you by name if you are a named agent (it reaches you after a restart or fresh start too), else to this session or, if it has ended, to the session that started it. Usually a lead passes questions on: if a lead started you or you work for one, ask the lead (request_session, ask_agent) unless the human has been talking to you directly. Write for someone who knows the product but not the code: no file names, PR numbers or internal labels in question, context, example or options (put them in details). To point at something, write [label](url) in context, example or an option, with an http(s) address or a Muster link (muster://panel/<id>, the `mention` tools return): the card shows it as a link; or add it to links. Refused, with every problem listed, without: context, a concrete example of what changes, 2-6 options with your pick and its why (a single pick goes first, as a; kind own_words takes no options), if_no_answer, note_to_self. Lettered a-f in the order given. Never ask for a password, key or token: leads and other agents read questions and answers. At most 20 open per asker; the same open question is refused with its number. Optional changes compare today (a number in row 1) with each option by letter, or after for own_words. Send changes with worked_example, option costs (all four on every option) or needs_you because they appear only in the before/after table. You can also add a subject, picture side/focus and folded background or technical notes.",
+            "When enabled, card-writer rewords your facts before the owner sees the question. Ask the human something without waiting: Muster stores the question and this call returns at once, so your turn goes on and messages to you keep arriving. Use it instead of an interview box or a form. When the human answers, Muster sends you a message starting \"Answer to your question Q<n>\" that repeats the whole question and your note_to_self, addressed to you by name if you are a named agent (it reaches you after a restart or fresh start too), else to this session or, if it has ended, to the session that started it. Usually a lead passes questions on: if a lead started you or you work for one, ask the lead (request_session, ask_agent) unless the human has been talking to you directly. Write for someone who knows the product but not the code: no file names, PR numbers or internal labels in question, context, example or options (put them in details). To point at something, write [label](url) in context, example or an option, with an http(s) address or a Muster link (muster://panel/<id>, the `mention` tools return): the card shows it as a link; or add it to links. Refused, with every problem listed, without: context, a concrete example of what changes, 2-6 options with your pick and its why (a single pick goes first, as a; kind own_words takes no options), if_no_answer, note_to_self. Lettered a-f in the order given. Never ask for a password, key or token: leads and other agents read questions and answers. At most 20 open per asker; the same open question is refused with its number. Optional changes compare today (a number in row 1) with each option by letter, or after for own_words. Send changes with worked_example, option costs (all four on every option) or needs_you because they appear only in the before/after table. You can also add a subject, picture side/focus and folded background or technical notes. If an option leaves the human something to do, such as adding a DNS record, put it in that option's action_steps: when they pick it, Muster opens the action card for you, and the answer names it. Don't post that card yourself.",
             json!({"type":"object","properties":{
                 "changes":comparison_rows(true), "subject":card_text(40), "worked_example":worked_example(true),
                 "background":card_text(1200), "technical":card_text(1600),
@@ -527,7 +527,10 @@ fn question_definitions() -> Vec<Value> {
                 "context":line(1000, "One or two sentences in plain words: what this is about."),
                 "example":line(800, "A concrete example of what changes for a customer or for the human with each answer."),
                 "kind":{"type":"string","enum":["pick_one","yes_no","pick_several","own_words"],"default":"pick_one","description":"pick_one (default); yes_no (exactly two options); pick_several (any number, pick lists those you recommend); own_words (a paste or a value: no options, no pick)."},
-                "options":{"type":"array","maxItems":6,"items":{"type":"object","properties":{"text":line(200, "The option, one line."),"why":line(300, "One line of why; required for your pick."),"pictures":{"type":"array","maxItems":8,"items":picture},"video":video,"costs":card_costs(),"needs_you":card_text(160)},"required":["text"],"additionalProperties":false},"description":"Lettered a, b, c... in this order; your pick first."},
+                "options":{"type":"array","maxItems":6,"items":{"type":"object","properties":{"text":line(200, "The option, one line."),"why":line(300, "One line of why; required for your pick."),"pictures":{"type":"array","maxItems":8,"items":picture},"video":video,"costs":card_costs(),"needs_you":card_text(160),
+                    "action_steps":{"type":"array","maxItems":100,"items":step_schema(),"description":"What the human has to do if they pick this option, as post_card's steps. Their answer opens an action card with these steps at once and marks the question blocked by it. Works without changes. With pick_several, at most 100 across the options."},
+                    "action_blocking_prod":{"type":"boolean","default":false,"description":"Only with action_steps: that card has blocking_prod, because something can't reach production until the human finishes it."}
+                },"required":["text"],"additionalProperties":false},"description":"Lettered a, b, c... in this order; your pick first."},
                 "pick":letters,
                 "if_no_answer":line(500, "What you do if the human never answers, and when."),
                 "note_to_self":line(4000, "For you, sent back with the answer: what you will do with each answer and which files to reopen, so you can act on it after a restart."),
@@ -537,7 +540,7 @@ fn question_definitions() -> Vec<Value> {
                 "details":line(2000, "File names, job and PR numbers: shown only when the human opens the details."),
                 "pictures":{"type":"array","maxItems":24,"items":picture,"description":"Up to 24 pictures and 48 MiB across the question and its options."},
                 "videos":{"type":"array","maxItems":8,"items":video,"description":"Up to 8 clips and 128 MiB across the question and its options."},
-                "links":{"type":"array","maxItems":4,"items":{"type":"object","properties":{"label":line(80, "What it opens, e.g. Open the pull request."),"url":{"type":"string","description":"An http(s) address (opens in the browser), or a Muster link to show in Muster's window: muster://panel/<id>, muster://note/<id>, muster://tab/<id> or muster://agent/<name> (the `link` that panel_open, note_write and the other tools return)."}},"required":["label","url"],"additionalProperties":false}}
+                "links":links_schema(4, "Pages about the question.")
             },"required":["question","context","example","if_no_answer","note_to_self"],"additionalProperties":false}), false),
         tool("list_questions", "List questions for the human",
             "List the questions agents posted for the human: number (Q<n>), asker, product, question, options with the asker's pick, what it holds up, and for open ones the asker's state now (running, asleep, cold: whether its next message re-reads its whole conversation). Answered ones carry the answer, who recorded it, how it was delivered and any follow_through updates (a blocker you may not read is left out). Oldest first, the newest limit; shown are those you may read: your own, those of sessions you started, those asked in your workspace or one whose output a sharing rule lets you read (named agents read all). With number: that question in full, including note_to_self and each attachment's original path and stored_path for its reviewed copy. With mine=true: only yours (as a named agent, also those you asked before a restart), e.g. to check an answer before asking again.",
@@ -2310,6 +2313,20 @@ fn copy_schema(description: &str) -> Value {
         "properties":{"label":card_text(120),"text":card_text(65536),"hint":card_text(200),"mono":{"type":"boolean","description":"Show as code: a command, an id, an address."}}}})
 }
 
+fn links_schema(max: u32, description: &str) -> Value {
+    json!({"type":"array","maxItems":max,"description":description,"items":{"type":"object","properties":{
+        "label":{"type":"string","maxLength":80,"description":"What it opens, e.g. Open the pull request."},
+        "url":{"type":"string","description":"An http(s) address (opens in the browser), or a Muster link to show in Muster's window: muster://panel/<id>, muster://note/<id>, muster://tab/<id> or muster://agent/<name> (the `link` that panel_open, note_write and the other tools return)."}},
+        "required":["label","url"],"additionalProperties":false}})
+}
+
+/// One step for the human, on an action card or on the option that opens one.
+fn step_schema() -> Value {
+    json!({"type":"object","properties":{"text":card_text(500),
+        "copy":copy_schema("Each value this step pastes, on its own: one address, command or field per entry. Shown under the step with a Copy button."),
+        "links":links_schema(20, "Pages this step opens, shown as buttons under the step.")},"required":["text"]})
+}
+
 fn extra_fields() -> Map<String, Value> {
     json!({
         "project":card_text(80), "due_at":{"type":"integer","description":"Unix milliseconds"},
@@ -2322,14 +2339,11 @@ fn extra_fields() -> Map<String, Value> {
 fn card_definitions() -> Vec<Value> {
     let id = json!({"type":"integer","minimum":1});
     let question = &question_definitions()[0]["inputSchema"]["properties"];
-    let links = |description: &str| {
-        let mut links = question["links"].clone();
-        links["maxItems"] = json!(20);
-        links["description"] = json!(description);
-        links
-    };
+    let mut step = step_schema();
+    step["properties"]["done"] = json!({"type":"boolean","description":"Leave out to keep the human's tick when you repost the same text."});
     let mut fields = json!({
-        "title":card_text(200),"summary":card_text(1200),"external_id":card_text(200),
+        "title":card_text(200),"summary":card_text(1200),
+        "external_id":{"type":"string","minLength":1,"maxLength":200,"description":"Your key for this card. One that starts with question-action- is refused: Muster gives those to the cards that answers open."},
         "reopen":{"type":"boolean","description":"Reopen your done or withdrawn card with this external_id. Rejected cards stay closed. Supplied steps start unchecked."},
         "alert":{"type":"boolean","description":"Alert on creation or reopening, deferred during quiet hours. Defaults to false."},
         "nag_every_min":{"type":["integer","null"],"minimum":15,"maximum":1440,"description":"Implies an alert. Repeat outside quiet hours while open and awake. Use null to stop repeating."},
@@ -2337,11 +2351,9 @@ fn card_definitions() -> Vec<Value> {
         "kind":{"type":"string","enum":["action","outreach","review","approval"]},
         "changes":comparison_rows(false),"worked_example":worked_example(false),
         "steps":{"type":"array","maxItems":100,"description":"What the human does, in order: one short action each. Put what a step pastes in its copy and what it opens in its links, right where the human needs them, never in details.",
-            "items":{"type":"object","properties":{"text":card_text(500),"done":{"type":"boolean","description":"Leave out to keep the human's tick when you repost the same text."},
-                "copy":copy_schema("Each value this step pastes, on its own: one address, command or field per entry. Shown under the step with a Copy button."),
-                "links":links("Pages this step opens, shown as buttons under the step.")},"required":["text"]}},
+            "items":step},
         "pictures":{"type":"array","maxItems":6,"items":question["pictures"]["items"]},
-        "links":links("Pages for the whole card, shown above Details. Put a page only one step needs in that step's links."),
+        "links":links_schema(20, "Pages for the whole card, shown above Details. Put a page only one step needs in that step's links."),
         "details":{"type":"string","minLength":1,"maxLength":4000,"description":"Folded background and technical notes. The human may never open them: nothing to copy, open or do belongs here."},
         "note_to_self":card_text(4000),
         "callback_url":{"type":"string","description":"Optional loopback HTTP endpoint for human outcomes."},

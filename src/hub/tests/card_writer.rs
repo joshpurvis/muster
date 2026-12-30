@@ -1363,3 +1363,99 @@ async fn completing_a_card_names_the_questions_it_held_up_to_each_agent_once() {
         }
     }
 }
+
+#[tokio::test]
+async fn the_steps_an_option_opens_a_card_with_stay_the_posters_own() {
+    let f = Fx::new();
+    let mut post = facts();
+    post["options"][0]["action_steps"] = json!([{"text":"Order 5,113 bags",
+        "links":[{"label":"Mill","url":"https://mill.example/rye"}],"copy":[{"label":"Code","text":"RYE-77120"}]}]);
+    post["options"][0]["action_blocking_prod"] = json!(true);
+    questions::post(&f.hub, 2, post).unwrap();
+    let before = f.q().options;
+    let dir = tempfile::tempdir().unwrap();
+    let guards = guards::Config {
+        cwd: dir.path().to_str().unwrap().into(),
+        guards: vec![guards::Guard { matcher: "mcp__muster__post_question".into(), command: "cat > seen.json".into(), timeout_s: 5 }],
+        stop: vec![],
+    };
+
+    let msg = f.dispatch().await;
+    let sent = f.rows(f.writer)[0].text.clone().unwrap();
+    for hidden in ["action_", "5,113", "mill.example", "RYE-77120"] {
+        assert!(!sent.contains(hidden), "{hidden}: {sent}");
+    }
+    f.reply(msg, r#"CARD
+{"options":[{"text":"Pack rye","action_steps":[{"text":"Do nothing"}]},{"text":"Keep white bread","action_blocking_prod":false}]}"#).await;
+    f.tick(now_ms()).await;
+    let q = f.q();
+    assert_eq!((q.status, &q.options), (questions::Status::Writing, &before));
+    let msg = f.dispatch().await;
+    let retry = f.rows(f.writer)[0].text.clone().unwrap();
+    assert!(retry.contains("option 0: action_steps is fixed by the post") && retry.contains("option 1: action_blocking_prod is fixed by the post"), "{retry}");
+    f.reply(msg, r#"CARD
+{"options":[{"text":"Pack rye"},{"text":"Keep white bread"}]}"#).await;
+    writer::step(&f.hub, writer::Kind::Question, 1, now_ms(), false, guards).await;
+
+    // The numbers and links in the steps were never the writer's to get wrong.
+    let q = f.q();
+    assert!(q.status == questions::Status::Open && json!(q)["rewritten"]["by"] == "card-writer", "{:?}", q.rewrite);
+    assert_eq!(q.options[0].text, "Pack rye");
+    for (now, was) in q.options.iter().zip(&before) {
+        assert_eq!((&now.action_steps, now.action_blocking_prod), (&was.action_steps, was.action_blocking_prod));
+    }
+    let seen: Value = serde_json::from_slice(&std::fs::read(dir.path().join("seen.json")).unwrap()).unwrap();
+    assert_eq!(seen["tool_input"]["options"][0]["action_steps"], json!(before[0].action_steps), "guards read the whole post");
+
+    // The answer opens the card at once: the human has read the question already.
+    let answered = questions::answer_in_tab(&f.hub, 1, vec!["a".into()], "", Default::default(), Duration::from_secs(600)).await.unwrap();
+    let card = f.a();
+    assert_eq!((&card["id"], &card["status"], &card["title"]), (&answered["action_card_id"], &json!("open"), &json!("Q1: Pack rye")));
+    assert!(card["blocking_prod"] == true && card["steps"] == json!(before[0].action_steps) && card.get("writing").is_none(), "{card}");
+    assert_eq!(card["source"], format!("agent:{}", f.asker));
+
+    // Its poster gives it new words, and the human takes the answer back before they are written.
+    f.act("update_card", json!({"id":1,"summary":"The mill needs the order by Thursday."}));
+    f.a_tick(now_ms()).await;
+    let job = f.rows(f.writer)[0].id;
+    assert!(f.a()["status"] == "writing" && f.hub.store.agent_message(job).unwrap().unwrap().refused.is_none());
+    questions::undo(&f.hub, 1, None).unwrap();
+    assert!(f.a()["status"] == "withdrawn" && f.a().get("writing").is_none(), "{}", f.a());
+}
+
+#[tokio::test]
+async fn guards_read_the_steps_of_a_question_card_writer_gives_up_on() {
+    for answered in [true, false] {
+        let f = Fx::new();
+        let mut post = facts();
+        post["options"][0]["action_steps"] = json!([{"text":"Order 5,113 bags"}]);
+        post["options"][0]["action_blocking_prod"] = json!(true);
+        questions::post(&f.hub, 2, post.clone()).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let config = || guards::Config {
+            cwd: dir.path().to_str().unwrap().into(),
+            guards: vec![guards::Guard { matcher: "mcp__muster__post_question".into(), timeout_s: 5,
+                command: "cat > seen.json; if grep -q '5,113' seen.json; then echo 'Say how many bags fit.' >&2; exit 2; fi".into() }],
+            stop: vec![],
+        };
+        if answered {
+            for _ in 0..2 {
+                let msg = f.dispatch().await;
+                f.reply(msg, "CARD\n{\"question\":\"?\"}").await;
+                writer::step(&f.hub, writer::Kind::Question, 1, now_ms(), false, config()).await;
+            }
+        } else {
+            // Card-writer never got to it.
+            writer::step(&f.hub, writer::Kind::Question, 1, now_ms() + 60 * 60_000, false, config()).await;
+        }
+        let q = f.q();
+        let mark = json!(q)["rewritten"].clone();
+        assert_eq!(q.status, questions::Status::Open);
+        assert!(mark["fallback"].is_string() && mark["problems"].to_string().contains("how many bags fit"), "{mark}");
+        let seen: Value = serde_json::from_slice(&std::fs::read(dir.path().join("seen.json")).unwrap()).unwrap();
+        let (first, second) = (&seen["tool_input"]["options"][0], &seen["tool_input"]["options"][1]);
+        assert_eq!((&first["action_steps"], &first["action_blocking_prod"]), (&json!(q.options[0].action_steps), &json!(true)));
+        assert!(second.get("action_steps").is_none() && second.get("action_blocking_prod").is_none(), "{second}");
+        assert_eq!(seen["tool_input"]["note_to_self"], post["note_to_self"]);
+    }
+}

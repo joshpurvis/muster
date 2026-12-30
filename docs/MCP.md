@@ -1324,9 +1324,9 @@ disabling it require the owner's terminal or window.
 With a writer configured, `post_question`, `post_pr` and `post_card` return the card number
 (`Q<n>`, `P<n>` or `A<n>`) with status `writing` as soon as Muster accepts the facts. The asker
 can use `list_questions mine=true` or `list_cards mine=true`, or withdraw a pending card. Muster
-sends the writer the facts and picture paths. The asker's private `note_to_self` stays with the
-card. The writer uses `reply` on the message from
-`muster`, with `CARD` on the first line, a JSON object of written fields and an optional
+sends the writer the facts and picture paths. The asker's private `note_to_self`, and the
+`action_steps` and `action_blocking_prod` of a question's options, stay with the card. The writer
+uses `reply` on the message from `muster`, with `CARD` on the first line, a JSON object of written fields and an optional
 `CHECK:` line. Missing fields keep their posted values. Options and pictures keep their order. To change a single caption, send e.g.
 `"pictures":[{"index":0,"caption":"The Friday order form"}]`.
 Use `MISSING:`, `SPLIT:` or `NOT A CARD:` to send the post back to its asker.
@@ -1370,16 +1370,18 @@ Use a question for a decision and a PR card for a merge. The three appear in **N
 
 | Tool | Arguments and behavior |
 | --- | --- |
-| `post_card` | Supply `title` (4–200 characters), `summary` (10–1200) and `project` (1–80). An optional `external_id` replaces your open card with the same key. |
+| `post_card` | Supply `title` (4–200 characters), `summary` (10–1200) and `project` (1–80). An optional `external_id` replaces your open card with the same key. One that starts with `question-action-` is refused: Muster keeps those for [the cards that answers open](#questions-for-the-human). |
 | `list_cards` | Returns `{cards}`, newest id first. Filter by `project`, `mine` and `status` (`open` by default, `writing`, `done`, `rejected`, `withdrawn` or `all`). With `mine`, the default also lists your cards that [card-writer](#optional-card-writing) still has; nobody else sees those. The default limit is 50, maximum 200. Unnamed sessions see their own cards. |
 | `update_card` | Supply the `id` of your open card and just the fields to change. Arrays replace the previous array. The source and external id stay fixed. |
 | `withdraw_card` | Supply `id` and a short `reason` to retire your open card. |
 
 Writes return the card. Muster derives the source from the calling agent or session.
 When the human completes or rejects the card, Muster relays the outcome, summary,
-optional reason and `note_to_self` to the poster or its lead. It adds the answered questions
-that waited for the card, if the recipient can report on them
-([blocked work](#questions-for-the-human)).
+optional reason and `note_to_self` to the poster, or to its lead once the poster has ended. It
+adds the answered questions that waited for the card, if the recipient can report on them
+([blocked work](#questions-for-the-human)). A lead that isn’t a named agent can’t read the
+poster’s cards. It hears that one closed and which questions are pending again, without the card’s
+number, words or outcome.
 
 ```json
 {
@@ -1488,10 +1490,10 @@ an answer the human typed in chat with `record_answer`. Code: `src/questions.rs`
 
 | Tool | Arguments | Result |
 |---|---|---|
-| `post_question` | `question`, `track_follow_through?` (defaults to true), `context`, `example`, `kind?` (`pick_one` default, `yes_no`, `pick_several`, `own_words`), `options?: [{text, why?, costs?, needs_you?, pictures?, video?}]`, `pick?` (a letter, or a list for `pick_several`), `if_no_answer`, `note_to_self`, `holding_up?`, `product?`, `area?` (`merge`, `money`, `public`, `customer_dns`, `other` default), `details?`, `pictures?: [{path, caption, side?, focus?}]`, `videos?: [{path, caption, duration_s?}]`, `links?: [{label, url}]`, `changes?`, `subject?`, `worked_example?`, `background?`, `technical?` | `{number, question: "Q<n>", status: "open", answer_goes_to, note}`, at once. Refused, with every problem listed: no `context` (20 to 1000 characters), no concrete `example` (20 to 800, not the context again), no `if_no_answer` (15 to 500), no `note_to_self` (30 to 4000: what the asker will do with each answer and which files to reopen), a `question` that isn't one line of 10 to 300 characters; for every kind but `own_words`, fewer than 2 or more than 6 options (`yes_no`: exactly 2), no `pick`, a pick that isn't an option, a `pick_one` or `yes_no` pick that isn't option a (the pick goes first), or a picked option without a `why`. For `own_words` (a paste, a value), omit options and the pick. Options are lettered a to f in the order given. Pictures: up to 24 across the question, absolute paths (no control characters) of existing png, jpg, gif, webp or svg files, each with a caption; links: up to 4, each an http(s) address (opened in the browser) or a Muster link (`muster://panel/<id>`, `note/<id>`, `tab/<id>`, `agent/<name>`: shown over the card). In `context`, `example`, options and details, a `[label](url)` with either kind of address shows on the card as a link; other Markdown shows as written. The same question still open from the same asker is refused with its number; at most 20 open per asker and 200 in all. The optional comparison fields are described below. Old cards render as before. |
-| `list_questions` | `number?`, `status?` (`open` default, `answered`, `withdrawn`, `all`), `mine?`, `limit?` (newest 200 at most) | `{questions: [{number, id, status, asker, passed_on_by, product, question, kind, options, pick, holding_up, if_no_answer, area, answer, follow_through, withdrawn, asker_now}], shown, total}`, oldest first: the newest `limit` that match (`total`: how many match in all), of those the caller may read (`shown`; see "Who reads" below). `asker_now` (open ones): the asker's `state`, `running`, `asleep`, `cold` (its next message would re-read its whole conversation uncached), `idle_ms`, `new_conversation` (`{why, size_k, asleep, to}` when an answer now would start its recipient in a new conversation, its old one being cold and large, see "A cold, large conversation starts fresh" below; `to`: the lead's name when the answer goes to the lead of an asker that ended; else null). `answer`: `{picked, words, option_notes?, how, recorded_by, at, delivery}`. With `number`: that question whole (the asker's `note_to_self` and its ids included). `mine`: only the caller's (a named agent's across its restarts and fresh starts). |
+| `post_question` | `question`, `track_follow_through?` (defaults to true), `context`, `example`, `kind?` (`pick_one` default, `yes_no`, `pick_several`, `own_words`), `options?: [{text, why?, costs?, needs_you?, action_steps?, action_blocking_prod?, pictures?, video?}]`, `pick?` (a letter, or a list for `pick_several`), `if_no_answer`, `note_to_self`, `holding_up?`, `product?`, `area?` (`merge`, `money`, `public`, `customer_dns`, `other` default), `details?`, `pictures?: [{path, caption, side?, focus?}]`, `videos?: [{path, caption, duration_s?}]`, `links?: [{label, url}]`, `changes?`, `subject?`, `worked_example?`, `background?`, `technical?` | `{number, question: "Q<n>", status: "open", answer_goes_to, note}`, at once. Refused, with every problem listed: no `context` (20 to 1000 characters), no concrete `example` (20 to 800, not the context again), no `if_no_answer` (15 to 500), no `note_to_self` (30 to 4000: what the asker will do with each answer and which files to reopen), a `question` that isn't one line of 10 to 300 characters; for every kind but `own_words`, fewer than 2 or more than 6 options (`yes_no`: exactly 2), no `pick`, a pick that isn't an option, a `pick_one` or `yes_no` pick that isn't option a (the pick goes first), or a picked option without a `why`. For `own_words` (a paste, a value), omit options and the pick. Options are lettered a to f in the order given. Pictures: up to 24 across the question, absolute paths (no control characters) of existing png, jpg, gif, webp or svg files, each with a caption; links: up to 4, each an http(s) address (opened in the browser) or a Muster link (`muster://panel/<id>`, `note/<id>`, `tab/<id>`, `agent/<name>`: shown over the card). In `context`, `example`, options and details, a `[label](url)` with either kind of address shows on the card as a link; other Markdown shows as written. The same question still open from the same asker is refused with its number; at most 20 open per asker and 200 in all. The optional comparison fields are described below. Old cards render as before. |
+| `list_questions` | `number?`, `status?` (`open` default, `answered`, `withdrawn`, `all`), `mine?`, `limit?` (newest 200 at most) | `{questions: [{number, id, status, asker, passed_on_by, product, question, kind, options, pick, holding_up, if_no_answer, area, answer, follow_through, withdrawn, asker_now}], shown, total}`, oldest first: the newest `limit` that match (`total`: how many match in all), of those the caller may read (`shown`; see "Who reads" below). `asker_now` (open ones): the asker's `state`, `running`, `asleep`, `cold` (its next message would re-read its whole conversation uncached), `idle_ms`, `new_conversation` (`{why, size_k, asleep, to}` when an answer now would start its recipient in a new conversation, its old one being cold and large, see "A cold, large conversation starts fresh" below; `to`: the lead's name when the answer goes to the lead of an asker that ended; else null). `answer`: `{picked, words, option_notes?, how, recorded_by, at, delivery, action_card_id?}` (`action_card_id`: the action card the answer opened, if the caller can read it). With `number`: that question whole (the asker's `note_to_self` and its ids included). `mine`: only the caller's (a named agent's across its restarts and fresh starts). |
 | `withdraw_question` | `number`, `reason` | `{number, question, status: "withdrawn"}`. Only the asker, only while open. |
-| `record_answer` | `number`, `words?` (the human's answer, verbatim, at most 4000 characters), `pick?`, `option_notes?` | `{number, question, status: "answered", picked, option_notes, delivery: {status, note, to, msg_id, session_id, at, fresh?, retry_at?}, delivered}` (`fresh: {why, replaces, run}`: the asker was started in a new conversation for it). See below. |
+| `record_answer` | `number`, `words?` (the human's answer, verbatim, at most 4000 characters), `pick?`, `option_notes?` | `{number, question, status: "answered", picked, option_notes, delivery: {status, note, to, msg_id, session_id, at, fresh?, retry_at?}, delivered, action_card_id?, note?}` (`fresh: {why, replaces, run}`: the asker was started in a new conversation for it; `action_card_id` and `note`: the action card the answer opened, if the caller can read it). See below. |
 | `update_question_follow_through` | `number`, `stage`, `note?` (1–500 characters), `url?` (web address or Muster link), `blocked_by?` (another question number you can read), `blocked_by_card?` (an action card id you can read) | `{number, follow_through}`. The asker, a named agent or the session that started the asker can report progress on an answered question. `blocked` needs `blocked_by`, `blocked_by_card` or both, and each must still be open. No other stage takes them. See below. |
 
 **Reviewing a batch.** Use `pick_several` for a set of candidates, or `pick_one` or `yes_no`
@@ -1554,6 +1556,10 @@ with the card’s id in `blocked_by_card` or the question’s number in `blocked
 - If the human takes back the answer to a blocking question, the question it unblocked stays
   `pending`. Report `blocked` again if you still wait for it.
 
+If you know when you post the question that an option leaves the human something to do, put it in
+the option’s `action_steps` instead (see "Options that open an action card" below). Muster then opens
+the card and reports `blocked` for you.
+
 **Reminders.** Muster checks shortly after startup and every five minutes. **Needs you** shows a
 reminder after four hours in `pending`, 24 hours in `merged`, or four hours in `blocked` with nothing
 open to wait for (reports from older versions). Set `MUSTER_FOLLOW_THROUGH_PENDING_SECS`,
@@ -1580,6 +1586,48 @@ in seconds.
   only the questions that aren’t silenced.
 - `stalled_card_id` stays empty for these questions, and the window still shows **Staging verified**.
 
+**Options that open an action card.** Give an option `action_steps` when picking it leaves the
+human something to do. Their answer opens an action card with those steps in **Needs you** at once,
+and the question is `blocked` by it. Don’t post that card yourself.
+
+```json
+{
+  "text": "Send mail from our own domain",
+  "why": "Receipts stop landing in spam.",
+  "action_steps": [
+    {"text": "Open the DNS page", "links": [{"label": "DNS settings", "url": "https://dns.example/zones"}]},
+    {"text": "Add the record", "copy": [{"label": "Name", "text": "_dmarc.shop.example", "mono": true}]}
+  ],
+  "action_blocking_prod": true
+}
+```
+
+- Steps follow the rules of [`post_card`](#action-cards): up to 100 per option, each with its own
+  `links` and `copy`. `done: true` is refused, because every step starts unticked. An option’s steps
+  can take up to 200 KiB. For `pick_several`, both limits apply to all the options together.
+- `action_blocking_prod: true` gives the card `blocking_prod`. It is refused without `action_steps`.
+- Neither field needs `changes`. Card-writer doesn’t get them and can’t change them.
+- Only the options the human picks count. Several picks share one card, with their steps in letter
+  order, and one `action_blocking_prod` is enough to pin it.
+- The card is the asker’s own: `update_card` and `withdraw_card` work on it, and its outcome goes to
+  the asker with the question’s `note_to_self`. Card-writer doesn’t reword it first.
+- Its title and summary depend on how many of the picked options have `action_steps`. The other
+  picks don’t count. With one, the title is the question’s number and that option’s text, and the
+  summary is its `needs_you`. With several, the title has the question instead. The summary is then
+  the question’s `context`, as it is when `needs_you` is missing or under 10 characters.
+- The answer’s message names the card to everyone who can read it. An unnamed session that gets the
+  answer because the asker has ended hears only that a card was opened. When the human completes or
+  rejects the card, the question is `pending` again, as with any blocker.
+- If the human also picked an option with `needs_you` but no `action_steps`, add what it needs to the
+  same card with `update_card`. A question has one `blocked_by_card`, so reporting it blocked by a
+  second card takes the first one’s place, and closing the second would make the question `pending`
+  while the first is still open.
+- `track_follow_through: false` still opens the card, but nothing is reported as `blocked`.
+- `record_answer` opens the card too. Sending a failed answer again changes nothing about it.
+- If the human takes the answer back, Muster withdraws the card unless they closed it already. Every
+  answer opens a card of its own, so a later answer that picks steps never reopens or changes an
+  earlier card. Its `external_id` is `question-action-<question>-<time of the answer>`.
+
 A question with `changes` opens as a Matrix. Send `changes` with `options[].costs`, `options[].needs_you` or `worked_example` because these fields appear only in the before/after table. The one-line `example` remains required. Lengths below count characters.
 
 | Optional question field | Shape and limits |
@@ -1589,7 +1637,7 @@ A question with `changes` opens as a Matrix. Send `changes` with `options[].cost
 | `subject` | Table heading, up to 40 characters. Defaults to “What changes”. |
 | `worked_example` | `{case, today, after}` with up to 160 characters for the case and 300 each for Today and each After text. The map uses the same keys as the change rows. |
 | `options[].costs` | If any option has costs, every option needs `{time, money, usage, risk}`. Each slot takes 1–140 characters. Write “none” for a known zero cost. |
-| `options[].needs_you` | What the human needs to do for this option, up to 160 characters. |
+| `options[].needs_you` | What the human needs to do for this option, up to 160 characters. It only shows in the table. To have Muster ask for it once they pick the option, add `action_steps`. |
 | `pictures[].side`, `pictures[].focus` | Side is `before` or `after`. Focus takes `{x, y}` in percent, from 0 to 100 on each axis, measured from the top left. Defaults to centre. |
 | `background`, `technical` | Up to 1200 and 1600 characters. Both appear in folded Details, with background first. Existing `details` is still accepted. |
 
@@ -1633,7 +1681,8 @@ origin=human hop=0]` to a named agent (or `[muster answer to question Q<n> from 
 origin=human hop=0]` to a session), then `The human picked it in Muster's Questions tab (<time>).`
 or `The human answered it in Muster's Questions tab (<time>), in these words: "<words>"`, and the
 whole question with the asker's note as below. An answer the human took back never arrives; if
-its message was already queued, it is taken out and marked refused ("taken back").
+its message was already queued, it is taken out and marked refused ("taken back"). The action card
+it opened is withdrawn ("Options that open an action card" above).
 
 **Delivery.** The answer is stored first, then delivered:
 - To the asking **named agent, by name**: through `ask_agent`'s path, as a message from the

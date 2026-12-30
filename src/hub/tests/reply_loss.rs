@@ -95,7 +95,7 @@ async fn a_human_first_prompt_passed_on_the_command_line_keeps_hop_zero() {
     let session = hub.spawn_session(serde_json::from_value(req).unwrap()).await.unwrap();
     let token = server.join().unwrap();
     let route = Route { origin: Origin::Human, hop: 8, reply_to: None };
-    crate::quiet::send_session(&hub, &session, "alpha".into(), None, route, "Earlier report".into(), None, None).unwrap();
+    crate::quiet::send_session(&hub, &session, "alpha".into(), None, route, "Earlier report".into(), None, crate::quiet::Carrier::Message).unwrap();
     let offered = crate::quiet::take(&hub, session.id, None).await.unwrap();
     assert!(offered["context"].as_str().unwrap().contains("Earlier report"));
     hub.handle_hook(&token, "UserPromptSubmit", json!({"prompt": "Continue"})).unwrap();

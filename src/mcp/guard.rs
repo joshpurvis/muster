@@ -131,36 +131,49 @@ pub const AGENT_CAP_WINDOW_MS: i64 = 24 * 60 * 60 * 1000;
 /// (`schedules::Settings::unattended_cap`, at most `AGENT_DAILY_PROMPT_CAP`).
 pub const UNATTENDED_DAILY_CAP_DEFAULT: u32 = 24;
 
-// What each refusal below says and no other error does, so `messaging_refusal` knows them.
-const DAY_CAP: &str = "messages in the last 24 hours";
-const AGENT_ORIGIN: &str = "messages, and this one is origin=";
-const CLAUDE_ORIGIN: &str = "and Claude agents only take work the human started";
-pub(crate) const TOO_DEEP: &str = "agent message chain too deep";
-
-/// Does `why`, the error of a tool call, say that a messaging limit refused it: the daily or
-/// unattended cap, where the work started, the hop limit, the Antigravity switch, or a lead agent's
-/// passed-on work sent to wait for a later turn?
-pub fn messaging_refusal(why: &str) -> bool {
-    [DAY_CAP, AGENT_ORIGIN, CLAUDE_ORIGIN, TOO_DEEP, crate::agy_switch::REFUSAL, crate::quiet::LEAD_CANT_WAIT].iter().any(|s| why.contains(s))
+/// The route of a message past the last hop its origin allows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Hop {
+    pub origin: Origin,
+    pub hop: u32,
 }
+
+/// What stopped a message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Limit {
+    /// The hop limit.
+    Hop(Hop),
+    /// The daily or the unattended cap.
+    Cap,
+    /// The receiver takes no work that started there.
+    Origin,
+    /// The `antigravity-messaging` setting is off.
+    Switch,
+    /// A lead agent's passed-on work can't wait for a later turn.
+    LeadWait,
+    /// The receiver takes no message that waits for a later turn, or has enough waiting already.
+    Waiting,
+}
+
+/// A message a limit stopped, with what its sender is told. What Muster does about it goes by
+/// `limit`. The words can quote what a caller sent, so nothing is ever read back from them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Refusal {
+    pub limit: Limit,
+    pub why: String,
+}
+
+impl std::fmt::Display for Refusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.why)
+    }
+}
+
+impl std::error::Error for Refusal {}
 
 /// The start of every refusal at the hop limit.
-pub fn too_deep(origin: Origin, hop: u32) -> String {
-    format!("{TOO_DEEP}: this would be hop {hop} and the maximum is {} for origin={}.", max_agent_hops(origin), origin.as_str())
-}
-
-/// Does `why` say that the hop limit was in the way (`too_deep`)?
-pub fn hop_refusal(why: &str) -> bool {
-    why.contains(TOO_DEEP)
-}
-
-/// The origin and the hop that `why`, a refusal with `too_deep`, names. A tool's error and a late
-/// reply's note are plain text, so this is where the route is read back.
-pub fn refused_hop(why: &str) -> Option<(Origin, u32)> {
-    let rest = why.split_once(TOO_DEEP)?.1.strip_prefix(": this would be hop ")?;
-    let (hop, rest) = rest.split_once(' ')?;
-    let origin = rest.split_once(" for origin=")?.1.split('.').next()?;
-    Some((Origin::parse(origin)?, hop.parse().ok()?))
+pub fn too_deep(Hop { origin, hop }: Hop) -> String {
+    format!("agent message chain too deep: this would be hop {hop} and the maximum is {} for origin={}.", max_agent_hops(origin), origin.as_str())
 }
 
 /// What the sender is told when `who` (in session `session`) gets its message on the last hop:
@@ -184,27 +197,27 @@ pub fn dead_end_warning(who: &str, session: Option<SessionId>, route: crate::age
 }
 
 /// Why an unattended message was refused at the unattended cap.
-pub fn unattended_cap_refusal(agent: &str, recent: usize, cap: u32) -> String {
-    format!(
-        "agent {agent} already got {recent} unattended (scheduled or triggered) {DAY_CAP} \
+pub fn unattended_cap_refusal(agent: &str, recent: usize, cap: u32) -> Refusal {
+    Refusal { limit: Limit::Cap, why: format!(
+        "agent {agent} already got {recent} unattended (scheduled or triggered) messages in the last 24 hours \
          (cap {cap}, set in the scheduling settings). The next one goes through once the oldest is a day old."
-    )
+    ) }
 }
 
 /// May a message with `origin` at `hop` be delivered to agent `agent` (which accepts `accepts`
 /// and has daily-cap usage `recent` for this delivery)?
-pub fn check_agent_delivery(agent: &str, accepts: &[Origin], origin: Origin, hop: u32, recent: crate::store::DailyUsage, sender: Option<&str>) -> Result<(), String> {
+pub fn check_agent_delivery(agent: &str, accepts: &[Origin], origin: Origin, hop: u32, recent: crate::store::DailyUsage, sender: Option<&str>) -> Result<(), Refusal> {
     if !accepts.contains(&origin.accepted_as()) {
         let list: Vec<&str> = accepts.iter().map(|o| o.as_str()).collect();
         let lead = if origin == Origin::Schedule { ", or to make the sending agent a lead agent" } else { "" };
-        return Err(format!(
-            "agent {agent} accepts only {} {AGENT_ORIGIN}{} (the chain it belongs to was started by a {}, not the human). \
+        return Err(Refusal { limit: Limit::Origin, why: format!(
+            "agent {agent} accepts only {} messages, and this one is origin={} (the chain it belongs to was started by a {}, not the human). \
              Claude agents take human-started work only by default; route scheduled or triggered work to a Codex agent, or ask the human \
              to run it (or to recreate the agent with --accepts{lead}).",
             if list.is_empty() { "no".to_string() } else { list.join("/") },
             origin.as_str(),
             origin.as_str()
-        ));
+        ) });
     }
     check_hop(origin, hop, sender)?;
     if recent.count >= AGENT_DAILY_PROMPT_CAP {
@@ -213,31 +226,31 @@ pub fn check_agent_delivery(agent: &str, accepts: &[Origin], origin: Origin, hop
     Ok(())
 }
 
-pub fn daily_cap_refusal(agent: &str, usage: crate::store::DailyUsage) -> String {
+pub fn daily_cap_refusal(agent: &str, usage: crate::store::DailyUsage) -> Refusal {
     // The cutoff is inclusive: the oldest row still counts at its 24-hour mark.
     let cutoff = usage.oldest.saturating_add(AGENT_CAP_WINDOW_MS);
     let time = jiff::Timestamp::from_millisecond(cutoff)
         .map(|t| t.to_zoned(jiff::tz::TimeZone::system()).strftime("%F %T%.3f %Z").to_string())
         .unwrap_or_else(|_| cutoff.to_string());
     let count = usage.count;
-    format!("agent {agent} already got {count} new {DAY_CAP} (cap {AGENT_DAILY_PROMPT_CAP}; answers to its own messages don't count). Retry after {time}, or use note_append to leave an update in a shared note that {agent} reads.")
+    Refusal { limit: Limit::Cap, why: format!("agent {agent} already got {count} new messages in the last 24 hours (cap {AGENT_DAILY_PROMPT_CAP}; answers to its own messages don't count). Retry after {time}, or use note_append to leave an update in a shared note that {agent} reads.") }
 }
 
 /// Claude agents that aren't agents (no accepts list of their own) take human-rooted work only,
 /// like a Claude agent by default: no messages or spawns from a scheduled or triggered chain,
 /// unless a lead agent passed the scheduled work on (`Origin::Lead`).
-pub fn check_claude_origin(kind: SessionKind, origin: Origin) -> Result<(), String> {
+pub fn check_claude_origin(kind: SessionKind, origin: Origin) -> Result<(), Refusal> {
     if kind == SessionKind::Claude && origin.accepted_as() != Origin::Human {
         let lead = if origin == Origin::Schedule {
             " (who can also make the agent that sends it a lead agent: scheduled work a lead passes on is taken like the human's)"
         } else {
             ""
         };
-        return Err(format!(
-            "you are handling an origin={} message, {CLAUDE_ORIGIN}. Use a Codex agent or agent \
-             for it, or ask the human{lead}.",
+        return Err(Refusal { limit: Limit::Origin, why: format!(
+            "you are handling an origin={} message, and Claude agents only take work the human started. \
+             Use a Codex agent or agent for it, or ask the human{lead}.",
             origin.as_str()
-        ));
+        ) });
     }
     Ok(())
 }
@@ -245,19 +258,20 @@ pub fn check_claude_origin(kind: SessionKind, origin: Origin) -> Result<(), Stri
 /// The hop limit for what reaches a session without an agent's accept list (a spawned session's
 /// start, `send_message`, keys, a reply typed into a session): a turn there may not start deeper
 /// than an agent message could.
-pub fn check_hop(origin: Origin, hop: u32, sender: Option<&str>) -> Result<(), String> {
+pub fn check_hop(origin: Origin, hop: u32, sender: Option<&str>) -> Result<(), Refusal> {
     if hop > max_agent_hops(origin) {
         let sender = sender.unwrap_or("whoever sent the message you're handling");
-        return Err(format!(
+        let stopped = Hop { origin, hop };
+        return Err(Refusal { limit: Limit::Hop(stopped), why: format!(
             "{} Put your answer in this turn's final message for {sender}: a waiting ask_agent gets it, and a Claude sender can get it as a quiet note after tell_agent(wake=true). For others, use note_append on a shared note or ask the human with post_to_channel (the human's next message starts at hop 0).",
-            too_deep(origin, hop)
-        ));
+            too_deep(stopped)
+        ) });
     }
     Ok(())
 }
 
 /// `check_claude_origin` and `check_hop` for a route into a session.
-pub fn check_session_route(kind: SessionKind, origin: Origin, hop: u32, sender: Option<&str>) -> Result<(), String> {
+pub fn check_session_route(kind: SessionKind, origin: Origin, hop: u32, sender: Option<&str>) -> Result<(), Refusal> {
     check_claude_origin(kind, origin)?;
     check_hop(origin, hop, sender)
 }
@@ -688,10 +702,10 @@ mod tests {
         let codex = [Human, Schedule, Webhook];
         assert!(check_agent_delivery("a", &claude, Human, 0, Default::default(), None).is_ok());
         let e = check_agent_delivery("a", &claude, Schedule, 1, Default::default(), None).unwrap_err();
-        assert!(e.contains("accepts only human") && e.contains("origin=schedule"), "{e}");
+        assert!(e.limit == Limit::Origin && e.why.contains("accepts only human") && e.why.contains("origin=schedule"), "{e}");
         assert!(check_agent_delivery("a", &claude, Webhook, 0, Default::default(), None).is_err());
         assert!(check_agent_delivery("b", &codex, Schedule, 0, Default::default(), None).is_ok());
-        assert!(check_agent_delivery("b", &[], Human, 0, Default::default(), None).unwrap_err().contains("accepts only no"));
+        assert!(check_agent_delivery("b", &[], Human, 0, Default::default(), None).unwrap_err().why.contains("accepts only no"));
         // Claude sessions that aren't named agents: human-rooted work only; Codex and shells aren't limited.
         assert!(check_claude_origin(SessionKind::Claude, Human).is_ok());
         assert!(check_claude_origin(SessionKind::Claude, Webhook).is_err());
@@ -717,20 +731,15 @@ mod tests {
                 for e in checks(hop) {
                     let e = e.unwrap_err();
                     let limit = format!("this would be hop {hop} and the maximum is {max} for origin={}.", origin.as_str());
-                    assert!(e.contains(&limit) && e.contains("final message for baker"), "{e}");
-                    // The ledger reads the route back from the text, whatever a tool puts before it.
-                    assert!(hop_refusal(&e) && messaging_refusal(&e));
-                    assert_eq!(refused_hop(&format!("could not deliver to agent baker: {e}")), Some((origin, hop)));
+                    assert!(e.why.contains(&limit) && e.why.contains("final message for baker"), "{e}");
+                    assert_eq!(e.limit, Limit::Hop(Hop { origin, hop }));
                 }
             }
         }
         // A plain Claude session takes the human's work, and what a lead passes on, just as deep.
         for origin in [Origin::Human, Origin::Lead] {
             assert!(check_session_route(SessionKind::Claude, origin, 24, None).is_ok());
-            assert!(hop_refusal(&check_session_route(SessionKind::Claude, origin, 25, None).unwrap_err()));
-        }
-        for other in ["queue is full", TOO_DEEP, "agent message chain too deep: this would be hop x and the maximum is 8 for origin=human."] {
-            assert_eq!(refused_hop(other), None);
+            assert_eq!(check_session_route(SessionKind::Claude, origin, 25, None).unwrap_err().limit, Limit::Hop(Hop { origin, hop: 25 }));
         }
         // The stricter origin of a mixed chain decides, so it must never allow more.
         let order = [Origin::Human, Origin::Lead, Origin::Schedule, Origin::Webhook, addon];
@@ -763,7 +772,8 @@ mod tests {
         assert!(check_agent_delivery("a", &all, Origin::Human, 0, crate::store::DailyUsage { count: AGENT_DAILY_PROMPT_CAP - 1, oldest: 1_800_000_012_345 }, None).is_ok());
         let e = check_agent_delivery("a", &all, Origin::Human, 0, crate::store::DailyUsage { count: AGENT_DAILY_PROMPT_CAP, oldest: 1_800_000_012_345 }, None).unwrap_err();
         let cutoff = jiff::Timestamp::from_millisecond(1_800_086_412_345).unwrap().to_zoned(jiff::tz::TimeZone::system());
-        assert_eq!(e, format!("agent a already got 200 new messages in the last 24 hours (cap 200; answers to its own messages don't count). Retry after {}, or use note_append to leave an update in a shared note that a reads.", cutoff.strftime("%F %T%.3f %Z")));
+        assert_eq!(e.limit, Limit::Cap);
+        assert_eq!(e.why, format!("agent a already got 200 new messages in the last 24 hours (cap 200; answers to its own messages don't count). Retry after {}, or use note_append to leave an update in a shared note that a reads.", cutoff.strftime("%F %T%.3f %Z")));
     }
 
     #[test]

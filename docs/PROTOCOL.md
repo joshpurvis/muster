@@ -248,6 +248,8 @@ type LateAnswer = { text: string; at: number; from_session: number; origin: Orig
              note?: string /* how it went, in words */; msg?: number /* the message that carried it to an agent */;
              session?: number /* the session it was typed into (or, quiet, waits for) */;
              quiet?: boolean /* sent with wake=false or delivered past the hop limit as an end-of-chain note */;
+             terminal?: boolean /* an end-of-chain note: it was past the hop limit when it was given */;
+             wake_lost?: boolean /* a terminal one that was sent to wake the asker */;
              quiet_state?: QuietState /* sent quietly and kept for the asker (status "delivered"): where the
                                          carrying message stands now, whatever page of the log holds it */ };
 type QuietState = { state: "waiting" | "shown" | "expired" | "dropped";
@@ -1640,10 +1642,11 @@ A guard that can't start, times out or exits with a code other than 0 or 2 refus
 the card is saved or published. The refusal itself is kept in the `blocked_events` ledger (see
 [MCP](MCP.md), "Blocked work"). A client hook can also run the same command locally.
 
-**Hop limit in the timeline.** When the hop limit stops an agent's message, reply or new session, the
+**Hop limit in the timeline.** When the hop limit stops an agent's message, reply, keys or new session, the
 channels it is about get a `system` event with `text`, `level: "warn"` and `hop_limit: {from,
 from_session, to: string|null, tool, origin, hop, max, quiet}`. `quiet: true`: a reply that is kept as
-an end-of-chain note and wakes nobody. See [MCP](MCP.md), "Hop limit".
+an end-of-chain note and wakes nobody. `tool` is the MCP tool, also for `muster new` (`spawn_session`), or
+`muster keys`. See [MCP](MCP.md), "Hop limit".
 
 **Prompt attribution** (`muster-prompt` in `antigravity-workspace/.agents/hooks.json`). At every
 launch with the private workspace, Muster registers a `PreInvocation` hook running

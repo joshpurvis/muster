@@ -1087,7 +1087,7 @@ pub async fn record(hub: &Arc<Hub>, caller: SessionId, args: Record) -> anyhow::
     if let Target::Agent(a, _) = &t {
         // Origin and hop checks precede recording. Delivery checks the daily allowance
         // after storing the answer, so a full allowance can be retried.
-        agents::route(a, prov, None, Default::default(), hub.store().hop_sender(route).as_deref()).map_err(|e| anyhow::anyhow!("not recorded: {e}"))?;
+        agents::route(a, prov, None, Default::default(), hub.store().hop_sender(route).as_deref()).map_err(|r| crate::mcp::guard::Refusal { why: format!("not recorded: {r}"), ..r })?;
     }
     let answer = Answer {
         action_card_id: None, option_notes, picked, words, how: How::Chat, recorded_by: Some(me.clone()), at: now_ms(), prov, into: Conversation::Current,

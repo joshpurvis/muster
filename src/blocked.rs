@@ -9,9 +9,12 @@
 //! - a tool that guards refused the same agent twice within 24 hours, with no success since.
 //!
 //! The hop limit doesn't wait for that check. Whoever the stopped message was for never hears of it
-//! and can stay idle for good, so one refusal goes on the card at once (`mcp_refused`) and in the
-//! timelines of the channels it is about (`hop_notice`). The other messaging limits are kept for the
-//! record. They never open the card.
+//! and can stay idle for good, so one refusal goes on the card at once and in the timelines of the
+//! channels it is about ([`Alert`]). The other messaging limits are kept for the record. They never
+//! open the card. Which limit it was and who the message was for come from the code that decided
+//! ([`Limit`], [`Receiver`]), never from an error's words or a call's arguments. The limit is met in
+//! three places: Muster's tools (`mcp::tools::call_tool`), an agent's `muster new` and `muster keys`
+//! (src/rpc.rs), and the delivery of a `reply` ([`reply_ended`]), which can end long after the call.
 //!
 //! Where guard refusals come from:
 //! - Muster's own card guard on MCP calls (`mcp-card-guard`);
@@ -25,10 +28,11 @@
 //! tool, from around the same time, whose reason is part of what one guard said, joins the row
 //! instead of adding one. Each guard takes one line, so two equal refusals stay two.
 use crate::{
-    agents::{Origin, Route},
+    agent_reply::{Answer, AnswerStatus},
+    agents::AgentMessage,
     hub::Hub,
-    mcp::guard,
-    model::{ChannelId, EventKind, SessionId, SessionKind, now_ms},
+    mcp::guard::{self, Hop, Limit},
+    model::{ChannelId, SessionId, SessionKind, now_ms},
     relay::{self, Who},
 };
 use anyhow::{Context, Result};
@@ -52,7 +56,7 @@ pub const WINDOW_MS: i64 = 24 * 3_600_000;
 const DENIED_MIN: usize = 2;
 /// A caller that keeps trying at the hop limit is in the timelines again after this long without a
 /// try. The card counts every one.
-const NOTICE_MS: i64 = 10 * 60_000;
+pub(crate) const NOTICE_MS: i64 = 10 * 60_000;
 
 const REASON_MAX: usize = 1000;
 const NAME_MAX: usize = 200;
@@ -160,6 +164,13 @@ pub struct Details {
     /// Earlier refusals whose rows made room (`GROUP_MAX` in src/store/blocked.rs).
     #[serde(skip_serializing_if = "is_zero")]
     pub repeats: u32,
+    /// The route the hop limit stopped. Only a row with this is about the hop limit, whatever its
+    /// reason says.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hop: Option<Hop>,
+    /// The message a refused `reply` answers.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub msg: Option<i64>,
 }
 
 fn is_zero(n: &u32) -> bool {
@@ -231,7 +242,7 @@ impl Event {
 
     /// Did the hop limit stop a message?
     pub(crate) fn hop_limit(&self) -> bool {
-        self.kind == Kind::McpRefused && guard::hop_refusal(&self.reason)
+        self.kind == Kind::McpRefused && self.details.hop.is_some()
     }
 
     /// The same for every event of one agent, session or, for lines that name neither, folder.
@@ -276,11 +287,13 @@ fn tool_name(tool: &str) -> &str {
     tool.strip_prefix(MUSTER_TOOL).unwrap_or(tool)
 }
 
-/// What a call was about, from its arguments: a pull request, a card, a question, or the agent or
-/// session it was for. The arguments are unchecked, so only short names of a known shape count.
-pub(crate) fn target(tool: &str, args: &Value) -> Option<String> {
-    let number = |key: &str| args[key].as_i64().filter(|n| *n > 0);
-    let text = |key: &str| args[key].as_str().map(str::trim).filter(|s| !s.is_empty() && s.chars().count() <= 100);
+fn number(args: &Value, key: &str) -> Option<i64> {
+    args[key].as_i64().filter(|n| *n > 0)
+}
+
+/// The pull request, card or question a call was about, from its arguments.
+fn numbered(tool: &str, args: &Value) -> Option<String> {
+    let number = |key: &str| number(args, key);
     match tool_name(tool) {
         "post_pr" | "withdraw_pr" | "merge_pr" => {
             let repo = args["repo"].as_str().map(str::trim).filter(|r| crate::pr::split_repo(r).is_some())?;
@@ -288,10 +301,19 @@ pub(crate) fn target(tool: &str, args: &Value) -> Option<String> {
         }
         "update_card" | "withdraw_card" => number("id").map(|n| format!("A{n}")),
         "withdraw_question" | "record_answer" | "update_question_follow_through" => number("number").map(|n| format!("Q{n}")),
-        "spawn_session" | "spawn_agent" => text("kind").map(Into::into),
-        _ => text("agent").or_else(|| text("bot")).map(Into::into)
-            .or_else(|| number("session_id").map(|n| format!("session {n}"))),
+        _ => None,
     }
+}
+
+/// What a call that a guard refused was about, from its arguments: `numbered`, or the agent or session
+/// it names. Nothing has checked them, so only short names of a known shape count, and it is only a
+/// label on the row. A call that dispatch let through has a [`Receiver`].
+pub(crate) fn target(tool: &str, args: &Value) -> Option<String> {
+    let text = |key: &str| args[key].as_str().map(str::trim).filter(|s| !s.is_empty() && s.chars().count() <= 100).map(str::to_owned);
+    numbered(tool, args).or_else(|| match tool_name(tool) {
+        "spawn_session" | "spawn_agent" => text("kind"),
+        _ => text("agent").or_else(|| text("bot")).or_else(|| number(args, "session_id").map(|n| format!("session {n}"))),
+    })
 }
 
 fn pr_target(repo: &str, number: impl std::fmt::Display) -> String {
@@ -305,26 +327,87 @@ fn keep<T>(what: &str, result: Result<T>) -> Option<T> {
     result.inspect_err(|e| tracing::warn!("{what}: {e:#}")).ok()
 }
 
-/// How an MCP call ended, for the ledger.
+/// Who a call was for, as the dispatch that checked it found them. A call's own arguments can name
+/// one receiver and be labelled with another, so they never say it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Receiver {
+    Session(SessionId),
+    Agent { id: i64, name: String },
+    /// A new session of this kind.
+    Start(SessionKind),
+}
+
+impl Receiver {
+    pub fn agent(a: &crate::agents::Agent) -> Self {
+        Receiver::Agent { id: a.id, name: a.name.clone() }
+    }
+
+    /// Whoever sent `m`. A reply to it is for them. None: the human, or a schedule.
+    fn asker(hub: &Hub, m: &AgentMessage) -> Option<Self> {
+        let session = m.from_session?;
+        if m.from == format!("session:{session}") { return Some(Receiver::Session(session)) }
+        hub.agents().get(&m.from).map(|a| Self::agent(&a))
+    }
+
+    /// Whoever posted question `number`. Its recorded answer is for them.
+    fn poster(hub: &Hub, number: i64) -> Option<Self> {
+        let who = keep("reading an answered question", hub.store().question(number))??.asker;
+        let agent = who.agent_id.and_then(|id| hub.agents().by_id(id));
+        Some(agent.map_or(Receiver::Session(who.session_id), |a| Self::agent(&a)))
+    }
+
+    fn label(&self) -> String {
+        match self {
+            Receiver::Session(id) => format!("session {id}"),
+            Receiver::Agent { name, .. } => name.clone(),
+            Receiver::Start(kind) => kind.as_str().into(),
+        }
+    }
+
+    /// The channel and session it is in.
+    fn place(&self, hub: &Hub) -> Option<(ChannelId, Option<SessionId>)> {
+        let session = |id: SessionId| hub.session(id).map(|s| (s.channel_id, Some(id)));
+        match self {
+            Receiver::Session(id) => session(*id),
+            Receiver::Agent { id, .. } => {
+                let agent = hub.agents().by_id(*id)?;
+                agent.session_id.and_then(session).or_else(|| Some((agent.channel_id?, None)))
+            }
+            Receiver::Start(_) => None,
+        }
+    }
+}
+
+/// How a call ended, for the ledger.
 pub enum End {
     /// The card guards refused it in `cwd`. `said`: what each said.
     Guarded { cwd: String, said: Vec<String> },
-    /// A messaging limit, or a rule about progress reports, refused it.
-    Refused(String),
+    /// A messaging limit refused it, or a rule about progress reports (`limit` is None).
+    Refused { why: String, limit: Option<Limit> },
     Done,
 }
 
-/// The ledger and the guard log are on disk, so nothing here runs on the threads that serve every
-/// session. Once started it finishes, also when the client that called goes away.
-async fn beside(work: impl FnOnce() + Send + 'static) {
-    if let Err(e) = tokio::task::spawn_blocking(work).await { tracing::warn!("the ledger of blocked work: {e}") }
+impl End {
+    pub fn refused(r: &guard::Refusal) -> Self {
+        End::Refused { why: r.why.clone(), limit: Some(r.limit) }
+    }
 }
 
-/// Session `caller` called Muster's tool `tool`. Kept before the caller has its answer, so its next
-/// call comes after this one.
-pub async fn called(hub: &Arc<Hub>, caller: SessionId, tool: &str, args: &Value, end: End) {
-    let (hub, call) = (hub.clone(), Call::new(tool, args));
-    beside(move || ended(&hub, caller, &call, end)).await;
+/// The ledger, the timelines and the guard log are on disk, so nothing here runs on the threads that
+/// serve every session. Once started it finishes, also when the client that called goes away.
+async fn beside<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+    tokio::task::spawn_blocking(work).await.inspect_err(|e| tracing::warn!("the ledger of blocked work: {e}")).ok()
+}
+
+/// Session `caller` called Muster's tool `tool`, or ran the command that does the same. `to`: who
+/// that was for. Kept before the caller has its answer, so its next call comes after this one.
+pub async fn called(hub: &Arc<Hub>, caller: SessionId, tool: &str, args: &Value, to: Option<Receiver>, end: End) {
+    let (hub, tool, about) = (hub.clone(), tool.to_owned(), numbered(tool, args));
+    let question = args["number"].as_i64().filter(|_| tool == "record_answer");
+    beside(move || {
+        let to = to.or_else(|| Receiver::poster(&hub, question?));
+        ended(&hub, caller, &Call { target: about.or_else(|| Some(to.as_ref()?.label())), tool, to }, end);
+    }).await;
 }
 
 /// GitHub confirmed that `caller` merged pull request `number` of `repo`.
@@ -333,34 +416,26 @@ pub async fn merged(hub: &Arc<Hub>, caller: SessionId, repo: &str, number: i64) 
     beside(move || {
         let settled = hub.store().resolve_bounced(None, "post_pr", &target, now_ms());
         settle(&hub, keep("settling a merged pull request", settled).unwrap_or(0), now_ms());
-        ended(&hub, caller, &Call { tool: "merge_pr".into(), target: Some(target), reply_to: None }, End::Done);
+        ended(&hub, caller, &Call { tool: "merge_pr".into(), target: Some(target), to: None }, End::Done);
     }).await;
 }
 
 /// A tool call, without its arguments.
 struct Call {
     tool: String,
+    /// What it was about, or who it was for, as the ledger names it.
     target: Option<String>,
-    /// The message a `reply` answers.
-    reply_to: Option<i64>,
-}
-
-impl Call {
-    fn new(tool: &str, args: &Value) -> Self {
-        let id = &args["msg_id"];
-        // As the tool itself reads a number.
-        let id = id.as_i64().or_else(|| id.as_f64().map(|f| f as i64)).or_else(|| id.as_str()?.trim().parse().ok());
-        Call { tool: tool.into(), target: target(tool, args), reply_to: id.filter(|_| tool == "reply") }
-    }
+    to: Option<Receiver>,
 }
 
 fn ended(hub: &Hub, caller: SessionId, call: &Call, end: End) {
-    // Only the message says who a reply is for.
-    let asker = call.reply_to.and_then(|id| keep("reading an answered message", hub.store().agent_message(id))?).map(|m| m.from.replace("session:", "session "));
-    let target = asker.as_deref().or(call.target.as_deref());
+    let target = call.target.as_deref();
     match end {
         End::Guarded { cwd, said } => guard_denied(hub, caller, &call.tool, target, Some(&cwd), &said, "mcp-card-guard"),
-        End::Refused(why) => mcp_refused(hub, caller, &call.tool, target, &why),
+        End::Refused { why, limit } => {
+            let alert = Alert::refused(hub, caller, call, &why, limit, None);
+            show(hub, &alert, keep("keeping a refused call", hub.store().record_alert(&alert)).unwrap_or_default());
+        }
         End::Done => {
             let kinds = [Kind::GuardDenied, Kind::McpRefused];
             keep("settling refusals", succeeded(hub, caller, &call.tool, target, &kinds, log::path().as_deref()));
@@ -377,40 +452,103 @@ fn guard_denied(hub: &Hub, caller: SessionId, tool: &str, target: Option<&str>, 
     keep("keeping a guard's refusal", hub.store().record_blocked(&e));
 }
 
-fn mcp_refused(hub: &Hub, caller: SessionId, tool: &str, target: Option<&str>, why: &str) {
-    let now = now_ms();
-    let e = New::at(now, Kind::McpRefused, Actor::session(hub, caller), tool, target, why, "mcp");
-    let hops = guard::hop_refusal(why);
-    let known = hops && keep("reading earlier refusals", hub.store().hop_refused_since(&e, now - NOTICE_MS)).unwrap_or(false);
-    keep("keeping a refused call", hub.store().record_blocked(&e));
-    if !hops { return }
-    if !known {
-        let (origin, hop) = guard::refused_hop(why).unwrap_or_else(|| {
-            let route = crate::agents::outgoing(hub.agents().send_prov(caller));
-            (route.origin, route.hop)
-        });
-        hop_notice(hub, caller, &e.tool, e.target.as_deref(), origin, hop, false);
+/// The delivery of `done`, the reply to `m`, ended. `limit`: what stopped it. This stores that, and what
+/// the hop limit did to it, together (`Store::settle_agent_answer`): the reply's caller can be gone, and
+/// a restart can come at any moment. False: the delivery had ended already.
+pub async fn reply_ended(hub: &Arc<Hub>, m: &AgentMessage, done: &Answer, limit: Option<Limit>) -> Result<bool> {
+    let (hub, m, done) = (hub.clone(), m.clone(), done.clone());
+    beside(move || {
+        let caller = replier(&hub, &m, &done);
+        let call = Call::reply(&hub, &m);
+        let alert = match (done.status, done.wake_lost) {
+            (AnswerStatus::Refused, _) => Some(Alert::refused(&hub, caller, &call, done.note.as_deref().unwrap_or("refused"), limit, Some(m.id))),
+            (AnswerStatus::Delivered, true) => {
+                Some(Alert { row: None, notices: notices(&hub, caller, &call, Hop { origin: done.origin, hop: done.hop }, true) })
+            }
+            _ => None,
+        };
+        let stored = match keep("keeping a reply's alert", hub.store().settle_agent_answer(m.id, &done, alert.as_ref())) {
+            Some(stored) => stored,
+            // The reply's own state must not depend on a damaged ledger.
+            None => hub.store().settle_agent_answer(m.id, &done, None)?,
+        };
+        let Some(told) = stored else { return Ok(false) };
+        if let Some(alert) = &alert { show(&hub, alert, told) }
+        if done.got_through() { ended(&hub, caller, &call, End::Done) }
+        Ok(true)
+    }).await.context("storing how a reply ended")?
+}
+
+/// An ask that was waiting took `a`, the reply to `m`, so nothing had to be delivered.
+pub async fn reply_taken(hub: &Arc<Hub>, m: &AgentMessage, a: &Answer) {
+    let (hub, m, a) = (hub.clone(), m.clone(), a.clone());
+    beside(move || ended(&hub, replier(&hub, &m, &a), &Call::reply(&hub, &m), End::Done)).await;
+}
+
+/// `caller` can't answer `m` with a quiet reply (`no`). Nothing was stored: the message still takes one.
+pub async fn reply_refused(hub: &Arc<Hub>, caller: SessionId, m: &AgentMessage, no: &guard::Refusal) {
+    let (hub, m, end) = (hub.clone(), m.clone(), End::refused(no));
+    beside(move || ended(&hub, caller, &Call::reply(&hub, &m), end)).await;
+}
+
+impl Call {
+    fn reply(hub: &Hub, m: &AgentMessage) -> Self {
+        let to = Receiver::asker(hub, m);
+        Call { tool: "reply".into(), target: to.as_ref().map(Receiver::label), to }
     }
-    // Whoever it was for waits without knowing: the human hears now, not at the next check.
-    keep("updating the blocked work card", refresh(hub, now, None));
 }
 
-/// `caller`'s reply to `asker`, sent to wake it, was past the hop limit on `route` and is kept as a
-/// quiet note instead. Nothing was refused, so this is for the timelines only.
-pub fn woke_nobody(hub: &Hub, caller: SessionId, asker: &str, route: Route) {
-    hop_notice(hub, caller, "reply", Some(&asker.replace("session:", "session ")), route.origin, route.hop, true);
+/// The session of the agent that answers `m`: the one it has now, or the one that answered.
+fn replier(hub: &Hub, m: &AgentMessage, a: &Answer) -> SessionId {
+    hub.agents().by_id(m.to_agent).and_then(|agent| agent.session_id).unwrap_or(a.from_session)
 }
 
-/// Say in the timelines that the hop limit stopped `caller`'s `tool` call for `target`: in the
-/// caller's channel, in its parent's and in the target's, once each. It is an event for the human.
-/// It is typed into no session, starts no turn and has no hop of its own, so it can't add to a loop.
-/// `quiet`: a reply that waits as a note.
-fn hop_notice(hub: &Hub, caller: SessionId, tool: &str, target: Option<&str>, origin: Origin, hop: u32, quiet: bool) {
-    let Some(me) = hub.session(caller) else { return };
+/// What a message that was stopped, or that woke nobody, leaves for the human.
+/// `Store::record_alert` keeps all of it or nothing.
+pub struct Alert {
+    /// For the ledger. None: nothing was refused.
+    pub(crate) row: Option<New>,
+    /// For the timelines, one for each channel it is about.
+    pub(crate) notices: Vec<Notice>,
+}
+
+/// An entry in the timeline of `channel`.
+pub(crate) struct Notice {
+    pub channel: ChannelId,
+    pub session: Option<SessionId>,
+    pub data: Value,
+}
+
+impl Alert {
+    /// `msg`: the message a refused reply answers. It is in the ledger once.
+    fn refused(hub: &Hub, caller: SessionId, call: &Call, why: &str, limit: Option<Limit>, msg: Option<i64>) -> Self {
+        let mut row = New::at(now_ms(), Kind::McpRefused, Actor::session(hub, caller), &call.tool, call.target.as_deref(), why, "mcp");
+        row.details.msg = msg;
+        row.details.hop = match limit { Some(Limit::Hop(hop)) => Some(hop), _ => None };
+        let notices = row.details.hop.map(|hop| notices(hub, caller, call, hop, false)).unwrap_or_default();
+        Alert { row: Some(row), notices }
+    }
+}
+
+/// `alert` is stored, with the timeline entries `told`: show them in open windows. Whoever the message
+/// was for waits without knowing, so the card changes now, not at the next check.
+fn show(hub: &Hub, alert: &Alert, told: Vec<crate::model::Event>) {
+    for event in told { hub.emit(crate::hub::ServerEvent::Event(event)); }
+    if alert.row.as_ref().is_some_and(|r| r.details.hop.is_some()) {
+        keep("updating the blocked work card", refresh(hub, now_ms(), None));
+    }
+}
+
+/// What the timelines say when the hop limit stops `caller`'s `call`: in the caller's channel, in its
+/// parent's and in the receiver's, once each. Each is an event for the human. It is typed into no
+/// session, starts no turn and has no hop of its own, so it can't add to a loop. `quiet`: a reply sent
+/// to wake its asker that waits as a note instead.
+fn notices(hub: &Hub, caller: SessionId, call: &Call, Hop { origin, hop }: Hop, quiet: bool) -> Vec<Notice> {
+    let me = hub.session(caller);
     let from = relay::who(hub, caller).map_or_else(|| format!("session {caller}"), |who| who.label);
-    let (max, on) = (guard::max_agent_hops(origin), origin.as_str());
-    let spawn = matches!(tool, "spawn_session" | "spawn_agent");
-    let to = target.unwrap_or(if spawn { "a session" } else { "its receiver" });
+    let (max, on, tool) = (guard::max_agent_hops(origin), origin.as_str(), &call.tool);
+    let spawn = matches!(call.to, Some(Receiver::Start(_)));
+    let to = call.target.as_deref().unwrap_or(if spawn { "a session" } else { "its receiver" });
     let limit = format!("hop {hop}, and the maximum is {max} for origin={on}");
     let text = match (quiet, spawn) {
         (true, _) => format!("{from}’s {tool} to {to} is past the hop limit ({limit}). It waits as a quiet note and wakes nobody. \
@@ -421,26 +559,16 @@ fn hop_notice(hub: &Hub, caller: SessionId, tool: &str, target: Option<&str>, or
             Your next message to either of them starts again at hop 0."),
     };
     let data = json!({"text": text, "level": "warn", "hop_limit": {
-        "from": from, "from_session": caller, "to": target, "tool": tool, "origin": on, "hop": hop, "max": max, "quiet": quiet,
+        "from": from, "from_session": caller, "to": call.target, "tool": tool, "origin": on, "hop": hop, "max": max, "quiet": quiet,
     }});
-    let parent = me.parent_id.and_then(|id| hub.session(id)).map(|s| (s.channel_id, Some(s.id)));
-    let receiver = target.filter(|_| !spawn).and_then(|t| place(hub, t));
-    let mut told: Vec<ChannelId> = Vec::new();
-    for (channel, session) in [Some((me.channel_id, Some(caller))), parent, receiver].into_iter().flatten() {
-        if told.contains(&channel) { continue }
-        told.push(channel);
-        hub.log_event(Some(channel), session, EventKind::System, data.clone());
+    let own = me.as_ref().map(|s| (s.channel_id, Some(s.id)));
+    let parent = me.and_then(|s| hub.session(s.parent_id?)).map(|s| (s.channel_id, Some(s.id)));
+    let receiver = call.to.as_ref().and_then(|to| to.place(hub));
+    let mut all: Vec<Notice> = Vec::new();
+    for (channel, session) in [own, parent, receiver].into_iter().flatten() {
+        if all.iter().all(|n| n.channel != channel) { all.push(Notice { channel, session, data: data.clone() }) }
     }
-}
-
-/// The channel and session of `target`, an agent's name or `session 5`.
-fn place(hub: &Hub, target: &str) -> Option<(ChannelId, Option<SessionId>)> {
-    let session = |id: SessionId| hub.session(id).map(|s| (s.channel_id, Some(id)));
-    if let Some(id) = target.strip_prefix("session ").and_then(|id| id.parse().ok()) {
-        return session(id);
-    }
-    let agent = hub.agents().get(target)?;
-    agent.session_id.and_then(session).or_else(|| Some((agent.channel_id?, None)))
+    all
 }
 
 /// `caller` got through with `tool`. Refusals from before this can still wait in the guard log. This

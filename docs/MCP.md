@@ -989,8 +989,14 @@ long job finishes: it says so in that turn's reply, then calls `reply {msg_id, t
   channels say so ("Hop limit" below). Its origin and caps still apply. Any turn eligible for that origin can show it at any depth.
   It never raises that turn’s route and has no further `reply`. The replier sees “delivered as
   an end-of-chain note” when the note is kept. The full answer and any delivery refusal remain
-  in the question’s message log. An asker that can’t take a quiet note, such as a Codex session, gets
-  nothing: the reply is `refused` at the hop limit.
+  in the question’s message log. An asker that can’t take a quiet note gets nothing, and the reply is
+  `refused` at the hop limit. That is a Codex or Antigravity session, a plain Claude session on `lead`
+  work, or a receiver with no room for another note.
+
+  Whether a note or an answer ended its chain is stored with it (`terminal`) and never worked out from
+  its hop again, so a different limit can’t turn an old note into a message that starts a turn or takes
+  a reply. Store migration v49 marked what older versions kept past hop 8, the limit they had for every
+  origin.
 
   With `wake: false` (`reply {msg_id, text, wake: false}`, `muster reply --no-wake`), the two
   rows that start a turn change: an asking named agent gets it as a quiet message (the same
@@ -1178,7 +1184,8 @@ Where chains meet, the stricter origin decides. The limit is the same for every 
   the channels of the sender, of the session that started it and of the receiver. It is for the human:
   nothing is typed into a session and no turn starts. A sender that keeps trying is on the card with a
   count, and in the timelines again only after ten minutes without a try, or once the item was settled
-  or put aside.
+  or put aside. This holds for the tools, for an agent’s own `muster new` and `muster keys`, and for a
+  `reply` whose sender is gone or that a restart cut off. Each stopped reply is told once.
 - *The human’s next message* to any of them starts at hop 0.
 
 **Refusals are logged.** A message refused by the agent's policy (`ask_agent`'s permission
@@ -1629,6 +1636,12 @@ in seconds.
 "The same agent" is the named agent in any of its sessions, or else the same session. Another agent in
 the same folder settles nothing, except for a log line (below) that Muster can’t put a session to.
 
+For `mcp_refused`, the target is the session or agent that the call was checked against, or the kind of
+session it would have started. Other names in the call’s arguments don’t count. `details.hop` has the
+origin and the hop when the hop limit stopped it, and `details.msg` has the message that a refused
+`reply` answers. An agent’s `muster new` is kept as `spawn_session`, and its `muster keys` as
+`muster keys`. A reply’s outcome, its row and its timeline entries are saved in one transaction.
+
 One card in **Needs you** lists what stays stopped. A message the hop limit stopped goes on it at once,
 because whoever it was for never hears of it and can stay idle for good. Muster checks for the rest
 shortly after startup and every five minutes, and puts these on it:
@@ -1639,7 +1652,9 @@ shortly after startup and every five minutes, and puts these on it:
 
 One guard refusal alone never opens the card, and neither does an `mcp_refused` for any other reason
 than the hop limit. What the hop limit stopped is one item for each agent, tool and receiver, and an
-open refusal from more than 24 hours ago doesn’t join the card any more. The card changes in place and
+open refusal from more than 24 hours ago doesn’t join the card any more. Muster keeps up to 50 open rows
+for one agent, tool and target, and counts the rest on them. Hop limit refusals have their own 50, so
+others never push them out. The card changes in place and
 keeps its snooze. An item leaves it as soon as it is settled, and the card is withdrawn after the last
 one. Done and Reject put aside what is on the card at that moment and nothing else, so a later stop
 opens it again. The card can't block a question, and `list_cards` leaves it out, because it can name

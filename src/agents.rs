@@ -280,6 +280,8 @@ pub struct AgentMessage {
     pub quiet: bool,
     pub shown_at: Option<i64>,
     pub expired_at: Option<i64>,
+    /// An end-of-chain note (`quiet::Carrier::terminal`): it starts no turn and takes no reply.
+    pub terminal: bool,
 }
 
 impl AgentMessage {
@@ -775,20 +777,33 @@ fn add_links_section(text: &str) -> String {
     }
 }
 
-/// A lead agent's older file names one hop limit for every origin. Replaced in the generated
-/// "## Lead agent" section only, as `update_answer_sentence` does.
-fn update_lead_sentence(text: &str) -> String {
-    if !text.contains("a persistent muster agent") {
-        return text.to_owned();
-    }
-    let Some(start) = text.rfind("\n## Lead agent\n").map(|i| i + 1) else { return text.to_owned() };
-    let end = text[start + 1..].find("\n## ").map_or(text.len(), |i| start + 1 + i);
-    let section = text[start..end].replacen(OLD_LEAD_HOPS, LEAD_HOPS, 1);
-    format!("{}{section}{}", &text[..start], &text[end..])
+/// A lead agent's older file names one hop limit for every origin. That is replaced only in a
+/// "## Lead agent" section Muster wrote: after the persona on record, the only one there, and word for
+/// word a version it is known to have written. People and agents edit these files, so a section that
+/// is anything else stays as it is, and so does every file of an agent that isn't a lead.
+fn update_lead_sentence(text: &str, agent: &Agent) -> String {
+    const HEADING: &str = "\n## Lead agent\n\n";
+    let edited = || {
+        let (header, after) = text.split_once(&persona_marker(&agent.persona))?;
+        let start = text.len() - after.len() + after.find(HEADING)? + HEADING.len();
+        let end = text[start..].find("\n## ").map_or(text.len(), |i| start + i);
+        let body = &text[start..end];
+        let known = is_lead(agent) && header.contains("a persistent muster agent") && after.matches("\n## Lead agent").count() == 1
+            && historical_section("Lead agent", body.trim_end_matches('\n'), LEAD_SECTION[HEADING.len()..].trim_end(), agent.kind);
+        known.then(|| format!("{}{}{}", &text[..start], body.replacen(OLD_LEAD_HOPS, LEAD_HOPS, 1), &text[end..]))
+    };
+    edited().unwrap_or_else(|| text.to_owned())
+}
+
+/// What follows the header in a generated persona file: the persona on record. It can hold any
+/// heading itself, so only what comes after all of it can be a section Muster wrote.
+fn persona_marker(persona: &str) -> String {
+    let persona = persona.trim();
+    format!("\n## Persona\n\n{}\n", if persona.is_empty() { "(none given)" } else { persona })
 }
 
 fn upgraded_persona(text: &str, kind: SessionKind) -> String {
-    let mut text = update_lead_sentence(&update_memory_sentence(&add_links_section(text)));
+    let mut text = update_memory_sentence(&add_links_section(text));
     if kind == SessionKind::Claude {
         text = add_quiet_sentence(&text);
     }
@@ -813,7 +828,7 @@ fn prepare_persona(home: &Path, agent: &Agent) -> anyhow::Result<()> {
         return write_persona(&path, &persona_text_for(agent));
     }
     refuse_symlink(&path)?;
-    if let Err(e) = upgrade_file(&path, |text| upgraded_persona(text, agent.kind)) {
+    if let Err(e) = upgrade_file(&path, |text| upgraded_persona(&update_lead_sentence(text, agent), agent.kind)) {
         tracing::warn!("upgrading {}: {e:#}", path.display());
     }
     Ok(())
@@ -957,7 +972,7 @@ pub fn proposed_route(prov: Option<Prov>, forced: Option<Origin>) -> Route {
 /// Decide a message's route from the sender's provenance and check the agent's policy (the cap
 /// here is a first look; `deliver` re-checks it atomically). `forced`: an origin given by the
 /// daemon itself (schedules and webhooks later; tests now), which starts a new chain.
-pub fn route(agent: &Agent, prov: Option<Prov>, forced: Option<Origin>, recent: crate::store::DailyUsage, sender: Option<&str>) -> Result<Route, String> {
+pub fn route(agent: &Agent, prov: Option<Prov>, forced: Option<Origin>, recent: crate::store::DailyUsage, sender: Option<&str>) -> Result<Route, guard::Refusal> {
     let r = proposed_route(prov, forced);
     guard::check_agent_delivery(&agent.name, &agent.accepts_origins, r.origin, r.hop, recent, sender)?;
     Ok(r)
@@ -2487,9 +2502,7 @@ fn switch_kind(next: &mut Agent, to: SessionKind) {
 /// Match the recorded persona in full before interpreting any headings. A persona may itself
 /// contain Markdown headings, including ones with the same names as our generated sections.
 fn only_generated_changes(actual: &str, generated: &str, persona: &str, kind: SessionKind) -> bool {
-    let persona = persona.trim();
-    let persona = if persona.is_empty() { "(none given)" } else { persona };
-    let marker = format!("\n## Persona\n\n{persona}\n");
+    let marker = persona_marker(persona);
     let (Some((header, suffix)), Some((current, templates))) =
         (actual.split_once(&marker), generated.split_once(&marker)) else { return false };
 
@@ -3911,7 +3924,7 @@ pub(crate) fn hand_over_quiet(hub: &Arc<Hub>, agent: &Agent) {
                 // A pending send may already have reached the terminal. With automated
                 // Antigravity messages off the refusal is final. Temporary caps can retry.
                 if e.is::<crate::inject::DeliveryPending>()
-                    || e.downcast_ref::<Refused>().is_some_and(|r| r.0 == crate::agy_switch::REFUSAL)
+                    || limit_of(&e) == Some(guard::Limit::Switch)
                 {
                     continue;
                 }
@@ -4176,6 +4189,7 @@ pub fn message_record(agent: &Agent, from: &str, from_session: Option<SessionId>
         quiet: false,
         shown_at: None,
         expired_at: None,
+        terminal: false,
     }
 }
 
@@ -4215,9 +4229,23 @@ pub fn record_refused(hub: &Hub, m: &AgentMessage, why: &str) {
 }
 
 /// A message an agent's policy refused (origin, hop limit, a daily cap): recorded with the reason
-/// (`record_refused`), never delivered. Its text is the reason.
+/// (`record_refused`), never delivered. Its text is the reason, and the limit is what stopped it.
+/// None: something other than a messaging limit (a spend cap, the agent was replaced).
 #[derive(Debug, Clone)]
-pub struct Refused(pub String);
+pub struct Refused(pub String, pub Option<guard::Limit>);
+
+impl From<String> for Refused {
+    fn from(why: String) -> Self { Refused(why, None) }
+}
+
+impl From<guard::Refusal> for Refused {
+    fn from(r: guard::Refusal) -> Self { Refused(r.why, Some(r.limit)) }
+}
+
+/// The messaging limit that `e` is about, if one stopped the message.
+pub fn limit_of(e: &anyhow::Error) -> Option<guard::Limit> {
+    e.downcast_ref::<Refused>().and_then(|r| r.1).or_else(|| e.downcast_ref::<guard::Refusal>().map(|r| r.limit))
+}
 
 impl std::fmt::Display for Refused {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -4264,10 +4292,10 @@ async fn deliver_checked(
     out.text = crate::mcp::tools::clean_text(&out.text);
     // `antigravity-messaging` (src/agy_switch.rs), before the agent is started or woken.
     if let Some(a) = hub.agents().get(&out.agent)
-        && let Err(why) = crate::agy_switch::check_agent(hub, &a)
+        && let Err(no) = crate::agy_switch::check_agent(hub, &a)
     {
-        record_refused(hub, &message_record(&a, &out.from, out.from_session, out.route, &out.text), &why);
-        return Err(Refused(why).into());
+        record_refused(hub, &message_record(&a, &out.from, out.from_session, out.route, &out.text), &no.why);
+        return Err(Refused::from(no).into());
     }
     // The OpenRouter spend caps, for every unattended path (an agent's ask_agent included),
     // before the agent is started for a message that would be refused.
@@ -4277,12 +4305,12 @@ async fn deliver_checked(
         hub.spend.ensure_fresh(hub).await;
         if let Err(why) = hub.spend.check(hub, &a, &hub.schedules.settings()) {
             record_refused(hub, &message_record(&a, &out.from, out.from_session, out.route, &out.text), &why);
-            return Err(Refused(why).into());
+            return Err(Refused::from(why).into());
         }
     }
     let replaced = |now: Option<i64>| out.agent_id.is_some_and(|id| now != Some(id));
     if replaced(hub.agents().get(&out.agent).map(|a| a.id)) {
-        return Err(Refused(format!("the agent {} this was for was removed, and the name now belongs to another agent", out.agent)).into());
+        return Err(Refused::from(format!("the agent {} this was for was removed, and the name now belongs to another agent", out.agent)).into());
     }
     // A sleep waits for this delivery to reach the queue (src/sleep.rs).
     let _delivering = hub.agents().get(&out.agent).map(|a| crate::sleep::delivering(hub, a.id));
@@ -4297,7 +4325,7 @@ async fn deliver_checked(
         None => start(hub, &out.agent, false, None).await?,
     };
     if replaced(Some(bs.agent.id)) {
-        return Err(Refused(format!("the agent {} this was for was removed, and the name now belongs to another agent", out.agent)).into());
+        return Err(Refused::from(format!("the agent {} this was for was removed, and the name now belongs to another agent", out.agent)).into());
     }
     if let Some(at) = bs.woke {
         crate::sleep::note_woke(hub, &bs, at, &format!("a message from {} arrived", out.from), false);
@@ -4309,8 +4337,8 @@ async fn deliver_checked(
             && handover_width(hub, &a).is_some_and(|now| now <= width),
             "the destination changed before delivery");
         guard::check_agent_delivery(&a.name, &a.accepts_origins, out.route.origin, out.route.hop,
-            Default::default(), hub.store().hop_sender(out.route).as_deref()).map_err(anyhow::Error::msg)?;
-        crate::agy_switch::check_agent(hub, &a).map_err(anyhow::Error::msg)?;
+            Default::default(), hub.store().hop_sender(out.route).as_deref())?;
+        crate::agy_switch::check_agent(hub, &a)?;
     }
     let mut msg = message_record(&bs.agent, &out.from, out.from_session, out.route, &out.text);
     msg.to_session = Some(sid);
@@ -4324,17 +4352,17 @@ async fn deliver_checked(
     )? {
         Ok(id) => id,
         Err(hit) => {
-            let why = match hit {
+            let no: Refused = match hit {
                 crate::store::CapHit::All(usage) => guard::check_agent_delivery(
                     &bs.agent.name, &bs.agent.accepts_origins, out.route.origin, out.route.hop, usage,
                     hub.store().hop_sender(out.route).as_deref(),
-                ).err().unwrap_or_else(|| "daily cap reached".into()),
-                crate::store::CapHit::Unattended(n) => guard::unattended_cap_refusal(&bs.agent.name, n, ucap.unwrap_or(0)),
+                ).err().unwrap_or_else(|| guard::daily_cap_refusal(&bs.agent.name, usage)).into(),
+                crate::store::CapHit::Unattended(n) => guard::unattended_cap_refusal(&bs.agent.name, n, ucap.unwrap_or(0)).into(),
                 // Only quiet messages have a waiting cap (`quiet`).
-                crate::store::CapHit::Waiting(n) => format!("{} has {n} messages waiting", bs.agent.name),
+                crate::store::CapHit::Waiting(n) => format!("{} has {n} messages waiting", bs.agent.name).into(),
             };
-            record_refused(hub, &msg, &why);
-            return Err(Refused(why).into());
+            record_refused(hub, &msg, &no.0);
+            return Err(no.into());
         }
     };
     let text = format!("{}\n{}", envelope(msg_id, &out.from, out.route.origin, out.route.hop), out.text);
@@ -4405,48 +4433,50 @@ pub(crate) async fn quiet_carrier(hub: &Hub, out: Outgoing, width: Option<i64>, 
     let text = crate::mcp::tools::clean_text(&out.text);
     let a = hub.agents().get(&out.agent).ok_or_else(|| no_agent(hub, &out.agent))?;
     if out.agent_id.is_some_and(|id| id != a.id) {
-        return Err(Refused(format!("the agent {} this was for was removed, and the name now belongs to another agent", out.agent)).into());
+        return Err(Refused::from(format!("the agent {} this was for was removed, and the name now belongs to another agent", out.agent)).into());
     }
-    let refuse = |why: String| -> anyhow::Error {
+    let refuse = |no: Refused| -> anyhow::Error {
         // A final message already has a log entry on its question, including this reason.
         if !matches!(carrier, crate::quiet::Carrier::Final(_)) {
-            record_refused(hub, &message_record(&a, &out.from, out.from_session, out.route, &text), &why);
+            record_refused(hub, &message_record(&a, &out.from, out.from_session, out.route, &text), &no.0);
         }
-        Refused(why).into()
+        no.into()
     };
-    if let Err(why) = crate::agy_switch::check_agent(hub, &a) {
-        return Err(refuse(why));
+    let terminal = carrier.terminal(out.route);
+    if let Err(no) = crate::agy_switch::check_agent(hub, &a) {
+        return Err(refuse(no.into()));
     }
     if matches!(carrier, crate::quiet::Carrier::Final(_))
         && let Some(session) = a.session_id.and_then(|s| hub.session(s))
-        && let Err(why) = crate::quiet::check_receiver(session.kind, &a.name)
+        && let Err(no) = crate::quiet::check_receiver(session.kind, &a.name)
     {
-        return Err(refuse(why));
+        return Err(refuse(no.into()));
     }
-    if let Err(why) = crate::quiet::check_receiver(a.kind, &a.name) {
-        return Err(refuse(why));
+    if let Err(no) = crate::quiet::check_receiver(a.kind, &a.name) {
+        return Err(refuse(no.into()));
     }
-    if !crate::quiet::end_of_chain(out.route.origin, out.route.hop) && let Err(why) = crate::quiet::check_quiet_origin(out.route.origin) {
-        return Err(refuse(why));
+    if !terminal && let Err(no) = crate::quiet::check_quiet_origin(out.route.origin) {
+        return Err(refuse(no.into()));
     }
     // Give a generated answer header its own line of room in the quiet size limit.
     let late = carrier != crate::quiet::Carrier::Message;
     crate::quiet::check_message(&text, late).map_err(|e| anyhow::anyhow!(e))?;
     // The origin rule and hop limit of the waking path (`route`); the daily cap is counted below.
-    if let Err(why) = guard::check_agent_delivery(
+    if let Err(no) = guard::check_agent_delivery(
         &a.name, &a.accepts_origins, out.route.origin, carrier.guard_hop(out.route.origin, out.route.hop),
         Default::default(), hub.store().hop_sender(out.route).as_deref(),
     ) {
-        return Err(refuse(why));
+        return Err(refuse(no.into()));
     }
     if crate::spend::applies(hub, &a, out.route.origin) {
         hub.spend.ensure_fresh(hub).await;
         if let Err(why) = hub.spend.check(hub, &a, &hub.schedules.settings()) {
-            return Err(refuse(why));
+            return Err(refuse(why.into()));
         }
     }
     let mut msg = message_record(&a, &out.from, out.from_session, out.route, &text);
     msg.quiet = true;
+    msg.terminal = terminal;
     let now = msg.created_at;
     let ucap = unattended_cap(hub, out.route);
     let waiting_after = crate::quiet::after(now);
@@ -4466,15 +4496,15 @@ pub(crate) async fn quiet_carrier(hub: &Hub, out: Outgoing, width: Option<i64>, 
     )? {
         Ok(id) => id,
         Err(hit) => {
-            let why = match hit {
+            let no = match hit {
                 crate::store::CapHit::All(n) => guard::daily_cap_refusal(&a.name, n),
                 crate::store::CapHit::Unattended(n) => guard::unattended_cap_refusal(&a.name, n, ucap.unwrap_or(0)),
-                crate::store::CapHit::Waiting(n) => format!(
+                crate::store::CapHit::Waiting(n) => guard::Refusal { limit: guard::Limit::Waiting, why: format!(
                     "{} has {n} messages waiting already; send with wake=true, or use ask_agent if it must act now",
                     a.name
-                ),
+                ) },
             };
-            return Err(refuse(why));
+            return Err(refuse(no.into()));
         }
     };
     publish_message(hub, id);
@@ -4544,8 +4574,9 @@ pub(crate) fn precheck_route(hub: &Hub, agent: &Agent, text: &str, from: &str,
     let since = now_ms() - guard::AGENT_CAP_WINDOW_MS;
     let recent = hub.store().daily_cap_usage_for(agent.id, since, proposed.reply_to)?;
     // `antigravity-messaging` first (src/agy_switch.rs): the reason the sender needs then.
-    let mut checked = crate::agy_switch::check_agent(hub, agent).and_then(|()|
-        guard::check_agent_delivery(&agent.name, &agent.accepts_origins, proposed.origin, proposed.hop, recent, hub.store().hop_sender(proposed).as_deref()));
+    let mut checked: Result<(), Refused> = crate::agy_switch::check_agent(hub, agent).and_then(|()|
+        guard::check_agent_delivery(&agent.name, &agent.accepts_origins, proposed.origin, proposed.hop, recent, hub.store().hop_sender(proposed).as_deref()))
+        .map_err(Into::into);
     // The unattended cap, before the agent is started for a message that would be refused
     // (`deliver` checks it again with the insert).
     if checked.is_ok()
@@ -4553,7 +4584,7 @@ pub(crate) fn precheck_route(hub: &Hub, agent: &Agent, text: &str, from: &str,
     {
         let n = hub.store().count_unattended_since(agent.id, since)?;
         if n >= cap as usize {
-            checked = Err(guard::unattended_cap_refusal(&agent.name, n, cap));
+            checked = Err(guard::unattended_cap_refusal(&agent.name, n, cap).into());
         }
     }
     // The OpenRouter spend caps: unattended work only (what the human types always goes).
@@ -4561,13 +4592,13 @@ pub(crate) fn precheck_route(hub: &Hub, agent: &Agent, text: &str, from: &str,
         && crate::spend::applies(hub, agent, proposed.origin)
         && let Err(why) = hub.spend.check(hub, agent, &hub.schedules.settings())
     {
-        checked = Err(why);
+        checked = Err(why.into());
     }
     match checked {
         Ok(()) => Ok(proposed),
-        Err(why) => {
-            record_refused(hub, &message_record(agent, from, from_session, proposed, text), &why);
-            Err(Refused(why).into())
+        Err(no) => {
+            record_refused(hub, &message_record(agent, from, from_session, proposed, text), &no.0);
+            Err(no.into())
         }
     }
 }
@@ -5564,15 +5595,13 @@ mod tests {
             assert_eq!(LEAD_SECTION.matches(LEAD_HOPS).count(), 1);
             let eight = old.replace(LEAD_HOPS, OLD_LEAD_HOPS);
             assert!(eight != old && only_generated_changes(&eight, &old, &a.persona, kind));
-            assert_eq!(update_lead_sentence(&eight), old);
-            assert_eq!(update_lead_sentence(&old), old);
-            let quoted = eight.replacen("## Persona\n\n", &format!("## Persona\n\nIt says {OLD_LEAD_HOPS} "), 1);
-            assert_eq!(update_lead_sentence(&quoted), quoted.replace(&format!("one hop, and {OLD_LEAD_HOPS}"), &format!("one hop, and {LEAD_HOPS}")));
-            assert_eq!(update_lead_sentence(&base), base);
+            assert_eq!(update_lead_sentence(&eight, &a), old);
+            assert_eq!(update_lead_sentence(&old, &a), old);
+            assert_eq!(update_lead_sentence(&base, &a), base);
             a.merge_pr = true;
             let granted = persona_text_for(&a);
             assert_eq!(granted, format!("{old}{MERGE_PR_SECTION}"));
-            assert_eq!(update_lead_sentence(&granted.replace(LEAD_HOPS, OLD_LEAD_HOPS)), granted);
+            assert_eq!(update_lead_sentence(&granted.replace(LEAD_HOPS, OLD_LEAD_HOPS), &a), granted);
             assert!(only_generated_changes(&old, &granted, &a.persona, kind));
             assert!(only_generated_changes(&granted, &granted, &a.persona, kind));
             assert!(!only_generated_changes(&format!("{granted}Extra instructions"), &granted, &a.persona, kind));
@@ -5683,7 +5712,7 @@ mod tests {
                 refused: None,
                 to_name: None,
                 cold_idle_ms: None,
-                answer: None, quiet: false, shown_at: None, expired_at: None,
+                answer: None, quiet: false, shown_at: None, expired_at: None, terminal: false,
             })
             .unwrap()
     }
@@ -5866,7 +5895,7 @@ mod tests {
             route(&codex, Some(sched), None, Default::default(), None),
             Ok(Route { origin: Origin::Schedule, hop: 2, reply_to: Some(4) })
         );
-        assert!(route(&claude, Some(sched), None, Default::default(), None).unwrap_err().contains("accepts only human"));
+        assert!(route(&claude, Some(sched), None, Default::default(), None).unwrap_err().why.contains("accepts only human"));
         // A forced origin starts a new chain.
         assert!(route(&claude, None, Some(Origin::Schedule), Default::default(), None).is_err());
         assert_eq!(route(&codex, Some(sched), Some(Origin::Webhook), Default::default(), None).unwrap().hop, 0);
@@ -5874,7 +5903,7 @@ mod tests {
         for (agent, origin, max) in [(&claude, Origin::Human, 24), (&claude, Origin::Lead, 24), (&codex, Origin::Schedule, 8), (&codex, Origin::Webhook, 8)] {
             let at = |hop| route(agent, Some(Prov { msg_id: None, origin, hop }), None, Default::default(), None);
             assert_eq!(at(max - 1).unwrap().hop, max, "{origin:?}");
-            assert!(at(max).unwrap_err().contains("too deep"), "{origin:?}");
+            assert_eq!(at(max).unwrap_err().limit, guard::Limit::Hop(guard::Hop { origin, hop: max + 1 }));
         }
         assert!(route(&claude, None, None, crate::store::DailyUsage { count: guard::AGENT_DAILY_PROMPT_CAP, oldest: 1 }, None).is_err());
     }
@@ -6356,6 +6385,48 @@ mod tests {
         let error = rewrite_persona(&cur, &next, false, false).unwrap_err().to_string();
         assert!(error.contains("has hand edits") && error.contains("+Use ask_agent."));
         assert_eq!(std::fs::read_to_string(file).unwrap(), edited);
+    }
+
+    /// Only the section Muster wrote names the new limits. Words like it that somebody else wrote stay.
+    #[test]
+    fn preparing_the_persona_never_rewrites_a_lead_section_someone_else_wrote() {
+        let dir = scratch("prepare-lead");
+        let was = |a: &Agent| persona_text_for(a).replace(LEAD_HOPS, OLD_LEAD_HOPS);
+        // What the file says after the start of `a`'s tab.
+        let prepared = |a: &Agent, text: &str| {
+            let path = dir.join(persona_file(a.kind));
+            std::fs::write(&path, text).unwrap();
+            prepare_persona(&dir, a).unwrap();
+            std::fs::read_to_string(path).unwrap()
+        };
+        for kind in [SessionKind::Claude, SessionKind::Codex, SessionKind::Antigravity] {
+            let plain = agent(kind);
+            // Its own notes about its lead, and even a copy of a real section: it isn't one.
+            for own in [format!("\n## Lead agent\n\nAsk baker first. With them, {OLD_LEAD_HOPS}\n"), LEAD_SECTION.replace(LEAD_HOPS, OLD_LEAD_HOPS)] {
+                let text = format!("{}{own}", persona_text_for(&plain));
+                assert_eq!(prepared(&plain, &text), text, "{kind:?}");
+            }
+
+            // The persona on record has such a section too. Only the one after it is Muster's.
+            let quoted = format!("Lead the shop.\n\n## Lead agent\n\nI was told {OLD_LEAD_HOPS}\n\n## Notes\n\nBe brief.");
+            let lead = Agent { lead: true, persona: quoted.clone(), ..agent(kind) };
+            let now = format!("{}{LEAD_SECTION}", persona_text_for(&Agent { lead: false, ..lead.clone() }));
+            assert_eq!(prepared(&lead, &format!("{}{}", now.strip_suffix(LEAD_SECTION).unwrap(), LEAD_SECTION.replace(LEAD_HOPS, OLD_LEAD_HOPS))), now, "{kind:?}");
+            assert!(now.contains(&quoted));
+
+            // A lead's section that was edited, is there twice, or follows a persona that isn't the one on record.
+            let lead = Agent { lead: true, ..agent(kind) };
+            let old = was(&lead);
+            assert_ne!(prepared(&lead, &old), old);
+            for text in [
+                old.replace("Each message still counts one hop", "Each message to baker counts one hop"),
+                format!("{old}\n## Lead agent\n\nMy own notes: {OLD_LEAD_HOPS}\n"),
+                old.replacen("## Persona\n\n", "## Persona\n\nSpeak plainly. ", 1),
+                old.replace("a persistent muster agent", "a helper"),
+            ] {
+                assert_eq!(prepared(&lead, &text), text, "{kind:?}");
+            }
+        }
     }
 
     #[test]

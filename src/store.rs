@@ -954,6 +954,19 @@ const MIGRATIONS: &[&str] = &[
         UNIQUE (repo, number, head_sha)
     );
     "#,
+    // v49: `terminal`: an end-of-chain note (`quiet::Carrier::terminal`), which starts no turn and takes
+    // no reply. Until now that was worked out from the hop. The human's work goes 24 hops from here on,
+    // so an old note at hop 9 would have become an ordinary message. Every backend before this one ended
+    // each chain after hop 8 and kept nothing past it but such notes, so those are the ones marked: the
+    // notes, and the answers that say (or will say, when they are sent) that they ended a chain.
+    r#"
+    ALTER TABLE agent_messages ADD COLUMN terminal INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE quiet_messages ADD COLUMN terminal INTEGER NOT NULL DEFAULT 0;
+    UPDATE agent_messages SET terminal = 1 WHERE quiet = 1 AND hop > 8;
+    UPDATE quiet_messages SET terminal = 1 WHERE hop > 8;
+    UPDATE agent_messages SET answer = json_set(answer, '$.terminal', json('true'))
+        WHERE CASE WHEN json_valid(answer) THEN json_extract(answer, '$.quiet') = 1 AND json_extract(answer, '$.hop') > 8 END;
+    "#,
 ];
 
 /// The first non-blank line of `head`, trimmed, at most 120 characters (a note's preview).
@@ -1143,16 +1156,20 @@ fn enum_to_str<T: serde::Serialize>(v: &T) -> String {
 /// `row_agent_message`'s columns (the recipient's name, while the agent exists).
 const AGENT_MESSAGE_SELECT: &str = "SELECT m.id, m.from_label, m.from_session, m.to_agent, m.to_session, m.origin,
     m.hop, m.reply_to, m.created_at, m.reply, m.replied_at, m.text, m.refused, a.name, m.cold_idle_ms,
-    m.answer, m.quiet, m.shown_at, m.expired_at, m.final_delivery
+    m.answer, m.quiet, m.shown_at, m.expired_at, m.final_delivery, m.terminal
     FROM agent_messages m LEFT JOIN agents a ON a.id = m.to_agent";
 
 /// `row_session_quiet`'s columns.
 const SESSION_QUIET_SELECT: &str = "SELECT id, to_session, from_label, from_session, origin, hop, text, created_at,
-    shown_at, dropped, reply_to, to_run, width, late_reply_to FROM quiet_messages";
+    shown_at, dropped, reply_to, to_run, width, late_reply_to, terminal FROM quiet_messages";
 
 /// A quiet message's stored origin and hop as its route (an unreadable origin as the strictest).
-fn quiet_route(origin: String, hop: i64) -> (crate::agents::Origin, u32) {
-    (crate::agents::Origin::parse(&origin).unwrap_or(crate::agents::Origin::Webhook), hop.clamp(0, u32::MAX as i64) as u32)
+/// The route an offered quiet message carries into a turn (columns `origin, hop, terminal` from
+/// column `at`). None: an end-of-chain note, which carries none.
+fn quiet_route(r: &Row, at: usize) -> rusqlite::Result<Option<(crate::agents::Origin, u32)>> {
+    let origin = crate::agents::Origin::parse(&r.get::<_, String>(at)?).unwrap_or(crate::agents::Origin::Webhook);
+    let hop = r.get::<_, i64>(at + 1)?.clamp(0, u32::MAX as i64) as u32;
+    Ok((!r.get::<_, bool>(at + 2)?).then_some((origin, hop)))
 }
 
 fn perms_json(p: &Permissions) -> String {
@@ -2658,6 +2675,7 @@ impl Store {
             shown_at: r.get(17)?,
             expired_at: r.get(18)?,
             final_delivery: r.get::<_, Option<String>>(19)?.and_then(|raw| serde_json::from_str(&raw).ok()),
+            terminal: r.get(20)?,
         })
     }
 
@@ -2676,8 +2694,8 @@ impl Store {
     ) -> rusqlite::Result<usize> {
         conn.execute(
             "INSERT INTO agent_messages (from_label, from_session, to_agent, to_session, origin, hop, reply_to,
-                                         created_at, text, refused, quiet)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                                         created_at, text, refused, quiet, terminal)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
             params![
                 m.from,
                 m.from_session,
@@ -2689,7 +2707,8 @@ impl Store {
                 m.created_at,
                 m.text,
                 refused,
-                m.quiet.then_some(1i64)
+                m.quiet.then_some(1i64),
+                m.terminal
             ],
         )
     }
@@ -2832,20 +2851,17 @@ impl Store {
     /// Agent `agent`'s quiet messages still waiting (never shown, expired or refused) whose send
     /// was checked against a permission mode at least `width` wide (`quiet::width`), oldest
     /// first: what a switch to Antigravity or Codex may hand over as waking messages. A final-message
-    /// carrier and an end-of-chain note (each origin has its own last hop) must never start a turn.
+    /// carrier and an end-of-chain note must never start a turn.
     pub fn waiting_quiet_for_agent(&self, agent: i64, width: i64) -> anyhow::Result<Vec<crate::agents::AgentMessage>> {
-        use crate::{agents::Origin, mcp::guard::max_agent_hops};
         let conn = self.conn.lock();
         let mut st = conn.prepare(&format!(
             "{AGENT_MESSAGE_SELECT} WHERE m.to_agent = ?1 AND m.quiet = 1 AND m.shown_at IS NULL
              AND m.expired_at IS NULL AND m.refused IS NULL AND m.width >= ?2
-             AND m.hop <= CASE WHEN m.origin IN (?3, ?4) THEN ?5 ELSE ?6 END AND NOT EXISTS (SELECT 1 FROM agent_messages question
+             AND m.terminal = 0 AND NOT EXISTS (SELECT 1 FROM agent_messages question
                 WHERE question.id=m.reply_to AND json_extract(question.final_delivery, '$.agent.msg')=m.id)
              ORDER BY m.id"
         ))?;
-        let rows = st.query_map(params![
-            agent, width, Origin::Human.as_str(), Origin::Lead.as_str(), max_agent_hops(Origin::Human), max_agent_hops(Origin::Schedule)
-        ], Self::row_agent_message)?;
+        let rows = st.query_map(params![agent, width], Self::row_agent_message)?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
@@ -2927,6 +2943,7 @@ impl Store {
             to_run: r.get::<_, i64>(11)?.max(0) as u64,
             width: r.get(12)?,
             late_reply_to: r.get(13)?,
+            terminal: r.get(14)?,
         })
     }
 
@@ -3025,24 +3042,24 @@ impl Store {
         let mut out = crate::quiet::Shown::default();
         if let Some(agent) = agent {
             for id in &ids.agent {
-                let row: Option<(String, i64)> = conn.query_row(
-                    "SELECT origin, hop FROM agent_messages WHERE id = ?1 AND to_agent = ?2 AND quiet = 1
+                let row = conn.query_row(
+                    "SELECT origin, hop, terminal FROM agent_messages WHERE id = ?1 AND to_agent = ?2 AND quiet = 1
                      AND offered_run = ?3 AND shown_at IS NULL AND expired_at IS NULL AND refused IS NULL",
-                    params![id, agent, run], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
-                if let Some((o, h)) = row {
+                    params![id, agent, run], |r| quiet_route(r, 0)).optional()?;
+                if let Some(route) = row {
                     out.agent.push(*id);
-                    out.routes.push(quiet_route(o, h));
+                    out.routes.extend(route);
                 }
             }
         }
         for id in &ids.session {
-            let row: Option<(String, i64)> = conn.query_row(
-                "SELECT origin, hop FROM quiet_messages WHERE id = ?1 AND to_session = ?2
+            let row = conn.query_row(
+                "SELECT origin, hop, terminal FROM quiet_messages WHERE id = ?1 AND to_session = ?2
                  AND offered_run = ?3 AND shown_at IS NULL AND dropped IS NULL",
-                params![id, session, run], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
-            if let Some((o, h)) = row {
+                params![id, session, run], |r| quiet_route(r, 0)).optional()?;
+            if let Some(route) = row {
                 out.session.push(*id);
-                out.routes.push(quiet_route(o, h));
+                out.routes.extend(route);
             }
         }
         Ok(out)
@@ -3056,22 +3073,22 @@ impl Store {
         let run = run as i64;
         let mut out = crate::quiet::Shown::default();
         if let Some(agent) = agent {
-            let mut st = conn.prepare("SELECT id, origin, hop FROM agent_messages WHERE to_agent = ?1 AND quiet = 1
+            let mut st = conn.prepare("SELECT id, origin, hop, terminal FROM agent_messages WHERE to_agent = ?1 AND quiet = 1
                 AND offered_run = ?2 AND shown_at IS NULL AND expired_at IS NULL AND refused IS NULL ORDER BY id")?;
-            let rows = st.query_map(params![agent, run], |r| Ok((r.get::<_, i64>(0)?, r.get(1)?, r.get(2)?)))?;
+            let rows = st.query_map(params![agent, run], |r| Ok((r.get(0)?, quiet_route(r, 1)?)))?;
             for row in rows {
-                let (id, o, h) = row?;
+                let (id, route) = row?;
                 out.agent.push(id);
-                out.routes.push(quiet_route(o, h));
+                out.routes.extend(route);
             }
         }
-        let mut st = conn.prepare("SELECT id, origin, hop FROM quiet_messages WHERE to_session = ?1
+        let mut st = conn.prepare("SELECT id, origin, hop, terminal FROM quiet_messages WHERE to_session = ?1
             AND offered_run = ?2 AND shown_at IS NULL AND dropped IS NULL ORDER BY id")?;
-        let rows = st.query_map(params![session, run], |r| Ok((r.get::<_, i64>(0)?, r.get(1)?, r.get(2)?)))?;
+        let rows = st.query_map(params![session, run], |r| Ok((r.get(0)?, quiet_route(r, 1)?)))?;
         for row in rows {
-            let (id, o, h) = row?;
+            let (id, route) = row?;
             out.session.push(id);
-            out.routes.push(quiet_route(o, h));
+            out.routes.extend(route);
         }
         Ok(out)
     }
@@ -3119,10 +3136,10 @@ impl Store {
         }
         tx.execute(
             "INSERT INTO quiet_messages (to_session, from_label, from_session, origin, hop, text, created_at, to_run,
-                width, reply_to, late_reply_to)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                width, reply_to, late_reply_to, terminal)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
             params![q.to_session, q.from, q.from_session, q.origin.as_str(), q.hop, q.text, q.created_at,
-                q.to_run as i64, q.width, q.reply_to, q.late_reply_to],
+                q.to_run as i64, q.width, q.reply_to, q.late_reply_to, q.terminal],
         )?;
         let id = tx.last_insert_rowid();
         if let Some(question) = final_for {
@@ -3369,6 +3386,34 @@ impl Store {
     ) -> anyhow::Result<Option<(crate::agent_reply::Answer, crate::agent_reply::Answer)>> {
         let mut conn = self.conn.lock();
         let tx = conn.transaction()?;
+        let changed = Self::update_agent_answer_on(&tx, id, from, edit)?;
+        tx.commit()?;
+        Ok(changed)
+    }
+
+    /// How the delivery of message `id`'s late reply ended (`done`), with what the hop limit did to
+    /// it (`alert`): the row for the card and the timeline entries. In one transaction, and only for
+    /// the delivery that is under way, so whoever finishes it, and however often a restart cuts it
+    /// off, the human hears of it once. Returns the entries to show in open windows. None: someone
+    /// else finished it, and nothing changed.
+    pub fn settle_agent_answer(&self, id: i64, done: &crate::agent_reply::Answer, alert: Option<&crate::blocked::Alert>)
+        -> anyhow::Result<Option<Vec<crate::model::Event>>> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        if Self::update_agent_answer_on(&tx, id, &[crate::agent_reply::AnswerStatus::Delivering], |a| *a = done.clone())?.is_none() {
+            return Ok(None);
+        }
+        let told = alert.map(|a| Self::record_alert_on(&tx, a)).transpose()?.unwrap_or_default();
+        tx.commit()?;
+        Ok(Some(told))
+    }
+
+    fn update_agent_answer_on(
+        tx: &Connection,
+        id: i64,
+        from: &[crate::agent_reply::AnswerStatus],
+        edit: impl FnOnce(&mut crate::agent_reply::Answer),
+    ) -> anyhow::Result<Option<(crate::agent_reply::Answer, crate::agent_reply::Answer)>> {
         let raw: Option<String> = tx
             .query_row("SELECT answer FROM agent_messages WHERE id = ?1", [id], |r| r.get(0))
             .optional()?
@@ -3383,7 +3428,6 @@ impl Store {
         edit(&mut after);
         if after != before {
             tx.execute("UPDATE agent_messages SET answer = ?2 WHERE id = ?1", params![id, serde_json::to_string(&after)?])?;
-            tx.commit()?;
         }
         Ok(Some((before, after)))
     }
@@ -4724,7 +4768,11 @@ impl Store {
         data: &serde_json::Value,
         ts: i64,
     ) -> anyhow::Result<i64> {
-        let conn = self.conn.lock();
+        Ok(Self::insert_event_on(&self.conn.lock(), channel_id, session_id, kind, data, ts)?)
+    }
+
+    fn insert_event_on(conn: &Connection, channel_id: Option<ChannelId>, session_id: Option<SessionId>, kind: EventKind,
+        data: &serde_json::Value, ts: i64) -> rusqlite::Result<i64> {
         conn.execute(
             "INSERT INTO events (channel_id, session_id, kind, data, ts) VALUES (?1, ?2, ?3, ?4, ?5)",
             params![channel_id, session_id, enum_to_str(&kind), data.to_string(), ts],
@@ -5947,7 +5995,7 @@ mod tests {
             refused: None,
             to_name: None,
             cold_idle_ms: None,
-            answer: None, quiet: false, shown_at: None, expired_at: None,
+            answer: None, quiet: false, shown_at: None, expired_at: None, terminal: false,
         };
         let id = s.insert_agent_message(&m).unwrap();
         s.insert_agent_message(&AgentMessage { created_at: 10, ..m.clone() }).unwrap();
@@ -6106,7 +6154,7 @@ mod tests {
             refused: None,
             to_name: None,
             cold_idle_ms: None,
-            answer: None, quiet: false, shown_at: None, expired_at: None,
+            answer: None, quiet: false, shown_at: None, expired_at: None, terminal: false,
         };
         let delivered = s.insert_agent_message(&m).unwrap();
         for at in [100, 200, 300, 400, 500] {
@@ -6139,7 +6187,7 @@ mod tests {
             refused: None,
             to_name: None,
             cold_idle_ms: None,
-            answer: None, quiet: false, shown_at: None, expired_at: None,
+            answer: None, quiet: false, shown_at: None, expired_at: None, terminal: false,
         };
         let ok = std::sync::atomic::AtomicUsize::new(0);
         std::thread::scope(|sc| {

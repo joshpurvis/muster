@@ -36,8 +36,9 @@ pub trait Backend: Send + Sync + 'static {
     fn merge_pr(&self, _caller: SessionId, _args: serde_json::Value) -> impl Future<Output = anyhow::Result<serde_json::Value>> + Send {
         async { anyhow::bail!("lead merges unavailable in this backend") }
     }
-    /// Keep how a call ended in the ledger of blocked work (src/blocked.rs).
-    fn called(&self, _caller: SessionId, _tool: &str, _args: &serde_json::Value, _end: crate::blocked::End) -> impl Future<Output = ()> + Send {
+    /// Keep how a call ended in the ledger of blocked work (src/blocked.rs). `to`: who it was for.
+    fn called(&self, _caller: SessionId, _tool: &str, _args: &serde_json::Value, _to: Option<crate::blocked::Receiver>, _end: crate::blocked::End)
+        -> impl Future<Output = ()> + Send {
         async {}
     }
     /// Persistent application guard state; absent in pure protocol fixtures.
@@ -174,8 +175,8 @@ impl Backend for HubBackend {
     async fn merge_pr(&self, caller: SessionId, args: serde_json::Value) -> anyhow::Result<serde_json::Value> {
         crate::prs::lead_merge(&self.0, crate::prs::gh(&self.0), caller, args).await
     }
-    async fn called(&self, caller: SessionId, tool: &str, args: &serde_json::Value, end: crate::blocked::End) {
-        crate::blocked::called(&self.0, caller, tool, args, end).await;
+    async fn called(&self, caller: SessionId, tool: &str, args: &serde_json::Value, to: Option<crate::blocked::Receiver>, end: crate::blocked::End) {
+        crate::blocked::called(&self.0, caller, tool, args, to, end).await;
     }
     fn guard_store(&self) -> Option<crate::store::Store> { Some(self.0.store().clone()) }
     fn antigravity_messaging(&self) -> bool {
@@ -296,7 +297,7 @@ impl Backend for HubBackend {
     }
     fn session_quiet(&self, to: &SessionInfo, from: String, from_session: Option<SessionId>, route: crate::agents::Route,
         text: String, bind: Option<crate::quiet::Bind>) -> anyhow::Result<serde_json::Value> {
-        crate::quiet::send_session(&self.0, to, from, from_session, route, text, bind, None)
+        crate::quiet::send_session(&self.0, to, from, from_session, route, text, bind, crate::quiet::Carrier::Message)
     }
     fn session_run(&self, id: SessionId) -> Option<u64> {
         self.0.session_run(id)

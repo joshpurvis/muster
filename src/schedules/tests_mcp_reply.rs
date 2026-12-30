@@ -278,7 +278,7 @@ fn keep_reply(hub: &Hub, msg: i64, sid: SessionId, text: &str) {
     let a = agent_reply::Answer {
         text: text.into(), at: now_ms(), from_session: sid, origin: route.origin, hop: route.hop,
         origins: agent_reply::answer_origins(&m, now, false), status: AnswerStatus::Pending, note: None, msg: None,
-        session: None, quiet: false,
+        session: None, quiet: false, terminal: false, wake_lost: false,
     };
     assert!(hub.store().set_agent_answer(msg, &a).unwrap());
 }

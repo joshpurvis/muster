@@ -657,29 +657,34 @@ async fn a_refusal_its_guard_also_logs_is_counted_once() {
     assert_eq!(std::fs::read_to_string(root.join("refused.jsonl")).unwrap().lines().count(), 3);
 }
 
-/// Every messaging limit an agent can meet lands in the ledger, and an ordinary mistake doesn't.
+/// Which limit stopped a message comes from the check that decided, through every layer above it, and
+/// an ordinary mistake has none, whatever it says.
 #[test]
 fn messaging_refusals_are_told_from_mistakes() {
-    use super::guard::{check_agent_delivery, check_claude_origin, check_hop, messaging_refusal, unattended_cap_refusal};
-    use crate::agents::Origin;
+    use super::guard::{Hop, Limit, check_agent_delivery, check_claude_origin, check_hop, unattended_cap_refusal};
+    use crate::agents::{Origin, Refused, limit_of};
+    use anyhow::Context;
     let usage = |count| crate::store::DailyUsage { count, oldest: 0 };
     let refusals = [
-        check_hop(Origin::Human, 25, None).unwrap_err(),
-        check_hop(Origin::Schedule, 9, None).unwrap_err(),
-        check_claude_origin(SessionKind::Claude, Origin::Webhook).unwrap_err(),
-        check_agent_delivery("baker", &[Origin::Human], Origin::Schedule, 0, usage(0), None).unwrap_err(),
-        check_agent_delivery("baker", &[], Origin::Webhook, 0, usage(0), None).unwrap_err(),
-        check_agent_delivery("baker", &[Origin::Human], Origin::Human, 0, usage(200), None).unwrap_err(),
-        unattended_cap_refusal("baker", 24, 24),
-        crate::agy_switch::REFUSAL.into(),
-        crate::quiet::check_quiet_origin(Origin::Lead).unwrap_err(),
+        (check_hop(Origin::Human, 25, None).unwrap_err(), Limit::Hop(Hop { origin: Origin::Human, hop: 25 })),
+        (check_hop(Origin::Schedule, 9, None).unwrap_err(), Limit::Hop(Hop { origin: Origin::Schedule, hop: 9 })),
+        (check_claude_origin(SessionKind::Claude, Origin::Webhook).unwrap_err(), Limit::Origin),
+        (check_agent_delivery("baker", &[Origin::Human], Origin::Schedule, 0, usage(0), None).unwrap_err(), Limit::Origin),
+        (check_agent_delivery("baker", &[], Origin::Webhook, 0, usage(0), None).unwrap_err(), Limit::Origin),
+        (check_agent_delivery("baker", &[Origin::Human], Origin::Human, 0, usage(200), None).unwrap_err(), Limit::Cap),
+        (unattended_cap_refusal("baker", 24, 24), Limit::Cap),
+        (crate::agy_switch::refusal(), Limit::Switch),
+        (crate::quiet::check_quiet_origin(Origin::Lead).unwrap_err(), Limit::LeadWait),
+        (crate::quiet::check_receiver(SessionKind::Codex, "baker").unwrap_err(), Limit::Waiting),
     ];
-    for why in refusals {
-        assert!(messaging_refusal(&why) && messaging_refusal(&format!("not sent: {why}")), "{why}");
-    }
-    for mistake in ["no agent named baker", "text must not be empty", "rate limit: at most 20 messages per minute; try again in 9s",
-        "you already have 32 live child sessions (max 32)."] {
-        assert!(!messaging_refusal(mistake), "{mistake}");
+    for (no, limit) in refusals {
+        let why = no.why.clone();
+        assert_eq!(no.limit, limit, "{why}");
+        assert_eq!(limit_of(&anyhow::Error::from(Refused::from(no.clone())).context("not sent")), Some(limit));
+        assert_eq!(limit_of(&Err::<(), _>(no).context("not sent").unwrap_err()), Some(limit));
+        // The same words from anywhere else are only words.
+        assert_eq!(limit_of(&anyhow::anyhow!(why.clone())), None);
+        assert_eq!(limit_of(&anyhow::Error::from(Refused::from(why))), None);
     }
 }
 

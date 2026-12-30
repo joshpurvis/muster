@@ -159,6 +159,39 @@ async fn replies_to_antigravity_askers_are_refused_while_off() {
     f.settle();
 }
 
+/// The ledger of blocked work: a reply is about whoever asked, and only one that got there settles
+/// a refused one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reply_to_one_asker_never_settles_the_refused_reply_to_another() {
+    let f = Fx::new();
+    let gamma = f.agent("gamma");
+    let open = || f.hub.store.blocked_events(None, true, 9).unwrap().into_iter().rev()
+        .map(|e| (e.tool, e.target.unwrap())).collect::<Vec<_>>();
+    let reply = async |from: &str, session: SessionId| {
+        let ask = f.asked(from, session, &gamma);
+        let (text, error) = f.tool(4, "reply", json!({"msg_id": ask, "text": "News", "wake": true})).await;
+        assert!(!error, "{text}");
+        serde_json::from_str::<Value>(&text).unwrap()["status"].as_str().unwrap().to_string()
+    };
+    let refused = |names: &[&str]| names.iter().map(|n| ("reply".to_string(), n.to_string())).collect::<Vec<_>>();
+    assert_eq!(reply("alpha", 1).await, "refused");
+    assert_eq!(reply("session:3", 3).await, "refused");
+    assert_eq!(open(), refused(&["alpha", "session 3"]));
+    // Another asker gets its reply.
+    assert_eq!(reply("beta", 2).await, "delivered");
+    assert_eq!(open(), refused(&["alpha", "session 3"]));
+    // One that can't get there is neither a success nor a limit.
+    f.on(true);
+    f.hub.agents.link_session(&f.hub.store, f.agent("alpha").id, None).unwrap();
+    f.hub.set_state_for_test(3, AgentState::Exited);
+    assert_eq!(reply("session:3", 3).await, "undelivered");
+    assert_eq!(open(), refused(&["alpha", "session 3"]));
+    f.hub.agents.link_session(&f.hub.store, f.agent("alpha").id, Some(1)).unwrap();
+    assert_eq!(reply("alpha", 1).await, "delivered");
+    assert_eq!(open(), refused(&["session 3"]));
+    f.settle();
+}
+
 /// An asleep Antigravity agent stays asleep for a message while the setting is off: refused before
 /// it is woken (nothing is launched), and a panel click doesn't wake it either.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

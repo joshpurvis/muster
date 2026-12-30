@@ -67,7 +67,7 @@ fn listing_filters_and_dismissing_touches_only_the_named_rows() {
     assert_eq!(s.dismiss_blocked(&[ids[1], ids[3], 999], 50).unwrap(), 2);
     assert_eq!(s.dismiss_blocked(&[ids[1]], 60).unwrap(), 0, "already put aside");
     let who = Actor { agent_id: Some(0), ..Default::default() };
-    assert_eq!(s.resolve_blocked(&who, "post_pr", None, &[Kind::GuardDenied], 70).unwrap(), 1);
+    assert_eq!(s.resolve_blocked(&who, "post_pr", None, &[Kind::GuardDenied], 70, None).unwrap(), 1);
     assert_eq!(list(None, true, 10), [bounced, ids[2]]);
     let all = s.blocked_events(None, false, usize::MAX).unwrap();
     let at = |id| all.iter().find(|e| e.id == id).map(|e| (e.resolved_at, e.dismissed_at)).unwrap();
@@ -81,7 +81,7 @@ fn listing_filters_and_dismissing_touches_only_the_named_rows() {
 fn retention_drops_only_what_was_settled_long_ago() {
     let s = Store::open_memory().unwrap();
     let ids: Vec<i64> = (0..5).map(|i| s.record_blocked(&denied(i, "post_pr", 1)).unwrap()).collect();
-    let settle = |i: i64, at| s.resolve_blocked(&Actor { agent_id: Some(i), ..Default::default() }, "post_pr", None, &[Kind::GuardDenied], at).unwrap();
+    let settle = |i: i64, at| s.resolve_blocked(&Actor { agent_id: Some(i), ..Default::default() }, "post_pr", None, &[Kind::GuardDenied], at, None).unwrap();
     settle(0, 100);
     settle(1, 900);
     s.dismiss_blocked(&[ids[2]], 100).unwrap();
@@ -91,16 +91,65 @@ fn retention_drops_only_what_was_settled_long_ago() {
     assert_eq!(s.blocked_events(None, false, 10).unwrap().iter().map(|e| e.id).collect::<Vec<_>>(), [ids[4], ids[3], ids[1]]);
 }
 
+/// Past the cap an old row makes room, so no row ever stands for a later refusal.
 #[test]
-fn a_loop_counts_up_one_row_and_never_mixes_agents_or_tools() {
+fn a_loop_makes_room_without_mixing_agents_tools_or_targets() {
     let s = Store::open_memory().unwrap();
-    for i in 0..GROUP_MAX + 30 { s.record_blocked(&denied(1, "Bash", i)).unwrap(); }
-    s.record_blocked(&denied(2, "Bash", 1)).unwrap();
-    s.record_blocked(&denied(1, "Edit", 1)).unwrap();
-    let all = s.blocked_events(None, true, 500).unwrap();
-    assert_eq!(all.len() as i64, GROUP_MAX + 2);
-    let newest = &all[2];
-    assert_eq!((newest.details.repeats, newest.created_at), (30, GROUP_MAX + 29));
+    let extra = 30;
+    let ids: Vec<i64> = (0..GROUP_MAX + extra).map(|i| s.record_blocked(&denied(1, "Bash", i as i64)).unwrap()).collect();
+    let others = [denied(2, "Bash", 1), denied(1, "Edit", 1), New { target: Some("bakery/notebook#12".into()), ..denied(1, "Bash", 1) }];
+    for other in &others { s.record_blocked(other).unwrap(); }
+    let mut all = s.blocked_events(None, true, 500).unwrap();
+    assert_eq!(all.len(), GROUP_MAX + others.len());
+    all.drain(..others.len());
+    // Newest first: every one of the last refusals under its own id and time, and the very first.
+    let kept: Vec<i64> = ids[extra + 1..].iter().rev().chain(&ids[..1]).copied().collect();
+    assert_eq!(all.iter().map(|e| e.id).collect::<Vec<_>>(), kept);
+    assert_eq!((all[0].created_at, all.last().unwrap().created_at), ((GROUP_MAX + extra - 1) as i64, 0));
+    assert_eq!(all.iter().map(|e| 1 + e.details.repeats as usize).sum::<usize>(), GROUP_MAX + extra, "none is forgotten");
+}
+
+#[test]
+fn an_agent_settles_only_its_own_rows() {
+    let s = Store::open_memory().unwrap();
+    let dir = || Details { dir: Some("/work/shop".into()), ..Default::default() };
+    let row = |agent_id, session_id| s.record_blocked(&New {
+        actor: Actor { agent_id, session_id, ..Default::default() }, source: GUARD_LOG, details: dir(), ..denied(0, "post_pr", 1)
+    }).unwrap();
+    let (first, second, unnamed, unknown) = (row(Some(1), Some(1)), row(Some(2), Some(2)), row(None, Some(3)), row(None, None));
+    let settle = |agent_id, session_id| {
+        let who = Actor { agent_id, session_id, dirs: vec!["/work/shop".into()], ..Default::default() };
+        let before: Vec<i64> = s.blocked_events(None, true, 9).unwrap().iter().map(|e| e.id).collect();
+        s.resolve_blocked(&who, "post_pr", None, &[Kind::GuardDenied], 9, None).unwrap();
+        let after: Vec<i64> = s.blocked_events(None, true, 9).unwrap().iter().map(|e| e.id).collect();
+        before.into_iter().filter(|id| !after.contains(id)).collect::<Vec<_>>()
+    };
+    // Another agent in the same folder, first in a session of its own and then in the first one's.
+    // The row that names nobody is anyone's there.
+    assert_eq!(settle(Some(7), Some(7)), [unknown]);
+    assert_eq!(settle(Some(7), Some(1)), Vec::<i64>::new());
+    // The agent counts and not its session, and a session that was unnamed then is the same one now.
+    assert_eq!(settle(Some(1), Some(8)), [first]);
+    assert_eq!(settle(Some(9), Some(3)), [unnamed]);
+    // Its session, once it has no name.
+    assert_eq!(settle(None, Some(2)), [second]);
+}
+
+/// Every success runs this, so it must not read the settled rows.
+#[test]
+fn settling_reads_only_open_rows_of_the_tool() {
+    let s = Store::open_memory().unwrap();
+    let conn = s.conn.lock();
+    for i in 0..200 { conn.execute("INSERT INTO blocked_events(created_at, kind, tool, reason, source, resolved_at) VALUES (?1, 'guard_denied', 'Bash', 'x', 'y', 5)", [i]).unwrap(); }
+    let who = mine("1", "2", "'[]'");
+    for sql in [
+        format!("UPDATE blocked_events SET resolved_at=1 WHERE resolved_at IS NULL AND tool='Bash' AND kind IN (SELECT value FROM json_each('[]')) AND {who}"),
+        format!("UPDATE blocked_events SET resolved_at=1 WHERE resolved_at IS NULL AND kind='card_bounced' AND tool='post_pr' AND (lower(target)='x' OR {who})"),
+        "SELECT DISTINCT tool FROM blocked_events WHERE resolved_at IS NULL AND kind='guard_denied' AND agent_id=1".into(),
+    ] {
+        let plan: Vec<String> = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap().query_map([], |r| r.get(3)).unwrap().collect::<Result<_, _>>().unwrap();
+        assert!(plan.iter().any(|p| p.contains("blocked_events_open")) && !plan.iter().any(|p| p == "SCAN blocked_events"), "{plan:?}");
+    }
 }
 
 #[test]
@@ -119,9 +168,9 @@ fn damaged_rows_are_passed_over() {
         // Nor does one stop what comes next.
         s.refresh_watchdog_card(now_ms(), Some(1)).unwrap();
         let mut next = denied(1, "post_pr", 1);
-        next.details = Details { cwd: Some("/work/shop".into()), said: Some("Say who it is for.".into()), ..Default::default() };
+        next.details = Details { cwd: Some("/work/shop".into()), said: vec![crate::blocked::Said { text: "Say who it is for.".into(), logged: false }], ..Default::default() };
         s.record_blocked(&next).unwrap();
         s.blocked_sql_for_test(&format!("DELETE FROM blocked_events WHERE id > {good} AND kind='guard_denied' AND created_at=1"));
     }
-    assert_eq!(s.resolve_blocked(&Actor { agent_id: Some(1), dirs: vec!["/work".into()], ..Default::default() }, "post_pr", None, &[Kind::GuardDenied], 9).unwrap(), 1);
+    assert_eq!(s.resolve_blocked(&Actor { agent_id: Some(1), dirs: vec!["/work".into()], ..Default::default() }, "post_pr", None, &[Kind::GuardDenied], 9, None).unwrap(), 1);
 }

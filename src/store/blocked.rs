@@ -1,12 +1,12 @@
 //! The ledger of stopped work (`blocked_events`) and the one card about it. src/blocked.rs says
 //! what goes in and when the card opens.
 use super::*;
-use crate::blocked::{Actor, Details, Event, GUARD_LOG, Kind, LogMark, New, PAIR_MS, WINDOW_MS, squash};
+use crate::blocked::{Actor, Details, Event, GUARD_LOG, Kind, LogMark, New, PAIR_MS, Pass, Place, Success, WINDOW_MS};
 use crate::cards::{self, Card};
+use std::collections::{HashMap, hash_map::Entry};
 
-/// The most open rows of one kind for one agent and tool. A loop past that counts up the newest
-/// row (`Details::repeats`), so it can't fill the database or the card.
-const GROUP_MAX: i64 = 50;
+/// The most open rows of one kind for one agent, tool and target (`make_room`).
+const GROUP_MAX: usize = 50;
 /// The most rows one listing returns.
 const LIST_MAX: usize = 500;
 const COLUMNS: &str = "id, created_at, kind, agent_id, agent_name, session_id, tool, target, reason, source,
@@ -54,23 +54,44 @@ fn save_details(conn: &Connection, id: i64, details: &Details) -> anyhow::Result
     Ok(())
 }
 
-fn insert(conn: &Connection, e: &New) -> anyhow::Result<i64> {
+/// Is a row about the actor with this `agent` and `session` (SQL parameters)? Its agent says so, or
+/// its session if either names no agent. Only a line of the guard log that names neither goes by
+/// its folder, one of `dirs`: another agent can work in the same one.
+fn mine(agent: &str, session: &str, dirs: &str) -> String {
+    format!("CASE WHEN agent_id IS NOT NULL AND {agent} IS NOT NULL THEN agent_id={agent}
+        WHEN agent_id IS NOT NULL OR session_id IS NOT NULL THEN session_id={session}
+        ELSE {} IN (SELECT value FROM json_each({dirs})) END", detail!("dir"))
+}
+
+/// Add a row, settled already if `resolved_at` says so. Returns its id.
+fn insert(conn: &Connection, e: &New, resolved_at: Option<i64>) -> anyhow::Result<i64> {
     let who = &e.actor;
-    let open = format!("kind=?1 AND tool=?2 AND resolved_at IS NULL AND dismissed_at IS NULL
-        AND CASE WHEN ?3 IS NOT NULL THEN agent_id=?3 WHEN ?4 IS NOT NULL THEN agent_id IS NULL AND session_id=?4
-            ELSE agent_id IS NULL AND session_id IS NULL AND {} IS ?5 END ORDER BY id DESC LIMIT ?6", detail!("dir"));
-    let group = read(conn, &open, params![e.kind.as_str(), e.tool, who.agent_id, who.session_id, e.details.dir, GROUP_MAX])?;
-    if let Some(newest) = group.first().filter(|_| group.len() as i64 >= GROUP_MAX) {
-        let details = Details { repeats: newest.details.repeats.saturating_add(1), ..e.details.clone() };
-        conn.execute("UPDATE blocked_events SET created_at=max(created_at, ?2), reason=?3, target=?4, details=?5 WHERE id=?1",
-            params![newest.id, e.created_at, e.reason, e.target, serde_json::to_string(&details)?])?;
-        return Ok(newest.id);
-    }
-    conn.execute("INSERT INTO blocked_events(created_at, kind, agent_id, agent_name, session_id, tool, target, reason, source, details)
-        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-        params![e.created_at, e.kind.as_str(), who.agent_id, who.name, who.session_id, e.tool, e.target, e.reason, e.source,
+    conn.execute("INSERT INTO blocked_events(created_at, kind, agent_id, agent_name, session_id, tool, target, reason, source, resolved_at, details)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+        params![e.created_at, e.kind.as_str(), who.agent_id, who.name, who.session_id, e.tool, e.target, e.reason, e.source, resolved_at,
             serde_json::to_string(&e.details)?])?;
-    Ok(conn.last_insert_rowid())
+    let id = conn.last_insert_rowid();
+    if resolved_at.is_none() { make_room(conn, e)?; }
+    Ok(id)
+}
+
+/// Keep a loop from filling the database. Past `GROUP_MAX` open rows about the same thing the second
+/// oldest goes, and the next one counts it. So a new refusal always has a row of its own, never the
+/// one of a refusal the human has on the card. The oldest row still says since when, and the newest
+/// ones have the exact times that the card's 24 hours go by.
+fn make_room(conn: &Connection, e: &New) -> anyhow::Result<()> {
+    let who = &e.actor;
+    let mut group = read(conn, &format!("kind=?1 AND tool=?2 AND target IS ?3 AND resolved_at IS NULL AND dismissed_at IS NULL
+        AND CASE WHEN ?4 IS NOT NULL THEN agent_id=?4 WHEN ?5 IS NOT NULL THEN agent_id IS NULL AND session_id=?5
+            ELSE agent_id IS NULL AND session_id IS NULL AND {} IS ?6 END ORDER BY created_at, id", detail!("dir")),
+        params![e.kind.as_str(), e.tool, e.target, who.agent_id, who.session_id, e.details.dir])?;
+    while group.len() > GROUP_MAX {
+        let gone = group.remove(1);
+        group[1].details.repeats += 1 + gone.details.repeats;
+        save_details(conn, group[1].id, &group[1].details)?;
+        conn.execute("DELETE FROM blocked_events WHERE id=?1", [gone.id])?;
+    }
+    Ok(())
 }
 
 /// Refusals of `e`'s tool in `e`'s folder around the same time, logged (`logged`) or recorded by
@@ -83,10 +104,8 @@ fn around(conn: &Connection, e: &New, logged: bool) -> anyhow::Result<Vec<Event>
 /// The refusal Muster recorded that `line`, from the guard log, is about. It takes the line, once
 /// for each guard that said it.
 fn claim(conn: &Connection, line: &New) -> anyhow::Result<bool> {
-    let why = squash(&line.reason);
     for mut e in around(conn, line, false)? {
-        if e.details.logs(&why) {
-            e.details.logged.push(why);
+        if e.details.take(&line.reason) {
             save_details(conn, e.id, &e.details)?;
             return Ok(true);
         }
@@ -106,9 +125,8 @@ impl Store {
         let mut lines = Vec::new();
         if e.kind == Kind::GuardDenied {
             for line in around(&tx, &e, true)?.into_iter().filter(Event::open) {
-                let why = squash(&line.reason);
-                if e.details.logs(&why) {
-                    e.details.logged.push(why);
+                if e.details.take(&line.reason) {
+                    e.details.repeats += line.details.repeats;
                     lines.push(line.id);
                 }
             }
@@ -123,7 +141,7 @@ impl Store {
             }
             *first
         } else {
-            insert(&tx, &e)?
+            insert(&tx, &e, None)?
         };
         tx.commit()?;
         Ok(id)
@@ -131,31 +149,47 @@ impl Store {
 
     /// `who` got through with `tool`: settle what stopped it there before. A messaging limit is
     /// about one receiver, so only the same `target` settles its refusals. `kinds`: which to settle.
-    /// A line of the guard log can name the wrong session of its folder, so any session that works
-    /// there settles it. Returns how many it settled.
-    pub fn resolve_blocked(&self, who: &Actor, tool: &str, target: Option<&str>, kinds: &[Kind], now: i64) -> anyhow::Result<usize> {
-        Ok(self.conn.lock().execute(&format!("UPDATE blocked_events SET resolved_at=?1 WHERE resolved_at IS NULL AND tool=?2
+    /// `log`: where the guard log ended then. It is kept, so that a line from before the success
+    /// that is read after it counts as settled (`take_guard_log`). Returns how many it settled.
+    pub fn resolve_blocked(&self, who: &Actor, tool: &str, target: Option<&str>, kinds: &[Kind], now: i64, log: Option<Place>) -> anyhow::Result<usize> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        let settled = tx.execute(&format!("UPDATE blocked_events SET resolved_at=?1 WHERE resolved_at IS NULL AND tool=?2
             AND kind IN (SELECT value FROM json_each(?3))
-            AND (kind<>'mcp_refused' OR lower(coalesce(target, ''))=lower(coalesce(?4, '')))
-            AND (agent_id=?5 OR session_id=?6 OR (source=?7 AND {} IN (SELECT value FROM json_each(?8))))", detail!("dir")),
-            params![now, tool, serde_json::to_string(kinds)?, target, who.agent_id, who.session_id, GUARD_LOG,
-                serde_json::to_string(&who.dirs)?])?)
+            AND (kind<>'mcp_refused' OR lower(coalesce(target, ''))=lower(coalesce(?4, ''))) AND {}", mine("?5", "?6", "?7")),
+            params![now, tool, serde_json::to_string(kinds)?, target, who.agent_id, who.session_id, serde_json::to_string(&who.dirs)?])?;
+        if let (Some(actor), Some(place)) = (who.key(), log) {
+            let success = Success { at: now, agent_id: who.agent_id, session_id: who.session_id, dirs: who.dirs.clone(), place };
+            tx.execute("INSERT INTO blocked_successes(actor, tool, at, record) VALUES (?1, ?2, ?3, ?4)
+                ON CONFLICT(actor, tool) DO UPDATE SET at=excluded.at, record=excluded.record",
+                params![actor, tool, now, serde_json::to_string(&success)?])?;
+        }
+        tx.commit()?;
+        Ok(settled)
     }
 
     /// Settle cards card-writer sent back: all that `who` posted with `tool`, and any about
     /// `target`. Returns how many.
     pub fn resolve_bounced(&self, who: Option<&Actor>, tool: &str, target: &str, now: i64) -> anyhow::Result<usize> {
-        Ok(self.conn.lock().execute("UPDATE blocked_events SET resolved_at=?1 WHERE resolved_at IS NULL
-            AND kind='card_bounced' AND tool=?2 AND (lower(target)=lower(?3) OR agent_id=?4 OR session_id=?5)",
+        Ok(self.conn.lock().execute(&format!("UPDATE blocked_events SET resolved_at=?1 WHERE resolved_at IS NULL
+            AND kind='card_bounced' AND tool=?2 AND (lower(target)=lower(?3) OR {})", mine("?4", "?5", "'[]'")),
             params![now, tool, target, who.and_then(|w| w.agent_id), who.and_then(|w| w.session_id)])?)
     }
 
     /// `who` no longer wants `target`, a card of theirs that card-writer sent back. Returns how many
     /// rows that settled.
     pub fn give_up_bounced(&self, who: &Actor, tool: &str, target: &str, now: i64) -> anyhow::Result<usize> {
-        Ok(self.conn.lock().execute("UPDATE blocked_events SET resolved_at=?1 WHERE resolved_at IS NULL
-            AND kind='card_bounced' AND tool=?2 AND lower(target)=lower(?3) AND (agent_id=?4 OR session_id=?5)",
+        Ok(self.conn.lock().execute(&format!("UPDATE blocked_events SET resolved_at=?1 WHERE resolved_at IS NULL
+            AND kind='card_bounced' AND tool=?2 AND lower(target)=lower(?3) AND {}", mine("?4", "?5", "'[]'")),
             params![now, tool, target, who.agent_id, who.session_id])?)
+    }
+
+    /// The tools guards refused agent `id` with no success since.
+    pub fn denied_tools(&self, id: i64) -> anyhow::Result<Vec<String>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare("SELECT DISTINCT CAST(tool AS TEXT) FROM blocked_events
+            WHERE resolved_at IS NULL AND kind='guard_denied' AND agent_id=?1 LIMIT 100")?;
+        Ok(stmt.query_map([id], |r| r.get(0))?.collect::<Result<_, _>>()?)
     }
 
     /// The ledger, newest first, at most `limit` (never more than `LIST_MAX`). `open`: only what is
@@ -179,6 +213,7 @@ impl Store {
 
     /// Retention: what was settled or put aside before `cutoff`. Open rows stay, whatever their age.
     pub(super) fn prune_blocked(conn: &Connection, cutoff: i64) -> anyhow::Result<usize> {
+        conn.execute("DELETE FROM blocked_successes WHERE at < ?1", [cutoff])?;
         Ok(conn.execute("DELETE FROM blocked_events WHERE coalesce(resolved_at, dismissed_at) < ?1", [cutoff])?)
     }
 
@@ -192,23 +227,53 @@ impl Store {
         Ok(raw.and_then(|r| r.0).and_then(|raw| serde_json::from_str(&raw).ok()))
     }
 
-    /// Keep `lines` of the guard log and how far it is read now, together: a crash neither loses a
-    /// line nor counts it twice. False, with nothing kept: another pass moved on from `before`.
-    pub fn take_guard_log(&self, before: Option<&LogMark>, after: &LogMark, lines: &[New]) -> anyhow::Result<bool> {
+    /// Keep one pass over the guard log and how far it is read now, together: a crash neither loses
+    /// a line nor counts it twice. Returns how many lines were new. None, with nothing kept: another
+    /// pass moved on from `before`.
+    ///
+    /// `guard_log_lines` counts how often each line was read (`seen`). A file that takes the log's
+    /// place can start with lines of the old one, and after a damaged mark all of them come again.
+    /// Such a scan finds each as often as it was read before (`matched`), and only more of it is new.
+    pub fn take_guard_log(&self, before: Option<&LogMark>, pass: &Pass) -> anyhow::Result<Option<usize>> {
         let mut conn = self.conn.lock();
         let tx = conn.transaction()?;
         if Self::guard_log_mark_on(&tx)?.as_ref() != before {
-            return Ok(false);
+            return Ok(None);
         }
-        for line in lines {
-            if !claim(&tx, line)? {
-                insert(&tx, line)?;
+        if pass.restart {
+            tx.execute("UPDATE guard_log_lines SET matched=0 WHERE matched<>0", [])?;
+        }
+        let mut successes: HashMap<&str, Vec<Success>> = HashMap::new();
+        let mut new = 0;
+        for line in &pass.lines {
+            if line.scan && tx.execute("UPDATE guard_log_lines SET matched=matched+1 WHERE digest=?1 AND matched<seen", [&line.digest])? > 0 {
+                continue;
             }
+            tx.execute("INSERT INTO guard_log_lines(digest, at, seen, matched) VALUES (?1, ?2, 1, ?3)
+                ON CONFLICT(digest) DO UPDATE SET seen=seen+1, matched=matched+excluded.matched, at=max(at, excluded.at)",
+                params![line.digest, line.at, line.scan])?;
+            let Some(event) = &line.event else { continue };
+            new += 1;
+            if claim(&tx, event)? { continue }
+            let known = match successes.entry(&event.tool) {
+                Entry::Occupied(known) => known.into_mut(),
+                Entry::Vacant(slot) => slot.insert(Self::successes(&tx, &event.tool)?),
+            };
+            let settled = known.iter().filter(|s| s.settles(event, line, &pass.start)).map(|s| s.at.max(event.created_at)).max();
+            insert(&tx, event, settled)?;
         }
+        // Older lines are no part of a scan.
+        tx.execute("DELETE FROM guard_log_lines WHERE at < ?1", [pass.now.saturating_sub(2 * WINDOW_MS)])?;
         tx.execute("INSERT INTO runtime_state(key, record) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET record=excluded.record",
-            params![LogMark::KEY, serde_json::to_string(after)?])?;
+            params![LogMark::KEY, serde_json::to_string(&pass.mark)?])?;
         tx.commit()?;
-        Ok(true)
+        Ok(Some(new))
+    }
+
+    fn successes(conn: &Connection, tool: &str) -> anyhow::Result<Vec<Success>> {
+        let mut stmt = conn.prepare_cached("SELECT record FROM blocked_successes WHERE tool=?1")?;
+        let rows = stmt.query_map([tool], |r| r.get::<_, Record>(0))?.collect::<Result<Vec<_>, _>>()?;
+        Ok(rows.into_iter().filter_map(|r| serde_json::from_str(&r.0?).ok()).collect())
     }
 
     /// Agents card-writer's jobs went to since `since`.
@@ -282,6 +347,13 @@ impl Store {
         Self::dismiss_blocked_on(&tx, &card.covered_events, now_ms())?;
         tx.commit()?;
         Ok(card)
+    }
+
+    /// Tests: keep every other user of the store waiting while `work` runs.
+    #[cfg(test)]
+    pub(crate) fn hold_for_test(&self, work: impl FnOnce()) {
+        let _conn = self.conn.lock();
+        work();
     }
 
     /// Tests: run SQL on the ledger, as damage on disk would.

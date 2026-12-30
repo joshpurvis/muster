@@ -122,8 +122,8 @@ fn guarded_codex(event: &str, payload_arg: Option<String>, out: &mut impl Write)
     let start = Instant::now();
     let raw = std::sync::Arc::new(payload_arg.map(String::into_bytes).unwrap_or_else(read_stdin));
     let decision = codex::evaluate(event, &raw, start + codex::BUDGET);
-    if let Some(answer) = &decision {
-        let _ = writeln!(out, "{answer}").and_then(|()| out.flush());
+    if let Some(refused) = &decision {
+        let _ = writeln!(out, "{}", refused.answer).and_then(|()| out.flush());
     }
     let answered = Instant::now();
     let until = (start + Duration::from_millis(9250)).min(answered + OVERALL);

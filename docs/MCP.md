@@ -1312,8 +1312,10 @@ minute by default, including retries after a refusal. This limit is in memory an
 from the post quota. Busy or throttled calls return an error so the caller can retry.
 
 A denial or an `ask` returns `isError: true` with the guard reasons. The rejected call uses
-no post quota and leaves the store unchanged, including the `mcp_call` log. Calls that fail
-before the checks can run, including malformed arguments, leave an event with `args: null`.
+no post quota, saves no card and adds nothing to the `mcp_call` log. It does leave a row in the
+ledger of blocked work (`blocked_events`): the tool, the folder, the guard reasons and, for a pull
+request or an action card, which one (see "Blocked work" below). Calls that fail before the checks
+can run, including malformed arguments, leave an event with `args: null`.
 
 ### Optional card writing
 
@@ -1593,7 +1595,10 @@ in seconds.
 |---|---|---|
 | `card_bounced` | Card-writer sent a card back (`MISSING:`, `SPLIT:` or `NOT A CARD:`). | The same poster gets another card of that kind through, the same pull request gets a card or is merged, or the poster withdraws the returned card. |
 | `guard_denied` | A guard refused a tool call or held the end of a turn. | The same agent gets through with that tool. |
-| `mcp_refused` | A messaging limit refused a message (hop limit, daily or unattended cap, origin rule, `antigravity-messaging` off), or `update_question_follow_through` refused a report. | The same agent gets through with that tool and the same target. |
+| `mcp_refused` | A messaging limit refused a message (hop limit, daily or unattended cap, origin rule, `antigravity-messaging` off, a lead agent’s passed-on work sent with `wake=false`), or `update_question_follow_through` refused a report. | The same agent gets through with that tool and the same target. For `reply`, that is a delivered reply to the same asker. |
+
+"The same agent" is the named agent in any of its sessions, or else the same session. Another agent in
+the same folder settles nothing, except for a log line (below) that Muster can’t put a session to.
 
 One card in **Needs you** lists what stays stopped. Muster checks shortly after startup and every five
 minutes, and puts these on it:
@@ -1618,12 +1623,18 @@ Guard refusals come from three places: Muster's checks on `post_question`, `post
 without Muster. Muster reads `~/.local/state/card-guard/refused.jsonl`. Set `MUSTER_CARD_GUARD_LOG` to
 another path, or to `off`.
 
-A script that Muster runs can log the refusal that Muster records too. Muster counts these once: a log
-line joins a recorded refusal of the same tool in the same folder, at most ten minutes apart, whose
-reason contains the line’s `why`. Each refusal takes one line per guard that gave that reason, so two
-equal refusals still count as two.
+Muster reads the log at the five-minute check, at most 8 MiB at a time. From a log it hasn’t read before
+it takes the last 24 hours. If the log is cut or replaced, or Muster’s place in it is lost, lines it has
+read already don’t count again. A success keeps where the log ended at that moment, so a refusal from
+before it is settled even if its line is read later.
 
-Settled and dismissed rows are deleted after 30 days. Open rows stay.
+A script that Muster runs can log the refusal that Muster records too. Muster counts these once: a log
+line joins a recorded refusal of the same tool in the same folder, at most ten minutes apart, if the
+line’s `why` is part of what one of its guards said. Each guard takes one line, so two equal refusals
+still count as two.
+
+Settled and dismissed rows are deleted after 30 days. Open rows stay, at most 50 for one agent, tool and
+target. Past that the second oldest is deleted and only counted, so a new refusal always has its own row.
 
 **Options that open an action card.** Give an option `action_steps` when picking it leaves the
 human something to do. Their answer opens an action card with those steps in **Needs you** at once,

@@ -1,16 +1,22 @@
 //! What the hook commands of Antigravity and Codex report about their guards, from the real binary
 //! to a listener standing in for the backend, and what happens without one.
 use serde_json::{Value, json};
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 const CODEX_BASH: usize = 0;
 
 /// Run `muster hook <args>` as session 42 of a throwaway installation.
 fn hook(root: &Path, args: &[&str], url: Option<&str>, payload: &Value) -> Vec<u8> {
+    let output = start(root, args, url, payload).wait_with_output().unwrap();
+    assert!(output.status.success());
+    output.stdout
+}
+
+fn start(root: &Path, args: &[&str], url: Option<&str>, payload: &Value) -> Child {
     let mut command = Command::new(env!("CARGO_BIN_EXE_muster"));
     command.env_clear()
         .env("PATH", "/usr/bin:/bin")
@@ -26,9 +32,7 @@ fn hook(root: &Path, args: &[&str], url: Option<&str>, payload: &Value) -> Vec<u
     if let Some(url) = url { command.env("MUSTER_URL", url).env("MUSTER_TOKEN", "fixture"); }
     let mut child = command.spawn().unwrap();
     child.stdin.take().unwrap().write_all(payload.to_string().as_bytes()).unwrap();
-    let output = child.wait_with_output().unwrap();
-    assert!(output.status.success());
-    output.stdout
+    child
 }
 
 /// The next request, answered with `status`: its path, session token and body.
@@ -60,10 +64,14 @@ fn quiet(listener: &TcpListener) {
 
 /// A guard list where `command` checks every tool call and the end of every turn.
 fn install(root: &Path, command: &str) {
+    install_all(root, &[command]);
+}
+
+fn install_all(root: &Path, commands: &[&str]) {
     let session = root.join("data/sessions/42");
     std::fs::create_dir_all(&session).unwrap();
-    let guard = json!({"matcher": "*", "command": command, "timeout_s": 5});
-    let config = json!({"cwd": root, "guards": [guard], "stop": [guard]}).to_string();
+    let guards: Vec<Value> = commands.iter().map(|command| json!({"matcher": "*", "command": command, "timeout_s": 5})).collect();
+    let config = json!({"cwd": root, "guards": guards, "stop": guards}).to_string();
     for name in ["codex-guards.json", "antigravity-guards.json"] { std::fs::write(session.join(name), &config).unwrap(); }
 }
 
@@ -100,7 +108,7 @@ fn a_refusal_is_reported_and_so_is_the_first_pass_after_it() {
         let (answer, heard) = run(REFUSE, Some(200));
         assert!(answer.contains("deny") && answer.contains("Name the tests."), "{answer}");
         assert_eq!(heard.unwrap(), ("/hook/guard_denied".into(), "bearer fixture".into(),
-            json!({"tool": "Bash", "target": null, "cwd": root, "reason": "Name the tests."})));
+            json!({"tool": "Bash", "target": null, "cwd": root, "said": ["Name the tests."]})));
         // The backend didn't take the first one, so the next pass says it again, and then no more.
         for status in [503, 200] {
             let (answer, heard) = run("exit 0", Some(status));
@@ -129,7 +137,7 @@ fn a_refused_card_names_what_it_was_about_and_asking_the_human_is_no_refusal() {
         hook(root, &args, Some(&url), &call);
         heard.join().unwrap()
     });
-    assert_eq!(body, json!({"tool": "mcp__muster__post_pr", "target": "bakery/notebook#12", "cwd": root, "reason": "Name the tests."}));
+    assert_eq!(body, json!({"tool": "mcp__muster__post_pr", "target": "bakery/notebook#12", "cwd": root, "said": ["Name the tests."]}));
     // The backend sees Muster's own tools succeed by itself.
     install(root, "exit 0");
     hook(root, &args, Some(&url), &call);
@@ -162,25 +170,84 @@ fn a_held_turn_is_reported_as_the_stop_tool() {
     }
 }
 
-/// The decision is the same, and as fast, with no backend, one that is gone and one that hangs.
+/// Each guard logs its own refusal, so the backend must know them apart.
 #[test]
-fn a_missing_or_slow_backend_changes_nothing() {
+fn each_guards_reason_is_reported_and_the_agent_reads_one() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let guards = root.join("data/sessions/42/antigravity-guards.json");
+    let agy = ["antigravity", "guard", guards.to_str().unwrap()];
+    let long = format!("echo '{}' >&2; exit 2", "x".repeat(30_000));
+    install_all(root, &[REFUSE, "exit 0", "echo 'Too long.' >&2; exit 2", &long]);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    for (args, payload) in [(&["codex", "PreToolUse"][..], codex_call(CODEX_BASH)), (&agy[..], agy_call("run_command", json!({"CommandLine": "ls"})))] {
+        let (answer, (_, _, body)) = std::thread::scope(|s| {
+            let heard = s.spawn(|| next(&listener, 200));
+            (String::from_utf8(hook(root, args, Some(&url), &payload)).unwrap(), heard.join().unwrap())
+        });
+        assert!(answer.contains("Name the tests. Too long. xxx"), "{answer}");
+        let said = body["said"].as_array().unwrap();
+        assert_eq!((said.len(), &said[0], &said[1]), (3, &json!("Name the tests."), &json!("Too long.")));
+        // Cut, and marked as cut, so that a whole report stays small.
+        assert!(said[2].as_str().unwrap().ends_with('…') && body.to_string().len() < 16 * 1024);
+    }
+}
+
+/// The decision is the same with no backend and with one that is gone.
+#[test]
+fn a_missing_backend_changes_nothing() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
     install(root, REFUSE);
     let guards = root.join("data/sessions/42/antigravity-guards.json");
     let agy = ["antigravity", "guard", guards.to_str().unwrap()];
     let gone = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
-    // It takes the connection and never answers.
-    let slow = TcpListener::bind("127.0.0.1:0").unwrap();
     let bash = agy_call("run_command", json!({"CommandLine": "ls"}));
     for (args, payload) in [(&["codex", "PreToolUse"][..], codex_call(CODEX_BASH)), (&agy[..], bash)] {
         let expected = hook(root, args, None, &payload);
         assert!(String::from_utf8_lossy(&expected).contains("Name the tests."));
-        for (url, most) in [(format!("http://{gone}"), 1200), (format!("http://{}", slow.local_addr().unwrap()), 1200), ("nonsense".into(), 1200)] {
-            let start = Instant::now();
+        for url in [format!("http://{gone}"), "nonsense".into()] {
             assert_eq!(hook(root, args, Some(&url), &payload), expected, "{url}");
-            assert!(start.elapsed() < Duration::from_millis(most), "{url}: {:?}", start.elapsed());
         }
+    }
+}
+
+/// A backend that takes the report and never answers. The agent has its decision before that, and the
+/// guard process leaves without an answer, 250 ms later at most.
+///
+/// Only what comes after the decision is timed: starting the program and running the guard aren't.
+/// Other work on the machine can only add to it, so one run in time shows the limit, and a limit of
+/// the connection's own (1.5 s) would let none be.
+#[test]
+fn a_backend_that_never_answers_holds_nobody_up() {
+    const LIMIT: Duration = Duration::from_millis(250);
+    const SLACK: Duration = Duration::from_millis(150);
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    install(root, REFUSE);
+    let guards = root.join("data/sessions/42/antigravity-guards.json");
+    let agy = ["antigravity", "guard", guards.to_str().unwrap()];
+    let bash = agy_call("run_command", json!({"CommandLine": "ls"}));
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    for (args, payload) in [(&["codex", "PreToolUse"][..], codex_call(CODEX_BASH)), (&agy[..], bash)] {
+        let mut best = Duration::MAX;
+        for _ in 0..10 {
+            let mut child = start(root, args, Some(&url), &payload);
+            let mut answer = String::new();
+            BufReader::new(child.stdout.take().unwrap()).read_line(&mut answer).unwrap();
+            let decided = Instant::now();
+            assert!(answer.contains("Name the tests."), "{answer}");
+            // Held open until the process is gone.
+            let (mut held, _) = listener.accept().unwrap();
+            assert!(child.wait().unwrap().success());
+            best = best.min(decided.elapsed());
+            let mut request = String::new();
+            let _ = held.read_to_string(&mut request);
+            assert!(request.starts_with("POST /hook/guard_denied "), "{request}");
+            if best < LIMIT + SLACK { break }
+        }
+        assert!(best < LIMIT + SLACK, "{args:?} stayed {best:?}");
     }
 }

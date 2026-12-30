@@ -35,6 +35,11 @@ pub fn router(hub: Arc<Hub>) -> anyhow::Result<Router> {
         .route("/api/device/logout", post(device_logout))
         .route("/ws", get(ws_upgrade))
         .route("/hook/{event}", post(hook))
+        // From Muster's own guard processes, not the agent's hooks (src/guards/report.rs).
+        .route("/hook/guard_denied", post(|hub, headers, body| guard_report(hub, false, headers, body))
+            .layer(axum::extract::DefaultBodyLimit::max(crate::blocked::REPORT_MAX)))
+        .route("/hook/guard_passed", post(|hub, headers, body| guard_report(hub, true, headers, body))
+            .layer(axum::extract::DefaultBodyLimit::max(crate::blocked::REPORT_MAX)))
         // Quiet messages for the turn a session's UserPromptSubmit hook is starting (src/quiet.rs).
         .route("/quiet/take", post(quiet_take))
         // Status-line usage reports (src/statusline.rs): a few numbers, never a whole payload.
@@ -589,18 +594,33 @@ async fn hook(State(hub): State<Arc<Hub>>, Path(event): Path<String>, headers: H
         serde_json::from_slice(&body)
             .unwrap_or_else(|_| serde_json::Value::String(String::from_utf8_lossy(&body).into_owned()))
     };
-    let Some(caller) = hub.session_by_token(token) else {
+    if hub.session_by_token(token).is_none() {
         return unauthorized();
-    };
-    // From Muster's own guard processes, not the agent's hooks (src/guards/report.rs).
-    let guard = crate::blocked::hook(&hub, caller, &event, &payload);
-    match guard.unwrap_or_else(|| hub.handle_hook_at(token, &event, payload, arrival)) {
+    }
+    match hub.handle_hook_at(token, &event, payload, arrival) {
         Ok(()) => axum::Json(json!({})).into_response(),
         Err(e) => (
             StatusCode::BAD_REQUEST,
             axum::Json(json!({ "error": { "message": format!("{e:#}") } })),
         )
             .into_response(),
+    }
+}
+
+/// `POST /hook/guard_denied` and `/hook/guard_passed` with the run's session token: what Muster's
+/// guard process in that session decided, for the ledger of blocked work (src/blocked.rs).
+async fn guard_report(State(hub): State<Arc<Hub>>, passed: bool, headers: HeaderMap, body: Bytes) -> Response {
+    let Some(caller) = bearer(&headers).and_then(|token| hub.session_by_token(token)) else {
+        return unauthorized();
+    };
+    // The ledger is on disk.
+    let kept = tokio::task::spawn_blocking(move || {
+        let body = serde_json::from_slice(&body).map_err(|_| anyhow::anyhow!("send JSON"))?;
+        crate::blocked::reported(&hub, caller, passed, &body)
+    }).await.map_err(anyhow::Error::from).flatten();
+    match kept {
+        Ok(()) => axum::Json(json!({})).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, axum::Json(json!({ "error": { "message": format!("{e:#}") } }))).into_response(),
     }
 }
 
@@ -1138,9 +1158,14 @@ pub(crate) mod tests {
         tokio::task::spawn_blocking(move || {
             let send = |event: &str, token: &str, body: &str|
                 http(port, "POST", &format!("/hook/{event}"), &[&format!("Authorization: Bearer {token}")], body).0;
-            let denied = r#"{"tool":"Bash","cwd":"/work/shop","reason":"Name the tests."}"#;
+            let denied = r#"{"tool":"Bash","cwd":"/work/shop","said":["Name the tests."]}"#;
             assert_eq!(send("guard_denied", "tok", denied), 401);
-            assert_eq!(send("guard_denied", "run", "{}"), 400);
+            for bad in ["{}", "not JSON", ""] { assert_eq!(send("guard_denied", "run", bad), 400, "{bad}"); }
+            // Far less than an agent's own hooks can send.
+            let sized = |n: usize| json!({"tool": "Bash", "said": ["x".repeat(n)]}).to_string();
+            for event in ["guard_denied", "guard_passed"] { assert_eq!(send(event, "run", &sized(crate::blocked::REPORT_MAX)), 413); }
+            assert_eq!(send("PreToolUse", "run", &sized(crate::blocked::REPORT_MAX)), 200);
+            assert!(hub.store().blocked_events(None, false, 9).unwrap().is_empty());
             assert_eq!(send("guard_denied", "run", denied), 200);
             let open = || hub.store().blocked_events(None, true, 9).unwrap();
             let row = open().remove(0);

@@ -642,7 +642,7 @@ async fn a_refusal_its_guard_also_logs_is_counted_once() {
         assert!(error && text.contains("Say who reads it"), "{text}");
         check();
         let rows = hub.store().blocked_events(None, false, 9).unwrap();
-        assert_eq!(rows.iter().map(|e| (e.source.as_str(), e.details.logged.len())).collect::<Vec<_>>(), vec![("mcp-card-guard", 1); refusals]);
+        assert_eq!(rows.iter().map(|e| (e.source.as_str(), e.details.said.iter().filter(|s| s.logged).count())).collect::<Vec<_>>(), vec![("mcp-card-guard", 1); refusals]);
         assert_eq!(card().as_deref(), status, "{refusals} refusals");
     }
     // Refused once more, then allowed before the next check has read the log.
@@ -671,6 +671,7 @@ fn messaging_refusals_are_told_from_mistakes() {
         check_agent_delivery("baker", &[Origin::Human], Origin::Human, 0, usage(200), None).unwrap_err(),
         unattended_cap_refusal("baker", 24, 24),
         crate::agy_switch::REFUSAL.into(),
+        crate::quiet::check_quiet_origin(Origin::Lead).unwrap_err(),
     ];
     for why in refusals {
         assert!(messaging_refusal(&why) && messaging_refusal(&format!("not sent: {why}")), "{why}");

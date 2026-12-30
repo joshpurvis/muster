@@ -782,23 +782,27 @@ pub async fn call_tool<B: Backend>(
 ) -> Result<ToolOutput, ()> {
     use crate::blocked::End;
     let out = run_tool(st, caller, name, args).await?;
-    let unsent = refused_reply(name, &out);
     let end = match &out.audit {
-        AuditMode::GuardRefused { cwd, said } => Some(End::Guarded { cwd, said }),
+        AuditMode::GuardRefused { cwd, said } => Some(End::Guarded { cwd: cwd.clone(), said: said.clone() }),
         _ if out.is_error => (name == "update_question_follow_through" || super::guard::messaging_refusal(&out.text))
-            .then_some(End::Refused(&out.text)),
-        _ => Some(unsent.as_deref().map_or(End::Done, End::Refused)),
+            .then(|| End::Refused(out.text.clone())),
+        _ if name == "reply" => reply_end(&out.text),
+        _ => Some(End::Done),
     };
     if let Some(end) = end {
-        st.backend.called(caller, name, args, end);
+        st.backend.called(caller, name, args, end).await;
     }
     Ok(out)
 }
 
-/// A `reply` that was refused still succeeds as a call: its status and note say why.
-fn refused_reply(name: &str, out: &ToolOutput) -> Option<String> {
-    let v: Value = (name == "reply" && !out.is_error).then(|| serde_json::from_str(&out.text).ok()).flatten()?;
-    (v["status"] == "refused").then(|| v["note"].as_str().unwrap_or("refused").to_string())
+/// A `reply` succeeds as a call once it is stored, and its result says whether it got there. None: it
+/// didn't, or not yet, and no limit was in the way.
+fn reply_end(text: &str) -> Option<crate::blocked::End> {
+    let v: Value = serde_json::from_str(text).ok()?;
+    if v["status"] == "refused" {
+        return Some(crate::blocked::End::Refused(v["note"].as_str().unwrap_or("refused").into()));
+    }
+    (v["delivered"] == true).then_some(crate::blocked::End::Done)
 }
 
 async fn run_tool<B: Backend>(

@@ -5218,12 +5218,14 @@ mod tests {
         // A file outside its home and working directory.
         let e = ask(2, "/etc/passwd").await.unwrap_err();
         assert!(e.contains("outside your home"), "{e}");
-        // Asked: it waits for the turn to end.
-        let r: Value = serde_json::from_str(&ask(2, &file).await.unwrap()).unwrap();
+        // Asked: it waits for the turn to end. Twice at once, because this fixture's session has no
+        // process, which ends the request as soon as anything else gets to run.
+        let (first, again) = tokio::join!(ask(2, &file), ask(2, &file));
+        let r: Value = serde_json::from_str(&first.unwrap()).unwrap();
         assert_eq!(r["status"], "waiting");
         assert!(r["note"].as_str().unwrap().contains("End your turn"));
         assert_eq!(events("requested"), 1);
-        assert!(ask(2, &file).await.unwrap_err().contains("already asked"));
+        assert!(again.unwrap_err().contains("already asked"));
         // This fixture's session has no process: the request is given up, and recorded.
         let end = std::time::Instant::now() + Duration::from_secs(10);
         while events("cancelled") == 0 {

@@ -876,7 +876,9 @@ const MIGRATIONS: &[&str] = &[
     "#,
     // v47: work a guard, card-writer or a messaging limit stopped (src/blocked.rs). A row is open
     // until its agent gets through (`resolved_at`) or the human puts it aside (`dismissed_at`).
-    // `details` is JSON (`blocked::Details`). An older backend never reads the table.
+    // `details` is JSON (`blocked::Details`). `blocked_successes` has each actor's last success with a
+    // tool, and `guard_log_lines` how often a line of the guard log was read (`Store::take_guard_log`).
+    // An older backend never reads any of them.
     r#"
     CREATE TABLE blocked_events (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -894,6 +896,20 @@ const MIGRATIONS: &[&str] = &[
         details TEXT
     );
     CREATE INDEX blocked_events_kind ON blocked_events(created_at, kind, resolved_at);
+    CREATE INDEX blocked_events_open ON blocked_events(tool, kind) WHERE resolved_at IS NULL;
+    CREATE TABLE blocked_successes (
+        actor TEXT NOT NULL,
+        tool TEXT NOT NULL,
+        at INTEGER NOT NULL,
+        record TEXT NOT NULL,
+        PRIMARY KEY (actor, tool)
+    );
+    CREATE TABLE guard_log_lines (
+        digest TEXT PRIMARY KEY,
+        at INTEGER NOT NULL,
+        seen INTEGER NOT NULL,
+        matched INTEGER NOT NULL
+    );
     "#,
 ];
 

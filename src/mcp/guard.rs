@@ -125,9 +125,10 @@ const CLAUDE_ORIGIN: &str = "and Claude agents only take work the human started"
 const TOO_DEEP: &str = "agent message chain too deep";
 
 /// Does `why`, the error of a tool call, say that a messaging limit refused it: the daily or
-/// unattended cap, where the work started, the hop limit, or the Antigravity switch?
+/// unattended cap, where the work started, the hop limit, the Antigravity switch, or a lead agent's
+/// passed-on work sent to wait for a later turn?
 pub fn messaging_refusal(why: &str) -> bool {
-    [DAY_CAP, AGENT_ORIGIN, CLAUDE_ORIGIN, TOO_DEEP, crate::agy_switch::REFUSAL].iter().any(|s| why.contains(s))
+    [DAY_CAP, AGENT_ORIGIN, CLAUDE_ORIGIN, TOO_DEEP, crate::agy_switch::REFUSAL, crate::quiet::LEAD_CANT_WAIT].iter().any(|s| why.contains(s))
 }
 
 /// Why an unattended message was refused at the unattended cap.

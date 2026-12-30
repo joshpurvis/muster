@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use std::path::Path;
 use std::time::Instant;
 
-pub(super) fn check(config: &Config, payload: &mut Value, mode: GuardMode, until: Instant) -> Result<Option<String>> {
+pub(super) fn check(config: &Config, payload: &mut Value, mode: GuardMode, until: Instant) -> Result<Option<Vec<String>>> {
     let write = !config.matching("Write").is_empty();
     let edit = !config.matching("Edit").is_empty();
     if !write && !edit {
@@ -18,7 +18,7 @@ pub(super) fn check(config: &Config, payload: &mut Value, mode: GuardMode, until
     // Deletions and moves have no direct Claude equivalent. Check both
     // aliases so a path protected by either policy remains protected.
     const BOTH: &[&str] = &["Edit", "Write"];
-    let mut check_file = |file: &str, tools: &[&str], old: &str, new: &str| -> Result<Option<String>> {
+    let mut check_file = |file: &str, tools: &[&str], old: &str, new: &str| -> Result<Option<Vec<String>>> {
         ensure!(!file.trim().is_empty(), "empty patch path");
         let path = Path::new(&config.cwd).join(file.trim());
         for &tool in tools {
@@ -32,8 +32,8 @@ pub(super) fn check(config: &Config, payload: &mut Value, mode: GuardMode, until
             } else {
                 json!({"file_path":path,"old_string":old,"new_string":new,"replace_all":false})
             };
-            if let Some(reason) = run(config, payload, mode, until) {
-                return Ok(Some(reason));
+            if let Some(said) = run(config, payload, mode, until) {
+                return Ok(Some(said));
             }
         }
         Ok(None)
@@ -43,8 +43,8 @@ pub(super) fn check(config: &Config, payload: &mut Value, mode: GuardMode, until
             return Ok(None);
         }
         if let Some(path) = header.strip_prefix("*** Delete File: ") {
-            if let Some(reason) = check_file(path, BOTH, "", "")? {
-                return Ok(Some(reason));
+            if let Some(said) = check_file(path, BOTH, "", "")? {
+                return Ok(Some(said));
             }
         } else if let Some(path) = header.strip_prefix("*** Add File: ") {
             let mut content = String::new();
@@ -52,8 +52,8 @@ pub(super) fn check(config: &Config, payload: &mut Value, mode: GuardMode, until
                 content.push_str(&line[1..]);
                 content.push('\n');
             }
-            if let Some(reason) = check_file(path, &["Write"], "", &content)? {
-                return Ok(Some(reason));
+            if let Some(said) = check_file(path, &["Write"], "", &content)? {
+                return Ok(Some(said));
             }
         } else if let Some(path) = header.strip_prefix("*** Update File: ") {
             let dest = lines.next_if(|s| s.starts_with("*** Move to: ")).and_then(|s| s.strip_prefix("*** Move to: "));
@@ -79,8 +79,8 @@ pub(super) fn check(config: &Config, payload: &mut Value, mode: GuardMode, until
                 }
                 ensure!(dest.is_some() || !old.is_empty() || !new.is_empty(), "empty update");
                 for file in [Some(path), dest].into_iter().flatten() {
-                    if let Some(reason) = check_file(file, tools, &old, &new)? {
-                        return Ok(Some(reason));
+                    if let Some(said) = check_file(file, tools, &old, &new)? {
+                        return Ok(Some(said));
                     }
                 }
                 lines.next_if_eq(&"*** End of File");

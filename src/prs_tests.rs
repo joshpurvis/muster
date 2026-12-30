@@ -1583,12 +1583,20 @@ async fn lead_merge_serializes_posts_and_duplicates_and_survives_client_cancella
     let gh = FakeGh::new(CHECKS_PASSED);
     gh.set("merge.sleep", "0.5");
     gh.set("merged.json", &merged_view());
+    // Card-writer sent this pull request's card back to another session.
+    post(&hub, 3, good()).unwrap();
+    let returned = hub.store().pr(1).unwrap().unwrap();
+    tool(&hub, 3, "withdraw_pr", json!({"repo": "acme/notes-app", "number": 15068, "reason": "Not ready"})).unwrap();
+    crate::blocked::card_bounced(&hub, crate::blocked::Posted::pr(&returned), "MISSING: Who notices?", now_ms());
+    let open = || hub.store().blocked_events(None, true, 9).unwrap().len();
+    assert_eq!(open(), 1);
     let (h, g) = (hub.clone(), gh.gh.clone());
     let first = tokio::spawn(async move { lead_merge(&h, g, 2, lead_args()).await });
     tokio::time::timeout(Duration::from_secs(5), async {
         while gh.merges().is_empty() { tokio::time::sleep(Duration::from_millis(10)).await; }
     }).await.unwrap();
     first.abort();
+    assert_eq!(open(), 1, "GitHub hasn't confirmed it");
     let mut args = lead_args();
     args["repo"] = json!("ACME/notes-app");
     blocked(&hub, &gh, 2, args, "already in progress").await;
@@ -1599,6 +1607,7 @@ async fn lead_merge_serializes_posts_and_duplicates_and_survives_client_cancella
         }
     }).await.unwrap();
     assert_eq!(gh.merges(), vec![merge_args("acme/notes-app", 15068, HEAD).join(" ")]);
+    assert_eq!(open(), 0, "settled though nobody waited for the answer");
     drop(hub);
     let hub = fixture_on(crate::store::Store::open(&db).unwrap());
     let local = crate::devices::Principal::Local;

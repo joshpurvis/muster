@@ -1,7 +1,7 @@
 //! Codex CLI 0.180.0 already sends Claude-style Bash and MCP inputs. Return only
 //! refusals. Codex treats "ask" as an invalid hook response and proceeds.
 use super::{
-    Config, Decision, GuardMode, MAX_CONFIG, MAX_GUARDS, checked_settings, pre_tool_answer, read_config, run_guards,
+    Config, Decision, GuardMode, MAX_CONFIG, MAX_GUARDS, checked_settings, one_reason, pre_tool_answer, read_config, run_guards,
     settings_file, snapshot, stop_answer, strictest, validate_event,
 };
 use anyhow::{Context, Result, ensure};
@@ -51,14 +51,25 @@ fn disable(path: &Path) -> Result<bool> {
     Ok(false)
 }
 
-fn refusal(event: &str, reason: &str) -> Value {
-    let reason = if reason.trim().is_empty() { "refused by a guard" } else { reason };
-    if event == "Stop" {
+/// A refusal.
+#[derive(Clone)]
+pub struct Refused {
+    /// What Codex reads.
+    pub answer: Value,
+    /// What each guard said.
+    pub said: Vec<String>,
+}
+
+fn refusal(event: &str, said: Vec<String>) -> Refused {
+    let reason = one_reason(&said);
+    let reason = if reason.trim().is_empty() { "refused by a guard" } else { &reason };
+    let answer = if event == "Stop" {
         json!({"decision":"block", "reason":reason})
     } else {
         json!({"hookSpecificOutput":{"hookEventName":"PreToolUse",
             "permissionDecision":"deny", "permissionDecisionReason":reason}})
-    }
+    };
+    Refused { answer, said }
 }
 
 fn card(tool: &str) -> bool {
@@ -67,7 +78,7 @@ fn card(tool: &str) -> bool {
 
 /// A stalled file read, process startup or child wait must not consume the
 /// time needed to send Codex a decision. Leave a little time for reaping.
-pub fn evaluate(event: &str, raw: &Arc<Vec<u8>>, until: Instant) -> Option<Value> {
+pub fn evaluate(event: &str, raw: &Arc<Vec<u8>>, until: Instant) -> Option<Refused> {
     let dir = std::env::var("MUSTER_SESSION_ID").ok().and_then(|s| s.parse().ok()).map(crate::paths::session_dir);
     let required = std::env::var(REQUIRED).as_deref() == Ok("1");
     let (tx, rx) = std::sync::mpsc::channel();
@@ -81,25 +92,23 @@ pub fn evaluate(event: &str, raw: &Arc<Vec<u8>>, until: Instant) -> Option<Value
         // The worker itself failed. Use the same failure policy as run_guards.
         let p = serde_json::from_slice::<Value>(raw).unwrap_or_default();
         (event == "PreToolUse" && p["tool_name"].as_str().is_none_or(card))
-            .then(|| refusal(event, "Muster could not complete the guard checks."))
+            .then(|| refusal(event, vec!["Muster could not complete the guard checks.".into()]))
     })
 }
 
 /// Tell the backend about a refusal, or about the first call of that tool to pass after one.
-pub(crate) fn report(event: &str, raw: &[u8], decision: Option<&Value>) -> Option<()> {
+pub(crate) fn report(event: &str, raw: &[u8], refused: Option<&Refused>) -> Option<()> {
     let dir = crate::paths::session_dir(std::env::var("MUSTER_SESSION_ID").ok()?.trim().parse().ok()?);
     let p: Value = serde_json::from_slice(raw).ok()?;
     let tool = if event == "Stop" { event } else { p["tool_name"].as_str()? };
-    let refused = decision.map(|d| d["reason"].as_str()
-        .or_else(|| d["hookSpecificOutput"]["permissionDecisionReason"].as_str()).unwrap_or_default());
     // The guards ran in the snapshot's folder.
     let config = refused.and_then(|_| read_config(dir.join(CONFIG)));
     let cwd = config.as_ref().map(|c| c.cwd.as_str()).or_else(|| p["cwd"].as_str()).unwrap_or_default();
-    super::report::tell(&super::report::Decided { agent: "codex", dir: &dir, tool, input: &p["tool_input"], cwd, refused });
+    super::report::tell(&super::report::Decided { agent: "codex", dir: &dir, tool, input: &p["tool_input"], cwd, refused: refused.map(|r| r.said.as_slice()) });
     Some(())
 }
 
-fn decide(dir: Option<&Path>, required: bool, event: &str, raw: &[u8], until: Instant) -> Option<Value> {
+fn decide(dir: Option<&Path>, required: bool, event: &str, raw: &[u8], until: Instant) -> Option<Refused> {
     let path = dir.map(|d| d.join(CONFIG));
     if !required
         && path.as_ref().is_none_or(|p| p.symlink_metadata().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound))
@@ -115,13 +124,14 @@ fn decide(dir: Option<&Path>, required: bool, event: &str, raw: &[u8], until: In
         return None;
     }
     match result {
-        Ok(Some(reason)) => Some(refusal(event, &reason)),
+        Ok(Some(said)) => Some(refusal(event, said)),
         Ok(None) => None,
-        Err(e) => Some(refusal(event, &format!("Muster couldn't check your guards ({e})."))),
+        Err(e) => Some(refusal(event, vec![format!("Muster couldn't check your guards ({e}).")])),
     }
 }
 
-fn check(dir: Option<&Path>, event: &str, payload: &mut Value, until: Instant) -> Result<Option<String>> {
+/// What each guard that refused it said. None: it can go ahead.
+fn check(dir: Option<&Path>, event: &str, payload: &mut Value, until: Instant) -> Result<Option<Vec<String>>> {
     let dir = dir.context("missing session directory")?;
     let config = read_config(dir.join(CONFIG)).context("missing or unreadable Codex guard list")?;
     ensure!(
@@ -154,9 +164,9 @@ fn check(dir: Option<&Path>, event: &str, payload: &mut Value, until: Instant) -
             pre_tool_answer(code, out, err, "a guard changed this call, which Muster can't pass on to Codex")
         })
     };
-    let reason = run(&config, payload, mode, until);
-    if reason.is_some() {
-        return Ok(reason);
+    let said = run(&config, payload, mode, until);
+    if said.is_some() {
+        return Ok(said);
     }
     if spawn {
         payload["tool_name"] = json!("Agent");
@@ -168,7 +178,7 @@ fn check(dir: Option<&Path>, event: &str, payload: &mut Value, until: Instant) -
     Ok(None)
 }
 
-fn run(config: &Config, payload: &Value, mode: GuardMode, until: Instant) -> Option<String> {
+fn run(config: &Config, payload: &Value, mode: GuardMode, until: Instant) -> Option<Vec<String>> {
     let guards: Vec<_> = if payload["hook_event_name"] == "Stop" {
         config.stop.iter().collect()
     } else {
@@ -178,8 +188,8 @@ fn run(config: &Config, payload: &Value, mode: GuardMode, until: Instant) -> Opt
         return None;
     }
     let answers = run_guards(guards, &serde_json::to_vec(payload).unwrap(), Path::new(&config.cwd), mode, Some(until));
-    let (decision, reason) = strictest(&answers);
-    (decision != Decision::Allow).then_some(reason)
+    let (decision, said) = strictest(&answers);
+    (decision != Decision::Allow).then_some(said)
 }
 
 #[cfg(test)]

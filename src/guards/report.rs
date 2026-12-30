@@ -7,6 +7,7 @@
 //!
 //! A refused tool leaves a file in the session's directory. The first later call of that tool the
 //! guards let through sends `POST /hook/guard_passed` and removes it, so other calls send nothing.
+//! The backend puts the same files in a named agent's next session (`blocked::carry_over`).
 //! Muster's own tools need no file: the backend sees them succeed.
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -27,14 +28,19 @@ pub(crate) struct Decided<'a> {
     pub input: &'a Value,
     /// The folder the guards ran in.
     pub cwd: &'a str,
-    /// Why the guards refused it. None: they let it through.
-    pub refused: Option<&'a str>,
+    /// What each guard that refused it said. None: they let it through.
+    pub refused: Option<&'a [String]>,
 }
 
 fn marker(dir: &Path, tool: &str) -> PathBuf {
     use sha2::Digest;
     let digest: String = sha2::Sha256::digest(tool).iter().take(8).map(|b| format!("{b:02x}")).collect();
     dir.join(DENIED).join(digest)
+}
+
+/// Leave the file that says guards refused `tool` in the session with its files in `dir`.
+pub(crate) fn mark(dir: &Path, tool: &str) {
+    let _ = crate::paths::write_private(&marker(dir, tool), tool.as_bytes());
 }
 
 /// Run `report` beside the caller, who waits for it no longer than [`WAIT`]. Reading the session's
@@ -49,21 +55,28 @@ pub(crate) fn beside(report: impl FnOnce() + Send + 'static) -> Receiver<()> {
 }
 
 pub(crate) fn tell(d: &Decided) {
-    let marker = (!d.tool.starts_with(MUSTER_TOOL)).then(|| marker(d.dir, d.tool));
+    // Before anything that can wait: the next call must know of a refusal the backend didn't hear of.
+    let own = d.tool.starts_with(MUSTER_TOOL);
+    if d.refused.is_some() && !own { mark(d.dir, d.tool); }
+    let (Ok(url), Some(token)) = (std::env::var("MUSTER_URL"), crate::hookcmd::session_token()) else { return };
+    if !url.is_empty() { tell_to(&url, &token, d); }
+}
+
+pub(crate) fn tell_to(url: &str, token: &str, d: &Decided) {
+    let own = d.tool.starts_with(MUSTER_TOOL);
+    let marker = (!own).then(|| marker(d.dir, d.tool));
     let (path, body) = match d.refused {
-        Some(reason) => {
-            if let Some(file) = &marker {
-                let _ = crate::paths::write_private(file, d.tool.as_bytes());
-            }
-            let target = d.tool.starts_with(MUSTER_TOOL).then(|| crate::blocked::target(d.tool, d.input)).flatten();
-            ("/hook/guard_denied", json!({"tool": d.tool, "target": target, "cwd": d.cwd, "reason": reason}))
+        Some(said) => {
+            let target = own.then(|| crate::blocked::target(d.tool, d.input)).flatten();
+            // The backend keeps no more than this of it, and takes no larger report.
+            let said = &said[..said.len().min(super::MAX_GUARDS)];
+            let said: Vec<String> = said.iter().map(|s| crate::blocked::clip(s, crate::blocked::SAID_MAX / said.len())).collect();
+            ("/hook/guard_denied", json!({"tool": d.tool, "target": target, "cwd": d.cwd, "said": said}))
         }
         None if marker.as_ref().is_some_and(|file| file.exists()) => ("/hook/guard_passed", json!({"tool": d.tool})),
         None => return,
     };
-    let (Ok(url), Some(token)) = (std::env::var("MUSTER_URL"), crate::hookcmd::session_token()) else { return };
-    if url.is_empty() { return }
-    let sent = crate::hookcmd::post(&url, path, &token, d.agent, body.to_string().as_bytes());
+    let sent = crate::hookcmd::post(url, path, token, d.agent, body.to_string().as_bytes());
     // Not heard: the next call that passes tries again.
     if d.refused.is_none() && matches!(sent, Ok(200..=299)) && let Some(file) = marker {
         let _ = std::fs::remove_file(file);

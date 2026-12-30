@@ -39,8 +39,11 @@ fn named(hub: &Arc<Hub>, sid: SessionId, name: &str, kind: SessionKind) -> i64 {
     agent.id
 }
 
+fn called(hub: &Hub, sid: SessionId, tool: &str, args: &Value, end: End) {
+    ended(hub, sid, &Call::new(tool, args), end);
+}
 fn deny(hub: &Hub, sid: SessionId, tool: &str, said: &str) {
-    called(hub, sid, tool, &json!({}), End::Guarded { cwd: if sid == 2 { BAKERY } else { SHOP }, said: &[said.into()] });
+    called(hub, sid, tool, &json!({}), End::Guarded { cwd: if sid == 2 { BAKERY } else { SHOP }.into(), said: vec![said.into()] });
 }
 fn done(hub: &Hub, sid: SessionId, tool: &str) {
     called(hub, sid, tool, &json!({}), End::Done);
@@ -85,6 +88,10 @@ impl Log {
     fn add(&self, bytes: impl AsRef<[u8]>) {
         std::fs::OpenOptions::new().create(true).append(true).open(self.path()).unwrap().write_all(bytes.as_ref()).unwrap();
     }
+    /// Session `sid` got through with `tool` while the log is as it is now.
+    fn done(&self, hub: &Hub, sid: SessionId, tool: &str) {
+        succeeded(hub, sid, tool, None, &[Kind::GuardDenied], Some(&self.path())).unwrap();
+    }
     fn read(&self, hub: &Hub) -> usize {
         log::ingest(hub, &self.path(), now_ms()).unwrap()
     }
@@ -104,7 +111,7 @@ fn log_times_read_in_every_form() {
     assert_eq!(at(json!("2026-03-04T10:30:15+01:00")), utc);
     for v in [json!(utc), json!(utc / 1000), json!((utc / 1000).to_string())] { assert_eq!(at(v), utc); }
     // No time, one that doesn't read and one that lies ahead all count as now.
-    for v in [Value::Null, json!("yesterday"), json!(now + 5), json!(-4), json!({})] { assert_eq!(at(v), now); }
+    for v in [Value::Null, json!("yesterday"), json!(now + 5), json!(-4), json!(i64::MIN), json!(i64::MIN.to_string()), json!(-1e300), json!({})] { assert_eq!(at(v), now); }
     for bad in ["", "7", "[]", "{\"tool\":7}", "{\"tool\":\"\"}", "{\"tool\":\"post_pr\""] {
         assert_eq!(log::parse(bad.as_bytes(), now), None, "{bad}");
     }
@@ -117,7 +124,9 @@ fn the_log_is_read_once_and_survives_bad_lines() {
     assert_eq!(log.read(&hub), 0, "no file yet");
     log.add("not JSON\n\n{\"tool\":7}\n");
     log.add(line(now - 5000, "mcp__muster__post_pr", BAKERY, "Say what changed."));
-    log.add(b"{\"tool\":\"post_pr\",\"cwd\":\"/work/bakery\",\"why\":\"caf\xff\"}\n");
+    log.add([format!("{{\"at\":{now},").as_bytes(), b"\"tool\":\"post_pr\",\"cwd\":\"/work/bakery\",\"why\":\"caf\xff\"}\n"].concat());
+    // Without a time, a line that was there before the first read can be months old.
+    log.add("{\"tool\":\"post_pr\",\"cwd\":\"/work/bakery\",\"why\":\"Some day\"}\n");
     log.add(b"\xff\xfe\x00\n");
     let half = line(now - 4000, "post_question", BAKERY, "Give an example.");
     log.add(&half[..30]);
@@ -126,11 +135,15 @@ fn the_log_is_read_once_and_survives_bad_lines() {
     // The rest of a line that was still being written.
     log.add(&half[30..]);
     assert_eq!(log.read(&hub), 1);
+    // And one that came since is from now.
+    log.add("{\"tool\":\"post_card\",\"cwd\":\"/work/bakery\",\"why\":\"Today\"}\n");
+    assert_eq!(log.read(&hub), 1);
     let got: Vec<_> = events(&hub).into_iter().map(|e| (e.tool, e.reason, e.session_id, e.source)).collect();
     assert_eq!(got, [
         ("post_pr".into(), "Say what changed.".into(), Some(2), GUARD_LOG.into()),
         ("post_pr".into(), "caf\u{fffd}".into(), Some(2), GUARD_LOG.into()),
         ("post_question".into(), "Give an example.".into(), Some(2), GUARD_LOG.into()),
+        ("post_card".into(), "Today".into(), Some(2), GUARD_LOG.into()),
     ]);
 }
 
@@ -138,14 +151,16 @@ fn the_log_is_read_once_and_survives_bad_lines() {
 fn a_shortened_or_replaced_log_starts_over_without_counting_twice() {
     let (hub, log) = (hub(), Log::new());
     let now = now_ms();
-    for i in 0..3 { log.add(line(now - 60_000 + i, "post_pr", BAKERY, &format!("Reason {i}"))); }
-    assert_eq!(log.read(&hub), 3);
-    // Cut to its newest line, then one more.
-    std::fs::write(log.path(), line(now - 60_001, "post_pr", BAKERY, "Old") + &line(now - 1000, "post_pr", BAKERY, "Reason 3")).unwrap();
+    let old: Vec<String> = (0..5).map(|i| line(now - 60_000 + i, "post_pr", BAKERY, &format!("Reason {i}"))).collect();
+    log.add(old.concat());
+    assert_eq!(log.read(&hub), 5);
+    // Cut to its newest lines, then one more.
+    std::fs::write(log.path(), old[3..].concat() + &line(now - 1000, "post_pr", BAKERY, "Reason 5")).unwrap();
     assert_eq!(log.read(&hub), 1);
-    // Another file, longer than the place read up to.
+    assert_eq!(log.read(&hub), 0);
+    // Another file, longer than the place read up to, that kept one.
     let newer: String = (0..9).map(|i| line(now - 500 + i, "post_pr", BAKERY, &format!("After rotation {i}"))).collect();
-    std::fs::write(log.path(), newer).unwrap();
+    std::fs::write(log.path(), line(now - 1000, "post_pr", BAKERY, "Reason 5") + &newer).unwrap();
     assert_eq!(log.read(&hub), 9);
     // Emptied, then written again. And gone for a while.
     std::fs::write(log.path(), "").unwrap();
@@ -154,7 +169,63 @@ fn a_shortened_or_replaced_log_starts_over_without_counting_twice() {
     assert_eq!(log.read(&hub), 0);
     log.add(line(now, "post_pr", BAKERY, "Back again"));
     assert_eq!(log.read(&hub), 1);
-    assert_eq!(events(&hub).len(), 14);
+    assert_eq!(events(&hub).len(), 16);
+}
+
+/// The log names only the minute, so two refusals can have the same line.
+#[test]
+fn equal_lines_count_as_often_as_they_were_written() {
+    let minute = now_ms() / 60_000 * 60_000;
+    let same = line(minute, "post_pr", BAKERY, "Say what changed.");
+    for lose_the_mark in [false, true] {
+        let (hub, log) = (hub(), Log::new());
+        log.add(line(minute - 60_000, "post_pr", BAKERY, "Earlier") + &same + &same);
+        assert_eq!(log.read(&hub), 3);
+        // Both kept, and a third in that minute.
+        let again = same.repeat(3);
+        if lose_the_mark {
+            log.add(&same);
+            hub.store().save_runtime(LogMark::KEY, &"nowhere").unwrap();
+        } else {
+            std::fs::write(log.path(), &again).unwrap();
+        }
+        assert_eq!(log.read(&hub), 1);
+        assert_eq!(events(&hub).len(), 4);
+        // Once more, with nothing new, and then two at once.
+        hub.store().save_runtime(LogMark::KEY, &7).unwrap();
+        assert_eq!(log.read(&hub), 0);
+        log.add(same.repeat(2));
+        assert_eq!(log.read(&hub), 2);
+        // A row that has a line of its own keeps it, too.
+        deny(&hub, 2, "post_question", "Give an example. Post it again.");
+        log.add(line(minute, "post_question", BAKERY, "Give an example."));
+        assert_eq!(log.read(&hub), 1);
+        hub.store().save_runtime(LogMark::KEY, &7).unwrap();
+        assert_eq!(log.read(&hub), 0);
+        assert_eq!(events(&hub).len(), 7);
+    }
+}
+
+/// A first read, or a file that took the log's place, can take several checks.
+#[test]
+fn a_long_log_is_read_over_several_checks_by_the_same_rules() {
+    let (hub, log) = (hub(), Log::new());
+    let now = now_ms();
+    crate::prs::tool(&hub, 2, "post_pr", pr(12)).unwrap();
+    let filler = |i: i64| json!({"at": now - 30 * HOUR + i, "tool": "post_pr", "cwd": BAKERY, "card": "x".repeat(100_000), "why": "Long ago"}).to_string() + "\n";
+    let recent = |i: i64| line(now - 2 * HOUR + i, "post_pr", BAKERY, &format!("Fixed since {i}")) + &line(now - 2 * HOUR + i, "post_question", BAKERY, &format!("Reason {i}"));
+    let all: String = (0..100).map(|i| filler(i) + &recent(i)).collect();
+    log.add(&all);
+    let first = log.read(&hub);
+    assert!((1..100).contains(&first), "one check reads only part of it: {first}");
+    // What comes after the scan began is new, whatever was posted before.
+    log.add(line(now - 3 * HOUR, "post_pr", BAKERY, "Late"));
+    assert_eq!((log.read(&hub), log.read(&hub)), (101 - first, 0));
+    let reasons = || events(&hub).iter().map(|e| 1 + e.details.repeats).sum::<u32>();
+    assert_eq!((reasons(), events(&hub).iter().filter(|e| e.tool == "post_pr").count()), (101, 1));
+    // All of it again behind another start: only the new line counts, though it takes two checks.
+    std::fs::write(log.path(), line(now, "post_card", BAKERY, "New start") + &all).unwrap();
+    assert_eq!((log.read(&hub), log.read(&hub), log.read(&hub)), (1, 0, 0));
 }
 
 #[test]
@@ -164,9 +235,9 @@ fn an_endless_line_or_a_strange_file_never_stops_the_check() {
     assert_eq!(log.read(&hub), 0);
     log.add("\n".to_string() + &line(now_ms(), "post_pr", BAKERY, "After it"));
     assert_eq!(log.read(&hub), 1);
-    // A damaged place starts over from a day ago, as the first read does.
+    // A damaged place starts over, and finds nothing it hasn't read.
     hub.store().save_runtime(LogMark::KEY, &"nowhere").unwrap();
-    assert_eq!(log.read(&hub), 1);
+    assert_eq!(log.read(&hub), 0);
     assert!(log::ingest(&hub, log.0.path(), now_ms()).unwrap_err().to_string().contains("not a regular file"));
     let fifo = log.0.path().join("fifo");
     assert!(std::process::Command::new("mkfifo").arg(&fifo).status().unwrap().success());
@@ -186,7 +257,7 @@ fn the_first_read_takes_a_day_and_leaves_out_what_was_posted_since() {
     log.add(line(now - 2 * HOUR, "post_pr", BAKERY, "Still open"));
     assert_eq!(log.read(&hub), 1);
     assert_eq!(events(&hub)[0].reason, "Still open");
-    // Later reads keep every line: a success settles those (`succeeded`).
+    // Later reads keep every line: a success settles those (`Success`).
     log.add(line(now - 1000, "post_question", BAKERY, "New"));
     assert_eq!(log.read(&hub), 1);
 }
@@ -318,7 +389,7 @@ fn a_line_joins_only_the_refusal_it_is_about() {
 fn two_guards_on_one_call_are_one_refusal() {
     let (hub, log) = (hub(), Log::new());
     let refuse = || called(&hub, 1, "post_pr", &json!({"repo": "bakery/notebook", "number": 12}),
-        End::Guarded { cwd: SHOP, said: &["Name the tests.".into(), "Name the tests.".into(), "Too long.".into()] });
+        End::Guarded { cwd: SHOP.into(), said: vec!["Name the tests.".into(), "Name the tests.".into(), "Too long.".into()] });
     // Both lines read before the row, and both after it.
     let lines = || for why in ["Name the tests.", "Name the tests.", "Too long."] { log.add(line(now_ms(), "post_pr", SHOP, why)) };
     lines();
@@ -334,6 +405,27 @@ fn two_guards_on_one_call_are_one_refusal() {
 }
 
 #[test]
+fn each_guard_takes_one_line_and_an_empty_reason_none() {
+    let row = |said: &[&str]| Details { said: Said::all(&said.iter().map(|s| s.to_string()).collect::<Vec<_>>()), ..Default::default() };
+    // A short reason that is part of another: each guard has its own line, in either order.
+    for order in [["Too long.", "Too long. Cut it."], ["Too long. Cut it.", "Too long."]] {
+        let mut d = row(&["Too long. Cut it.", "Too long."]);
+        assert!(order.iter().all(|why| d.take(why)), "{order:?}");
+        assert!(!d.take("Too long."), "both have theirs");
+    }
+    // Said twice by one guard is still one line.
+    let mut d = row(&["Name the tests. Name the tests."]);
+    assert!(d.take("Name the tests.") && !d.take("Name the tests."));
+    for nothing in ["", " ", "…", " … ", "……"] {
+        assert!(!row(&["Name the tests.", "", "…"]).take(nothing), "{nothing:?}");
+    }
+    // Cut on the way here, or in the log.
+    let long = "word ".repeat(3000);
+    assert!(row(&[&long, "Too long."]).take(&long));
+    assert!(row(&["Name the tests. Then post it again."]).take("Name the tests. Then po…"));
+}
+
+#[test]
 fn a_line_read_after_the_retry_went_through_stays_settled() {
     let (hub, log) = (hub(), Log::new());
     deny(&hub, 1, "post_question", "Give an example.");
@@ -341,6 +433,73 @@ fn a_line_read_after_the_retry_went_through_stays_settled() {
     log.add(line(now_ms(), "post_question", SHOP, "Give an example."));
     log.read(&hub);
     assert_eq!(rows(&hub), [("post_question".into(), "mcp-card-guard".into(), false)]);
+}
+
+/// Refusals that only the log knows. The success itself reads nothing.
+#[test]
+fn a_line_from_before_a_success_is_settled_however_late_it_is_read() {
+    let (hub, log) = (hub(), Log::new());
+    let open = |hub: &Hub| events(hub).into_iter().filter(Event::open).map(|e| e.reason).collect::<Vec<_>>();
+    // The log names only the minute, which can be the one of the success too.
+    let line = |minutes_ago: i64, tool: &str, cwd: &str, why: &str| {
+        let at = jiff::Timestamp::from_millisecond(now_ms() - minutes_ago * 60_000).unwrap().to_zoned(jiff::tz::TimeZone::system());
+        json!({"at": at.strftime("%Y-%m-%d %H:%M").to_string(), "tool": tool, "cwd": cwd, "card": "Which bread?", "why": why}).to_string() + "\n"
+    };
+    // One whole line and one still being written when the retry goes through.
+    let half = line(0, "post_question", BAKERY, "Half written");
+    log.add(line(0, "post_question", BAKERY, "Whole") + &half[..40]);
+    log.done(&hub, 2, "post_question");
+    assert!(hub.store().guard_log_mark().unwrap().is_none(), "the call that succeeds doesn't wait for the log");
+    log.add(&half[40..]);
+    // The same minute, but after the success. And others the success says nothing about.
+    log.add(line(0, "post_question", BAKERY, "Refused again"));
+    log.add(line(0, "post_pr", BAKERY, "Another tool") + &line(0, "post_question", SHOP, "Another session"));
+    // Begun after the success, about a refusal from before it.
+    log.add(line(10, "post_question", BAKERY, "Written late"));
+    assert_eq!(log.read(&hub), 6);
+    assert_eq!(open(&hub), ["Refused again", "Another tool", "Another session"]);
+    assert_eq!(events(&hub).len(), 6, "kept for the record");
+    check(&hub, now_ms());
+    assert_eq!(card(&hub), None);
+
+    // In a new file the place says nothing, only the time does.
+    log.done(&hub, 2, "post_question");
+    let long: String = (0..9).map(|i| line(0, "post_question", BAKERY, &format!("After rotation {i}"))).collect();
+    std::fs::write(log.path(), line(10, "post_question", BAKERY, "Before rotation") + &long).unwrap();
+    assert_eq!(log.read(&hub), 10);
+    let left = open(&hub);
+    assert!(!left.contains(&"Before rotation".to_string()) && !left.contains(&"Refused again".to_string()), "{left:?}");
+    assert_eq!(left.iter().filter(|r| r.starts_with("After rotation")).count(), 9);
+}
+
+/// Muster can't tell whose a line is when several work in its folder.
+#[test]
+fn a_late_line_that_names_nobody_is_settled_by_anyone_in_its_folder() {
+    let (hub, log) = (hub(), Log::new());
+    hub.edit_session_for_test(1, |s| s.kind = SessionKind::Claude);
+    log.add(line(now_ms() - 1000, "post_question", SHOP, "Give an example.") + &line(now_ms() - 1000, "post_question", BAKERY, "Give an example."));
+    log.done(&hub, 3, "post_question");
+    log.read(&hub);
+    assert_eq!(events(&hub).iter().map(|e| (e.session_id, e.open())).collect::<Vec<_>>(), [(None, false), (Some(2), true)]);
+}
+
+#[test]
+fn an_agent_never_settles_what_stopped_another_in_the_same_folder() {
+    let (hub, log) = (hub(), Log::new());
+    let clerk = named(&hub, 1, "clerk", SessionKind::Codex);
+    let baker = named(&hub, 3, "baker", SessionKind::Claude);
+    log.add(line(now_ms() - 1000, "post_pr", SHOP, "Say what changed."));
+    log.read(&hub);
+    assert_eq!(events(&hub)[0].agent_id, Some(baker));
+    log.done(&hub, 1, "post_pr");
+    assert!(events(&hub)[0].open(), "the clerk's success, agent {clerk}");
+    // Nor when the line comes after it.
+    log.add(line(now_ms() - 1000, "post_pr", SHOP, "Name the tests."));
+    log.done(&hub, 1, "post_pr");
+    log.read(&hub);
+    assert!(events(&hub).iter().all(Event::open));
+    log.done(&hub, 3, "post_pr");
+    assert!(events(&hub).iter().all(|e| !e.open()));
 }
 
 // ----- when the card opens -----
@@ -419,10 +578,10 @@ fn a_named_agent_is_the_same_in_its_next_session() {
 #[test]
 fn messaging_limits_are_kept_and_never_open_the_card() {
     let hub = hub();
-    let refuse = |agent: &str| called(&hub, 1, "tell_agent", &json!({"agent": agent}), End::Refused("agent message chain too deep"));
+    let refuse = |agent: &str| called(&hub, 1, "tell_agent", &json!({"agent": agent}), End::Refused("agent message chain too deep".into()));
     for _ in 0..5 { refuse("baker"); }
     refuse("clerk");
-    called(&hub, 1, "update_question_follow_through", &json!({"number": 4}), End::Refused("A9 is Muster’s own reminder"));
+    called(&hub, 1, "update_question_follow_through", &json!({"number": 4}), End::Refused("A9 is Muster’s own reminder".into()));
     check(&hub, now_ms() + 3 * HOUR);
     assert_eq!(card(&hub), None);
     let all = events(&hub);
@@ -501,6 +660,50 @@ fn closing_the_card_puts_aside_only_what_is_on_it() {
         check(&hub, now_ms());
         assert_eq!(open_card(&hub).unwrap()["covered_events"], json!([5, 6]));
     }
+}
+
+/// The cap must neither hide a returned card nor put aside one the human hasn't seen.
+#[test]
+fn closing_a_full_card_leaves_the_next_returned_one_open() {
+    let hub = hub();
+    let who = relay::who(&hub, 2).unwrap();
+    let bounce = |n: usize, at: i64| card_bounced(&hub, Posted { who: &who, tool: "post_question", target: format!("Q{n}"), label: None }, "MISSING: How many?", at);
+    for n in 1..=50 { bounce(n, now_ms() - 3 * HOUR); }
+    check(&hub, now_ms());
+    let covered = open_card(&hub).unwrap()["covered_events"].clone();
+    assert_eq!(covered.as_array().unwrap().len(), 50);
+    bounce(51, now_ms() - HOUR);
+    human(&hub, "card.complete", json!({}));
+    let open: Vec<_> = events(&hub).into_iter().filter(Event::open).map(|e| (e.target.unwrap(), covered.as_array().unwrap().contains(&json!(e.id)))).collect();
+    assert_eq!(open, [("Q51".to_string(), false)]);
+    check(&hub, now_ms() + 2 * HOUR);
+    assert!(open_card(&hub).unwrap()["summary"].as_str().unwrap().contains("card-writer sent Q51 back"));
+}
+
+#[test]
+fn a_loop_counts_the_last_day_exactly_and_a_new_refusal_outlives_the_card() {
+    let hub = hub();
+    // Far past the cap, and all of it days ago.
+    for i in 0..80 {
+        let mut e = New::at(now_ms() - 72 * HOUR + i, Kind::GuardDenied, Actor::session(&hub, 1), "post_pr", None, "Name the tests.", "mcp-card-guard");
+        e.details.cwd = Some(SHOP.into());
+        hub.store().record_blocked(&e).unwrap();
+    }
+    check(&hub, now_ms());
+    assert_eq!(card(&hub), None);
+    deny(&hub, 1, "post_pr", "Name the tests.");
+    check(&hub, now_ms());
+    assert_eq!(card(&hub), None, "one today");
+    deny(&hub, 1, "post_pr", "Name the tests.");
+    check(&hub, now_ms());
+    assert_eq!(open_card(&hub).unwrap()["covered_events"], json!([81, 82]));
+    // The loop goes on while the card is open. Closing it puts aside those two and no later one.
+    for _ in 0..60 { deny(&hub, 1, "post_pr", "Name the tests."); }
+    human(&hub, "card.reject", json!({"reason": "Known"}));
+    assert!(events(&hub).iter().all(|e| e.open() == (e.id != 81 && e.id != 82)));
+    check(&hub, now_ms());
+    let again = open_card(&hub).unwrap();
+    assert!(again["covered_events"].as_array().unwrap().iter().all(|id| id.as_i64() > Some(82)), "{again}");
 }
 
 #[test]
@@ -626,9 +829,14 @@ fn a_card_shown_without_card_writer_settles_returned_ones_of_its_kind() {
     bounce("post_question", "Q91");
     questions::withdraw(&hub, 2, 2, "Not needed now").unwrap();
     assert_eq!(open(), ["Q91"]);
-    // Merging does settle a returned pull request.
+    // Merging does settle a returned pull request, also one with the longest name GitHub allows.
+    let long = format!("{}/{}", "o".repeat(100), "r".repeat(100));
     bounce("post_pr", "bakery/notebook#14");
-    called(&hub, 1, "merge_pr", &json!({"repo": "bakery/Notebook", "number": 14}), End::Done);
+    bounce("post_pr", &pr_target(&long, 1i64 << 53));
+    let run = tokio::runtime::Runtime::new().unwrap();
+    run.block_on(merged(&hub, 1, "bakery/Notebook", 14));
+    assert_eq!(open().len(), 2);
+    run.block_on(merged(&hub, 1, &long, 1 << 53));
     assert_eq!(open(), ["Q91"]);
 }
 
@@ -639,6 +847,9 @@ fn targets_come_only_from_arguments_of_a_known_shape() {
     for args in [json!({"repo": "bakery", "number": 1}), json!({"repo": "a/b c", "number": 1}), json!({"repo": "a/b/c", "number": 1}), json!({"repo": "a/b", "number": "1"}), json!(7)] {
         assert_eq!(t("post_pr", args), None);
     }
+    let long = format!("{}/{}", "o".repeat(100), "r".repeat(100));
+    assert_eq!(t("post_pr", json!({"repo": long, "number": 12})), Some(format!("{long}#12")));
+    assert_eq!(t("post_pr", json!({"repo": format!("{long}r"), "number": 12})), None);
     assert_eq!(t("update_card", json!({"id": 7})).as_deref(), Some("A7"));
     assert_eq!(t("update_question_follow_through", json!({"number": 5})).as_deref(), Some("Q5"));
     assert_eq!(t("ask_agent", json!({"agent": " baker "})).as_deref(), Some("baker"));
@@ -653,12 +864,20 @@ fn targets_come_only_from_arguments_of_a_known_shape() {
 fn guard_processes_report_refusals_and_the_first_pass_after_one() {
     let (hub, log) = (hub(), Log::new());
     hub.edit_session_for_test(3, |s| s.kind = SessionKind::Antigravity);
-    let send = |sid, event: &str, body: Value| hook(&hub, sid, event, &body);
-    assert!(send(1, "PreToolUse", json!({})).is_none(), "an agent's own hook");
-    assert!(send(1, "guard_denied", json!("nothing")).unwrap().is_err());
-    for (sid, tool) in [(1, "Bash"), (1, "Bash"), (3, "mcp__muster__post_pr")] {
-        send(sid, "guard_denied", json!({"tool": tool, "target": Value::Null, "cwd": SHOP, "reason": "Name the tests. Post it again."})).unwrap().unwrap();
+    let send = |sid, passed: bool, body: Value| reported(&hub, sid, passed, &body);
+    assert!(send(1, false, json!("nothing")).is_err());
+    assert!(send(9, false, json!({"tool": "Bash"})).is_err(), "no such session");
+    // Claude Code runs its own guards, and a shell has none.
+    for kind in [SessionKind::Claude, SessionKind::Shell] {
+        hub.edit_session_for_test(2, |s| s.kind = kind);
+        for passed in [false, true] { assert!(send(2, passed, json!({"tool": "Bash", "said": ["Name the tests."]})).is_err()); }
     }
+    assert!(events(&hub).is_empty());
+    for (sid, tool) in [(1, "Bash"), (1, "Bash"), (3, "mcp__muster__post_pr")] {
+        // The folder is the session's, whatever the report says.
+        send(sid, false, json!({"tool": tool, "target": Value::Null, "cwd": "/elsewhere", "said": ["Name the tests. Post it again.", 7, "Too long."]})).unwrap();
+    }
+    log.add(line(now_ms(), "post_pr", SHOP, "Too long."));
     log.add(line(now_ms(), "post_pr", SHOP, "Name the tests."));
     log.read(&hub);
     assert_eq!(rows(&hub), [
@@ -666,13 +885,48 @@ fn guard_processes_report_refusals_and_the_first_pass_after_one() {
     ]);
     check(&hub, now_ms());
     assert_eq!(open_card(&hub).unwrap()["covered_events"], json!([1, 2]));
-    send(3, "guard_passed", json!({"tool": "Bash"})).unwrap().unwrap();
+    send(3, true, json!({"tool": "Bash"})).unwrap();
     assert!(open_card(&hub).is_some(), "another session's");
-    send(1, "guard_passed", json!({"tool": "Bash"})).unwrap().unwrap();
+    send(1, true, json!({"tool": "Bash"})).unwrap();
     assert_eq!(card(&hub).unwrap()["status"], "withdrawn");
     // Muster's own tools are settled by the call itself.
     done(&hub, 3, "post_pr");
     assert!(events(&hub).iter().all(|e| !e.open()));
+}
+
+#[test]
+fn a_report_keeps_only_bounded_texts() {
+    let hub = hub();
+    let long = "x".repeat(20_000);
+    let said: Vec<&str> = vec![&long; 40];
+    reported(&hub, 1, false, &json!({"tool": long, "target": long, "cwd": long, "said": said})).unwrap();
+    let e = events(&hub).remove(0);
+    let said: usize = e.details.said.iter().map(|s| s.text.chars().count()).sum();
+    assert_eq!((e.tool.chars().count(), e.target.unwrap().chars().count(), e.reason.chars().count(), said <= SAID_MAX), (NAME_MAX, TARGET_MAX, REASON_MAX, true));
+    assert_eq!(e.details.cwd.as_deref(), Some(SHOP));
+}
+
+/// The ledger can wait for the disk. The threads that serve every session must not.
+#[tokio::test]
+async fn keeping_a_call_never_holds_up_the_runtime() {
+    let hub = hub();
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let (locked, is_locked) = std::sync::mpsc::channel();
+    let store = hub.store().clone();
+    let holder = std::thread::spawn(move || store.hold_for_test(|| {
+        locked.send(()).unwrap();
+        let _ = held.recv_timeout(std::time::Duration::from_secs(20));
+    }));
+    is_locked.recv().unwrap();
+    let start = std::time::Instant::now();
+    let h = hub.clone();
+    let call = tokio::spawn(async move { super::called(&h, 1, "post_pr", &json!({}), End::Done).await });
+    // This runtime has one thread, so it gets here only if the call left it.
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    assert!(!call.is_finished() && start.elapsed() < std::time::Duration::from_secs(15));
+    release.send(()).unwrap();
+    call.await.unwrap();
+    holder.join().unwrap();
 }
 
 #[test]

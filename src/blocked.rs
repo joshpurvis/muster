@@ -18,9 +18,9 @@
 //!   Muster, so the log is the only trace of those.
 //!
 //! The same script also logs what it refuses for the first two, so one refusal can arrive twice.
-//! A row keeps what its guards said (`Details::said`). A log line with the same folder and tool,
-//! from around the same time, whose reason is part of that, joins the row instead of adding one.
-//! A row takes a line once for each guard that said it, so two equal refusals stay two.
+//! A row keeps what each of its guards said (`Details::said`). A log line with the same folder and
+//! tool, from around the same time, whose reason is part of what one guard said, joins the row
+//! instead of adding one. Each guard takes one line, so two equal refusals stay two.
 use crate::{
     hub::Hub,
     model::{SessionId, SessionKind, now_ms},
@@ -29,12 +29,13 @@ use crate::{
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::sync::Arc;
 
 mod log;
 #[cfg(test)]
 mod tests;
 
-pub use log::LogMark;
+pub use log::{LogMark, Pass, Place, Success};
 
 /// `source` of a refusal known only from the log its guard keeps.
 pub const GUARD_LOG: &str = "card-guard-jsonl";
@@ -47,8 +48,10 @@ const DENIED_MIN: usize = 2;
 
 const REASON_MAX: usize = 1000;
 const NAME_MAX: usize = 200;
-/// Room for what several guards said about one call.
-const SAID_MAX: usize = 2 * crate::guards::MAX_REASON;
+/// GitHub's longest repository name (`pr::split_repo`) and a number.
+const TARGET_MAX: usize = 240;
+/// Room for what all the guards said about one call.
+pub(crate) const SAID_MAX: usize = 2 * crate::guards::MAX_REASON;
 const MUSTER_TOOL: &str = "mcp__muster__";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -78,7 +81,7 @@ pub struct Actor {
     pub agent_id: Option<i64>,
     pub name: Option<String>,
     pub session_id: Option<SessionId>,
-    /// The folders it works in: all that a line in the guard log says about its session.
+    /// The folders it works in: all that a line in the guard log can say about its session.
     pub dirs: Vec<String>,
 }
 
@@ -94,6 +97,35 @@ impl Actor {
 
     fn session(hub: &Hub, id: SessionId) -> Self {
         relay::who(hub, id).map_or_else(|| Actor { session_id: Some(id), ..Default::default() }, |who| Self::of(hub, &who))
+    }
+
+    /// The same in every session of a named agent.
+    pub(crate) fn key(&self) -> Option<String> {
+        self.agent_id.map(|id| format!("agent:{id}")).or_else(|| self.session_id.map(|id| format!("session:{id}")))
+    }
+}
+
+/// What one guard said about a call.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Said {
+    pub text: String,
+    /// Its line in the guard log has come.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub logged: bool,
+}
+
+impl Said {
+    /// What each guard said, each on one line and all of it within `SAID_MAX`.
+    fn all(said: &[String]) -> Vec<Self> {
+        let said = &said[..said.len().min(crate::guards::MAX_GUARDS)];
+        said.iter().map(|s| Said { text: clip(&squash(&crate::mcp::tools::clean_text(s)), SAID_MAX / said.len()), logged: false }).collect()
+    }
+
+    /// Is `why`, one line of the log, about this? A log can keep only the start of a reason, and
+    /// long texts are cut here too.
+    fn matches(&self, why: &str) -> bool {
+        let (said, line) = (self.text.trim_end_matches('…'), why.trim_end_matches('…').trim_end());
+        !said.is_empty() && !line.is_empty() && (said.contains(line) || (said.len() < self.text.len() && line.starts_with(said)))
     }
 }
 
@@ -115,12 +147,9 @@ pub struct Details {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
     /// What the guards said, to know their log lines by.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub said: Option<String>,
-    /// The log lines this row has taken.
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub logged: Vec<String>,
-    /// Later refusals counted here instead of on rows of their own.
+    pub said: Vec<Said>,
+    /// Earlier refusals whose rows made room (`GROUP_MAX` in src/store/blocked.rs).
     #[serde(skip_serializing_if = "is_zero")]
     pub repeats: u32,
 }
@@ -130,11 +159,12 @@ fn is_zero(n: &u32) -> bool {
 }
 
 impl Details {
-    /// Can this refusal still take a log line that says `why`? Once for each guard that said it.
-    pub(crate) fn logs(&self, why: &str) -> bool {
-        // A long reason is cut on its row.
-        let said = self.said.as_ref().map_or(0, |said| said.matches(why.trim_end_matches('…')).count());
-        self.logged.iter().filter(|w| *w == why).count() < said
+    /// Take a log line that says `why`, for a guard that said it and has no line yet. False: none did.
+    pub(crate) fn take(&mut self, why: &str) -> bool {
+        let why = squash(why);
+        // The closest one, so that a guard that said more keeps its own line.
+        let guard = self.said.iter_mut().filter(|s| !s.logged && s.matches(&why)).min_by_key(|s| s.text.len());
+        guard.map(|s| s.logged = true).is_some()
     }
 }
 
@@ -153,15 +183,15 @@ pub struct New {
 
 impl New {
     fn at(created_at: i64, kind: Kind, actor: Actor, tool: &str, target: Option<&str>, reason: &str, source: &'static str) -> Self {
-        let some = |s: &str| Some(clip(&squash(&crate::mcp::tools::clean_text(s)), NAME_MAX)).filter(|s| !s.is_empty());
-        let name = actor.name.as_deref().and_then(some);
+        let some = |s: &str, max: usize| Some(clip(&squash(&crate::mcp::tools::clean_text(s)), max)).filter(|s| !s.is_empty());
+        let name = actor.name.as_deref().and_then(|s| some(s, NAME_MAX));
         New {
             created_at,
             kind,
             actor: Actor { name, ..actor },
             tool: bounded(tool_name(tool), NAME_MAX),
-            target: target.and_then(some),
-            reason: some(reason).map_or_else(|| "no reason given".into(), |_| bounded(reason, REASON_MAX)),
+            target: target.and_then(|s| some(s, TARGET_MAX)),
+            reason: some(reason, 1).map_or_else(|| "no reason given".into(), |_| bounded(reason, REASON_MAX)),
             source,
             details: Details::default(),
         }
@@ -219,7 +249,7 @@ pub(crate) fn squash(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn clip(text: &str, max: usize) -> String {
+pub(crate) fn clip(text: &str, max: usize) -> String {
     if text.chars().count() <= max { return text.into() }
     text.chars().take(max - 1).chain(['…']).collect()
 }
@@ -240,8 +270,7 @@ pub(crate) fn target(tool: &str, args: &Value) -> Option<String> {
     let text = |key: &str| args[key].as_str().map(str::trim).filter(|s| !s.is_empty() && s.chars().count() <= 100);
     match tool_name(tool) {
         "post_pr" | "withdraw_pr" | "merge_pr" => {
-            let name = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b));
-            let repo = text("repo").filter(|r| r.split_once('/').is_some_and(|(owner, repo)| name(owner) && name(repo)))?;
+            let repo = args["repo"].as_str().map(str::trim).filter(|r| crate::pr::split_repo(r).is_some())?;
             Some(pr_target(repo, number("number")?))
         }
         "update_card" | "withdraw_card" => number("id").map(|n| format!("A{n}")),
@@ -264,21 +293,65 @@ fn keep<T>(what: &str, result: Result<T>) -> Option<T> {
 }
 
 /// How an MCP call ended, for the ledger.
-pub enum End<'a> {
+pub enum End {
     /// The card guards refused it in `cwd`. `said`: what each said.
-    Guarded { cwd: &'a str, said: &'a [String] },
+    Guarded { cwd: String, said: Vec<String> },
     /// A messaging limit, or a rule about progress reports, refused it.
-    Refused(&'a str),
+    Refused(String),
     Done,
 }
 
-/// Session `caller` called Muster's tool `tool`.
-pub fn called(hub: &Hub, caller: SessionId, tool: &str, args: &Value, end: End) {
-    let target = target(tool, args);
+/// The ledger and the guard log are on disk, so nothing here runs on the threads that serve every
+/// session. Once started it finishes, also when the client that called goes away.
+async fn beside(work: impl FnOnce() + Send + 'static) {
+    if let Err(e) = tokio::task::spawn_blocking(work).await { tracing::warn!("the ledger of blocked work: {e}") }
+}
+
+/// Session `caller` called Muster's tool `tool`. Kept before the caller has its answer, so its next
+/// call comes after this one.
+pub async fn called(hub: &Arc<Hub>, caller: SessionId, tool: &str, args: &Value, end: End) {
+    let (hub, call) = (hub.clone(), Call::new(tool, args));
+    beside(move || ended(&hub, caller, &call, end)).await;
+}
+
+/// GitHub confirmed that `caller` merged pull request `number` of `repo`.
+pub async fn merged(hub: &Arc<Hub>, caller: SessionId, repo: &str, number: i64) {
+    let (hub, target) = (hub.clone(), pr_target(repo, number));
+    beside(move || {
+        let settled = hub.store().resolve_bounced(None, "post_pr", &target, now_ms());
+        settle(&hub, keep("settling a merged pull request", settled).unwrap_or(0), now_ms());
+        ended(&hub, caller, &Call { tool: "merge_pr".into(), target: Some(target), reply_to: None }, End::Done);
+    }).await;
+}
+
+/// A tool call, without its arguments.
+struct Call {
+    tool: String,
+    target: Option<String>,
+    /// The message a `reply` answers.
+    reply_to: Option<i64>,
+}
+
+impl Call {
+    fn new(tool: &str, args: &Value) -> Self {
+        let id = &args["msg_id"];
+        // As the tool itself reads a number.
+        let id = id.as_i64().or_else(|| id.as_f64().map(|f| f as i64)).or_else(|| id.as_str()?.trim().parse().ok());
+        Call { tool: tool.into(), target: target(tool, args), reply_to: id.filter(|_| tool == "reply") }
+    }
+}
+
+fn ended(hub: &Hub, caller: SessionId, call: &Call, end: End) {
+    // Only the message says who a reply is for.
+    let asker = call.reply_to.and_then(|id| keep("reading an answered message", hub.store().agent_message(id))?).map(|m| m.from.replace("session:", "session "));
+    let target = asker.as_deref().or(call.target.as_deref());
     match end {
-        End::Guarded { cwd, said } => guard_denied(hub, caller, tool, target.as_deref(), Some(cwd), said, "mcp-card-guard"),
-        End::Refused(why) => mcp_refused(hub, caller, tool, target.as_deref(), why),
-        End::Done => succeeded(hub, caller, tool, target.as_deref()),
+        End::Guarded { cwd, said } => guard_denied(hub, caller, &call.tool, target, Some(&cwd), &said, "mcp-card-guard"),
+        End::Refused(why) => mcp_refused(hub, caller, &call.tool, target, &why),
+        End::Done => {
+            let kinds = [Kind::GuardDenied, Kind::McpRefused];
+            keep("settling refusals", succeeded(hub, caller, &call.tool, target, &kinds, log::path().as_deref()));
+        }
     }
 }
 
@@ -287,7 +360,7 @@ pub fn called(hub: &Hub, caller: SessionId, tool: &str, args: &Value, end: End) 
 fn guard_denied(hub: &Hub, caller: SessionId, tool: &str, target: Option<&str>, cwd: Option<&str>, said: &[String], source: &'static str) {
     let mut e = New::at(now_ms(), Kind::GuardDenied, Actor::session(hub, caller), tool, target, &said.join("\n"), source);
     e.details.cwd = cwd.map(Into::into);
-    e.details.said = Some(clip(&said.iter().map(|s| squash(&crate::mcp::tools::clean_text(s))).collect::<Vec<_>>().join("\n"), SAID_MAX));
+    e.details.said = Said::all(said);
     keep("keeping a guard's refusal", hub.store().record_blocked(&e));
 }
 
@@ -296,20 +369,14 @@ fn mcp_refused(hub: &Hub, caller: SessionId, tool: &str, target: Option<&str>, w
     keep("keeping a refused call", hub.store().record_blocked(&e));
 }
 
-fn succeeded(hub: &Hub, caller: SessionId, tool: &str, target: Option<&str>) {
+/// `caller` got through with `tool`. Refusals from before this can still wait in the guard log. This
+/// keeps only where the log ends, and the check that reads those lines settles them.
+fn succeeded(hub: &Hub, caller: SessionId, tool: &str, target: Option<&str>, kinds: &[Kind], log: Option<&std::path::Path>) -> Result<()> {
     let now = now_ms();
-    // The refusals before this success may still wait in the log. Read them first, or they would
-    // come in later as if nothing had followed.
-    if crate::mcp::tools::card_write(tool) {
-        read_log(hub, now);
-    }
     let who = Actor::session(hub, caller);
-    let kinds = [Kind::GuardDenied, Kind::McpRefused];
-    let mut settled = keep("settling refusals", hub.store().resolve_blocked(&who, tool_name(tool), target, &kinds, now)).unwrap_or(0);
-    if tool_name(tool) == "merge_pr" && let Some(pr) = target {
-        settled += keep("settling a merged pull request", hub.store().resolve_bounced(None, "post_pr", pr, now)).unwrap_or(0);
-    }
+    let settled = hub.store().resolve_blocked(&who, tool_name(tool), target, kinds, now, log.and_then(log::place))?;
     settle(hub, settled, now);
+    Ok(())
 }
 
 /// Something on the card may be settled: change the card now instead of at the next check. Only
@@ -373,31 +440,39 @@ pub fn gives_up(hub: &Hub, me: &Who, tool: &str, target: &str) -> Result<bool> {
     Ok(settled > 0)
 }
 
-/// `POST /hook/guard_denied` and `/hook/guard_passed` from session `caller`'s own guard process.
-/// None: another event.
-pub fn hook(hub: &Hub, caller: SessionId, event: &str, body: &Value) -> Option<Result<()>> {
-    let passed = match event {
-        "guard_denied" => false,
-        "guard_passed" => true,
-        _ => return None,
+/// The most a guard process sends about one decision. What its guards said is cut to `SAID_MAX`.
+pub const REPORT_MAX: usize = 64 * 1024;
+
+/// `POST /hook/guard_denied`, or `/hook/guard_passed` (`passed`), from session `caller`'s own guard
+/// process.
+pub fn reported(hub: &Hub, caller: SessionId, passed: bool, body: &Value) -> Result<()> {
+    let session = hub.session(caller).context("the session is gone")?;
+    let source = match session.kind {
+        SessionKind::Antigravity => "agy-guard",
+        SessionKind::Codex => "codex-guard",
+        // Claude Code runs its own hooks, and a shell has none.
+        _ => anyhow::bail!("only Antigravity and Codex sessions report their guards"),
     };
     let text = |key: &str| body[key].as_str().filter(|s| !s.is_empty());
-    Some((|| {
-        let tool = text("tool").context("tool required")?;
-        if passed {
-            let now = now_ms();
-            let who = Actor::session(hub, caller);
-            settle(hub, hub.store().resolve_blocked(&who, tool_name(tool), None, &[Kind::GuardDenied], now)?, now);
-            return Ok(());
-        }
-        let source = match hub.session(caller).map(|s| s.kind) {
-            Some(SessionKind::Antigravity) => "agy-guard",
-            Some(SessionKind::Codex) => "codex-guard",
-            _ => "guard",
-        };
-        guard_denied(hub, caller, tool, text("target"), text("cwd"), &[text("reason").unwrap_or_default().into()], source);
-        Ok(())
-    })())
+    let tool = text("tool").context("tool required")?;
+    if passed {
+        return succeeded(hub, caller, tool, None, &[Kind::GuardDenied], log::path().as_deref());
+    }
+    // The guards ran in the session's folder, or in its channel's. The report only says which.
+    let channel = hub.channel(session.channel_id).map(|c| c.cwd);
+    let cwd = channel.filter(|c| text("cwd") == Some(c)).unwrap_or(session.cwd);
+    let said: Vec<String> = body["said"].as_array().into_iter().flatten().filter_map(Value::as_str)
+        .filter(|s| !s.trim().is_empty()).take(crate::guards::MAX_GUARDS).map(Into::into).collect();
+    guard_denied(hub, caller, tool, text("target"), Some(&cwd), &said, source);
+    Ok(())
+}
+
+/// A session of a named agent starts, with its files in `dir`. Its guard processes report the first
+/// call that passes after a refusal, and only this knows of refusals in the agent's earlier session.
+pub fn carry_over(hub: &Hub, agent_id: i64, dir: &std::path::Path) {
+    for tool in keep("reading what an agent was refused", hub.store().denied_tools(agent_id)).into_iter().flatten() {
+        crate::guards::report::mark(dir, &tool);
+    }
 }
 
 // ----- the watchdog -----

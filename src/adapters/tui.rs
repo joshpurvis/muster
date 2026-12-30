@@ -170,6 +170,13 @@ pub fn rfind(lines: &[String], pred: impl Fn(&str) -> bool) -> Option<usize> {
     lines.iter().rposition(|l| pred(l))
 }
 
+/// PTY snapshots include unused rows below the UI. Measure footer distances from the
+/// last nonblank row, keeping internal blank rows and all original row indices.
+pub fn content_lines(lines: &[String]) -> &[String] {
+    let end = rfind(lines, |l| !l.trim().is_empty()).map_or(0, |i| i + 1);
+    &lines[..end]
+}
+
 /// Shorten to at most `max` chars, single line.
 pub fn clip(s: &str, max: usize) -> String {
     let one = s.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -213,6 +220,15 @@ pub mod testutil {
             lines,
             ..Default::default()
         }
+    }
+
+    /// A desktop PTY includes every unused row below the content in its snapshot.
+    pub fn tall_snap(text: &str) -> ScreenSnapshot {
+        let mut screen = snap(text);
+        assert!(screen.rows <= 45);
+        screen.rows = 45;
+        screen.lines.resize(usize::from(screen.rows), String::new());
+        screen
     }
 }
 

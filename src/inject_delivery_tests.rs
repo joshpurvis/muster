@@ -2,7 +2,7 @@
 //! screen, a real captured agy or Claude screen, changes as Muster's keys arrive.
 
 use super::*;
-use crate::adapters::tui::testutil::snap;
+use crate::adapters::tui::testutil::{snap, tall_snap};
 use crate::terminal::testing::Received;
 
 const PASTE: &[u8] = b"\x1b[200~";
@@ -493,6 +493,29 @@ async fn a_fresh_startup_waits_out_the_sign_in_screen() {
     rig.show(ANSWER);
     rig.state("idle");
     tokio::time::sleep(SEVERAL_ATTEMPTS).await;
+    assert_eq!(rig.typed(), ["/mcp", "\r", "\x1b", "/clear", "\r"]);
+}
+
+/// agy 1.6.4 replaces the shortcuts hint with a slash menu while each command is in the box.
+#[tokio::test]
+async fn tall_screen_startup_runs_both_slash_commands() {
+    let rig = Rig::launched("rig-startup-tall", false);
+    rig.script_startup_on(STARTUP, |data, screen| {
+        let text = screen.text();
+        let menu = |result: &str| {
+            let (above, _) = text.split_once("? for shortcuts").unwrap();
+            tall_snap(&format!("{above}> {result}\n\n  ↑/↓ Navigate · enter Select · tab Complete\n\
+                esc to cancel                                    auto · Gemini Neon · high\n\
+                Gemini Neon (High) · ctx 0% · demo-app"))
+        };
+        *screen = match data {
+            b"/mcp" => menu("/mcp  Manage MCP servers"),
+            b"/clear" => menu("/clear  Clear conversation and start a new one"),
+            _ => tall_snap(&text),
+        };
+    });
+    *rig.received.screen.lock() = tall_snap(STARTUP);
+    rig.until("the step to end", |r| !r.startup_queued() && queue_idle(&r.hub, 1)).await;
     assert_eq!(rig.typed(), ["/mcp", "\r", "\x1b", "/clear", "\r"]);
 }
 

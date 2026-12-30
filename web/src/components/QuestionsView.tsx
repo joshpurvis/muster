@@ -11,10 +11,10 @@ import { RewriteLine, RewriteDetails } from "./CardRewrite.tsx";
 // Left for later steps (docs/UI.md): the key sheet and one-key answers, Later and Skip, the
 // product and age filters, find, one question at a time, pasting a picture into an answer.
 import { signal } from "@preact/signals";
-import { createContext, type ComponentChildren } from "preact";
+import { createContext, Fragment, type ComponentChildren } from "preact";
 import { useContext, useId, useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import {
-  afterAnswer, ageText, answeredQuestions, choose, clockText, dismissQuestions, type Draft, draftFor, drafts, hasOptionMedia, HOLD_SECONDS, howText,
+  afterAnswer, ageText, answeredQuestions, blockers, choose, clockText, dismissQuestions, type Draft, draftFor, drafts, hasOptionMedia, HOLD_SECONDS, howText,
   matrixLetters, notDelivered, openQuestions, pickedText, questions, questionsFilter, readyToSend, refreshQuestion, selectedQuestion,
   progressLabel, sendAnswer, sendsText, setDraft, typeWords, undoAnswer, whatHappened, whoText,
 } from "../questions.ts";
@@ -22,12 +22,12 @@ import type { ComparisonCell, PictureFocus, Question, QuestionChoice } from "../
 import { agents, agentsLoaded, dismissToastKey, focusedGroup, focusedTabId, sessions, shownAlone, toast } from "../state.ts";
 import { isAsleep } from "../agents.ts";
 import { wakeCold } from "../cache.ts";
-import { QUESTIONS_TAB } from "../layout/tree.ts";
+import { cardTab, QUESTIONS_TAB } from "../layout/tree.ts";
 import { cardPeeks, closePeek, peekLink } from "../card_peek.ts";
 import { CardCtx, CardPeek } from "./CardPeek.tsx";
 import { cx } from "../util.ts";
-import { fetchItem } from "../cards.ts";
-import { openQuestionsTab } from "../actions.ts";
+import { allItems, fetchItem, withCardWriter } from "../cards.ts";
+import { openActionsTab, openQuestionsTab } from "../actions.ts";
 import { markdownLinks, parseMusterLink, type TextPart, webAddress } from "../links.ts";
 
 /** Below this width the list and the question take turns (the phone layout of the mock). */
@@ -806,26 +806,33 @@ function ProgressBadge({ q }: { q: Question }) {
   return <span class={cx("qv-tag", warn ? "block" : label === "In progress" ? "dismissed" : "ans")}>{label}</span>;
 }
 
-async function openBlocker(id: number) {
+async function openBlocker({ kind, id, label }: ReturnType<typeof blockers>[number]) {
+  const tab = cardTab(kind, id);
   try {
-    if (!questions.peek().has(id)) await fetchItem("question", id);
-    openQuestionsTab(id);
+    if (!allItems.peek().has(tab)) await fetchItem(kind, id);
   } catch {
-    toast("error", "Couldn’t open Q" + id + ".");
+    return toast("error", `Couldn’t open ${label}.`);
   }
+  if (withCardWriter(tab)) {
+    return toast("info", `Card-writer is rewording ${label}. It shows in Needs you when it’s ready.`);
+  }
+  if (kind === "card") openActionsTab(id);
+  else openQuestionsTab(id);
 }
 
 function ProgressDetails({ q }: { q: Question }) {
   const f = q.follow_through;
   if (!f) return null;
   const link = f.url && (parseMusterLink(f.url) || webAddress(f.url));
+  const waitsFor = blockers(f);
   return <>
     {progressLabel(q) && <div><span>Progress</span><span><ProgressBadge q={q} /></span></div>}
     {f.note && <div><span>Agent’s update</span><span class="qv-words">{f.note}</span></div>}
-    {f.blocked_by != null && <div><span>Waiting for</span><span>
-      <button type="button" class="qv-inline-link" onClick={() => void openBlocker(f.blocked_by!)}>
-        Q{f.blocked_by}
-      </button>
+    {waitsFor.length > 0 && <div><span>Waiting for</span><span>
+      {waitsFor.map((b, i) => <Fragment key={b.label}>
+        {i > 0 && " · "}
+        <button type="button" class="qv-inline-link" onClick={() => void openBlocker(b)}>{b.label}</button>
+      </Fragment>)}
     </span></div>}
     {f.url && link && <div><span>Related work</span><span>
       <InlineLink part={{ label: "View work", url: f.url, muster: parseMusterLink(f.url) }} inButton={false} />

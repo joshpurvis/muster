@@ -167,6 +167,9 @@ pub struct Fields {
     alert: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     nag_every_min: Option<u32>,
+    /// Production waits for this. The window pins the card above all others.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub blocking_prod: bool,
     callback_url: Option<String>,
     #[serde(default)]
     steps: Vec<Step>,
@@ -219,10 +222,32 @@ pub struct Card {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) pending_alert: bool,
     media_version: i64,
+    /// Only on Muster's reminder about work left on staging (`staging_card`): the reports it is
+    /// about. Closing it silences these and no others.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) covers: Vec<Covered>,
     #[serde(flatten)]
     pub fields: Fields,
 }
+/// One progress report on an answered question. A later report on the same question is another.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct Covered {
+    question: i64,
+    reported_at: i64,
+}
+impl Covered {
+    /// The question's current report.
+    fn of(q: &questions::Question) -> Option<Self> {
+        q.follow_through.as_ref().map(|f| Covered { question: q.id, reported_at: f.updated_at })
+    }
+}
 impl Card {
+    /// Is `q`'s current report one this card is about?
+    pub(crate) fn covers(&self, q: &questions::Question) -> bool {
+        Covered::of(q).is_some_and(|c| self.covers.contains(&c))
+    }
+
+
     pub(crate) fn alert(&self, hub: &Hub, at: i64, kind: &str) {
         send_alert(hub, CardTarget::One(self.id), kind, at, self.fields.extra.channel_id,
             format!("A{} · {}", self.id, self.fields.title), self.fields.summary.clone());
@@ -422,7 +447,7 @@ fn post(hub: &Hub, source: &str, poster: Option<Who>, args: Value, patch: bool) 
             !matches!(
                 k.as_str(),
                 "rejected" | "snoozed_until" | "channel_id" | "status" | "poster" | "media_version"
-                    | "last_nagged_at" | "pending_alert" | "opened_at"
+                    | "last_nagged_at" | "pending_alert" | "opened_at" | "covers"
                     | "post" | "prov" | "writing" | "asked_as" | "rewritten"
             ) && !(patch && k == "external_id")
                 && !(poster.is_none() && matches!(k.as_str(), "alert" | "nag_every_min")),
@@ -567,6 +592,7 @@ fn post(hub: &Hub, source: &str, poster: Option<Who>, args: Value, patch: bool) 
         last_nagged_at,
         fields,
         media_version: old.as_ref().map_or(0, |c| c.media_version),
+        covers: vec![],
     };
     let rearmed = hub.store()
         .save_card(&mut c, old.as_ref().map(|c| c.updated_at), |c| {
@@ -664,6 +690,50 @@ pub(crate) fn stall_key(number: i64) -> String {
     format!("stalled-q-{number}")
 }
 
+/// What the external id of every project's staging reminder starts with.
+pub(crate) const STAGING_KEY: &str = "staging-rollup-";
+
+/// The external id of `project`'s staging reminder. A digest of the exact name, so two projects
+/// never share a card, whatever characters or capitals set them apart.
+pub(crate) fn staging_key(project: &str) -> String {
+    use sha2::Digest;
+    let digest: String = sha2::Sha256::digest(project).iter().map(|b| format!("{b:02x}")).collect();
+    format!("{STAGING_KEY}{digest}")
+}
+
+/// The project Muster files `q`'s reminders under.
+pub(crate) fn project_of(q: &questions::Question) -> String {
+    q.extra.project.as_ref().or(q.product.as_ref())
+        .map(|p| p.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|p| !p.is_empty()).unwrap_or_else(|| "General".into())
+}
+
+/// "4 hours". Whole units, days from two days on.
+fn age(ms: i64) -> String {
+    let (amount, unit) = match ms / 1000 {
+        s if s >= 2 * 86400 => (s / 86400, "day"),
+        s if s >= 3600 => (s / 3600, "hour"),
+        s if s >= 60 => (s / 60, "minute"),
+        s => (s, "second"),
+    };
+    format!("{amount} {unit}{}", if amount == 1 { "" } else { "s" })
+}
+
+fn clip(text: &str, max: usize) -> String {
+    if text.chars().count() <= max { return text.into() }
+    text.chars().take(max - 1).chain(['…']).collect()
+}
+
+/// A new open card from Muster itself.
+fn reminder(fields: Fields, now: i64) -> Card {
+    Card {
+        id: 0, source: FOLLOW_THROUGH.into(), status: "open".into(), created_at: now,
+        opened_at: Some(now), updated_at: now, poster: None, withdraw_reason: None,
+        last_nagged_at: None, pending_alert: false, media_version: 0, covers: vec![], fields,
+        post: first_post(), rewrite: Default::default(), prov: None,
+    }
+}
+
 pub(crate) fn withdraw_stall(old: Option<Card>) -> Option<Card> {
     let mut c = old.filter(|c| c.status == "open")?;
     c.status = "withdrawn".into();
@@ -675,15 +745,8 @@ pub(crate) fn withdraw_stall(old: Option<Card>) -> Option<Card> {
 pub(crate) fn stall_card(hub: &Hub, q: &questions::Question, f: &questions::FollowThrough,
     elapsed_ms: i64, now: i64) -> Result<Card> {
     let id = q.id;
-    let project = q.extra.project.as_ref().or(q.product.as_ref())
-        .map(|p| p.split_whitespace().collect::<Vec<_>>().join(" "))
-        .filter(|p| !p.is_empty()).unwrap_or_else(|| "General".into());
-    let (amount, unit) = match elapsed_ms / 1000 {
-        s if s >= 3600 => (s / 3600, "hour"),
-        s if s >= 60 => (s / 60, "minute"),
-        s => (s, "second"),
-    };
-    let age = format!("{amount} {unit}{}", if amount == 1 { "" } else { "s" });
+    let project = project_of(q);
+    let age = age(elapsed_ms);
     let progress = match f.stage {
         // A question that was blocked since starts again on a new clock.
         questions::FollowThroughStage::Pending if q.answer.as_ref().is_some_and(|a| f.updated_at > a.at) =>
@@ -720,12 +783,72 @@ pub(crate) fn stall_card(hub: &Hub, q: &questions::Question, f: &questions::Foll
         "copy_blocks": [{"label": "Message for the agent", "text": nudge}]
     }))?;
     validate(hub, &fields, true)?;
-    Ok(Card {
-        id: 0, source: FOLLOW_THROUGH.into(), status: "open".into(), created_at: now,
-        opened_at: Some(now), updated_at: now, poster: None, withdraw_reason: None,
-        last_nagged_at: None, pending_alert: false, media_version: 0, fields,
-        post: first_post(), rewrite: Default::default(), prov: None,
-    })
+    Ok(reminder(fields, now))
+}
+
+/// The reminder that `waiting`, answered questions of `project`, stopped at staging. `open`: the
+/// one the human has now. It changes in place and keeps its snooze. None: it says all this already.
+pub(crate) fn staging_card(open: Option<Card>, project: &str, waiting: &[questions::Question], now: i64) -> Result<Option<Card>> {
+    /// The most questions Details lists, so the card stays within its size limit.
+    const LISTED: usize = 100;
+    let covers: Vec<_> = waiting.iter().filter_map(Covered::of).collect();
+    ensure!(!covers.is_empty() && covers.len() == waiting.len(), "Only reported work can wait on staging.");
+    let since = |i: usize| age(now.saturating_sub(covers[i].reported_at).max(0));
+    let one = waiting.len() == 1;
+    let more = |shown: usize| match waiting.len() - shown {
+        0 => String::new(),
+        n => format!(" And {n} more."),
+    };
+
+    let mut summary = String::from("Checked on staging but not reported as done:");
+    let mut shown = 0;
+    for (i, q) in waiting.iter().enumerate() {
+        let line = format!(" Q{} — {} ({} ago).", q.id, clip(&q.question, 160), since(i));
+        if summary.chars().count() + line.chars().count() > 1100 { break }
+        summary.push_str(&line);
+        shown += 1;
+    }
+    summary.push_str(&more(shown));
+
+    let mut details = String::new();
+    for (i, q) in waiting.iter().take(LISTED).enumerate() {
+        details.push_str(&format!("Q{} — {} Checked on staging {} ago. Asked by {}.\n", q.id, q.question, since(i), q.asker.label));
+    }
+    details.push_str(more(waiting.len().min(LISTED)).trim_start());
+    details = format!("{}\n\nMarking this card done or rejecting it silences the reminder for {} until its agent reports again. \
+        Another question that waits too long opens the card again.",
+        details.trim_end(), if one { "this question" } else { "each of these questions" });
+
+    let names: Vec<_> = waiting.iter().take(LISTED).map(|q| format!("Q{}", q.id)).collect();
+    let listed = if waiting.len() > LISTED {
+        format!("{}, and {} more", names.join(", "), waiting.len() - LISTED)
+    } else {
+        names.join(", ")
+    };
+    let nudge = format!("Please check {listed}: the work was verified on staging, but it isn’t reported as done. \
+        If it’s live in production, call update_question_follow_through with the question’s number and stage done. \
+        If it isn’t, finish the work. If you’re blocked, post an action card or a question with what you need, then report blocked.");
+    let mut askers: Vec<&str> = Vec::new();
+    for q in waiting {
+        if !askers.contains(&q.asker.label.as_str()) { askers.push(&q.asker.label) }
+    }
+    let channel = waiting[0].extra.channel_id.filter(|id| waiting.iter().all(|q| q.extra.channel_id == Some(*id)));
+    let project_name = clip(project, 80);
+    let mut fields: Fields = serde_json::from_value(json!({
+        "external_id": staging_key(project), "project": project_name, "channel_id": channel,
+        "title": format!("Verified on staging · {project_name} ({}waiting)", if one { "1 item ".into() } else { format!("{} ", waiting.len()) }),
+        "summary": summary, "details": details,
+        "copy_blocks": [{
+            "label": if askers.len() == 1 { "Message for the agent" } else { "Message for the agents" },
+            "hint": clip(&format!("For {}", askers.join(", ")), 200), "text": nudge,
+        }]
+    }))?;
+    let found = problems(&fields, true);
+    ensure!(found.is_empty(), "{}", found.join("\n"));
+    let Some(open) = open else { return Ok(Some(Card { covers, ..reminder(fields, now) })) };
+    fields.extra.snoozed_until = open.fields.extra.snoozed_until;
+    let same = open.fields == fields && open.covers == covers;
+    Ok((!same).then_some(Card { fields, covers, ..open }))
 }
 
 /// The source of the cards `who` posts.
@@ -745,7 +868,7 @@ pub(crate) fn check_blocker(me: &Who, id: i64, row: Option<&questions::BlockerRo
     let source = row.and_then(|r| r.source.as_deref().filter(|s| readable(me, s, &r.status)))
         .with_context(|| format!("no action card A{id} that you can read (see list_cards)"))?;
     ensure!(source != FOLLOW_THROUGH,
-        "A{id} is Muster’s own reminder about a stalled question, so it can’t hold up work. Post what you need with post_card and pass that card’s id.");
+        "A{id} is Muster’s own reminder about answered questions, so it can’t hold up work. Post what you need with post_card and pass that card’s id.");
     Ok(())
 }
 
@@ -1080,6 +1203,13 @@ pub fn human(hub: &Arc<Hub>, method: &str, args: Value) -> Result<Value> {
                         c.status = "rejected".into();
                     }
                 }
+            }
+            if c.source == FOLLOW_THROUGH && c.status != "open"
+                && c.fields.external_id.as_ref().is_some_and(|key| key.starts_with(STAGING_KEY))
+            {
+                let (c, silenced) = hub.store().dismiss_staging_card(c)?;
+                for q in &silenced { questions::publish(hub, q); }
+                return Ok(c.publish(hub));
             }
             if c.source == FOLLOW_THROUGH && c.status != "open" {
                 let number = c.fields.external_id.as_deref().and_then(|s| s.strip_prefix("stalled-q-"))

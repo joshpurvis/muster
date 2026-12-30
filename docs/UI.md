@@ -416,7 +416,13 @@ Each window remembers its side, visibility and width.
 The badge counts active items across all projects, including failed deliveries that still
 need attention. Choose a type and a project to narrow the list. **Deadline first** shows
 the earliest deadlines first, followed by undated cards in order of longest wait. You can
-also sort by age in either direction or group by project.
+also sort by age in either direction or group by project. Action cards that hold up production
+(`blocking_prod`, docs/MCP.md) come before all of these, under **Blocking production**, longest
+wait first. They have a red **Blocking prod** badge. The type, project and snoozed filters still
+apply to them.
+
+An answered question that is blocked links what it waits for under **Waiting for**: a question
+(`Q12`), an action card (`A5`) or both. Click one to open its card.
 
 - **Start** opens a detail tab in the posting channel if it’s in this window. Otherwise
   Muster tries the project, repository or folder name, then the current channel. A channel with

@@ -2333,6 +2333,7 @@ fn card_definitions() -> Vec<Value> {
         "reopen":{"type":"boolean","description":"Reopen your done or withdrawn card with this external_id. Rejected cards stay closed. Supplied steps start unchecked."},
         "alert":{"type":"boolean","description":"Alert on creation or reopening, deferred during quiet hours. Defaults to false."},
         "nag_every_min":{"type":["integer","null"],"minimum":15,"maximum":1440,"description":"Implies an alert. Repeat outside quiet hours while open and awake. Use null to stop repeating."},
+        "blocking_prod":{"type":"boolean","default":false,"description":"True only while something can't reach production until the human finishes this card. Pins it above every other card in Needs you. Set it to false once production no longer waits for it."},
         "kind":{"type":"string","enum":["action","outreach","review","approval"]},
         "changes":comparison_rows(false),"worked_example":worked_example(false),
         "steps":{"type":"array","maxItems":100,"description":"What the human does, in order: one short action each. Put what a step pastes in its copy and what it opens in its links, right where the human needs them, never in details.",

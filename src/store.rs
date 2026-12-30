@@ -1726,20 +1726,19 @@ impl Store {
 
     /// Answered questions the stall check may post a reminder for.
     pub fn follow_through_candidates(&self) -> anyhow::Result<Vec<crate::questions::Question>> {
-        self.scan_follow_through("json_extract(record, '$.follow_through.stage') IN ('pending','merged','blocked')
+        Self::scan_follow_through(&self.conn.lock(), "json_extract(record, '$.follow_through.stage') IN ('pending','merged','blocked')
             AND json_extract(record, '$.follow_through.stalled_card_id') IS NULL
             AND coalesce(json_extract(record, '$.follow_through.dismissed'), 0) = 0")
     }
 
     /// Blocked questions with an open stall reminder.
     pub fn reminded_blocked_questions(&self) -> anyhow::Result<Vec<crate::questions::Question>> {
-        self.scan_follow_through("json_extract(record, '$.follow_through.stage') = 'blocked'
+        Self::scan_follow_through(&self.conn.lock(), "json_extract(record, '$.follow_through.stage') = 'blocked'
             AND json_extract(record, '$.follow_through.stalled_card_id') IS NOT NULL")
     }
 
     /// Scan the whole history, independent of the Questions tab's display limit.
-    fn scan_follow_through(&self, filter: &str) -> anyhow::Result<Vec<crate::questions::Question>> {
-        let conn = self.conn.lock();
+    fn scan_follow_through(conn: &Connection, filter: &str) -> anyhow::Result<Vec<crate::questions::Question>> {
         let mut stmt = conn.prepare(&format!("SELECT id, record FROM questions WHERE status = 'answered'
             AND json_valid(record) AND {filter} ORDER BY id"))?;
         let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
@@ -1752,6 +1751,93 @@ impl Store {
             }
         }
         Ok(out)
+    }
+
+    /// Answered questions whose work was last reported on staging, and not silenced since.
+    fn on_staging(conn: &Connection) -> anyhow::Result<Vec<crate::questions::Question>> {
+        Self::scan_follow_through(conn, "json_extract(record, '$.follow_through.stage') = 'staging_verified'
+            AND coalesce(json_extract(record, '$.follow_through.dismissed'), 0) = 0")
+    }
+
+    /// Bring the one staging reminder of each project in line with its questions: open it once
+    /// work has waited there for `threshold` ms, change it with the questions it is about, and
+    /// withdraw it after the last one. Works from what is stored, so it can run at any time.
+    /// Returns the cards it changed.
+    pub fn refresh_staging_cards(&self, now: i64, threshold: i64) -> anyhow::Result<Vec<crate::cards::Card>> {
+        use crate::cards::{self, Card};
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        // By external id: the project's name and questions, and its card's row, open or closed.
+        type Project = (String, Vec<crate::questions::Question>, Option<(i64, i64, String, String)>);
+        let mut projects: std::collections::BTreeMap<String, Project> = Default::default();
+        for q in Self::on_staging(&tx)? {
+            let name = cards::project_of(&q);
+            projects.entry(cards::staging_key(&name)).or_insert_with(|| (name, vec![], None)).1.push(q);
+        }
+        let rows: Vec<(String, (i64, i64, String, String))> = tx.prepare("SELECT external_id, id, updated_at, status, record FROM cards
+            WHERE source=?1 AND external_id GLOB ?2 || '*'")?
+            .query_map(params![cards::FOLLOW_THROUGH, cards::STAGING_KEY], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))))?
+            .collect::<Result<_, _>>()?;
+        for (key, row) in rows {
+            projects.entry(key).or_default().2 = Some(row);
+        }
+        let mut changed = Vec::new();
+        for (key, (name, mut waiting, row)) in projects {
+            let previous = row.as_ref().map(|(id, at, _, _)| (*id, *at));
+            let was_open_row = row.as_ref().is_some_and(|(_, _, status, _)| status == "open");
+            // A damaged card counts as none, and the next reminder takes its row.
+            let open: Option<Card> = row.and_then(|(id, _, _, raw)| serde_json::from_str::<Card>(&raw)
+                .inspect_err(|e| tracing::warn!(card = id, "skipping a staging reminder that doesn't read: {e:#}")).ok())
+                .filter(|c| c.status == "open");
+            waiting.retain(|q| open.as_ref().is_some_and(|c| c.covers(q))
+                || q.follow_through.as_ref().is_some_and(|f| now.saturating_sub(f.updated_at) >= threshold));
+            let next = if waiting.is_empty() {
+                if open.is_none() && was_open_row
+                    && let Some((id, at)) = previous
+                {
+                    let updated_at = now_ms().max(at + 1);
+                    tx.execute(
+                        "UPDATE cards SET status='withdrawn', snoozed_until=NULL, updated_at=?1 WHERE id=?2",
+                        params![updated_at, id],
+                    )?;
+                }
+                cards::withdraw_stall(open)
+            } else {
+                cards::staging_card(open, &name, &waiting, now).unwrap_or_else(|e| {
+                    tracing::warn!(key, "writing a staging reminder: {e:#}");
+                    None
+                })
+            };
+            let Some(mut card) = next else { continue };
+            if let Some((id, _)) = previous { card.id = id; }
+            let rearmed = Self::write_card(&tx, &mut card, previous.map(|(_, at)| at), |_| Ok(()))?;
+            debug_assert!(rearmed.is_empty(), "nothing waits for a staging reminder");
+            changed.push(card);
+        }
+        tx.commit()?;
+        Ok(changed)
+    }
+
+    /// Save a staging reminder the human closed and silence it for the reports it is about.
+    /// Returns their questions. One that has moved on or doesn't read is left alone: it must not
+    /// stop the human from closing the card.
+    pub fn dismiss_staging_card(&self, mut card: crate::cards::Card)
+        -> anyhow::Result<(crate::cards::Card, Vec<crate::questions::Question>)> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        let revision = card.updated_at;
+        let rearmed = Self::write_card(&tx, &mut card, Some(revision), |_| Ok(()))?;
+        debug_assert!(rearmed.is_empty(), "nothing waits for a staging reminder");
+        let mut silenced = Vec::new();
+        for q in Self::on_staging(&tx)?.into_iter().filter(|q| card.covers(q)) {
+            let (q, (), _) = Self::edit_question(&tx, q.id, |q| {
+                if let Some(f) = &mut q.follow_through { f.dismissed = true; }
+                Ok(())
+            })?;
+            silenced.push(q);
+        }
+        tx.commit()?;
+        Ok((card, silenced))
     }
 
     /// The reminder and its question change together, including on undo and human dismissal.
@@ -4714,6 +4800,52 @@ mod tests {
     }
 
     #[test]
+    fn damaged_rows_never_stop_the_staging_reminder_or_closing_it() {
+        use crate::questions::Question;
+        use serde_json::json;
+        let s = Store::open_memory().unwrap();
+        for n in 1..=6 {
+            let q: Question = serde_json::from_value(json!({"status":"answered","created_at":1,"updated_at":1,
+                "asker":{"label":"planner","session_id":3,"kind":"codex"},"origin":"human","hop":0,"question":format!("Question {n}?"),
+                "context":"c","example":"e","if_no_answer":"w","note_to_self":"n","product":"Shop",
+                "follow_through":{"stage":"staging_verified","updated_at":n}})).unwrap();
+            assert_eq!(s.insert_question(&q, 20, 200).unwrap().unwrap(), n);
+        }
+        s.damage_question_for_test(1, "not JSON");
+        s.damage_question_for_test(2, r#"{"follow_through":{"stage":"staging_verified","updated_at":2}}"#);
+        s.damage_question_for_test(3, r#"{"follow_through":"staging_verified"}"#);
+        let text = |c: &crate::cards::Card| json!(c)["summary"].as_str().unwrap().to_owned();
+        let open = |now: i64| { let mut cards = s.refresh_staging_cards(now, 100).unwrap(); assert!(cards.len() < 2); cards.pop() };
+        assert!(open(103).is_none(), "the damaged ones have waited long enough, but nobody can read them");
+        let card = open(106).unwrap();
+        assert!(["Q4", "Q5", "Q6"].iter().all(|q| text(&card).contains(q)) && !text(&card).contains("Q1"), "{}", text(&card));
+
+        // Damaged while on the card: the human can still close it, for the ones that read.
+        s.damage_question_for_test(4, "[1]");
+        let mut done = card.clone();
+        done.status = "done".into();
+        let (done, silenced) = s.dismiss_staging_card(done).unwrap();
+        assert_eq!(silenced.iter().map(|q| q.id).collect::<Vec<_>>(), [5, 6]);
+        assert!(open(1000).is_none());
+
+        // A damaged card counts as none, open or closed: the next reminder takes its row,
+        // including rows with unexpected JSON field types for nag metadata.
+        s.update_question(6, |q| { let f = q.follow_through.as_mut().unwrap(); (f.dismissed, f.updated_at) = (false, 2000); Ok(()) }).unwrap();
+        for record in ["not JSON", "{}", r#"{"covers":7}"#, r#"{"pending_alert":"yes","last_nagged_at":{}}"#] {
+            s.damage_card_for_test(done.id, record);
+            let next = open(2100).unwrap();
+            assert_eq!((next.id, next.status.as_str()), (done.id, "open"), "{record}");
+            assert!(open(2100).is_none(), "{record}");
+        }
+        // When the last question leaves, a damaged open row is retired so open-card queries keep working.
+        s.damage_card_for_test(done.id, "not JSON");
+        s.update_question(6, |q| { q.follow_through = None; Ok(()) }).unwrap();
+        assert!(open(2100).is_none());
+        assert!(s.cards(None, None, Some(&["open"]), None, 50).unwrap().is_empty());
+        assert!(s.due_card_nags(2100).unwrap().is_empty());
+    }
+
+    #[test]
     fn migration_v39_discards_only_legacy_antigravity_cache_clocks() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("muster.db");
@@ -5942,6 +6074,12 @@ impl Store {
         assert_eq!(self.conn.lock().execute("UPDATE cards SET record=?2 WHERE id=?1", params![id, record]).unwrap(), 1);
     }
 
+    /// Tests: the same for a question.
+    #[cfg(test)]
+    pub(crate) fn damage_question_for_test(&self, id: i64, record: &str) {
+        assert_eq!(self.conn.lock().execute("UPDATE questions SET record=?2 WHERE id=?1", params![id, record]).unwrap(), 1);
+    }
+
     pub fn card(&self, id: i64) -> anyhow::Result<crate::cards::Card> {
         let record: String = self.conn.lock().query_row("SELECT record FROM cards WHERE id=?1", [id], |r| r.get(0))
             .with_context(|| format!("unknown action card {id}"))?;
@@ -6039,8 +6177,11 @@ impl Store {
             // Preserve its timestamp and never resurrect a delivered pending alert.
             let (before, last, pending): (String, Option<i64>, bool) = tx.query_row(
                 "UPDATE cards SET updated_at=?1 WHERE id=?2 AND updated_at=?3
-                 RETURNING status, CASE WHEN json_valid(record) THEN json_extract(record, '$.last_nagged_at') END,
-                    coalesce(CASE WHEN json_valid(record) THEN json_extract(record, '$.pending_alert') END, 0)",
+                 RETURNING status,
+                    CASE WHEN json_valid(record) AND typeof(json_extract(record, '$.last_nagged_at')) = 'integer'
+                         THEN json_extract(record, '$.last_nagged_at') END,
+                    CASE WHEN json_valid(record) AND typeof(json_extract(record, '$.pending_alert')) = 'integer'
+                         THEN json_extract(record, '$.pending_alert') != 0 ELSE 0 END",
                 params![c.updated_at, c.id, at], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))
             ).optional()?.context("This card changed. Check it again.")?;
             was_active = is_active(&before);

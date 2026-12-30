@@ -21,13 +21,14 @@ const STATE: [&str; 3] = ["channel_id", "snoozed_until", "rejected"];
 
 /// The poster's private notes and settings. They say nothing about the task, so card-writer
 /// doesn't get them, and an address in them is no source for a link on the card.
-const PRIVATE: [&str; 6] = [
+const PRIVATE: [&str; 7] = [
     "note_to_self",
     "external_id",
     "callback_url",
     "resume_schedule_id",
     "alert",
     "nag_every_min",
+    "blocking_prod",
 ];
 
 /// Drop unset optional fields, at every depth.

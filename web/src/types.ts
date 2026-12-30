@@ -893,6 +893,8 @@ export interface ActionCard extends CardRewrite, CardExtra {
   opened_at?: number;
   alert?: boolean;
   nag_every_min?: number;
+  /** Production waits for this card: it is pinned above all others. */
+  blocking_prod?: boolean;
   last_nagged_at?: number;
   id: number;
   title: string;
@@ -1017,7 +1019,9 @@ export interface FollowThrough {
   updated_at: number;
   note?: string;
   url?: string;
+  /** With stage blocked: the question and the action card it waits for. */
   blocked_by?: number;
+  blocked_by_card?: number;
   stalled_card_id?: number;
   dismissed?: boolean;
 }

@@ -1129,7 +1129,8 @@ sends only what changed (`schedule.settings.set`). The dialog scrolls in a short
   If Schedule or Webhook is ticked above, enabling the role requires a click in this window.
   Both are ticked by default for Codex. With Schedule ticked, the hint explains that this also
   covers scheduled messages from other agents.
-  Each message still counts one step and a chain stops after 8. Webhook and add-on turns keep
+  Each message still counts one step and a chain stops after 24 (after 8 if a webhook or an add-on
+  started it). Webhook and add-on turns keep
   the usual rules, and nothing scheduled work reaches can set reminders or schedules.
   A lead can also start sessions in a git worktree of any registered workspace, other than your
   own channels' (docs/MCP.md "Starting a session in a worktree").

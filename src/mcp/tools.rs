@@ -2,14 +2,17 @@
 //! are pretty-printed JSON. Failures are `isError: true` tool results, not protocol errors.
 
 use std::collections::HashSet;
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value, json};
 
 use super::McpState;
 use super::backend::Backend;
-use super::guard::{self, aggregate_state, check_spawn, spawn_budget};
+use super::guard::{self, Limit, Refusal, aggregate_state, check_spawn, spawn_budget};
 use super::wait::{self, Verdict, WaitCtx};
+use crate::agents::Refused;
+use crate::blocked::Receiver;
 use crate::hub::{CreateChannel, SpawnSession};
 use crate::inject::SendMode;
 use crate::model::*;
@@ -290,7 +293,7 @@ pub fn tool_definitions() -> Vec<Value> {
         tool(
             "ask_agent",
             "Ask agent",
-            "Ask an agent something and wait for its answer. Starts the agent if it isn't running (or wakes it if asleep: woke is true), delivers the text (after a one-line [muster msg ...] header naming you, the origin and the hop) through its input queue, waits until its turn ends, and returns {reply, state, timed_out, msg_id}. reply is the agent's final message for that turn (null if it stopped on a permission prompt or question: check state). If the ask times out, its later final message is logged and can reach a Claude sender as a quiet note. Refused when the agent doesn't accept your origin (a chain started by a schedule or webhook can't reach a Claude agent by default; scheduled work a lead agent passes on goes as origin=lead, which is taken like the human's), when the chain is more than 8 hops deep, or past the agent's 200 new messages per rolling 24 hours (answers to its own messages are exempt). Rate limited with send_message (20 per minute). While the human has automated messages to Antigravity turned off (the default), messages to Antigravity agents and sessions are refused.",
+            "Ask an agent something and wait for its answer. Starts the agent if it isn't running (or wakes it if asleep: woke is true), delivers the text (after a one-line [muster msg ...] header naming you, the origin and the hop) through its input queue, waits until its turn ends, and returns {reply, state, timed_out, msg_id}. reply is the agent's final message for that turn (null if it stopped on a permission prompt or question: check state). If the ask times out, its later final message is logged and can reach a Claude sender as a quiet note. Refused when the agent doesn't accept your origin (a chain started by a schedule or webhook can't reach a Claude agent by default; scheduled work a lead agent passes on goes as origin=lead, which is taken like the human's), when the chain is more than 24 hops deep (8 when its origin is schedule or webhook), or past the agent's 200 new messages per rolling 24 hours (answers to its own messages are exempt). Rate limited with send_message (20 per minute). While the human has automated messages to Antigravity turned off (the default), messages to Antigravity agents and sessions are refused.",
             json!({
                 "type": "object",
                 "properties": {
@@ -322,7 +325,7 @@ pub fn tool_definitions() -> Vec<Value> {
         tool(
             "reply",
             "Reply to a message later",
-            "Answer a message you received (its first line is [muster msg <id> from ...]) after the turn that received it ended, e.g. once a long job finishes: say so in that turn's reply, then call this with the result. Only for messages delivered to you, once per message. If the sender's ask_agent is still waiting, it returns this text, but only when your answer brings no scheduled or webhook origin the question didn't have; otherwise it is delivered to the sender as a new message (\"Late reply to your message <id>\") with the same origin rule, hop limit, caps and input queue as ask_agent. Replies travel one hop beyond their question, even from a deeper turn. At hop 9 the answer goes as a quiet end-of-chain note to a sender that can take it. That note never deepens a turn and cannot be answered with reply. A message from a schedule (schedule:<id>, trigger:<id>) takes this as its run's reply under the same origin rule, also within the turn that received it, or, if the human asked, shown in the sidebar's message log. With wake=false, unless a waiting ask takes it, the sender gets it at the start of its next turn that can take it instead of a new turn; like tell_agent's, it can wait several turns, so choose it only when the sender needn't act now (Claude senders only; at most 6,000 characters (an emoji such as 😀 counts as two) and 150 lines; a reply rooted in both scheduled and webhook work goes with wake=true; so does one on scheduled work a lead agent passes on (origin=lead) when an existing agent or a live session asked, even if its ask is still waiting). It is stored first: a refused delivery is reported, never lost. Rate limited with send_message (20 per minute).",
+            "Answer a message you received (its first line is [muster msg <id> from ...]) after the turn that received it ended, e.g. once a long job finishes: say so in that turn's reply, then call this with the result. Only for messages delivered to you, once per message. If the sender's ask_agent is still waiting, it returns this text, but only when your answer brings no scheduled or webhook origin the question didn't have; otherwise it is delivered to the sender as a new message (\"Late reply to your message <id>\") with the same origin rule, hop limit, caps and input queue as ask_agent. Replies travel one hop beyond their question, even from a deeper turn. Past the hop limit (24, or 8 when its origin is schedule or webhook) the answer goes as a quiet end-of-chain note to a sender that can take it, and wakes nobody. That note never deepens a turn and cannot be answered with reply. A message from a schedule (schedule:<id>, trigger:<id>) takes this as its run's reply under the same origin rule, also within the turn that received it, or, if the human asked, shown in the sidebar's message log. With wake=false, unless a waiting ask takes it, the sender gets it at the start of its next turn that can take it instead of a new turn; like tell_agent's, it can wait several turns, so choose it only when the sender needn't act now (Claude senders only; at most 6,000 characters (an emoji such as 😀 counts as two) and 150 lines; a reply rooted in both scheduled and webhook work goes with wake=true; so does one on scheduled work a lead agent passes on (origin=lead) when an existing agent or a live session asked, even if its ask is still waiting). It is stored first: a refused delivery is reported, never lost. Rate limited with send_message (20 per minute).",
             json!({
                 "type": "object",
                 "properties": {
@@ -579,11 +582,41 @@ fn question_definitions() -> Vec<Value> {
 
 type TResult = Result<String, String>;
 
-struct Args<'a>(&'a Map<String, Value>);
+/// What a tool finds out about a call that its result, plain text, doesn't say. The ledger of blocked
+/// work goes by this, never by the arguments or an error's words: a call can carry two receivers, and
+/// an error can quote anything the caller sent.
+#[derive(Default)]
+pub(super) struct Found {
+    to: OnceLock<Receiver>,
+    limit: OnceLock<Limit>,
+}
+
+impl Found {
+    /// Who the call is for, once it may reach them.
+    pub(super) fn receiver(&self, to: Receiver) {
+        let _ = self.to.set(to);
+    }
+    /// `no` ends the call. Returns what the caller is told.
+    pub(super) fn refused(&self, no: impl Into<Refused>) -> String {
+        let Refused(why, limit) = no.into();
+        if let Some(limit) = limit { let _ = self.limit.set(limit); }
+        why
+    }
+    /// The same for an error that can be a refusal.
+    fn error(&self, e: &anyhow::Error) -> String {
+        if let Some(limit) = crate::agents::limit_of(e) { let _ = self.limit.set(limit); }
+        format!("{e:#}")
+    }
+}
+
+struct Args<'a> {
+    map: &'a Map<String, Value>,
+    found: &'a Found,
+}
 
 impl Args<'_> {
     fn get(&self, k: &str) -> Option<&Value> {
-        self.0.get(k).filter(|v| !v.is_null())
+        self.map.get(k).filter(|v| !v.is_null())
     }
     /// Integer; tolerates numeric strings ("3") since some models send those.
     fn int(&self, k: &str) -> Result<Option<i64>, String> {
@@ -781,28 +814,21 @@ pub async fn call_tool<B: Backend>(
     args: &Value,
 ) -> Result<ToolOutput, ()> {
     use crate::blocked::End;
-    let out = run_tool(st, caller, name, args).await?;
+    let found = Found::default();
+    let out = run_tool(st, caller, name, args, &found).await?;
+    let limit = found.limit.get().copied().filter(|l| *l != Limit::Waiting);
     let end = match &out.audit {
         AuditMode::GuardRefused { cwd, said } => Some(End::Guarded { cwd: cwd.clone(), said: said.clone() }),
-        _ if out.is_error => (name == "update_question_follow_through" || super::guard::messaging_refusal(&out.text))
-            .then(|| End::Refused(out.text.clone())),
-        _ if name == "reply" => reply_end(&out.text),
+        // Its delivery can end after this call, or without it: src/agent_reply.rs keeps how.
+        _ if name == "reply" => None,
+        _ if out.is_error => (name == "update_question_follow_through" || limit.is_some())
+            .then(|| End::Refused { why: out.text.clone(), limit }),
         _ => Some(End::Done),
     };
     if let Some(end) = end {
-        st.backend.called(caller, name, args, end).await;
+        st.backend.called(caller, name, args, found.to.into_inner(), end).await;
     }
     Ok(out)
-}
-
-/// A `reply` succeeds as a call once it is stored, and its result says whether it got there. None: it
-/// didn't, or not yet, and no limit was in the way.
-fn reply_end(text: &str) -> Option<crate::blocked::End> {
-    let v: Value = serde_json::from_str(text).ok()?;
-    if v["status"] == "refused" {
-        return Some(crate::blocked::End::Refused(v["note"].as_str().unwrap_or("refused").into()));
-    }
-    (v["delivered"] == true).then_some(crate::blocked::End::Done)
 }
 
 async fn run_tool<B: Backend>(
@@ -810,6 +836,7 @@ async fn run_tool<B: Backend>(
     caller: SessionId,
     name: &str,
     args: &Value,
+    found: &Found,
 ) -> Result<ToolOutput, ()> {
     // Even malformed attempts go through the durable audit and its per-session rate limit.
     if name == "merge_pr" {
@@ -835,9 +862,9 @@ async fn run_tool<B: Backend>(
             Err(text) => return Ok(ToolOutput { text, is_error: true, audit: AuditMode::RedactArgs }),
         }
     }
-    let a = Args(map);
+    let a = Args { map, found };
     let res = match name {
-        "request_session" | "reply_session" | "session_messages" | "subscribe_channel" | "channel_updates" => super::communication::call(st, caller, name, args).await,
+        "request_session" | "reply_session" | "session_messages" | "subscribe_channel" | "channel_updates" => super::communication::call(st, caller, name, args, found).await,
         "whoami" => whoami(st, caller),
         "list_channels" => list_channels(st, caller),
         "list_sessions" => list_sessions(st, caller, &a),
@@ -860,7 +887,7 @@ async fn run_tool<B: Backend>(
         "panel_open" | "panel_update" | "panel_close" | "list_panels" | "wait_for_panel_event" | "panel_event" => panel_tool(st, caller, name, map).await,
         "note_list" | "note_read" | "note_write" | "note_append" | "note_open" => note_tool(st, caller, name, map),
         "list_schedules" | "propose_schedule" | "set_reminder" | "pause_schedule" | "delete_schedule" => schedule_tool(st, caller, name, map),
-        "post_question" | "list_questions" | "withdraw_question" | "record_answer" | "update_question_follow_through" => question_tool(st, caller, name, map).await,
+        "post_question" | "list_questions" | "withdraw_question" | "record_answer" | "update_question_follow_through" => question_tool(st, caller, name, &a).await,
         "post_card" | "list_cards" | "update_card" | "withdraw_card" | "post_pr" | "withdraw_pr" => pr_tool(st, caller, name, map),
         _ => return Err(()),
     };
@@ -871,8 +898,8 @@ async fn run_tool<B: Backend>(
 }
 
 /// `antigravity-messaging` (src/agy_switch.rs): an automated message may go to a session of `kind`.
-pub(super) fn check_antigravity<B: Backend>(st: &McpState<B>, kind: SessionKind) -> Result<(), String> {
-    if crate::agy_switch::blocks(st.backend.antigravity_messaging(), kind) { Err(crate::agy_switch::REFUSAL.into()) } else { Ok(()) }
+pub(super) fn check_antigravity<B: Backend>(st: &McpState<B>, kind: SessionKind) -> Result<(), Refusal> {
+    if crate::agy_switch::blocks(st.backend.antigravity_messaging(), kind) { Err(crate::agy_switch::refusal()) } else { Ok(()) }
 }
 
 pub(super) fn caller_session<B: Backend>(st: &McpState<B>, caller: SessionId) -> Result<SessionInfo, String> {
@@ -930,7 +957,7 @@ fn schedule_tool<B: Backend>(st: &McpState<B>, caller: SessionId, name: &str, ar
 
 /// Questions for the human (src/questions.rs). All writes, including progress reports, share the post
 /// rate limit, so a loop can't flood the human with questions.
-async fn question_tool<B: Backend>(st: &McpState<B>, caller: SessionId, name: &str, args: &Map<String, Value>) -> TResult {
+async fn question_tool<B: Backend>(st: &McpState<B>, caller: SessionId, name: &str, a: &Args<'_>) -> TResult {
     caller_session(st, caller)?;
     if name != "list_questions" {
         if let Err(wait_s) = st.edit_guard(|g| g.posts.check_and_record(
@@ -939,8 +966,8 @@ async fn question_tool<B: Backend>(st: &McpState<B>, caller: SessionId, name: &s
             return Err(format!("rate limit: at most {} questions, answers, note writes or posts per minute; try again in {wait_s}s", st.limits.post_per_window));
         }
     }
-    st.backend.question_tool(caller, name, Value::Object(args.clone())).await
-        .map(|v| pretty(&v)).map_err(|e| format!("{e:#}"))
+    st.backend.question_tool(caller, name, Value::Object(a.map.clone())).await
+        .map(|v| pretty(&v)).map_err(|e| a.found.error(&e))
 }
 
 /// Pull requests for the human to merge (src/prs.rs). Posting and withdrawing share the post
@@ -1335,16 +1362,26 @@ fn agent_args(kind: SessionKind, a: &Args<'_>) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
+/// `out`, with a `warning` if the message went on the last hop, so the caller doesn't wait for one
+/// back (`guard::dead_end_warning`).
+fn with_dead_end(mut out: Value, who: &str, session: Option<SessionId>, route: crate::agents::Route, lead: bool) -> Value {
+    if let Some(warning) = guard::dead_end_warning(who, session, route, lead) {
+        out["warning"] = json!(warning);
+    }
+    out
+}
+
 async fn spawn_session<B: Backend>(st: &McpState<B>, caller: SessionId, a: &Args<'_>) -> TResult {
     let kind_s = a.req_str("kind")?;
     let kind = SessionKind::parse(kind_s)
         .ok_or_else(|| format!("unknown kind `{kind_s}` (expected claude, codex, antigravity or shell)"))?;
+    a.found.receiver(Receiver::Start(kind));
     let prompt = a
         .str("prompt")?
         .map(clean_text)
         .filter(|p| !p.trim().is_empty());
     // An agent starts no Antigravity session while `antigravity-messaging` is off, prompt or not.
-    check_antigravity(st, kind)?;
+    check_antigravity(st, kind).map_err(|no| a.found.refused(no))?;
     let name = a
         .str("name")?
         .filter(|n| !n.trim().is_empty())
@@ -1380,7 +1417,7 @@ async fn spawn_session<B: Backend>(st: &McpState<B>, caller: SessionId, a: &Args
     // One route for the check and the child's provenance: a lead flag changed meanwhile can't
     // start a child the check didn't pass. The child starts at that hop: no deeper than a message.
     let route = caller_route(st, caller);
-    guard::check_session_route(kind, route.origin, route.hop, st.backend.hop_sender(route).as_deref())?;
+    guard::check_session_route(kind, route.origin, route.hop, st.backend.hop_sender(route).as_deref()).map_err(|no| a.found.refused(no))?;
     let me = caller_session(st, caller)?;
     let target_channel = match new_channel {
         Some(_) => None,
@@ -1390,7 +1427,7 @@ async fn spawn_session<B: Backend>(st: &McpState<B>, caller: SessionId, a: &Args
     // existing channel there as for a new one; a sharing rule alone is not enough. A new
     // channel without a `workspace` goes in the caller's channel's workspace.
     let new_ws = match new_channel {
-        Some(m) => match Args(m).str("workspace")? {
+        Some(m) => match (Args { map: m, found: a.found }).str("workspace")? {
             Some(name) if name.trim().is_empty() => {
                 return Err("new_channel.workspace is blank: name a workspace, or leave it out for your own".into());
             }
@@ -1453,7 +1490,7 @@ async fn spawn_session<B: Backend>(st: &McpState<B>, caller: SessionId, a: &Args
     };
 
     let (channel, created) = if let Some(nc) = new_channel {
-        let nc = Args(nc);
+        let nc = Args { map: nc, found: a.found };
         let parsed = (|| -> Result<CreateChannel, String> {
             // Blank or missing: auto-named from the agent's title / prompt.
             let ch_name = nc
@@ -1546,7 +1583,7 @@ async fn spawn_session<B: Backend>(st: &McpState<B>, caller: SessionId, a: &Args
         Err(e) => {
             refund();
             // Don't leave an empty channel/worktree behind for a failed spawn.
-            let mut msg = format!("spawn failed: {e:#}");
+            let mut msg = format!("spawn failed: {}", a.found.error(&e));
             if created {
                 if let Err(e2) = st.backend.archive_channel(channel.id, true).await {
                     msg.push_str(&format!(
@@ -1567,12 +1604,17 @@ async fn spawn_session<B: Backend>(st: &McpState<B>, caller: SessionId, a: &Args
     // The spawn's prompt may have named an auto-named channel: report it as it is now.
     let channel = st.backend.channel(channel.id).unwrap_or(channel);
     let ws = st.backend.workspace(channel.workspace_id);
-    Ok(pretty(&json!({
+    let out = json!({
         "session": session_json(&info, caller),
         "channel": channel_json(&channel, ws.as_ref()),
         "channel_created": created,
         "next": format!("Use wait_for_state(session_id={}) to wait until it finishes or needs help.", info.id),
-    })))
+    });
+    // A shell sends nothing by itself.
+    if kind == SessionKind::Shell {
+        return Ok(pretty(&out));
+    }
+    Ok(pretty(&with_dead_end(out, &format!("session {}", info.id), Some(info.id), route, false)))
 }
 
 async fn send_message<B: Backend>(st: &McpState<B>, caller: SessionId, a: &Args<'_>) -> TResult {
@@ -1596,7 +1638,8 @@ async fn send_message<B: Backend>(st: &McpState<B>, caller: SessionId, a: &Args<
         ));
     }
     let info = reachable_session(st, caller, target)?;
-    check_antigravity(st, info.kind)?;
+    a.found.receiver(Receiver::Session(target));
+    check_antigravity(st, info.kind).map_err(|no| a.found.refused(no))?;
     // The run these checks are about: a message kept for a later turn is for this run only.
     let run = st.backend.session_run(target);
     super::communication::check(st, caller, &info, false)?;
@@ -1610,7 +1653,7 @@ async fn send_message<B: Backend>(st: &McpState<B>, caller: SessionId, a: &Args<
     }
     // One route for the checks and the message (quiet or typed in).
     let route = caller_route(st, caller);
-    guard::check_session_route(info.kind, route.origin, route.hop, st.backend.hop_sender(route).as_deref())?;
+    guard::check_session_route(info.kind, route.origin, route.hop, st.backend.hop_sender(route).as_deref()).map_err(|no| a.found.refused(no))?;
     let mut width = None;
     if let (Some(me), Some(ch)) = (
         st.backend.session(caller),
@@ -1633,9 +1676,9 @@ async fn send_message<B: Backend>(st: &McpState<B>, caller: SessionId, a: &Args<
         return Err(format!("session {target} has exited"));
     }
     if !wake {
-        crate::quiet::check_receiver(info.kind, &format!("session {target}"))?;
+        crate::quiet::check_receiver(info.kind, &format!("session {target}")).map_err(|no| a.found.refused(no))?;
         crate::quiet::check_text(&text)?;
-        crate::quiet::check_quiet_origin(route.origin)?;
+        crate::quiet::check_quiet_origin(route.origin).map_err(|no| a.found.refused(no))?;
         if let Err(wait_s) = st.edit_guard(|g| g.sends.check_and_record(
             caller, now_ms(), st.limits.send_per_window, st.limits.send_window_ms,
         ))? {
@@ -1647,10 +1690,10 @@ async fn send_message<B: Backend>(st: &McpState<B>, caller: SessionId, a: &Args<
         let from = crate::agents::sender_label(st.backend.agents().iter().find(|b| b.session_id == Some(caller)), caller);
         let bind = run.zip(width).map(|(run, width)| crate::quiet::Bind { run, width });
         return match st.backend.session_quiet(&info, from, Some(caller), route, text, bind) {
-            Ok(v) => Ok(pretty(&v)),
+            Ok(v) => Ok(pretty(&with_dead_end(v, &format!("session {target}"), Some(target), route, false))),
             Err(e) => {
                 if let Err(error) = st.edit_guard(|g| g.sends.refund(caller)) { tracing::warn!("{error}"); }
-                Err(format!("{e:#}"))
+                Err(a.found.error(&e))
             }
         };
     }
@@ -1704,18 +1747,22 @@ async fn send_message<B: Backend>(st: &McpState<B>, caller: SessionId, a: &Args<
                     };
                 }) { tracing::warn!("{error}"); }
             }
-            return Err(format!("send failed: {e:#}"));
+            return Err(format!("send failed: {}", a.found.error(&e)));
         }
     };
     if !out.delivered {
         if let Err(error) = st.edit_guard(|g| g.note_queued(target, out.queued)) { tracing::warn!("{error}"); }
     }
-    Ok(pretty(&json!({
+    let sent = json!({
         "session_id": target,
         "delivered": out.delivered,
         "queued": out.queued,
         "sent_at_ms": now,
-    })))
+    });
+    if info.kind == SessionKind::Shell {
+        return Ok(pretty(&sent));
+    }
+    Ok(pretty(&with_dead_end(sent, &format!("session {target}"), Some(target), route, false)))
 }
 
 fn read_screen<B: Backend>(st: &McpState<B>, caller: SessionId, a: &Args<'_>) -> TResult {
@@ -1876,7 +1923,7 @@ struct AgentSend {
 /// The checks before any message to a named agent: the name, size and text rules, the
 /// permission width over the agent's tabs, the origin rule, hop limit and daily cap, then the
 /// rate limit. Policy refusals are kept for the sidebar's message log.
-fn agent_send<B: Backend>(st: &McpState<B>, caller: SessionId, name: &str, text: &str, wake: bool) -> Result<AgentSend, String> {
+fn agent_send<B: Backend>(st: &McpState<B>, caller: SessionId, name: &str, text: &str, wake: bool, found: &Found) -> Result<AgentSend, String> {
     let agent = st
         .backend
         .agents()
@@ -1889,6 +1936,7 @@ fn agent_send<B: Backend>(st: &McpState<B>, caller: SessionId, name: &str, text:
                 if names.is_empty() { "there are none; the human creates them with `muster agent new`".to_string() } else { format!("agents: {}", names.join(", ")) }
             )
         })?;
+    found.receiver(Receiver::agent(&agent));
     if agent.session_id == Some(caller) {
         return Err("you cannot ask yourself".into());
     }
@@ -1907,16 +1955,16 @@ fn agent_send<B: Backend>(st: &McpState<B>, caller: SessionId, name: &str, text:
     let from = crate::agents::sender_label(st.backend.agents().iter().find(|b| b.session_id == Some(caller)), caller);
     let prov = caller_prov(st, caller);
     // Policy refusals (permissions, origin, hops, cap) are kept for the sidebar's message log.
-    let refused = |why: String| {
+    let refused = |no: Refused| {
         let proposed = crate::agents::proposed_route(prov, None);
         st.backend
-            .agent_refused(crate::agents::message_record(&agent, &from, Some(caller), proposed, &text), &why);
-        why
+            .agent_refused(crate::agents::message_record(&agent, &from, Some(caller), proposed, &text), &no.0);
+        found.refused(no)
     };
     // `antigravity-messaging`, for either kind it may reach (`agents::reach_kinds`).
     let session = agent.session_id.and_then(|s| st.backend.session(s));
     for kind in crate::agents::reach_kinds(&agent, session.as_ref()) {
-        check_antigravity(st, kind).map_err(refused)?;
+        check_antigravity(st, kind).map_err(|no| refused(no.into()))?;
     }
     // The widest profile the message could reach: the agent session's current tab and the agent's
     // own tab (what its next restart gets), else the profile its tab will get.
@@ -1926,15 +1974,15 @@ fn agent_send<B: Backend>(st: &McpState<B>, caller: SessionId, name: &str, text:
     // Checked for the kind it is saved as and, after a switch not yet applied, the kind its tab
     // still runs (`agents::reach_kinds`): the message may reach either.
     for kind in crate::agents::reach_kinds(&agent, session.as_ref()) {
-        check_perms_not_wider(st, &me, &perms, kind, &format!("agent {}'s tab", agent.name)).map_err(refused)?;
+        check_perms_not_wider(st, &me, &perms, kind, &format!("agent {}'s tab", agent.name)).map_err(|why| refused(why.into()))?;
     }
     let proposed = crate::agents::outgoing(prov);
     let recent = st
         .backend
         .daily_cap_usage_for(agent.id, now_ms() - guard::AGENT_CAP_WINDOW_MS, proposed.reply_to).map_err(|e| e.to_string())?;
-    let route = crate::agents::route(&agent, prov, None, recent, st.backend.hop_sender(proposed).as_deref()).map_err(refused)?;
+    let route = crate::agents::route(&agent, prov, None, recent, st.backend.hop_sender(proposed).as_deref()).map_err(|no| refused(no.into()))?;
     if !wake {
-        crate::quiet::check_quiet_origin(route.origin)?;
+        crate::quiet::check_quiet_origin(route.origin).map_err(|no| found.refused(no))?;
     }
     reserve_send(st, caller)?;
     let out = crate::agents::Outgoing {
@@ -1959,7 +2007,7 @@ async fn ask_agent<B: Backend>(st: &McpState<B>, caller: SessionId, a: &Args<'_>
         .int("timeout_seconds")?
         .unwrap_or(AGENT_ASK_DEFAULT_S)
         .clamp(1, st.limits.wait_max_s as i64) as u64;
-    let AgentSend { agent, out, .. } = agent_send(st, caller, name, text, true)?;
+    let AgentSend { agent, out, .. } = agent_send(st, caller, name, text, true, a.found)?;
     let route = out.route;
     // A reply that comes before this ask starts waiting below still goes to it.
     let asking = st.backend.agent_asking(agent.id, caller);
@@ -1969,7 +2017,7 @@ async fn ask_agent<B: Backend>(st: &McpState<B>, caller: SessionId, a: &Args<'_>
             if e.downcast_ref::<crate::inject::DeliveryPending>().is_none() {
                 if let Err(error) = st.edit_guard(|g| g.sends.refund(caller)) { tracing::warn!("{error}"); }
             }
-            return Err(format!("could not deliver to agent {}: {e:#}", agent.name));
+            return Err(format!("could not deliver to agent {}: {}", agent.name, a.found.error(&e)));
         }
     };
     if let Err(error) = st.edit_guard(|g| {
@@ -1994,7 +2042,8 @@ async fn ask_agent<B: Backend>(st: &McpState<B>, caller: SessionId, a: &Args<'_>
     let tail = (verdict == crate::agents::AskVerdict::Unattributed)
         .then(|| st.backend.recent_output(d.session_id, AGENT_FALLBACK_LINES))
         .flatten();
-    Ok(pretty(&crate::agents::ask_result(&agent.name, &d, route, &info, &verdict, waited_ms, tail)))
+    let out = crate::agents::ask_result(&agent.name, &d, route, &info, &verdict, waited_ms, tail);
+    Ok(pretty(&with_dead_end(out, &agent.name, Some(d.session_id), route, crate::agents::is_lead(&agent))))
 }
 
 /// `tell_agent`: an agent message nobody waits for. wake=true delivers it as `ask_agent` does,
@@ -2009,16 +2058,17 @@ async fn tell_agent<B: Backend>(st: &McpState<B>, caller: SessionId, a: &Args<'_
     if !wake {
         // Refused before the rate limit's slot is taken.
         if let Some(agent) = st.backend.agents().into_iter().find(|b| b.name.eq_ignore_ascii_case(name.trim())) {
-            check_antigravity(st, agent.kind)?;
-            crate::quiet::check_receiver(agent.kind, &agent.name)?;
+            a.found.receiver(Receiver::agent(&agent));
+            check_antigravity(st, agent.kind).map_err(|no| a.found.refused(no))?;
+            crate::quiet::check_receiver(agent.kind, &agent.name).map_err(|no| a.found.refused(no))?;
         }
         crate::quiet::check_text(&clean_text(text))?;
     }
-    let AgentSend { agent, out, width } = agent_send(st, caller, name, text, wake)?;
+    let AgentSend { agent, out, width } = agent_send(st, caller, name, text, wake, a.found)?;
     let route = out.route;
     if !wake {
         return match st.backend.agent_quiet(out, width).await {
-            Ok(q) => Ok(pretty(&json!({
+            Ok(q) => Ok(pretty(&with_dead_end(json!({
                 "agent": agent.name,
                 "msg_id": q.msg_id,
                 "wake": false,
@@ -2028,10 +2078,10 @@ async fn tell_agent<B: Backend>(st: &McpState<B>, caller: SessionId, a: &Args<'_
                 "hop": route.hop,
                 "sent_at_ms": q.sent_at_ms,
                 "note": format!("{} sees this at the start of its next turn that can take it; it was not woken", agent.name),
-            }))),
+            }), &agent.name, q.session_id, route, crate::agents::is_lead(&agent)))),
             Err(e) => {
                 if let Err(error) = st.edit_guard(|g| g.sends.refund(caller)) { tracing::warn!("{error}"); }
-                Err(format!("could not keep the message for agent {}: {e:#}", agent.name))
+                Err(format!("could not keep the message for agent {}: {}", agent.name, a.found.error(&e)))
             }
         };
     }
@@ -2041,7 +2091,7 @@ async fn tell_agent<B: Backend>(st: &McpState<B>, caller: SessionId, a: &Args<'_
             if e.downcast_ref::<crate::inject::DeliveryPending>().is_none() {
                 if let Err(error) = st.edit_guard(|g| g.sends.refund(caller)) { tracing::warn!("{error}"); }
             }
-            return Err(format!("could not deliver to agent {}: {e:#}", agent.name));
+            return Err(format!("could not deliver to agent {}: {}", agent.name, a.found.error(&e)));
         }
     };
     if let Err(error) = st.edit_guard(|g| {
@@ -2054,7 +2104,7 @@ async fn tell_agent<B: Backend>(st: &McpState<B>, caller: SessionId, a: &Args<'_
         (_, _, true) => format!("typed into {}'s input", agent.name),
         _ => format!("queued for {}: typed in when its current turn ends", agent.name),
     };
-    Ok(pretty(&json!({
+    Ok(pretty(&with_dead_end(json!({
         "agent": agent.name,
         "msg_id": d.msg_id,
         "wake": true,
@@ -2066,7 +2116,7 @@ async fn tell_agent<B: Backend>(st: &McpState<B>, caller: SessionId, a: &Args<'_
         "hop": route.hop,
         "sent_at_ms": d.sent_at_ms,
         "note": note,
-    })))
+    }), &agent.name, Some(d.session_id), route, crate::agents::is_lead(&agent))))
 }
 
 /// The caller (a named agent) answers a message it received, after the turn that received it
@@ -2296,7 +2346,7 @@ mod tests {
     #[test]
     fn args_are_lenient_about_numeric_strings() {
         let m = json!({"session_id": "7", "lines": 5.0, "x": null, "b": "true"});
-        let a = Args(m.as_object().unwrap());
+        let a = Args { map: m.as_object().unwrap(), found: &Found::default() };
         assert_eq!(a.session_id("session_id").unwrap(), 7);
         assert_eq!(a.int("lines").unwrap(), Some(5));
         assert_eq!(a.int("x").unwrap(), None);

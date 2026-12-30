@@ -1,5 +1,7 @@
 //! Durable, explicitly correlated session conversations and pull-based channel subscriptions.
 use super::{McpState, backend::Backend, tools::*};
+use crate::agents::Refused;
+use crate::blocked::Receiver;
 use crate::model::*;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -91,16 +93,16 @@ fn message_check<B: Backend>(
     st: &McpState<B>,
     caller: SessionId,
     s: &SessionInfo,
-) -> Result<(), String> {
+) -> Result<(), Refused> {
     check(st, caller, s, false)?;
     if caller == s.id {
-        return Err("cannot message yourself".into());
+        return Err("cannot message yourself".to_string().into());
     }
     if s.state == AgentState::Exited {
-        return Err("session has exited".into());
+        return Err("session has exited".to_string().into());
     }
     if s.kind == SessionKind::Shell && !st.limits.allow_shell {
-        return Err("shell messaging is disabled".into());
+        return Err("shell messaging is disabled".to_string().into());
     }
     check_antigravity(st, s.kind)?;
     if st
@@ -109,20 +111,21 @@ fn message_check<B: Backend>(
         .iter()
         .any(|a| a.session_id == Some(s.id))
     {
-        return Err("use ask_agent for this named agent".into());
+        return Err("use ask_agent for this named agent".to_string().into());
     }
     super::guard::check_claude_origin(s.kind, caller_origin(st, caller).0)?;
     check_not_more_permissive(
         st,
         &caller_session(st, caller)?,
-        &st.backend.channel(s.channel_id).ok_or("channel missing")?,
+        &st.backend.channel(s.channel_id).ok_or_else(|| "channel missing".to_string())?,
         s.kind,
-    )
+    )?;
+    Ok(())
 }
 pub fn reachability<B: Backend>(st: &McpState<B>, caller: SessionId, s: &SessionInfo) -> Value {
     let msg = message_check(st, caller, s);
     let read = check(st, caller, s, true);
-    json!({"can_message":msg.is_ok(), "message_reason":msg.err(), "can_read_output":read.is_ok(), "read_output_reason":read.err()})
+    json!({"can_message":msg.is_ok(), "message_reason":msg.err().map(|no| no.0), "can_read_output":read.is_ok(), "read_output_reason":read.err()})
 }
 pub fn definitions() -> Vec<Value> {
     let schema = |properties: Value, required: &[&str]| json!({"type":"object", "properties":properties,"required":required,"additionalProperties":false});
@@ -212,18 +215,23 @@ pub fn message_json<B: Backend>(st: &McpState<B>, m: &Message) -> Value {
     v["status"] = json!(status);
     v
 }
-pub async fn call<B: Backend>(
+pub(super) async fn call<B: Backend>(
     st: &McpState<B>,
     caller: SessionId,
     name: &str,
     a: &Value,
+    found: &Found,
 ) -> Result<String, String> {
     caller_session(st, caller)?;
     match name {
         "request_session" => {
             let to = u32::try_from(unsigned(a, "session_id")?).map_err(|_| "invalid session_id")?;
             let target = st.backend.session(to).ok_or("session missing")?;
-            message_check(st, caller, &target)?;
+            message_check(st, caller, &target).map_err(|no| {
+                found.receiver(Receiver::Session(to));
+                found.refused(no)
+            })?;
+            found.receiver(Receiver::Session(to));
             let text = text_arg(a)?;
             let timeout = a
                 .get("timeout_seconds")

@@ -20,7 +20,7 @@
 //!   message log, with a desktop notification when the human asked.
 //!
 //! Each answer travels one hop beyond its question. Explicit replies retain both chains'
-//! origin checks. At hop nine the carrier is a quiet, unanswerable end-of-chain note.
+//! origin checks. Past the hop limit the carrier is a quiet, unanswerable end-of-chain note.
 //! An attributed final message is returned by a waiting ask or offered to its sender as a
 //! quiet note. The log holds the full text even for senders without quiet delivery. The
 //! final message and the one explicit reply settle separately and survive restart (`resume`).
@@ -35,6 +35,7 @@ use serde_json::{Value, json};
 
 use crate::agents::{self, Agent, AgentMessage, MsgStatus, Origin, Prov, Route, Source};
 use crate::hub::Hub;
+use crate::mcp::guard::{Hop, Limit, Refusal};
 use crate::model::*;
 
 /// Disposition of the turn's final message, independent of its explicit `reply`.
@@ -98,6 +99,20 @@ pub struct Answer {
     /// asker gets it at the start of its next turn, as a quiet message, instead of a new turn.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub quiet: bool,
+    /// An end-of-chain note: past the last hop its origin allowed when it was given, so it is
+    /// `quiet` whatever the replier asked for (`quiet::Carrier::terminal`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub terminal: bool,
+    /// A `terminal` one that was sent to wake the asker. The human is told that it didn't.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub wake_lost: bool,
+}
+
+impl Answer {
+    /// Did it reach whoever asked, or what they read?
+    pub fn got_through(&self) -> bool {
+        matches!(self.status, AnswerStatus::Returned | AnswerStatus::Delivered | AnswerStatus::Shown)
+    }
 }
 
 /// The longest a reply waits for an ask that is (or is about to be) waiting for its message to
@@ -248,7 +263,7 @@ pub fn answer_origins(m: &AgentMessage, now: Option<Prov>, lead: bool) -> Vec<Or
 /// question's own turn (one hop on): otherwise it goes the guarded way, as a new message.
 fn returnable(m: &AgentMessage, a: &Answer) -> bool {
     // A lead's reply to scheduled work it was asked in is that work passed on (`Origin::lifted`).
-    !(m.from_session.is_some() && crate::quiet::end_of_chain(a.hop))
+    !(m.from_session.is_some() && a.terminal)
         && a.origins.iter().all(|o| *o == m.origin || *o == m.origin.lifted())
         && a.hop <= m.hop.saturating_add(1) // also check routes saved by older backends
 }
@@ -323,7 +338,7 @@ pub fn delivered_text(m: &AgentMessage, a: &Answer) -> String {
         })
         .unwrap_or_default();
     let quote = if quote.is_empty() { String::new() } else { format!(" (\"{quote}\")") };
-    if a.quiet && crate::quiet::end_of_chain(a.hop) {
+    if a.terminal {
         return format!("Late reply to your message {}{quote} (end of chain):\n{}", m.id, crate::quiet::answer_body(&a.text, m.id));
     }
     format!("Late reply to your message {}{quote}:\n{}", m.id, a.text)
@@ -353,7 +368,7 @@ pub async fn reply(hub: &Arc<Hub>, caller: SessionId, msg_id: i64, text: String,
         .ok_or_else(|| anyhow::anyhow!(
             "no message {msg_id} was delivered to you (its id is on its [muster msg <id> …] line)"
         ))?;
-    if m.quiet && crate::quiet::end_of_chain(m.hop) {
+    if m.terminal {
         anyhow::bail!("message {msg_id} is an end-of-chain note and cannot be answered with reply");
     }
     if m.answer.is_some() {
@@ -380,7 +395,7 @@ pub async fn reply(hub: &Arc<Hub>, caller: SessionId, msg_id: i64, text: String,
     let lead = agents::is_lead(&me);
     let route = answer_route(&m, now, lead);
     let origins = answer_origins(&m, now, lead);
-    let terminal = crate::quiet::end_of_chain(route.hop);
+    let terminal = crate::quiet::end_of_chain(route.origin, route.hop);
     // Lead work can't wait for a later turn (only a lead turn could show it): a quiet reply that
     // would wait for one is refused before it is stored, so the message's one reply is still
     // there for wake=true. One shown in the message log (the human or a schedule asked) or that
@@ -388,9 +403,10 @@ pub async fn reply(hub: &Arc<Hub>, caller: SessionId, msg_id: i64, text: String,
     // is rare and is refused too: the retry with wake=true still reaches the ask.
     if !wake && !terminal
         && matches!(asker(hub, &m), Asker::Agent(_) | Asker::Session(_))
-        && let Err(e) = crate::quiet::check_quiet_origin(route.origin)
+        && let Err(no) = crate::quiet::check_quiet_origin(route.origin)
     {
-        anyhow::bail!(e);
+        crate::blocked::reply_refused(hub, caller, &m, &no).await;
+        return Err(no.into());
     }
     // Kept for a later turn, it carries one origin to check when that turn takes it: a reply
     // rooted in two kinds of unattended work goes the waking way, checked against both now.
@@ -413,9 +429,12 @@ pub async fn reply(hub: &Arc<Hub>, caller: SessionId, msg_id: i64, text: String,
         msg: None,
         session: None,
         quiet: !wake || terminal,
+        terminal,
+        wake_lost: wake && terminal,
     };
     keep(hub, msg_id, &answer)?;
-    // In its own task, so a caller that goes away doesn't leave it half delivered.
+    // In its own task, so a caller that goes away doesn't leave it half delivered, or the human
+    // unaware that the hop limit stopped it (`finish`).
     let h = hub.clone();
     let returnable = returnable(&m, &answer);
     let done = tokio::spawn(async move {
@@ -465,7 +484,7 @@ fn result_json(msg_id: i64, a: &Answer) -> Value {
     json!({
         "msg_id": msg_id,
         "status": a.status,
-        "delivered": matches!(a.status, AnswerStatus::Returned | AnswerStatus::Delivered | AnswerStatus::Shown),
+        "delivered": a.got_through(),
         "note": a.note,
         "delivered_as": a.msg,
         "session_id": a.session,
@@ -475,72 +494,90 @@ fn result_json(msg_id: i64, a: &Answer) -> Value {
 }
 
 /// Deliver message `msg_id`'s pending late reply to its asker, unless something took it already.
-/// Returns the reply as it stands afterwards.
+/// Returns the reply as it stands afterwards. The ledger of blocked work hears here how it ended,
+/// so that never depends on who called, or on whether they are still there.
 pub async fn finish(hub: &Arc<Hub>, msg_id: i64) -> anyhow::Result<Answer> {
     let claimed = hub.store().update_agent_answer(msg_id, &[AnswerStatus::Pending], |a| a.status = AnswerStatus::Delivering)?;
-    let Some((_, a)) = claimed else {
-        return current(hub, msg_id).ok_or_else(|| anyhow::anyhow!("message {msg_id} is gone"));
-    };
     let m = hub.store().agent_message(msg_id)?.ok_or_else(|| anyhow::anyhow!("message {msg_id} is gone"))?;
+    let Some((_, mut a)) = claimed else {
+        let a = m.answer.clone().ok_or_else(|| anyhow::anyhow!("message {msg_id} is gone"))?;
+        if a.status == AnswerStatus::Returned { crate::blocked::reply_taken(hub, &m, &a).await }
+        return Ok(a);
+    };
     let card = hub.store().card_source(msg_id)?;
-    let done = if let Some(source) = &card {
-        let mut a = a;
+    let limit = if let Some(source) = &card {
         a.status = AnswerStatus::Returned;
         a.note = Some(crate::card_writer::receipt(hub, source, msg_id, a.at)?);
-        a
-    } else { deliver(hub, &m, a).await };
-    hub.store().update_agent_answer(msg_id, &[AnswerStatus::Delivering], |x| *x = done.clone())?;
+        None
+    } else { deliver(hub, &m, &mut a).await };
+    crate::blocked::reply_ended(hub, &m, &a, limit).await?;
     agents::publish_message(hub, msg_id);
     if card.is_some() {
         hub.card_work.notify_one();
-    } else if done.status == AnswerStatus::Returned {
+    } else if a.status == AnswerStatus::Returned {
         // Taken by a schedule run after it stopped waiting: its note and its history line.
         crate::schedules::on_reply(hub, msg_id);
     }
-    Ok(done)
+    Ok(a)
 }
 
-/// Deliver `a` (a reply to `m`) to whoever asked `m`: the reply with its final status.
-async fn deliver(hub: &Arc<Hub>, m: &AgentMessage, mut a: Answer) -> Answer {
+/// `no` kept `a` from `to`: say so on it, and return the limit that did it. An end-of-chain answer can
+/// only go as a quiet note. When that is all that is in the way, the hop limit is the reason: one hop
+/// earlier the answer would have gone as a message.
+fn refused(a: &mut Answer, to: &str, agents::Refused(why, limit): agents::Refused) -> Option<Limit> {
+    a.status = AnswerStatus::Refused;
+    if !a.terminal || !matches!(limit, Some(Limit::LeadWait | Limit::Waiting)) {
+        a.note = Some(format!("not delivered to {to}: {why}"));
+        return limit;
+    }
+    // wake=true can't help here.
+    let why = [". Send it with wake=true", "; send with wake=true"].iter().fold(why.as_str(), |w, advice| w.split(advice).next().unwrap_or(w));
+    let hop = Hop { origin: a.origin, hop: a.hop };
+    a.note = Some(format!("not delivered to {to}: {} It can only go as a quiet end-of-chain note, and {why}. The answer is in the message log.",
+        crate::mcp::guard::too_deep(hop)));
+    Some(Limit::Hop(hop))
+}
+
+/// Deliver `a` (a reply to `m`) to whoever asked `m`, and give it its final status. Returns the limit
+/// that stopped it, if one did.
+async fn deliver(hub: &Arc<Hub>, m: &AgentMessage, a: &mut Answer) -> Option<Limit> {
     let from = replier_name(hub, m);
-    let terminal = a.quiet && crate::quiet::end_of_chain(a.hop);
-    let carrier = crate::quiet::Carrier::Reply(m.id);
-    let guard_hop = if a.quiet { carrier.guard_hop(a.hop) } else { a.hop };
+    let carrier = crate::quiet::Carrier::Reply { to: m.id, terminal: a.terminal };
+    let guard_hop = if a.quiet { carrier.guard_hop(a.origin, a.hop) } else { a.hop };
     let set = |a: &mut Answer, status: AnswerStatus, note: String| {
         a.status = status;
-        a.note = Some(if terminal && status == AnswerStatus::Delivered {
+        a.note = Some(if a.terminal && status == AnswerStatus::Delivered {
             format!("delivered as an end-of-chain note: {note}")
         } else { note });
     };
     match asker(hub, m) {
         // A schedule run's message whose turn left no final message: the reply is the run's, as
         // it would have been had the run still waited (`status`), under the same rule.
-        Asker::Log { human: false } if crate::schedules::is_run_sender(&m.from) && m.reply.is_none() && returnable(m, &a) => {
-            set(&mut a, AnswerStatus::Returned, "taken as the reply of its schedule's run".into());
+        Asker::Log { human: false } if crate::schedules::is_run_sender(&m.from) && m.reply.is_none() && returnable(m, a) => {
+            set(a, AnswerStatus::Returned, "taken as the reply of its schedule's run".into());
         }
         Asker::Log { human } => {
             let who = if human { "the human".to_string() } else { m.from.clone() };
-            set(&mut a, AnswerStatus::Shown, format!("{who} asked: shown in the sidebar's message log"));
+            set(a, AnswerStatus::Shown, format!("{who} asked: shown in the sidebar's message log"));
             if human {
                 let first = a.text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
                 crate::notify::alert(&format!("{from} replied to message {}", m.id), first);
             }
         }
-        Asker::Gone(why) => set(&mut a, AnswerStatus::Undelivered, format!("not delivered: {why}")),
+        Asker::Gone(why) => set(a, AnswerStatus::Undelivered, format!("not delivered: {why}")),
         Asker::Agent(to) if to.id == m.to_agent => {
-            set(&mut a, AnswerStatus::Undelivered, "not delivered: an agent can't message itself".into());
+            set(a, AnswerStatus::Undelivered, "not delivered: an agent can't message itself".into());
         }
         Asker::Agent(to) => {
-            let text = delivered_text(m, &a);
+            let text = delivered_text(m, a);
             // The route carries one origin: the asker must accept every one the reply is rooted in.
-            if let Some(why) = a.origins.iter().find_map(|o| {
+            if let Some(no) = a.origins.iter().find_map(|o| {
                 crate::mcp::guard::check_agent_delivery(&to.name, &to.accepts_origins, *o, guard_hop, Default::default(), Some(&m.from)).err()
             }) {
                 let route = Route { origin: a.origin, hop: a.hop, reply_to: Some(m.id) };
                 let sender = hub.agents().by_id(m.to_agent).and_then(|r| r.session_id).unwrap_or(a.from_session);
-                agents::record_refused(hub, &agents::message_record(&to, &from, Some(sender), route, &text), &why);
-                set(&mut a, AnswerStatus::Refused, format!("not delivered to {}: {why}", to.name));
-                return a;
+                agents::record_refused(hub, &agents::message_record(&to, &from, Some(sender), route, &text), &no.why);
+                return refused(a, &to.name, no.into());
             }
             let sender = hub.agents().by_id(m.to_agent).and_then(|r| r.session_id).unwrap_or(a.from_session);
             if a.quiet {
@@ -556,21 +593,20 @@ async fn deliver(hub: &Arc<Hub>, m: &AgentMessage, mut a: Answer) -> Answer {
                     route: Route { origin: a.origin, hop: a.hop, reply_to: Some(m.id) },
                 };
                 if a.origins.len() > 1 {
-                    set(&mut a, AnswerStatus::Refused, "no quiet turn can take both unattended origins of this end-of-chain note; see the message log".into());
-                    return a;
+                    return refused(a, &to.name, agents::Refused("no quiet turn can take both of its unattended origins".into(), Some(Limit::Waiting)));
                 }
                 match agents::quiet_carrier(hub, out, None, carrier).await {
                     Ok(q) => {
                         a.msg = Some(q.msg_id);
                         a.session = q.session_id;
-                        set(&mut a, AnswerStatus::Delivered, format!("waits for {}'s next turn that can take it, as message {}", to.name, q.msg_id));
+                        set(a, AnswerStatus::Delivered, format!("waits for {}'s next turn that can take it, as message {}", to.name, q.msg_id));
                     }
-                    Err(e) if e.downcast_ref::<agents::Refused>().is_some() => {
-                        set(&mut a, AnswerStatus::Refused, format!("not delivered to {}: {e:#}", to.name));
-                    }
-                    Err(e) => set(&mut a, AnswerStatus::Undelivered, format!("not delivered to {}: {e:#}", to.name)),
+                    Err(e) => match e.downcast::<agents::Refused>() {
+                        Ok(no) => return refused(a, &to.name, no),
+                        Err(e) => set(a, AnswerStatus::Undelivered, format!("not delivered to {}: {e:#}", to.name)),
+                    },
                 }
-                return a;
+                return None;
             }
             // send_checked routes one hop past this provenance: the reply's own route.
             let prov = Prov { origin: a.origin, hop: a.hop.saturating_sub(1), msg_id: Some(m.id) };
@@ -578,61 +614,65 @@ async fn deliver(hub: &Arc<Hub>, m: &AgentMessage, mut a: Answer) -> Answer {
                 Ok((d, _)) => {
                     a.msg = Some(d.msg_id);
                     a.session = Some(d.session_id);
-                    set(&mut a, AnswerStatus::Delivered, format!("delivered to {} as message {}", to.name, d.msg_id));
-                }
-                Err(e) if e.downcast_ref::<agents::Refused>().is_some() => {
-                    set(&mut a, AnswerStatus::Refused, format!("not delivered to {}: {e:#}", to.name));
+                    set(a, AnswerStatus::Delivered, format!("delivered to {} as message {}", to.name, d.msg_id));
                 }
                 Err(e) if e.downcast_ref::<crate::inject::DeliveryPending>().is_some() => {
                     a.msg = hub.store().find_answer_delivery(to.id, m.id, &from, &text).ok().flatten();
-                    set(&mut a, AnswerStatus::Delivered, format!("queued for {}; Muster is confirming its delivery", to.name));
+                    set(a, AnswerStatus::Delivered, format!("queued for {}; Muster is confirming its delivery", to.name));
                 }
-                Err(_) if hub.is_shutting_down() => interrupted(&mut a),
-                Err(e) => set(&mut a, AnswerStatus::Undelivered, format!("not delivered to {}: {e:#}", to.name)),
+                Err(e) => match e.downcast::<agents::Refused>() {
+                    Ok(no) => return refused(a, &to.name, no),
+                    Err(_) if hub.is_shutting_down() => interrupted(a),
+                    Err(e) => set(a, AnswerStatus::Undelivered, format!("not delivered to {}: {e:#}", to.name)),
+                },
             }
         }
         Asker::Session(s) => {
-            if let Err(why) = crate::agy_switch::check(hub, s.kind) {
-                set(&mut a, AnswerStatus::Refused, format!("not delivered to session {}: {why}", s.id));
-                return a;
+            let to = format!("session {}", s.id);
+            if let Err(no) = crate::agy_switch::check(hub, s.kind) {
+                return refused(a, &to, no.into());
             }
             let claude = std::iter::once(a.origin).chain(a.origins.iter().copied());
-            if let Some(why) = claude.map(|o| crate::mcp::guard::check_session_route(s.kind, o, guard_hop, Some(&m.from))).find_map(Result::err) {
-                set(&mut a, AnswerStatus::Refused, format!("not delivered to session {}: {why}", s.id));
-                return a;
+            if let Some(no) = claude.map(|o| crate::mcp::guard::check_session_route(s.kind, o, guard_hop, Some(&m.from))).find_map(Result::err) {
+                return refused(a, &to, no.into());
             }
             if a.quiet {
                 // Kept once per answered message (`quiet_messages.late_reply_to`): a resumed
                 // delivery finds the row a previous backend stored. `send_session` checks the
                 // final route (the hop limit, the plain Claude rule) and binds it to this run.
                 let route = Route { origin: a.origin, hop: a.hop, reply_to: Some(m.id) };
-                match crate::quiet::send_session(hub, &s, from.clone(), Some(a.from_session), route, delivered_text(m, &a), None, Some(m.id)) {
+                match crate::quiet::send_session(hub, &s, from.clone(), Some(a.from_session), route, delivered_text(m, a), None, carrier) {
                     Ok(_) => {
                         a.session = Some(s.id);
-                        set(&mut a, AnswerStatus::Delivered, format!("waits for session {}'s next turn that can take it", s.id));
+                        set(a, AnswerStatus::Delivered, format!("waits for session {}'s next turn that can take it", s.id));
                     }
-                    Err(e) => set(&mut a, AnswerStatus::Undelivered, format!("not delivered to session {}: {e:#}", s.id)),
+                    Err(e) => match e.downcast::<Refusal>() {
+                        // The one way it had left.
+                        Ok(no) if a.terminal => return refused(a, &to, no.into()),
+                        Ok(no) => set(a, AnswerStatus::Undelivered, format!("not delivered to {to}: {no}")),
+                        Err(e) => set(a, AnswerStatus::Undelivered, format!("not delivered to {to}: {e:#}")),
+                    },
                 }
-                return a;
+                return None;
             }
-            let text = format!("{}\n{}", reply_envelope(m.id, &from, a.origin, a.hop), delivered_text(m, &a));
+            let text = format!("{}\n{}", reply_envelope(m.id, &from, a.origin, a.hop), delivered_text(m, a));
             let source = Source::Chain(Prov { origin: a.origin, hop: a.hop, msg_id: None });
             let log_from = format!("session:{}", a.from_session);
             match crate::inject::send(hub, s.id, text, crate::inject::SendMode::Queue, log_from, source).await {
                 Ok(_) => {
                     a.session = Some(s.id);
-                    set(&mut a, AnswerStatus::Delivered, format!("typed into session {} ({})", s.id, s.name));
+                    set(a, AnswerStatus::Delivered, format!("typed into session {} ({})", s.id, s.name));
                 }
                 Err(e) if e.downcast_ref::<crate::inject::DeliveryPending>().is_some() => {
                     a.session = Some(s.id);
-                    set(&mut a, AnswerStatus::Delivered, format!("queued for session {}; Muster is confirming its delivery", s.id));
+                    set(a, AnswerStatus::Delivered, format!("queued for session {}; Muster is confirming its delivery", s.id));
                 }
-                Err(_) if hub.is_shutting_down() => interrupted(&mut a),
-                Err(e) => set(&mut a, AnswerStatus::Undelivered, format!("not delivered to session {}: {e:#}", s.id)),
+                Err(_) if hub.is_shutting_down() => interrupted(a),
+                Err(e) => set(a, AnswerStatus::Undelivered, format!("not delivered to {to}: {e:#}")),
             }
         }
     }
-    a
+    None
 }
 
 /// Settle an attributed final message. While an ask is delivering or waiting, let its status
@@ -650,7 +690,7 @@ pub(crate) async fn finish_final(hub: &Hub, id: i64) -> anyhow::Result<()> {
     // and the change from pending are one transaction, including across restart.
     let Some(reply) = &m.reply else { return Ok(()) };
     let route = agents::outgoing(Some(Prov { origin: m.origin, hop: m.hop, msg_id: Some(id) }));
-    let end = if crate::quiet::end_of_chain(route.hop) { "End of chain — " } else { "" };
+    let end = if crate::quiet::end_of_chain(route.origin, route.hop) { "End of chain — " } else { "" };
     let text = format!("{end}Answer to your message {id} (its turn's final message):\n{}", crate::quiet::answer_body(reply, id));
     let from = replier_name(hub, &m);
     let carrier = crate::quiet::Carrier::Final(id);
@@ -660,7 +700,7 @@ pub(crate) async fn finish_final(hub: &Hub, id: i64) -> anyhow::Result<()> {
                 from_session: m.to_session, route };
             agents::quiet_carrier(hub, out, None, carrier).await.map(|_| ())
         }
-        Asker::Session(to) => crate::quiet::send_session_carrier(hub, &to, from, m.to_session,
+        Asker::Session(to) => crate::quiet::send_session(hub, &to, from, m.to_session,
             route, text, None, carrier).map(|_| ()),
         Asker::Gone(why) => Err(anyhow::anyhow!(why)),
         _ => Err(anyhow::anyhow!("shown in the sender's message log")),
@@ -724,10 +764,6 @@ async fn resume_one(hub: &Arc<Hub>, id: i64) -> anyhow::Result<()> {
                     match hub.store().find_answer_delivery(to.id, m.id, &replier_name(hub, &m), &delivered_text(&m, &a))? {
                         None => None,
                         Some(n) => match hub.store().agent_message(n)? {
-                            Some(c) if c.refused.is_some() => Some((
-                                AnswerStatus::Refused, Some(n),
-                                format!("not delivered to {}: {}", to.name, c.refused.unwrap_or_default()),
-                            )),
                             // Kept for a later turn: what became of it.
                             Some(c) if c.quiet => {
                                 let expired = c.expired_at.map(|_| "expired");
@@ -741,6 +777,8 @@ async fn resume_one(hub: &Arc<Hub>, id: i64) -> anyhow::Result<()> {
                             }
                             // Recorded, but the restart came before it was queued: nothing will type
                             // it in. Drop that row (as a failed delivery does) and send it again.
+                            // So too when it was refused, and the restart came before the reply said
+                            // so: the check that is made again names the limit, for the human.
                             _ => {
                                 hub.store().delete_agent_message(n)?;
                                 None
@@ -757,30 +795,28 @@ async fn resume_one(hub: &Arc<Hub>, id: i64) -> anyhow::Result<()> {
                 _ => None,
             }
         };
-        let changed = hub.store().update_agent_answer(id, &[AnswerStatus::Delivering], |x| match outcome {
+        let changed = match outcome {
             Some((status, msg, note)) => {
-                x.status = status;
-                if msg.is_some() {
-                    x.msg = msg;
-                }
-                if carrier_session.is_some() {
-                    x.session = carrier_session;
-                }
-                x.note = Some(note);
+                let (msg, session) = (msg.or(a.msg), carrier_session.or(a.session));
+                let done = Answer { status, msg, session, note: Some(note), ..a.clone() };
+                crate::blocked::reply_ended(hub, &m, &done, None).await?
             }
-            None => x.status = AnswerStatus::Pending,
-        })?;
-        if changed.is_some() {
+            None => hub.store().update_agent_answer(id, &[AnswerStatus::Delivering], |x| x.status = AnswerStatus::Pending)?.is_some(),
+        };
+        if changed {
             agents::publish_message(hub, id);
         }
     }
     // Earlier backends saved the replier’s turn depth on pending replies. Once recovery
     // has ruled out an existing carrier, deliver any still-pending answer on its question’s route.
+    // One that ended its chain then still does, however many hops this backend allows.
     let hop = m.hop.saturating_add(1);
-    if a.hop != hop || (crate::quiet::end_of_chain(hop) && !a.quiet) {
+    let terminal = crate::quiet::end_of_chain(a.origin, hop) || (a.terminal && a.hop == hop);
+    if a.hop != hop || a.terminal != terminal || (terminal && !a.quiet) {
         hub.store().update_agent_answer(id, &[AnswerStatus::Pending], |answer| {
             answer.hop = hop;
-            answer.quiet |= crate::quiet::end_of_chain(hop);
+            answer.terminal = terminal;
+            answer.quiet |= terminal;
         })?;
     }
     finish(hub, id).await?;
@@ -884,7 +920,7 @@ mod tests {
         let turn = crate::quiet::take(&hub, 2, None).await.unwrap();
         assert!(turn["context"].as_str().unwrap().contains("work finished"), "{turn}");
         // Even a reply to the manager's own ask must pass the origin and hop checks.
-        for (origin, hop, reason) in [(Origin::Schedule, 0, "accepts only human"), (Origin::Human, crate::mcp::guard::MAX_AGENT_HOPS, "too deep")] {
+        for (origin, hop, reason) in [(Origin::Schedule, 0, "accepts only human"), (Origin::Human, crate::mcp::guard::MAX_AGENT_HOPS_HUMAN, "too deep")] {
             hub.agents().set_prov(3, Some(Prov { msg_id: Some(ask), origin, hop })).unwrap();
             let err = tell("work finished").await.unwrap_err();
             assert!(err.contains(reason), "{err}");
@@ -972,7 +1008,7 @@ mod tests {
             && x.text.as_deref().is_some_and(|t| t.starts_with("Late reply to your message"))));
         // At the hop limit a reply chain ends.
         hub.agents().set_prov(3, None).unwrap();
-        let deep = msg(&hub, &scout, "ada", Some(2), Origin::Human, crate::mcp::guard::MAX_AGENT_HOPS, false);
+        let deep = msg(&hub, &scout, "ada", Some(2), Origin::Human, crate::mcp::guard::MAX_AGENT_HOPS_HUMAN, false);
         let v = reply(&hub, 3, deep, "deep".into(), true).await.unwrap();
         assert_eq!(v["status"], "delivered", "{v}");
         assert!(v["note"].as_str().unwrap().contains("end-of-chain note"), "{v}");
@@ -1019,7 +1055,7 @@ mod tests {
         assert_eq!(answer_route(&ww, sched, true).origin, Origin::Webhook);
         assert_eq!(answer_origins(&ww, sched, true), vec![Origin::Lead, Origin::Webhook]);
         // A lead-origin terminal note can wait for a lead-origin turn.
-        let deep = msg(&hub, &lena, "ada", Some(2), Origin::Human, crate::mcp::guard::MAX_AGENT_HOPS, false);
+        let deep = msg(&hub, &lena, "ada", Some(2), Origin::Human, crate::mcp::guard::MAX_AGENT_HOPS_HUMAN, false);
         let v = reply(&hub, 3, deep, "deep".into(), true).await.unwrap();
         assert_eq!(v["status"], "delivered", "{v}");
         assert!(v["note"].as_str().unwrap().contains("end-of-chain note"), "{v}");
@@ -1130,7 +1166,7 @@ mod tests {
         let m = msg(&hub, &scout, "human", None, Origin::Human, 0, false);
         let pending = Answer {
             text: "kept".into(), at: now_ms(), from_session: 3, origin: Origin::Human, hop: 9,
-            origins: vec![], status: AnswerStatus::Pending, note: None, msg: None, session: None, quiet: false,
+            origins: vec![], status: AnswerStatus::Pending, note: None, msg: None, session: None, quiet: false, terminal: false, wake_lost: false,
         };
         assert!(hub.store().set_agent_answer(m, &pending).unwrap());
         assert!(!hub.store().set_agent_answer(m, &pending).unwrap(), "once");
@@ -1149,7 +1185,7 @@ mod tests {
         let m = msg(&hub, &scout, "ada", Some(2), Origin::Human, 1, false);
         let a = Answer {
             text: "found".into(), at: now_ms(), from_session: 3, origin: Origin::Human, hop: 2,
-            origins: vec![], status: AnswerStatus::Delivering, note: None, msg: None, session: None, quiet: false,
+            origins: vec![], status: AnswerStatus::Delivering, note: None, msg: None, session: None, quiet: false, terminal: false, wake_lost: false,
         };
         hub.store().set_agent_answer(m, &a).unwrap();
         // The delivery's row got in before the restart.
@@ -1176,7 +1212,7 @@ mod tests {
         let m = msg(&hub, &scout, "beta", Some(2), Origin::Human, 1, false);
         let a = Answer {
             text: "late".into(), at: now_ms(), from_session: 3, origin: Origin::Human, hop: 2,
-            origins: vec![], status: AnswerStatus::Delivering, note: None, msg: None, session: None, quiet: true,
+            origins: vec![], status: AnswerStatus::Delivering, note: None, msg: None, session: None, quiet: true, terminal: false, wake_lost: false,
         };
         hub.store().set_agent_answer(m, &a).unwrap();
         // Its carrier got in before the crash, more than a week ago.
@@ -1202,7 +1238,7 @@ mod tests {
         let m = msg(&hub, &scout, "ada", Some(2), Origin::Human, 1, false);
         let a = Answer {
             text: "orphan".into(), at: now_ms(), from_session: 3, origin: Origin::Human, hop: 2,
-            origins: vec![], status: AnswerStatus::Delivering, note: None, msg: None, session: None, quiet: false,
+            origins: vec![], status: AnswerStatus::Delivering, note: None, msg: None, session: None, quiet: false, terminal: false, wake_lost: false,
         };
         hub.store().set_agent_answer(m, &a).unwrap();
         // The restart came after its row was recorded, before it was queued: nothing types it in.
@@ -1227,7 +1263,7 @@ mod tests {
         let orig = hub.store().agent_message(m).unwrap().unwrap();
         let mut a = Answer {
             text: "queued".into(), at: now_ms(), from_session: 3, origin: Origin::Human, hop: 2,
-            origins: vec![], status: AnswerStatus::Delivered, note: None, msg: None, session: None, quiet: false,
+            origins: vec![], status: AnswerStatus::Delivered, note: None, msg: None, session: None, quiet: false, terminal: false, wake_lost: false,
         };
         let d = agents::message_record(&ada, "scout", Some(3), Route { origin: Origin::Human, hop: 2, reply_to: Some(m) },
             &delivered_text(&orig, &a));
@@ -1283,7 +1319,7 @@ mod tests {
         let m = hub.store().agent_message(id).unwrap().unwrap();
         let a = Answer {
             text: "42".into(), at: 0, from_session: 3, origin: Origin::Human, hop: 2,
-            origins: vec![], status: AnswerStatus::Pending, note: None, msg: None, session: None, quiet: false,
+            origins: vec![], status: AnswerStatus::Pending, note: None, msg: None, session: None, quiet: false, terminal: false, wake_lost: false,
         };
         assert_eq!(delivered_text(&m, &a), format!("Late reply to your message {id} (\"run the benchmarks\"):\n42"));
         // The header for a plain session is no agent envelope.
@@ -1292,7 +1328,7 @@ mod tests {
         assert_eq!(agents::parse_envelope(&e), None);
     }
 
-    /// Only a new unattended origin prevents a reply within eight hops returning to the ask.
+    /// Only a new unattended origin prevents a reply within the hop limit returning to the ask.
     #[test]
     fn a_waiting_ask_checks_origins_even_when_another_turn_answers() {
         let hub = fixture();
@@ -1301,7 +1337,7 @@ mod tests {
         let a = |now: Option<Prov>| {
             let r = answer_route(&m, now, false);
             Answer { text: "x".into(), at: 0, from_session: 2, origin: r.origin, hop: r.hop, origins: answer_origins(&m, now, false),
-                status: AnswerStatus::Pending, note: None, msg: None, session: None, quiet: false }
+                status: AnswerStatus::Pending, note: None, msg: None, session: None, quiet: false, terminal: false, wake_lost: false }
         };
         assert!(returnable(&m, &a(None)));
         assert!(returnable(&m, &a(Some(Prov { origin: Origin::Human, hop: 1, msg_id: Some(m.id) }))));
@@ -1311,7 +1347,7 @@ mod tests {
         let sched = Some(Prov { origin: Origin::Schedule, hop: 1, msg_id: Some(s.id) });
         let r = answer_route(&s, sched, true);
         let lead = Answer { text: "x".into(), at: 0, from_session: 2, origin: r.origin, hop: r.hop, origins: answer_origins(&s, sched, true),
-            status: AnswerStatus::Pending, note: None, msg: None, session: None, quiet: false };
+            status: AnswerStatus::Pending, note: None, msg: None, session: None, quiet: false, terminal: false, wake_lost: false };
         assert!(returnable(&s, &lead));
         // A non-lead's reply from a trigger's work to a scheduled question is not.
         let hook = Some(Prov { origin: Origin::Webhook, hop: 1, msg_id: None });

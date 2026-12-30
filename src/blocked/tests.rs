@@ -1,5 +1,7 @@
 //! Real hub, store and tool calls; only time and the guard log are made up.
 use super::*;
+use crate::agents::{Origin, Route};
+use crate::model::EventKind;
 use crate::store::{Store, StoredSession};
 use crate::{agents, cards, questions};
 use serde_json::json;
@@ -14,6 +16,11 @@ const BAKERY: &str = "/work/bakery";
 /// Session 1 (Codex) and 3 (Claude) in the shop, 2 (Claude) in the bakery, which is another
 /// workspace. None is a named agent.
 fn hub() -> Arc<Hub> {
+    hub_with(|_| ())
+}
+
+/// `hub` with what `more` adds to its store.
+fn hub_with(more: impl FnOnce(&Store)) -> Arc<Hub> {
     use crate::mcp::guard::{test_channel, test_session};
     let store = Store::open_memory().unwrap();
     for (name, cwd) in [("Shop", SHOP), ("Bakery", BAKERY)] {
@@ -27,6 +34,7 @@ fn hub() -> Arc<Hub> {
         (info.kind, info.channel_id, info.cwd) = (kind, channel, cwd.into());
         store.insert_session(&StoredSession { info, extra_args: vec![] }).unwrap();
     }
+    more(&store);
     Hub::new(crate::hub::HubConfig {
         port: 0, client_token: "test".into(), muster_bin: "/bin/true".into(), terminal_host: None, openrouter_key: None,
     }, store).unwrap()
@@ -39,14 +47,20 @@ fn named(hub: &Arc<Hub>, sid: SessionId, name: &str, kind: SessionKind) -> i64 {
     agent.id
 }
 
-fn called(hub: &Hub, sid: SessionId, tool: &str, args: &Value, end: End) {
-    ended(hub, sid, &Call::new(tool, args), end);
+/// `sid` called `tool` for `to` (`super::called`, without its thread).
+fn called(hub: &Hub, sid: SessionId, tool: &str, to: Option<Receiver>, end: End) {
+    ended(hub, sid, &Call { tool: tool.into(), target: to.as_ref().map(Receiver::label), to }, end);
 }
+/// The named agent `name`, or one that isn't there any more.
+fn to(hub: &Hub, name: &str) -> Option<Receiver> {
+    Some(hub.agents().get(name).map_or_else(|| Receiver::Agent { id: 0, name: name.into() }, |a| Receiver::agent(&a)))
+}
+const CODEX: Option<Receiver> = Some(Receiver::Start(SessionKind::Codex));
 fn deny(hub: &Hub, sid: SessionId, tool: &str, said: &str) {
-    called(hub, sid, tool, &json!({}), End::Guarded { cwd: if sid == 2 { BAKERY } else { SHOP }.into(), said: vec![said.into()] });
+    called(hub, sid, tool, None, End::Guarded { cwd: if sid == 2 { BAKERY } else { SHOP }.into(), said: vec![said.into()] });
 }
 fn done(hub: &Hub, sid: SessionId, tool: &str) {
-    called(hub, sid, tool, &json!({}), End::Done);
+    called(hub, sid, tool, None, End::Done);
 }
 /// (tool, source, is it open), oldest first.
 fn rows(hub: &Hub) -> Vec<(String, String, bool)> {
@@ -388,7 +402,8 @@ fn a_line_joins_only_the_refusal_it_is_about() {
 #[test]
 fn two_guards_on_one_call_are_one_refusal() {
     let (hub, log) = (hub(), Log::new());
-    let refuse = || called(&hub, 1, "post_pr", &json!({"repo": "bakery/notebook", "number": 12}),
+    let pr = Call { tool: "post_pr".into(), target: numbered("post_pr", &json!({"repo": "bakery/notebook", "number": 12})), to: None };
+    let refuse = || ended(&hub, 1, &pr,
         End::Guarded { cwd: SHOP.into(), said: vec!["Name the tests.".into(), "Name the tests.".into(), "Too long.".into()] });
     // Both lines read before the row, and both after it.
     let lines = || for why in ["Name the tests.", "Name the tests.", "Too long."] { log.add(line(now_ms(), "post_pr", SHOP, why)) };
@@ -576,21 +591,483 @@ fn a_named_agent_is_the_same_in_its_next_session() {
 }
 
 #[test]
-fn messaging_limits_are_kept_and_never_open_the_card() {
+fn other_messaging_limits_are_kept_and_never_open_the_card() {
     let hub = hub();
-    let refuse = |agent: &str| called(&hub, 1, "tell_agent", &json!({"agent": agent}), End::Refused("agent message chain too deep".into()));
+    let refuse = |agent: &str| called(&hub, 1, "tell_agent", to(&hub, agent),
+        End::refused(&guard::daily_cap_refusal("baker", crate::store::DailyUsage { count: 200, oldest: 0 })));
     for _ in 0..5 { refuse("baker"); }
     refuse("clerk");
-    called(&hub, 1, "update_question_follow_through", &json!({"number": 4}), End::Refused("A9 is Muster’s own reminder".into()));
+    let follow = Call { tool: "update_question_follow_through".into(), target: Some("Q4".into()), to: None };
+    ended(&hub, 1, &follow, End::Refused { why: "A9 is Muster’s own reminder".into(), limit: None });
     check(&hub, now_ms() + 3 * HOUR);
     assert_eq!(card(&hub), None);
+    assert!(told(&hub, 1).is_empty() && told(&hub, 2).is_empty());
     let all = events(&hub);
     assert!(all.iter().all(|e| e.kind == Kind::McpRefused && e.source == "mcp"));
     assert_eq!(all[6].target.as_deref(), Some("Q4"));
     // Reaching one agent says nothing about another.
-    called(&hub, 1, "tell_agent", &json!({"agent": "Baker"}), End::Done);
+    called(&hub, 1, "tell_agent", to(&hub, "Baker"), End::Done);
     let open: Vec<_> = events(&hub).into_iter().filter(Event::open).filter_map(|e| e.target).collect();
     assert_eq!(open, ["clerk", "Q4"]);
+}
+
+// ----- the hop limit -----
+
+/// What the timeline of `channel` says about the hop limit, oldest first.
+fn told(hub: &Hub, channel: ChannelId) -> Vec<Value> {
+    let mut all: Vec<_> = hub.timeline(channel, None, 200).into_iter()
+        .filter(|e| e.kind == EventKind::System && e.data.get("hop_limit").is_some()).map(|e| (e.id, e.data)).collect();
+    all.sort_by_key(|(id, _)| *id);
+    all.into_iter().map(|(_, data)| data).collect()
+}
+
+fn too_deep(hub: &Hub, sid: SessionId, tool: &str, to: Option<Receiver>) {
+    called(hub, sid, tool, to, End::refused(&guard::check_hop(Origin::Human, 25, Some("baker")).unwrap_err()));
+}
+
+#[test]
+fn a_message_stopped_at_the_hop_limit_is_on_the_card_at_once() {
+    let hub = hub();
+    named(&hub, 1, "worker", SessionKind::Codex);
+    named(&hub, 2, "baker", SessionKind::Claude);
+    let tell = || too_deep(&hub, 1, "tell_agent", to(&hub, "baker"));
+    tell();
+    let first = open_card(&hub).expect("no check has run");
+    assert_eq!((&first["title"], &first["covered_events"]), (&json!("Blocked work · 1 item stopped"), &json!([1])));
+    let summary = first["summary"].as_str().unwrap();
+    assert!(summary.contains("worker: the hop limit stopped its tell_agent to baker ") && summary.contains("hop 25 and the maximum is 24 for origin=human"), "{summary}");
+    let message = first["copy_blocks"][0]["text"].as_str().unwrap();
+    assert!(message.contains("starts at hop 0"), "{message}");
+
+    // Another try is counted on the same card, which keeps its snooze. A check changes nothing.
+    let until = now_ms() + 9 * HOUR;
+    human(&hub, "card.snooze", json!({"snoozed_until": until}));
+    tell();
+    check(&hub, now_ms());
+    let both = open_card(&hub).unwrap();
+    assert_eq!((&both["id"], &both["snoozed_until"], &both["covered_events"]), (&first["id"], &json!(until), &json!([1, 2])));
+    assert!(both["summary"].as_str().unwrap().contains("to baker 2 times, last "), "{both}");
+    // Another receiver is an item of its own, and one refusal by a guard still waits for a second.
+    too_deep(&hub, 1, "spawn_session", CODEX);
+    deny(&hub, 3, "post_pr", "Name the tests.");
+    let two = open_card(&hub).unwrap();
+    assert_eq!((&two["title"], &two["covered_events"]), (&json!("Blocked work · 2 items stopped"), &json!([1, 2, 3])));
+    assert!(two["summary"].as_str().unwrap().contains("the hop limit stopped its spawn_session (codex) "), "{two}");
+
+    // Reaching the same receiver settles what was for it, and only that.
+    called(&hub, 1, "tell_agent", to(&hub, "clerk"), End::Done);
+    assert_eq!(open_card(&hub).unwrap()["covered_events"], json!([1, 2, 3]));
+    called(&hub, 1, "tell_agent", to(&hub, "Baker"), End::Done);
+    assert_eq!(open_card(&hub).unwrap()["covered_events"], json!([3]));
+    called(&hub, 1, "spawn_session", CODEX, End::Done);
+    assert_eq!(card(&hub).unwrap()["status"], "withdrawn");
+    check(&hub, now_ms());
+    assert_eq!(open_card(&hub), None);
+}
+
+#[test]
+fn closing_the_card_puts_a_hop_limit_refusal_aside_until_the_next_one() {
+    for (action, status) in [("card.complete", "done"), ("card.reject", "rejected")] {
+        let hub = hub();
+        named(&hub, 2, "baker", SessionKind::Claude);
+        let tell = || too_deep(&hub, 1, "tell_agent", to(&hub, "baker"));
+        tell();
+        human(&hub, action, json!({}));
+        assert_eq!(card(&hub).unwrap()["status"], status);
+        assert!(events(&hub).iter().all(|e| e.dismissed_at.is_some() && e.resolved_at.is_none()));
+        check(&hub, now_ms() + 3 * HOUR);
+        done(&hub, 1, "post_pr");
+        assert_eq!(open_card(&hub), None, "it stays closed");
+        // A new one is news again, on the card and in the timeline.
+        tell();
+        assert_eq!(open_card(&hub).unwrap()["covered_events"], json!([2]));
+        assert_eq!(told(&hub, 1).len(), 2);
+    }
+}
+
+#[test]
+fn a_hop_limit_refusal_joins_an_open_card_without_what_still_waits() {
+    let hub = hub();
+    for _ in 0..2 { deny(&hub, 1, "post_pr", "Name the tests."); }
+    check(&hub, now_ms());
+    for _ in 0..2 { deny(&hub, 2, "post_card", "Too long."); }
+    too_deep(&hub, 3, "send_message", Some(Receiver::Session(2)));
+    assert_eq!(open_card(&hub).unwrap()["covered_events"], json!([1, 2, 5]), "the guard refusals 3 and 4 join at the next check");
+    check(&hub, now_ms());
+    assert_eq!(open_card(&hub).unwrap()["covered_events"], json!([1, 2, 3, 4, 5]));
+    // One from before the last day never opens a card by itself, but stays on one.
+    let later = now_ms() + 30 * HOUR;
+    check(&hub, later);
+    assert_eq!(open_card(&hub).unwrap()["covered_events"], json!([1, 2, 3, 4, 5]));
+    let old = self::hub();
+    let mut row = New::at(now_ms() - 30 * HOUR, Kind::McpRefused, Actor::session(&old, 1), "tell_agent", Some("baker"), "too deep", "mcp");
+    row.details.hop = Some(Hop { origin: Origin::Schedule, hop: 9 });
+    old.store().record_blocked(&row).unwrap();
+    check(&old, now_ms());
+    assert_eq!(card(&old), None);
+}
+
+/// The notice reaches the caller's channel, its parent's and the receiver's, once each, and starts
+/// nothing anywhere.
+#[test]
+fn the_timelines_say_what_the_hop_limit_stopped() {
+    let hub = hub();
+    named(&hub, 2, "baker", SessionKind::Claude);
+    hub.edit_session_for_test(3, |s| s.parent_id = Some(1));
+    let before = |id| { let s = hub.session(id).unwrap(); (s.state, s.queued, s.quiet_waiting, hub.agents().prov(id)) };
+    let was: Vec<_> = (1..=3).map(before).collect();
+    let tell = |sid| too_deep(&hub, sid, "tell_agent", to(&hub, "baker"));
+    tell(3);
+    // Session 3 and its parent share channel 1.
+    for channel in [1, 2] {
+        let all = told(&hub, channel);
+        assert_eq!(all.len(), 1, "channel {channel}");
+        assert_eq!(all[0]["level"], "warn");
+        let limit = &all[0]["hop_limit"];
+        assert_eq!((&limit["from_session"], &limit["to"], &limit["tool"]), (&json!(3), &json!("baker"), &json!("tell_agent")));
+        assert_eq!((&limit["origin"], &limit["hop"], &limit["max"]), (&json!("human"), &json!(25), &json!(24)));
+        let text = all[0]["text"].as_str().unwrap();
+        for part in ["tell_agent to baker", "hop 25", "maximum is 24", "origin=human"] { assert!(text.contains(part), "{part}: {text}"); }
+    }
+    // A caller that keeps trying says it once. Another caller, or another receiver, is news.
+    for _ in 0..20 { tell(3); }
+    assert_eq!((told(&hub, 1).len(), told(&hub, 2).len()), (1, 1));
+    tell(1);
+    assert_eq!((told(&hub, 1).len(), told(&hub, 2).len()), (2, 2));
+    too_deep(&hub, 3, "send_message", Some(Receiver::Session(1)));
+    assert_eq!((told(&hub, 1).len(), told(&hub, 2).len()), (3, 2));
+    // A parent in another channel hears of a session that was never started.
+    hub.edit_session_for_test(3, |s| s.parent_id = Some(2));
+    too_deep(&hub, 3, "spawn_session", CODEX);
+    let last = told(&hub, 2).pop().unwrap();
+    assert!(last["text"].as_str().unwrap().contains("spawn_session (codex)") && last["text"].as_str().unwrap().contains("No session was started"), "{last}");
+    // Settled, so the next one is news again.
+    called(&hub, 1, "tell_agent", to(&hub, "baker"), End::Done);
+    tell(1);
+    assert_eq!(told(&hub, 1).len(), 5);
+    assert_eq!((1..=3).map(before).collect::<Vec<_>>(), was, "no session was typed into, queued for or given a route");
+    assert!(hub.store().agent_messages(None, None, 50).unwrap().is_empty());
+}
+
+/// The real tools: whichever one the limit stops, the human sees it, for either limit.
+#[tokio::test]
+async fn every_tool_the_hop_limit_stops_reaches_the_human() {
+    for (origin, max) in [(Origin::Human, 24), (Origin::Lead, 24), (Origin::Schedule, 8), (Origin::Webhook, 8)] {
+        let hub = hub();
+        let st = Arc::new(crate::mcp::McpState::new(crate::mcp::backend::HubBackend(hub.clone())));
+        hub.set_mcp(Arc::downgrade(&st));
+        named(&hub, 1, "worker", SessionKind::Codex);
+        // Codex takes every origin, so only the hop is in the way.
+        hub.edit_session_for_test(2, |s| s.kind = SessionKind::Codex);
+        hub.edit_session_for_test(3, |s| s.kind = SessionKind::Codex);
+        let baker = named(&hub, 2, "baker", SessionKind::Codex);
+        hub.agents().set_prov(1, Some(agents::Prov { origin, hop: max, msg_id: None })).unwrap();
+        let calls = [
+            ("ask_agent", json!({"agent": "baker", "text": "Ready?"}), "baker"),
+            ("tell_agent", json!({"agent": "baker", "text": "Ready", "wake": true}), "baker"),
+            ("send_message", json!({"session_id": 3, "text": "Ready"}), "session 3"),
+            ("spawn_session", json!({"kind": "codex", "prompt": "Check it"}), "codex"),
+        ];
+        for (i, (tool, args, to)) in calls.iter().enumerate() {
+            let why = crate::mcp::call_as(&hub, 1, tool, args.clone()).await.unwrap_err();
+            let last = events(&hub).pop().unwrap();
+            assert_eq!(last.details.hop, Some(Hop { origin, hop: max + 1 }), "{tool}: {why}");
+            assert_eq!((last.tool.as_str(), last.target.as_deref()), (*tool, Some(*to)));
+            assert_eq!(open_card(&hub).unwrap()["covered_events"].as_array().unwrap().len(), i + 1, "{tool}");
+            let said = told(&hub, 1);
+            assert_eq!((said.len(), &said[i]["hop_limit"]["tool"], &said[i]["hop_limit"]["max"]), (i + 1, &json!(tool), &json!(max)));
+            assert_eq!(said[i]["hop_limit"]["origin"], origin.as_str());
+        }
+        assert_eq!(told(&hub, 2).len(), 2, "baker's own channel");
+
+        // A reply past the limit can only be a quiet note, and Codex takes none.
+        let baker = hub.agents().by_id(baker).unwrap();
+        let route = Route { origin, hop: max, reply_to: None };
+        let asked = hub.store().insert_agent_message(&agents::message_record(&baker, "worker", Some(1), route, "Ready?")).unwrap();
+        hub.store().set_agent_message_delivered(asked, now_ms() - 60_000).unwrap();
+        let v: Value = serde_json::from_str(&crate::mcp::call_as(&hub, 2, "reply", json!({"msg_id": asked, "text": "Yes"})).await.unwrap()).unwrap();
+        assert_eq!((&v["status"], &v["delivered"]), (&json!("refused"), &json!(false)));
+        assert!(!v["note"].as_str().unwrap().contains("wake=true"), "{v}");
+        let last = events(&hub).pop().unwrap();
+        assert_eq!((last.details.hop, last.details.msg), (Some(Hop { origin, hop: max + 1 }), Some(asked)), "{v}");
+        assert_eq!((last.tool.as_str(), last.target.as_deref(), last.agent_name.as_deref()), ("reply", Some("worker"), Some("baker")));
+        assert_eq!(open_card(&hub).unwrap()["covered_events"].as_array().unwrap().len(), 5);
+        assert!(told(&hub, 1).pop().unwrap()["text"].as_str().unwrap().contains("baker’s reply to worker"));
+
+        // The human's next prompt starts at hop 0. The same call gets through the limit then.
+        hub.agents().set_prov(1, None).unwrap();
+        assert!(guard::check_hop(Origin::Human, agents::outgoing(hub.agents().send_prov(1)).hop, None).is_ok());
+    }
+}
+
+/// A call's arguments can name two receivers. The one dispatch let it reach is the one that hears.
+#[tokio::test]
+async fn the_receiver_is_the_one_dispatch_found_whatever_the_arguments_are_labelled() {
+    // Session 3 in a channel of its own, in the caller's workspace. The baker is in another workspace.
+    let mut aside = 0;
+    let hub = hub_with(|store| {
+        let mut channel = crate::mcp::guard::test_channel(0);
+        (channel.workspace_id, channel.cwd) = (1, SHOP.into());
+        aside = store.insert_channel(&channel).unwrap();
+    });
+    let st = Arc::new(crate::mcp::McpState::new(crate::mcp::backend::HubBackend(hub.clone())));
+    hub.set_mcp(Arc::downgrade(&st));
+    named(&hub, 1, "worker", SessionKind::Codex);
+    named(&hub, 2, "baker", SessionKind::Claude);
+    hub.edit_session_for_test(3, |s| (s.channel_id, s.state) = (aside, crate::model::AgentState::Idle));
+    hub.agents().set_prov(1, Some(agents::Prov { origin: Origin::Human, hop: 24, msg_id: None })).unwrap();
+    let told = |hub: &Hub| [1, 2, aside].map(|channel| told(hub, channel).len());
+    let call = |tool, args| crate::mcp::call_as(&hub, 1, tool, args);
+
+    // The id as a string and as a number, each with the label of an agent in the other workspace.
+    for (i, id) in [json!("3"), json!(3)].into_iter().enumerate() {
+        let args = json!({"session_id": id, "agent": "baker", "bot": "baker", "text": "Ready"});
+        assert!(call("send_message", args).await.unwrap_err().contains("hop 25"));
+        assert_eq!(told(&hub), [1, 0, 1], "{id}");
+        let last = events(&hub).pop().unwrap();
+        assert_eq!((last.id as usize, last.target.as_deref()), (i + 1, Some("session 3")));
+    }
+    // The other way round, and a start, which is for nobody yet.
+    assert!(call("tell_agent", json!({"agent": "baker", "session_id": 3, "text": "Ready", "wake": true})).await.is_err());
+    assert_eq!(told(&hub), [2, 1, 1]);
+    assert!(call("spawn_session", json!({"kind": "codex", "agent": "baker", "session_id": 3})).await.is_err());
+    assert_eq!(told(&hub), [3, 1, 1]);
+    let targets = |all: Vec<Event>| all.into_iter().filter(Event::open).filter_map(|e| e.target).collect::<Vec<_>>();
+    assert_eq!(targets(events(&hub)), ["session 3", "session 3", "baker", "codex"]);
+
+    // Reaching session 3 settles what was for session 3.
+    hub.agents().set_prov(1, None).unwrap();
+    call("send_message", json!({"session_id": "3", "agent": "baker", "text": "Ready", "wake": false})).await.unwrap();
+    assert_eq!(targets(events(&hub)), ["baker", "codex"]);
+    assert_eq!(open_card(&hub).unwrap()["covered_events"], json!([3, 4]));
+
+    // One it may not reach is named to nobody.
+    assert!(call("send_message", json!({"session_id": "2", "text": "Ready"})).await.is_err());
+    assert_eq!((events(&hub).len(), told(&hub)), (4, [3, 1, 1]));
+}
+
+/// An error can quote what the caller sent. Only the check itself says that a limit stopped a call.
+#[tokio::test]
+async fn an_error_that_quotes_the_hop_limit_is_no_refusal() {
+    let hub = hub();
+    let st = Arc::new(crate::mcp::McpState::new(crate::mcp::backend::HubBackend(hub.clone())));
+    hub.set_mcp(Arc::downgrade(&st));
+    let name = guard::check_hop(Origin::Human, 25, None).unwrap_err().why;
+    for (tool, args) in [
+        ("tell_agent", json!({"agent": name, "text": "Ready", "wake": true})),
+        ("ask_agent", json!({"agent": name, "text": "Ready"})),
+        ("spawn_session", json!({"kind": name})),
+    ] {
+        let why = crate::mcp::call_as(&hub, 1, tool, args).await.unwrap_err();
+        assert!(why.contains("this would be hop 25 and the maximum is 24 for origin=human"), "{tool}: {why}");
+    }
+    // Nor do a guard's words, or a reason some row holds.
+    for _ in 0..2 { deny(&hub, 3, "post_card", &name); }
+    called(&hub, 1, "tell_agent", to(&hub, "baker"), End::Refused { why: name.clone(), limit: Some(Limit::Cap) });
+    assert!(events(&hub).iter().all(|e| !e.hop_limit()));
+    assert_eq!((told(&hub, 1).len(), told(&hub, 2).len(), card(&hub)), (0, 0, None));
+}
+
+/// Session `id` runs as a `kind`, and is idle.
+fn running(hub: &Hub, id: SessionId, kind: SessionKind) {
+    let (service, path, _) = crate::terminal::testing::serving_host("hop-limit");
+    hub.install_terminal_for_test(id, crate::terminal::testing::live(&service, id, 1, &path));
+    hub.edit_session_for_test(id, |s| (s.kind, s.state) = (kind, crate::model::AgentState::Idle));
+}
+
+/// The message that `asker` (label and session) sent `baker` on `route`, which its turn has.
+fn asked(hub: &Arc<Hub>, baker: i64, asker: (&str, SessionId), origin: Origin, hop: u32) -> agents::AgentMessage {
+    let baker = hub.agents().by_id(baker).unwrap();
+    let route = Route { origin, hop, reply_to: None };
+    let id = hub.store().insert_agent_message(&agents::message_record(&baker, asker.0, Some(asker.1), route, "Ready?")).unwrap();
+    hub.store().set_agent_message_delivered(id, now_ms() - 60_000).unwrap();
+    hub.store().agent_message(id).unwrap().unwrap()
+}
+
+/// A reply past the last hop can only go as a quiet note. An asker that can't take that one is where
+/// the hop limit stops it, whatever rule keeps the note away.
+#[tokio::test]
+async fn a_waking_reply_the_asker_cannot_take_at_all_is_stopped_by_the_hop_limit() {
+    for (kind, origin) in [(SessionKind::Claude, Origin::Lead), (SessionKind::Codex, Origin::Lead), (SessionKind::Codex, Origin::Human)] {
+        let hub = hub();
+        running(&hub, 3, kind);
+        let baker = named(&hub, 2, "baker", SessionKind::Claude);
+        let m = asked(&hub, baker, ("session:3", 3), origin, 24);
+        let v = crate::agent_reply::reply(&hub, 2, m.id, "Yes".into(), true).await.unwrap();
+        assert_eq!((&v["status"], &v["delivered"]), (&json!("refused"), &json!(false)), "{kind:?}: {v}");
+        let note = v["note"].as_str().unwrap();
+        assert!(note.contains("this would be hop 25") && note.contains("message log") && !note.contains("wake=true"), "{note}");
+        assert!(hub.store().quiet_session_carrier(3, m.id).unwrap().is_none(), "the rule that keeps it away still holds");
+        let all = events(&hub);
+        assert_eq!((all.len(), all[0].details.hop, all[0].details.msg), (1, Some(Hop { origin, hop: 25 }), Some(m.id)));
+        assert_eq!((all[0].tool.as_str(), all[0].target.as_deref()), ("reply", Some("session 3")));
+        let card = open_card(&hub).unwrap();
+        assert!(card["summary"].as_str().unwrap().contains("baker: the hop limit stopped its reply to session 3 "), "{card}");
+        for channel in [1, 2] {
+            let told = told(&hub, channel);
+            assert_eq!((told.len(), &told[0]["hop_limit"]["hop"], &told[0]["hop_limit"]["origin"]), (1, &json!(25), &json!(origin.as_str())));
+        }
+    }
+
+    // A plain Claude session takes the human's as a note, which wakes nobody. The timelines say so.
+    let hub = hub();
+    running(&hub, 3, SessionKind::Claude);
+    let baker = named(&hub, 2, "baker", SessionKind::Claude);
+    let m = asked(&hub, baker, ("session:3", 3), Origin::Human, 24);
+    let v = crate::agent_reply::reply(&hub, 2, m.id, "Yes".into(), true).await.unwrap();
+    assert_eq!((&v["status"], hub.session(3).unwrap().quiet_waiting), (&json!("delivered"), 1), "{v}");
+    assert_eq!((events(&hub).len(), card(&hub)), (0, None));
+    assert!([1, 2].map(|c| told(&hub, c)).iter().all(|t| t.len() == 1 && t[0]["hop_limit"]["quiet"] == true));
+    // Scheduled work it takes on no hop. That is another rule's refusal, and stays one.
+    let m = asked(&hub, baker, ("session:3", 3), Origin::Schedule, 8);
+    let v = crate::agent_reply::reply(&hub, 2, m.id, "Yes".into(), true).await.unwrap();
+    assert!(v["status"] == "refused" && v["note"].as_str().unwrap().contains("only take work the human started"), "{v}");
+    assert_eq!((events(&hub).len(), events(&hub)[0].details.hop, card(&hub)), (1, None, None));
+}
+
+/// An answer past the last hop, as `reply` stores it before anything else happens to it.
+fn past_the_limit(status: AnswerStatus) -> Answer {
+    Answer {
+        text: "Yes".into(), at: now_ms(), from_session: 2, origin: Origin::Human, hop: 25, origins: vec![], status,
+        note: None, msg: None, session: None, quiet: true, terminal: true, wake_lost: true,
+    }
+}
+
+/// The human hears of a stopped reply once: after a restart in the middle of it, after another one,
+/// and when the caller was gone before it ended.
+#[tokio::test]
+async fn a_reply_stopped_without_its_caller_is_told_once() {
+    use crate::agent_reply::{finish, resume};
+    let refused = |hub: &Arc<Hub>, m: i64| {
+        assert_eq!(hub.store().agent_message(m).unwrap().unwrap().answer.unwrap().status, AnswerStatus::Refused);
+        let all = events(hub);
+        assert_eq!((all.len(), all[0].details.hop, all[0].details.msg), (1, Some(Hop { origin: Origin::Human, hop: 25 }), Some(m)));
+        assert_eq!((told(hub, 1).len(), told(hub, 2).len()), (1, 1));
+        assert_eq!(open_card(hub).unwrap()["covered_events"], json!([1]));
+    };
+    let shop = || {
+        let hub = hub();
+        let worker = named(&hub, 1, "worker", SessionKind::Codex);
+        let baker = named(&hub, 2, "baker", SessionKind::Claude);
+        let m = asked(&hub, baker, ("worker", 1), Origin::Human, 24);
+        (hub, worker, m)
+    };
+
+    // The restart came before the delivery began.
+    let (hub, _, m) = shop();
+    assert!(hub.store().set_agent_answer(m.id, &past_the_limit(AnswerStatus::Pending)).unwrap());
+    for _ in 0..2 { resume(&hub, vec![m.id]).await; }
+    finish(&hub, m.id).await.unwrap();
+    refused(&hub, m.id);
+
+    // It came after the asker's refusal was logged and before the reply said so.
+    let (hub, worker, m) = shop();
+    let a = past_the_limit(AnswerStatus::Delivering);
+    hub.store().set_agent_answer(m.id, &a).unwrap();
+    let route = Route { origin: a.origin, hop: a.hop, reply_to: Some(m.id) };
+    let text = crate::agent_reply::delivered_text(&m, &a);
+    let worker = hub.agents().by_id(worker).unwrap();
+    agents::record_refused(&hub, &agents::message_record(&worker, "baker", Some(2), route, &text), "too deep");
+    for _ in 0..2 { resume(&hub, vec![m.id]).await; }
+    refused(&hub, m.id);
+
+    // The caller goes away as soon as its reply is stored.
+    let (hub, _, m) = shop();
+    let gone = crate::agent_reply::reply(&hub, 2, m.id, "Yes".into(), true);
+    assert!(tokio::time::timeout(std::time::Duration::ZERO, gone).await.is_err(), "it was still being delivered");
+    let unsettled = || hub.store().agent_message(m.id).unwrap().unwrap().answer.unwrap().status != AnswerStatus::Refused;
+    for _ in 0..500 {
+        if !unsettled() && card(&hub).is_some() { break }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    refused(&hub, m.id);
+    resume(&hub, vec![m.id]).await;
+    refused(&hub, m.id);
+
+    // The restart came after the asker's note was kept. That it wakes nobody is told once too.
+    let hub = self::hub();
+    named(&hub, 1, "worker", SessionKind::Codex);
+    hub.edit_session_for_test(3, |s| s.state = crate::model::AgentState::Idle);
+    let baker = named(&hub, 2, "baker", SessionKind::Claude);
+    let m = asked(&hub, baker, ("session:3", 3), Origin::Human, 24);
+    let a = past_the_limit(AnswerStatus::Delivering);
+    hub.store().set_agent_answer(m.id, &a).unwrap();
+    let text = crate::agent_reply::delivered_text(&m, &a);
+    let carrier = crate::quiet::Carrier::Reply { to: m.id, terminal: true };
+    crate::quiet::send_session(&hub, &hub.session(3).unwrap(), "baker".into(), Some(2),
+        Route { origin: a.origin, hop: a.hop, reply_to: Some(m.id) }, text, None, carrier).unwrap();
+    for _ in 0..2 { resume(&hub, vec![m.id]).await; }
+    let answer = hub.store().agent_message(m.id).unwrap().unwrap().answer.unwrap();
+    assert_eq!((answer.status, answer.session, hub.session(3).unwrap().quiet_waiting), (AnswerStatus::Delivered, Some(3), 1));
+    assert_eq!((events(&hub).len(), told(&hub, 1).len(), told(&hub, 2).len()), (0, 1, 1));
+}
+
+/// What `called` or `reply_ended` leaves behind is one step: tries at the same moment tell once, and
+/// none of them holds up the runtime while the disk is busy.
+#[tokio::test]
+async fn tries_at_the_same_moment_tell_once_and_never_hold_up_the_runtime() {
+    let hub = hub();
+    let baker = named(&hub, 2, "baker", SessionKind::Claude);
+    let m = asked(&hub, baker, ("session:1", 1), Origin::Human, 24);
+    hub.store().set_agent_answer(m.id, &past_the_limit(AnswerStatus::Delivering)).unwrap();
+    let hop = Limit::Hop(Hop { origin: Origin::Human, hop: 25 });
+    let done = Answer { note: Some("too deep".into()), ..past_the_limit(AnswerStatus::Refused) };
+    let release = busy(&hub);
+    let start = std::time::Instant::now();
+    let receiver = to(&hub, "baker");
+    let tries: Vec<_> = (0..8).map(|_| {
+        let (hub, to) = (hub.clone(), receiver.clone());
+        tokio::spawn(async move {
+            let end = End::refused(&guard::check_hop(Origin::Human, 25, None).unwrap_err());
+            super::called(&hub, 3, "tell_agent", &json!({}), to, end).await;
+        })
+    }).collect();
+    let replies: Vec<_> = (0..4).map(|_| {
+        let (hub, m, done) = (hub.clone(), m.clone(), done.clone());
+        tokio::spawn(async move { reply_ended(&hub, &m, &done, Some(hop)).await.unwrap() })
+    }).collect();
+    // This runtime has one thread, so it gets here only if they all left it.
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert!(tries.iter().all(|t| !t.is_finished()) && replies.iter().all(|t| !t.is_finished()));
+    assert!(start.elapsed() < std::time::Duration::from_secs(15));
+    release();
+    for t in tries { t.await.unwrap(); }
+    let mut settled = 0;
+    for r in replies { settled += r.await.unwrap() as usize; }
+    assert_eq!(settled, 1, "one of them ended the delivery");
+    let all = events(&hub);
+    let count = |tool: &str| all.iter().filter(|e| e.tool == tool).count();
+    assert_eq!((count("tell_agent"), count("reply")), (8, 1), "every try is in the ledger, and the reply is once");
+    for channel in [1, 2] {
+        let told = told(&hub, channel);
+        let count = |tool: &str| told.iter().filter(|n| n["hop_limit"]["tool"] == tool).count();
+        assert_eq!((count("tell_agent"), count("reply")), (1, 1), "channel {channel}");
+    }
+}
+
+/// The ledger keeps so many open rows about one thing. The card stands on what the hop limit stopped,
+/// so refusals that never open it can't push that out, whichever came first.
+#[test]
+fn other_refusals_never_push_a_hop_limit_refusal_out() {
+    let cap = || End::refused(&guard::daily_cap_refusal("baker", crate::store::DailyUsage { count: 200, oldest: 0 }));
+    for hop_first in [true, false] {
+        let hub = hub();
+        named(&hub, 2, "baker", SessionKind::Claude);
+        let many = || for _ in 0..60 { called(&hub, 1, "tell_agent", to(&hub, "baker"), cap()) };
+        let tell = || too_deep(&hub, 1, "tell_agent", to(&hub, "baker"));
+        if hop_first { tell(); many(); } else { many(); tell(); }
+        let stopped = || events(&hub).into_iter().filter(|e| e.hop_limit()).collect::<Vec<_>>();
+        assert_eq!((stopped().len(), stopped()[0].details.repeats), (1, 0), "hop first: {hop_first}");
+        check(&hub, now_ms());
+        assert_eq!(open_card(&hub).unwrap()["covered_events"], json!([stopped()[0].id]));
+        // Each kind still has its own limit, and forgets none.
+        for _ in 0..60 { tell(); }
+        let (hop, other): (Vec<_>, Vec<_>) = events(&hub).into_iter().partition(Event::hop_limit);
+        let sum = |all: &[Event]| (all.len(), all.iter().map(|e| 1 + e.details.repeats as usize).sum::<usize>());
+        assert_eq!((sum(&hop), sum(&other)), ((50, 61), (50, 60)));
+        called(&hub, 1, "tell_agent", to(&hub, "baker"), End::Done);
+        assert_eq!((open_card(&hub), events(&hub).iter().filter(|e| e.open()).count()), (None, 0));
+    }
 }
 
 // ----- the card -----
@@ -906,10 +1383,8 @@ fn a_report_keeps_only_bounded_texts() {
     assert_eq!(e.details.cwd.as_deref(), Some(SHOP));
 }
 
-/// The ledger can wait for the disk. The threads that serve every session must not.
-#[tokio::test]
-async fn keeping_a_call_never_holds_up_the_runtime() {
-    let hub = hub();
+/// Keeps the database busy until the returned call.
+fn busy(hub: &Hub) -> impl FnOnce() + use<> {
     let (release, held) = std::sync::mpsc::channel::<()>();
     let (locked, is_locked) = std::sync::mpsc::channel();
     let store = hub.store().clone();
@@ -918,15 +1393,25 @@ async fn keeping_a_call_never_holds_up_the_runtime() {
         let _ = held.recv_timeout(std::time::Duration::from_secs(20));
     }));
     is_locked.recv().unwrap();
+    move || {
+        release.send(()).unwrap();
+        holder.join().unwrap();
+    }
+}
+
+/// The ledger can wait for the disk. The threads that serve every session must not.
+#[tokio::test]
+async fn keeping_a_call_never_holds_up_the_runtime() {
+    let hub = hub();
+    let release = busy(&hub);
     let start = std::time::Instant::now();
     let h = hub.clone();
-    let call = tokio::spawn(async move { super::called(&h, 1, "post_pr", &json!({}), End::Done).await });
+    let call = tokio::spawn(async move { super::called(&h, 1, "post_pr", &json!({}), None, End::Done).await });
     // This runtime has one thread, so it gets here only if the call left it.
     tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     assert!(!call.is_finished() && start.elapsed() < std::time::Duration::from_secs(15));
-    release.send(()).unwrap();
+    release();
     call.await.unwrap();
-    holder.join().unwrap();
 }
 
 #[test]

@@ -121,7 +121,7 @@ fn note_allowed(hub: &Hub, a: &Agent, now: i64) -> Result<(), String> {
     let store = hub.store();
     let recent = store.daily_cap_usage_for(a.id, now - crate::mcp::guard::AGENT_CAP_WINDOW_MS, None)
         .map_err(|e| format!("{e:#}"))?;
-    crate::mcp::guard::check_agent_delivery(&a.name, &a.accepts_origins, Origin::Human, 0, recent, None)?;
+    crate::mcp::guard::check_agent_delivery(&a.name, &a.accepts_origins, Origin::Human, 0, recent, None).map_err(|no| no.why)?;
     let waiting = store.quiet_count_agent(a.id, crate::quiet::after(now)).map_err(|e| format!("{e:#}"))?;
     if waiting >= crate::quiet::WAITING_MAX {
         return Err(format!("{waiting} quiet messages wait for it already"));

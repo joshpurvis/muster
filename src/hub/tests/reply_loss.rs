@@ -95,7 +95,7 @@ async fn a_human_first_prompt_passed_on_the_command_line_keeps_hop_zero() {
     let session = hub.spawn_session(serde_json::from_value(req).unwrap()).await.unwrap();
     let token = server.join().unwrap();
     let route = Route { origin: Origin::Human, hop: 8, reply_to: None };
-    crate::quiet::send_session(&hub, &session, "alpha".into(), None, route, "Earlier report".into(), None, None).unwrap();
+    crate::quiet::send_session(&hub, &session, "alpha".into(), None, route, "Earlier report".into(), None, crate::quiet::Carrier::Message).unwrap();
     let offered = crate::quiet::take(&hub, session.id, None).await.unwrap();
     assert!(offered["context"].as_str().unwrap().contains("Earlier report"));
     hub.handle_hook(&token, "UserPromptSubmit", json!({"prompt": "Continue"})).unwrap();
@@ -187,21 +187,21 @@ async fn only_a_timed_out_ask_gets_a_quiet_final_message() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_hop_eight_final_reaches_a_waiting_ask_or_returns_as_a_quiet_note() {
+async fn a_final_on_the_last_hop_reaches_a_waiting_ask_or_returns_as_a_quiet_note() {
     for tool in ["ask_agent", "tell_agent"] {
         let replay = Replay::new().await;
         let hub = &replay.hub;
         let beta = hub.agents.get("beta").unwrap();
-        hub.agents.set_prov(1, Some(agents::Prov { origin: Origin::Human, hop: 7, msg_id: None })).unwrap();
+        hub.agents.set_prov(1, Some(agents::Prov { origin: Origin::Human, hop: 23, msg_id: None })).unwrap();
         let mut args = json!({"agent": "beta", "text": "Status?"});
         if tool == "tell_agent" { args["wake"] = json!(true); }
         else { args["timeout_seconds"] = json!(10); }
         let (sent, _) = tokio::join!(crate::mcp::call_as(hub, 1, tool, args), async {
             replay.submitted_turn(&beta).await;
-            assert_eq!(hub.agents.prov(2).unwrap().hop, 8);
+            assert_eq!(hub.agents.prov(2).unwrap().hop, 24);
             let denied = crate::mcp::call_as(hub, 2, "tell_agent",
                 json!({"agent":"alpha","text":"Done","wake":true})).await.unwrap_err();
-            assert_eq!(denied, "agent message chain too deep: this would be hop 9 and the maximum is 8. Put your answer in this turn's final message for alpha: a waiting ask_agent gets it, and a Claude sender can get it as a quiet note after tell_agent(wake=true). For others, use note_append on a shared note or ask the human with post_to_channel (the human's next message starts at hop 0).");
+            assert_eq!(denied, "agent message chain too deep: this would be hop 25 and the maximum is 24 for origin=human. Put your answer in this turn's final message for alpha: a waiting ask_agent gets it, and a Claude sender can get it as a quiet note after tell_agent(wake=true). For others, use note_append on a shared note or ask the human with post_to_channel (the human's next message starts at hop 0).");
             replay.hook("beta", "Stop", json!({"last_assistant_message":"Complete"})).await;
         });
         let sent: serde_json::Value = serde_json::from_str(&sent.unwrap()).unwrap();
@@ -212,7 +212,7 @@ async fn a_hop_eight_final_reaches_a_waiting_ask_or_returns_as_a_quiet_note() {
         } else {
             let FinalDelivery::Agent { msg } = replay.final_delivery(id).await else { panic!("expected a quiet note") };
             let row = hub.store.agent_message(msg).unwrap().unwrap();
-            assert_eq!((row.quiet, row.hop, row.reply_to), (true, 9, Some(id)));
+            assert_eq!((row.quiet, row.hop, row.reply_to), (true, 25, Some(id)));
             let received = crate::quiet::take(hub, 1, None).await.unwrap();
             assert!(received["context"].as_str().unwrap().contains("Complete"));
             let human = crate::rpc::dispatch(hub, &crate::devices::Principal::Local, "session.send",
@@ -226,19 +226,19 @@ async fn a_hop_eight_final_reaches_a_waiting_ask_or_returns_as_a_quiet_note() {
     }
 }
 
-async fn working_at_hop_eight() -> Replay {
+async fn working_on_the_last_hop() -> Replay {
     let replay = Replay::new().await;
     let [alpha, beta] = ["alpha", "beta"].map(|name| replay.hub.agents.get(name).unwrap());
-    replay.hub.agents.set_prov(1, Some(agents::Prov { origin: Origin::Human, hop: 7, msg_id: None })).unwrap();
+    replay.hub.agents.set_prov(1, Some(agents::Prov { origin: Origin::Human, hop: 23, msg_id: None })).unwrap();
     let (sent, _) = tokio::join!(replay.send(&alpha, &beta), replay.submitted_turn(&beta));
-    assert_eq!(sent.unwrap().1.hop, 8);
-    assert_eq!(replay.hub.agents.prov(2).unwrap().hop, 8);
+    assert_eq!(sent.unwrap().1.hop, 24);
+    assert_eq!(replay.hub.agents.prov(2).unwrap().hop, 24);
     replay
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_hop_eight_turn_can_write_and_append_a_note_another_agent_reads() {
-    let replay = working_at_hop_eight().await;
+async fn a_turn_on_the_last_hop_can_write_and_append_a_note_another_agent_reads() {
+    let replay = working_on_the_last_hop().await;
     let call = |sid, name, args| crate::mcp::call_as(&replay.hub, sid, name, args);
     let created = call(2, "note_write", json!({"title":"Results","text":"Build passed"})).await.unwrap();
     let note: serde_json::Value = serde_json::from_str(&created).unwrap();
@@ -250,8 +250,8 @@ async fn a_hop_eight_turn_can_write_and_append_a_note_another_agent_reads() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_hop_eight_turn_can_post_a_question_to_the_humans_timeline() {
-    let replay = working_at_hop_eight().await;
+async fn a_turn_on_the_last_hop_can_post_a_question_to_the_humans_timeline() {
+    let replay = working_on_the_last_hop().await;
     let hub = &replay.hub;
     crate::mcp::call_as(hub, 2, "post_to_channel", json!({"text":"Please review"})).await.unwrap();
     assert!(hub.timeline(hub.session(2).unwrap().channel_id, None, 10).iter()
@@ -317,7 +317,7 @@ async fn restart_finishes_each_pending_final_once_and_keeps_the_explicit_reply_s
     let [alpha, beta] = ["alpha", "beta"].map(|name| hub.agents.get(name).unwrap());
     for sender in ["alpha", "session:1"] {
         let m = agents::message_record(&beta, sender, Some(1),
-            Route { origin: Origin::Human, hop: 8, reply_to: None }, "Status?");
+            Route { origin: Origin::Human, hop: 24, reply_to: None }, "Status?");
         let id = hub.store.insert_agent_message(&m).unwrap();
         hub.store.commit_hook(&json!({}), Some((id, "Complete")), None, None, None, None).unwrap();
         assert!(agent_reply::unfinished(hub).is_empty());
@@ -341,7 +341,7 @@ async fn restart_finishes_each_pending_final_once_and_keeps_the_explicit_reply_s
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn eight_waking_links_end_with_one_unanswerable_quiet_note() {
+async fn twenty_four_waking_links_end_with_one_unanswerable_quiet_note() {
     let replay = Replay::new().await;
     let hub = &replay.hub;
     let [alpha, beta] = ["alpha", "beta"].map(|name| hub.agents.get(name).unwrap());
@@ -350,7 +350,7 @@ async fn eight_waking_links_end_with_one_unanswerable_quiet_note() {
     let (sent, route) = first.unwrap();
     assert_eq!(route.hop, 1);
     let mut id = sent.msg_id;
-    for hop in 2..=8 {
+    for hop in 2..=24 {
         let (from, to) = if hop % 2 == 0 { (&beta, &alpha) } else { (&alpha, &beta) };
         replay.hook(&to.name, "Stop", json!({})).await;
         let (result, _) = tokio::join!(
@@ -365,8 +365,15 @@ async fn eight_waking_links_end_with_one_unanswerable_quiet_note() {
         id = carried;
     }
     let end = agent_reply::reply(hub, 1, id, "Done".into(), true).await.unwrap();
-    assert_eq!(end["hop"], 9);
+    assert_eq!(end["hop"], 25);
     assert!(end["note"].as_str().unwrap().contains("delivered as an end-of-chain note"));
+    // Beta was to be woken and isn't. The timeline says so once, and nothing before the last hop did.
+    let notices: Vec<_> = hub.timeline(hub.session(2).unwrap().channel_id, None, 1000).into_iter()
+        .filter(|e| e.kind == EventKind::System && e.data.get("hop_limit").is_some()).map(|e| e.data).collect();
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert_eq!(notices[0]["hop_limit"], json!({"from": "alpha", "from_session": 1, "to": "beta", "tool": "reply",
+        "origin": "human", "hop": 25, "max": 24, "quiet": true}));
+    assert!(notices[0]["text"].as_str().unwrap().contains("wakes nobody") && notices[0]["level"] == "warn");
     let note = end["delivered_as"].as_i64().unwrap();
     assert!(hub.store.agent_message(note).unwrap().unwrap().quiet);
     assert!(replay.input.inputs.lock().is_empty());

@@ -977,7 +977,7 @@ Take every address and number from the facts. Keep pictures in order.";
 async fn send(hub: &Arc<Hub>, card: &Card, now: i64) -> Result<()> {
     let job = card.job();
     let posted = card.route();
-    let route = Route { hop: posted.hop.min(crate::mcp::guard::MAX_AGENT_HOPS), ..posted };
+    let route = Route { hop: posted.hop.min(crate::mcp::guard::max_agent_hops(posted.origin)), ..posted };
     anyhow::ensure!(route.origin != Origin::Webhook, "posted from a webhook turn");
     let agent = available(hub, &job.writer, now)?;
     let count = hub

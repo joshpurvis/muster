@@ -929,8 +929,8 @@ pub async fn deliver(hub: &Arc<Hub>, l: &Letter<'_>) -> Delivery {
         .and_then(|id| agent_then(hub, id, r.agent_created_at)).and_then(|ag| ag.session_id).unwrap_or(r.session_id));
     // `antigravity-messaging` (src/agy_switch.rs), before a fresh start or a wake.
     let target_kind = match &t {
-        Target::Agent(to, _) => crate::agy_switch::check_agent(hub, to).err(),
-        Target::Session(s, _) => crate::agy_switch::check(hub, s.kind).err(),
+        Target::Agent(to, _) => crate::agy_switch::check_agent(hub, to).err().map(|no| no.why),
+        Target::Session(s, _) => crate::agy_switch::check(hub, s.kind).err().map(|no| no.why),
         Target::NotNeeded(_) | Target::Gone(_) => None,
     };
     if let Some(why) = recorder.and_then(|r| check_reach(hub, r, &t).err()).or(target_kind) {

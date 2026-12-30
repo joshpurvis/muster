@@ -96,10 +96,10 @@ async fn a_deep_quiet_reply_waits_through_a_long_waking_reply() {
     let [alpha, beta, gamma] = ["alpha", "beta", "gamma"].map(|name| hub.agents.get(name).unwrap());
     let row = |id| hub.store.agent_message(id).unwrap().unwrap();
 
-    let deep_ask = replay.earlier_question(&alpha, &gamma, 7);
+    let deep_ask = replay.earlier_question(&alpha, &gamma, 23);
     let deep = crate::agent_reply::reply(hub, 3, deep_ask, "Deep note".into(), false).await.unwrap();
     let note = deep["delivered_as"].as_i64().unwrap();
-    assert!(row(note).quiet && row(note).hop == 8);
+    assert!(row(note).quiet && row(note).hop == 24);
 
     let other = replay.earlier_question(&gamma, &alpha, 1);
     let ask = replay.earlier_question(&alpha, &beta, 1);
@@ -110,7 +110,7 @@ async fn a_deep_quiet_reply_waits_through_a_long_waking_reply() {
     let wake = answer.unwrap()["delivered_as"].as_i64().unwrap();
     assert_eq!((row(wake).reply_to, row(wake).hop), (Some(ask), 2));
     assert!(hub.store.agent_message_delivered_at(wake).unwrap().is_some());
-    assert!(context.is_empty(), "the hop-2 wake showed the waiting hop-8 note");
+    assert!(context.is_empty(), "the hop-2 wake showed the waiting hop-24 note");
     assert_eq!(hub.agents.prov(1), Some(agents::Prov { origin: Origin::Human, hop: 2, msg_id: Some(wake) }));
     assert!(hub.agents.msg_status(&hub.store, wake).active);
 
@@ -125,14 +125,14 @@ async fn a_deep_quiet_reply_waits_through_a_long_waking_reply() {
     assert_eq!((followup.hop, followup.reply_to), (2, Some(other)));
 
     let mut parent = first.id;
-    for depth in 4..=8 {
+    for depth in 4..=24 {
         let (from, to) = if depth % 2 == 0 { (&beta, &alpha) } else { (&alpha, &beta) };
         replay.hook(&to.name, "Stop", json!({"last_assistant_message": "Done"})).await;
         let (send, context) = tokio::join!(replay.send(from, to), replay.submitted_turn(to));
         let m = row(send.unwrap().0.msg_id);
         assert_eq!((m.hop, m.reply_to), (depth, Some(parent)));
         parent = m.id;
-        if depth < 8 {
+        if depth < 24 {
             assert!(!String::from_utf8_lossy(&context).contains("Deep note") && row(note).shown_at.is_none());
         } else {
             let context: Value = serde_json::from_slice(&context).unwrap();
@@ -146,7 +146,7 @@ async fn a_deep_quiet_reply_waits_through_a_long_waking_reply() {
     replay.hook("alpha", "UserPromptSubmit", hand_back()).await;
     assert!(replay.send(&alpha, &beta).await.unwrap_err().to_string().contains("hop"));
     let refused = hub.store.agent_messages(Some(beta.id), None, 1).unwrap().pop().unwrap();
-    assert_eq!((refused.hop, refused.reply_to), (9, Some(parent)));
+    assert_eq!((refused.hop, refused.reply_to), (25, Some(parent)));
     assert!(refused.refused.is_some());
 }
 

@@ -42,6 +42,7 @@ use serde_json::{Value, json};
 
 use crate::agents::{AgentMessage, Origin, Prov, Route};
 use crate::hub::Hub;
+use crate::mcp::guard::{Limit, Refusal, max_agent_hops};
 use crate::model::*;
 
 /// The longest quiet message, in characters and lines: one always fits Claude Code's limit for
@@ -94,6 +95,8 @@ pub struct SessionQuiet {
     pub width: i64,
     /// The agent message whose late reply it carries (one per session).
     pub late_reply_to: Option<i64>,
+    /// An end-of-chain note (`Carrier::terminal`).
+    pub terminal: bool,
 }
 
 /// Only a daemon-generated answer can occupy the terminal hop. The question id comes from
@@ -101,18 +104,36 @@ pub struct SessionQuiet {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Carrier {
     Message,
-    Reply(i64),
+    /// The `reply` to message `to`. `terminal`: the answer's own mark (`agent_reply::Answer`), so an
+    /// answer from before an upgrade stays what it was.
+    Reply { to: i64, terminal: bool },
     Final(i64),
 }
 
 impl Carrier {
-    pub fn guard_hop(self, hop: u32) -> u32 {
-        if self != Self::Message && end_of_chain(hop) { hop - 1 } else { hop }
+    /// Is what this carries on `route` an end-of-chain note? Decided once and kept with the row
+    /// (`terminal`): a later backend can allow more hops, and a note that ended its chain must not
+    /// become a message that starts a turn or takes an answer.
+    pub fn terminal(self, route: Route) -> bool {
+        match self {
+            Self::Message => false,
+            Self::Reply { terminal, .. } => terminal,
+            Self::Final(_) => end_of_chain(route.origin, route.hop),
+        }
+    }
+
+    /// The hop the hop limit judges this carrier by.
+    pub fn guard_hop(self, origin: Origin, hop: u32) -> u32 {
+        if self == Self::Message { hop } else { hop.min(max_agent_hops(origin)) }
     }
 }
 
-pub fn end_of_chain(hop: u32) -> bool {
-    hop == crate::mcp::guard::MAX_AGENT_HOPS + 1
+/// Is `hop` past the last one `origin` allows? Almost always by one. An answer keeps its question's
+/// hop but takes the stricter origin, so one to the human's question at hop 15, given in a scheduled
+/// turn, is further past the schedule's limit. Only for a route nothing was kept on yet: what is kept
+/// says itself whether it ended its chain (`terminal`).
+pub fn end_of_chain(origin: Origin, hop: u32) -> bool {
+    hop > max_agent_hops(origin)
 }
 
 /// What a quiet message to an agent is kept with (`Store::insert_agent_message_capped_waiting`):
@@ -174,7 +195,7 @@ pub fn subagent_hook(payload: &Value) -> bool {
 }
 
 /// Quiet messages a turn showed: agent message ids, session message ids, and the routes they
-/// carried (filled by `Store::quiet_offered`).
+/// carried (filled by `Store::quiet_offered`). An end-of-chain note carries none.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Shown {
     pub agent: Vec<i64>,
@@ -205,49 +226,45 @@ impl Shown {
     }
 
     /// Ordinary offers raise the hop of an untyped turn. Typed turns keep their own hop,
-    /// and a terminal note contributes nothing to the route.
+    /// and an end-of-chain note contributes nothing to the route.
     /// `take` offers one turn messages of a single non-human origin at most (the turn's own), so
     /// no origin is lost here.
     pub fn raise(&self, prov: Option<Prov>, typed: bool) -> Option<Prov> {
         let base = prov.unwrap_or(Prov { origin: Origin::Human, hop: 0, msg_id: None });
         let mut next = base;
         for (origin, hop) in &self.routes {
-            if end_of_chain(*hop) { continue; }
             next.origin = next.origin.max(*origin);
             if !typed { next.hop = next.hop.max(*hop); }
         }
         match prov {
             Some(p) if p == next => prov,
-            None if self.routes.iter().all(|(_, hop)| end_of_chain(*hop)) => None,
+            None if self.routes.is_empty() => None,
             _ => Some(next),
         }
     }
 }
 
-/// What that refusal says and no other error does (`mcp::guard::messaging_refusal`).
-pub const LEAD_CANT_WAIT: &str = "scheduled work a lead agent passed on (origin=lead), which can't wait for a later turn";
-
 /// A message on a lead agent's passed-on scheduled work (`Origin::Lead`) can't wait for a later
 /// turn: only a turn of its own kind could take it, and a plain session never has one. Sent now
 /// (wake=true), it starts that turn itself.
-pub fn check_quiet_origin(origin: Origin) -> Result<(), String> {
+pub fn check_quiet_origin(origin: Origin) -> Result<(), Refusal> {
     if origin == Origin::Lead {
-        return Err(format!("this message is {LEAD_CANT_WAIT}: \
-             no turn the receiver takes otherwise could show it. Send it with wake=true"));
+        return Err(Refusal { limit: Limit::LeadWait, why: "this message is scheduled work a lead agent passed on (origin=lead), \
+             which can't wait for a later turn: no turn the receiver takes otherwise could show it. Send it with wake=true".into() });
     }
     Ok(())
 }
 
 /// Only Claude sessions take quiet messages: their `UserPromptSubmit` hook carries them into
 /// the turn. `who` names the receiver in the refusal.
-pub fn check_receiver(kind: SessionKind, who: &str) -> Result<(), String> {
+pub fn check_receiver(kind: SessionKind, who: &str) -> Result<(), Refusal> {
     if kind == SessionKind::Claude {
         return Ok(());
     }
-    Err(format!(
+    Err(Refusal { limit: Limit::Waiting, why: format!(
         "{who} is a {} session, which can't take a message that waits for a later turn (only Claude sessions can). Send it with wake=true",
         kind.as_str()
-    ))
+    ) })
 }
 
 /// The length rule for a quiet message (already cleaned).
@@ -370,10 +387,10 @@ pub fn context(agent: &[AgentMessage], session: &[SessionQuiet], named: bool, no
         .collect();
     items.sort_by_key(|(at, _)| *at);
     let mut out = String::from(HEAD);
-    if named && agent.iter().any(|m| !end_of_chain(m.hop)) {
+    if named && agent.iter().any(|m| !m.terminal) {
         out.push_str(HEAD_REPLY);
     }
-    if agent.iter().any(|m| end_of_chain(m.hop)) || session.iter().any(|q| end_of_chain(q.hop)) {
+    if agent.iter().any(|m| m.terminal) || session.iter().any(|q| q.terminal) {
         out.push_str(" End-of-chain notes cannot be answered with reply.");
     }
     let empty = out.clone();
@@ -408,11 +425,11 @@ pub fn context(agent: &[AgentMessage], session: &[SessionQuiet], named: bool, no
         match item {
             Item::Agent(m) => {
                 shown.agent.push(m.id);
-                shown.routes.push((m.origin, m.hop));
+                if !m.terminal { shown.routes.push((m.origin, m.hop)); }
             }
             Item::Session(q) => {
                 shown.session.push(q.id);
-                shown.routes.push((q.origin, q.hop));
+                if !q.terminal { shown.routes.push((q.origin, q.hop)); }
             }
         }
     }
@@ -494,14 +511,14 @@ pub async fn take_run(hub: &Hub, id: SessionId, run: u64, msg: Option<i64>, widt
             tracing::warn!(session = id, "dropping quiet messages of an earlier run: {e:#}");
         }
         hub.agents().offer_quiet(hub.store(), id, run, msg, arrival, width, after(now), now - REOFFER_MS, now, |turn, named, a, s| {
-            let fits = |o: Origin, hop: u32| match turn {
+            let fits = |o: Origin, hop: u32, terminal: bool| match turn {
                 None => o == Origin::Human,
-                Some(t) => (hop <= t.hop || end_of_chain(hop)) && (o == Origin::Human || (o == t.origin && (!bills || cleared == Some(o)))),
+                Some(t) => (hop <= t.hop || terminal) && (o == Origin::Human || (o == t.origin && (!bills || cleared == Some(o)))),
             };
             let a: Vec<AgentMessage> = a.iter()
-                .filter(|m| fits(m.origin, m.hop) && named.is_none_or(|ag| ag.accepts_origins.contains(&m.origin.accepted_as())))
+                .filter(|m| fits(m.origin, m.hop, m.terminal) && named.is_none_or(|ag| ag.accepts_origins.contains(&m.origin.accepted_as())))
                 .cloned().collect();
-            let s: Vec<SessionQuiet> = s.iter().filter(|q| fits(q.origin, q.hop)).cloned().collect();
+            let s: Vec<SessionQuiet> = s.iter().filter(|q| fits(q.origin, q.hop, q.terminal)).cloned().collect();
             let (text, shown, left) = context(&a, &s, named.is_some(), now);
             Some((shown, (text?, left)))
         })
@@ -603,23 +620,16 @@ pub fn refresh_all(hub: &Hub) {
 /// run and permission mode the caller's checks ran against (`send_message`); None: now (a late
 /// reply, checked here). Checked here whoever calls: the receiver's kind, the hop limit, the
 /// plain Claude rule (the human's work only) and the size; a run other than the one checked is
-/// refused. A late reply (`late_reply_to`) is kept once: sent again, it is the row already there.
+/// refused. A late reply (`Carrier::Reply`) is kept once: sent again, it is the row already there.
+/// What a limit stops is a `Refusal`.
 #[allow(clippy::too_many_arguments)]
 pub fn send_session(hub: &Hub, to: &SessionInfo, from: String, from_session: Option<SessionId>, route: Route,
-    text: String, bind: Option<Bind>, late_reply_to: Option<i64>) -> anyhow::Result<Value> {
-    let carrier = late_reply_to.map_or(Carrier::Message, Carrier::Reply);
-    send_session_carrier(hub, to, from, from_session, route, text, bind, carrier)
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn send_session_carrier(hub: &Hub, to: &SessionInfo, from: String, from_session: Option<SessionId>, route: Route,
     text: String, bind: Option<Bind>, carrier: Carrier) -> anyhow::Result<Value> {
-    crate::agy_switch::check(hub, to.kind).map_err(|e| anyhow::anyhow!(e))?;
-    check_receiver(to.kind, &format!("session {}", to.id)).map_err(|e| anyhow::anyhow!(e))?;
-    check_quiet_origin(route.origin).map_err(|e| anyhow::anyhow!(e))?;
-    crate::mcp::guard::check_hop(carrier.guard_hop(route.hop), hub.store().hop_sender(route).as_deref())
-        .map_err(anyhow::Error::msg)?;
-    crate::mcp::guard::check_claude_origin(to.kind, route.origin).map_err(|e| anyhow::anyhow!(e))?;
+    crate::agy_switch::check(hub, to.kind)?;
+    check_receiver(to.kind, &format!("session {}", to.id))?;
+    check_quiet_origin(route.origin)?;
+    crate::mcp::guard::check_hop(route.origin, carrier.guard_hop(route.origin, route.hop), hub.store().hop_sender(route).as_deref())?;
+    crate::mcp::guard::check_claude_origin(to.kind, route.origin)?;
     check_message(&text, carrier != Carrier::Message).map_err(|e| anyhow::anyhow!(e))?;
     // What waits for a session goes when its process ends: one that ended takes none.
     if to.state == AgentState::Exited {
@@ -645,15 +655,16 @@ pub(crate) fn send_session_carrier(hub: &Hub, to: &SessionInfo, from: String, fr
         reply_to: route.reply_to,
         to_run: bind.run,
         width: bind.width,
-        late_reply_to: match carrier { Carrier::Reply(id) => Some(id), _ => None },
+        late_reply_to: match carrier { Carrier::Reply { to, .. } => Some(to), _ => None },
+        terminal: carrier.terminal(route),
     };
     let final_for = match carrier { Carrier::Final(id) => Some(id), _ => None };
     let id = match hub.store().insert_quiet_session_capped(&q, after(now), WAITING_MAX, final_for)? {
         Ok(id) => id,
-        Err(n) => anyhow::bail!(
+        Err(n) => return Err(Refusal { limit: Limit::Waiting, why: format!(
             "session {} has {n} messages waiting already; send with wake=true if it must act now",
             to.id
-        ),
+        ) }.into()),
     };
     refresh(hub, to.id);
     hub.log_event(Some(to.channel_id), Some(to.id), EventKind::Prompt,
@@ -704,14 +715,14 @@ mod tests {
         AgentMessage {
             id, from: "alpha".into(), from_session: Some(3), to_agent: 1, to_session: Some(5), origin, hop,
             reply_to: None, created_at: at, reply: None, replied_at: None, final_delivery: None, text: Some(text.into()), refused: None,
-            to_name: Some("beta".into()), cold_idle_ms: None, answer: None, quiet: true, shown_at: None, expired_at: None,
+            to_name: Some("beta".into()), cold_idle_ms: None, answer: None, quiet: true, shown_at: None, expired_at: None, terminal: false,
         }
     }
 
     fn session_msg(id: i64, at: i64, text: &str) -> SessionQuiet {
         SessionQuiet { id, to_session: 5, from: "session:3".into(), from_session: Some(3), origin: Origin::Human,
             hop: 1, text: text.into(), created_at: at, shown_at: None, dropped: None, reply_to: None, to_run: 0,
-            width: width(ClaudeMode::Default), late_reply_to: None }
+            width: width(ClaudeMode::Default), late_reply_to: None, terminal: false }
     }
 
     #[test]
@@ -816,7 +827,7 @@ mod tests {
         let m = AgentMessage { id: 999_999, text: Some("\u{1F600}".repeat(200)), ..agent_msg(1, 0, "", Origin::Human, 0) };
         let a = |text: String| crate::agent_reply::Answer {
             text, at: 0, from_session: 3, origin: Origin::Human, hop: 1, origins: vec![],
-            status: crate::agent_reply::AnswerStatus::Pending, note: None, msg: None, session: None, quiet: true,
+            status: crate::agent_reply::AnswerStatus::Pending, note: None, msg: None, session: None, quiet: true, terminal: false, wake_lost: false,
         };
         for body in ["x".repeat(TEXT_MAX), "\u{1F600}".repeat(TEXT_MAX / 2), "l\n".repeat(LINES_MAX - 1) + "l"] {
             assert!(check_text(&body).is_ok());
@@ -864,7 +875,10 @@ mod tests {
 
     /// Sessions 1-3 Claude, 4 Codex; agents alpha (1), beta (2), gamma (Codex, 4); 3 is a plain tab.
     fn hub() -> (Arc<Hub>, Agent, Agent, Agent) {
-        let store = crate::store::Store::open_memory().unwrap();
+        hub_on(crate::store::Store::open_memory().unwrap())
+    }
+
+    fn hub_on(store: crate::store::Store) -> (Arc<Hub>, Agent, Agent, Agent) {
         let ws = store.insert_workspace("agents", &crate::paths::agents_dir().to_string_lossy(), false, 0).unwrap();
         let mut ch = crate::mcp::guard::test_channel(0);
         ch.workspace_id = ws;
@@ -1314,7 +1328,7 @@ mod tests {
         // The origin rule and hop limit, whoever calls (`quiet` checks them itself).
         let e = agents::quiet(&hub, out_on(&beta, "x", Origin::Schedule, 1)).await.unwrap_err().to_string();
         assert!(e.contains("accepts only human"), "{e}");
-        let e = agents::quiet(&hub, out(&beta, "x", crate::mcp::guard::MAX_AGENT_HOPS + 1)).await.unwrap_err().to_string();
+        let e = agents::quiet(&hub, out(&beta, "x", crate::mcp::guard::MAX_AGENT_HOPS_HUMAN + 1)).await.unwrap_err().to_string();
         assert!(e.contains("too deep"), "{e}");
         let refused = hub.store().agent_messages(None, None, 50).unwrap().into_iter().filter(|m| m.refused.is_some()).count();
         assert_eq!(refused, 4);
@@ -1322,6 +1336,154 @@ mod tests {
         // Expired ones stop counting: a week later there is room again.
         hub.store().expire_quiet(now_ms() + 1, now_ms(), now_ms()).unwrap();
         assert!(agents::quiet(&hub, out(&beta, "room again", 0)).await.is_ok());
+    }
+
+    /// Each origin's chain ends one past its own limit, in the rules here and in the database.
+    #[tokio::test]
+    async fn each_origins_chain_ends_at_its_own_hop() {
+        use crate::mcp::guard::max_agent_hops;
+        let (hub, _, beta, _) = hub();
+        let mut waking = Vec::new();
+        for (origin, max) in [(Origin::Human, 24), (Origin::Lead, 24), (Origin::Schedule, 8), (Origin::Webhook, 8), (Origin::parse("addon:counter").unwrap(), 8)] {
+            assert_eq!(max_agent_hops(origin), max);
+            assert!(!end_of_chain(origin, max) && end_of_chain(origin, max + 1));
+            for (hop, judged) in [(0, 0), (max, max), (max + 1, max), (max + 9, max)] {
+                assert_eq!(Carrier::Reply { to: 1, terminal: end_of_chain(origin, hop) }.guard_hop(origin, hop), judged);
+                assert_eq!(Carrier::Final(1).guard_hop(origin, hop), judged);
+                assert_eq!(Carrier::Message.guard_hop(origin, hop), hop);
+            }
+            let parent = hub.store().insert_agent_message(&agents::message_record(&beta, "alpha", Some(1), Route { origin, hop: 1, reply_to: None }, "Status?")).unwrap();
+            for hop in [1, max, max + 1] {
+                let route = Route { origin, hop, reply_to: Some(parent) };
+                let mut m = agents::message_record(&beta, "alpha", Some(1), route, "kept");
+                m.quiet = true;
+                m.terminal = Carrier::Final(parent).terminal(route);
+                let keep = Keep { carrier: Carrier::Message, after: 0, max: WAITING_MAX, width: 0 };
+                let id = hub.store().insert_agent_message_capped_waiting(&m, 0, 200, None, Some(&keep)).unwrap().unwrap();
+                // A switch hands over only what may still start a turn.
+                if hop <= max { waking.push(id); }
+                assert_eq!(hub.store().hop_sender(route), (hop > max).then(|| "alpha".to_string()));
+            }
+        }
+        let waiting = hub.store().waiting_quiet_for_agent(beta.id, 0).unwrap();
+        assert_eq!(waiting.iter().map(|m| m.id).collect::<Vec<_>>(), waking);
+    }
+
+    /// Every backend before v49 ended a chain after hop 8. What it kept past that is an end-of-chain
+    /// note for good, beside today's messages on the same hop, which are ordinary.
+    #[tokio::test]
+    async fn an_upgrade_keeps_old_end_of_chain_notes_apart_from_new_messages_on_the_same_hop() {
+        use crate::agent_reply::{Answer, AnswerStatus, delivered_text, reply, resume};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("muster.db");
+        let (hub, alpha, beta, _) = hub_on(crate::store::Store::open(&path).unwrap());
+        let nine = |origin| Route { origin, hop: 9, reply_to: None };
+        // Beta's answer on hop 9 to a message on hop 8, as the old backend stored it.
+        let answered = |from: &str, session, status| {
+            let m = agents::message_record(&beta, from, Some(session), Route { origin: Origin::Human, hop: 8, reply_to: None }, "Status?");
+            let id = hub.store().insert_agent_message(&m).unwrap();
+            hub.store().set_agent_message_delivered(id, now_ms() - 60_000).unwrap();
+            let a = Answer {
+                text: format!("done {id}"), at: now_ms(), from_session: 2, origin: Origin::Human, hop: 9, origins: vec![], status,
+                note: None, msg: None, session: None, quiet: true, terminal: true, wake_lost: false,
+            };
+            hub.store().set_agent_answer(id, &a).unwrap();
+            (id, delivered_text(&hub.store().agent_message(id).unwrap().unwrap(), &a))
+        };
+        let note = |origin, reply_to, text: &str| {
+            let mut m = agents::message_record(&alpha, "beta", Some(2), Route { reply_to, ..nine(origin) }, text);
+            (m.quiet, m.terminal) = (true, true);
+            let keep = Keep { carrier: Carrier::Message, after: 0, max: WAITING_MAX, width: width(alpha.permissions.claude_mode) };
+            hub.store().insert_agent_message_capped_waiting(&m, 0, 200, None, Some(&keep)).unwrap().unwrap()
+        };
+        // Its note was kept when the restart came; it had none yet; and one for a plain session.
+        let (kept, text) = answered("alpha", 1, AnswerStatus::Delivering);
+        assert!(text.contains("(end of chain)"), "{text}");
+        let old = note(Origin::Human, Some(kept), &text);
+        let (pending, _) = answered("alpha", 1, AnswerStatus::Pending);
+        let (plain, text) = answered("session:3", 3, AnswerStatus::Delivering);
+        hub.set_state_for_test(3, AgentState::Idle);
+        send_session(&hub, &hub.session(3).unwrap(), "beta".into(), Some(2), Route { reply_to: Some(plain), ..nine(Origin::Human) }, text, None,
+            Carrier::Reply { to: plain, terminal: true }).unwrap();
+        let lead = note(Origin::Lead, None, "nightly run done");
+        drop(hub);
+
+        // The database as the old backend left it: nothing says which rows ended a chain.
+        let old_db = rusqlite::Connection::open(&path).unwrap();
+        old_db.execute_batch("ALTER TABLE agent_messages DROP COLUMN terminal;
+            ALTER TABLE quiet_messages DROP COLUMN terminal;
+            UPDATE agent_messages SET answer = json_remove(answer, '$.terminal') WHERE answer IS NOT NULL;
+            PRAGMA user_version = 48;").unwrap();
+        drop(old_db);
+        let store = crate::store::Store::open(&path).unwrap();
+        let get = |store: &crate::store::Store, id| store.agent_message(id).unwrap().unwrap();
+        assert!([old, lead].iter().all(|id| get(&store, *id).terminal) && !get(&store, kept).terminal);
+        assert!([kept, pending, plain].iter().all(|id| get(&store, *id).answer.unwrap().terminal));
+        assert!(store.quiet_session_carrier(3, plain).unwrap().unwrap().terminal);
+        let hub = Hub::new(crate::hub::HubConfig {
+            port: 0, client_token: "t".into(), muster_bin: "/bin/true".into(), terminal_host: None, openrouter_key: None,
+        }, store).unwrap();
+        hub.set_state_for_test(3, AgentState::Idle);
+
+        // Recovery finds the notes that were kept, and keeps the missing one as the same kind.
+        resume(&hub, vec![kept, pending, plain]).await;
+        let answer = |id| get(hub.store(), id).answer.unwrap();
+        assert_eq!((answer(kept).status, answer(kept).msg), (AnswerStatus::Delivered, Some(old)));
+        assert_eq!((answer(plain).status, answer(plain).session), (AnswerStatus::Delivered, Some(3)));
+        assert_eq!(hub.store().quiet_count(None, 3, Some(0), 0).unwrap(), 1, "not kept twice");
+        let late = answer(pending).msg.unwrap();
+        assert!(get(hub.store(), late).terminal && answer(pending).note.unwrap().contains("end-of-chain note"));
+        let to_alpha = hub.store().agent_messages(Some(alpha.id), None, 20).unwrap();
+        assert_eq!(to_alpha.len(), 3, "the old note, the lead's and the late one: {to_alpha:?}");
+
+        // A message of today on the same hop is all a switch to another kind may hand over.
+        let new = Outgoing { from: "beta".into(), from_session: Some(2), ..out(&alpha, "PR 31 is open", 9) };
+        let new = agents::quiet(&hub, new).await.unwrap().msg_id;
+        assert!(!get(hub.store(), new).terminal);
+        let handed: Vec<_> = hub.store().waiting_quiet_for_agent(alpha.id, 0).unwrap().iter().map(|m| m.id).collect();
+        assert_eq!(handed, [new]);
+
+        // A turn shows both. Only the new one gives it a hop, and only that one takes a reply.
+        let row = |id| get(hub.store(), id);
+        assert!(context(&[row(old)], &[], true, 0).1.routes.is_empty());
+        assert_eq!(context(&[row(old)], &[], true, 0).1.raise(None, false), None);
+        let turn = take(&hub, 1, None).await.unwrap();
+        let text = turn["context"].as_str().unwrap();
+        for part in [format!("done {kept}"), format!("done {pending}"), "PR 31 is open".into(), "End-of-chain notes cannot be answered".into()] {
+            assert!(text.contains(&part), "{part}: {text}");
+        }
+        assert_eq!(turn["quiet"]["agent"], json!([old, late, new]));
+        assert_eq!(hub.agents().prov(1).map(|p| p.hop), Some(9));
+        prompt(&hub, 1, json!({"prompt": "go on", PAYLOAD_KEY: turn["quiet"]}));
+        hook(&hub, 1, "PreToolUse", json!({"tool_name": "Read"}));
+        for id in [old, late] {
+            let e = reply(&hub, 1, id, "thanks".into(), false).await.unwrap_err().to_string();
+            assert!(e.contains("end-of-chain note and cannot be answered"), "{e}");
+        }
+        let turn = take(&hub, 3, None).await.unwrap();
+        assert!(turn["context"].as_str().unwrap().contains("End-of-chain notes cannot be answered"), "{turn}");
+        assert_eq!(hub.agents().prov(3), None, "a note alone leaves the human's turn the human's");
+        let done = reply(&hub, 1, new, "merged".into(), false).await.unwrap();
+        assert_eq!((&done["status"], &done["hop"]), (&json!("delivered"), &json!(10)), "{done}");
+    }
+
+    /// The answer to a scheduled question at that origin's last hop still arrives, as a note.
+    #[tokio::test]
+    async fn a_scheduled_answer_past_hop_eight_is_an_end_of_chain_note() {
+        let (hub, alpha, beta, _) = hub();
+        let upd: agents::AgentUpdate = serde_json::from_value(json!({"name": "alpha", "accepts": ["human", "schedule"]})).unwrap();
+        agents::update_switch(&hub, upd, false).unwrap();
+        // The human's question at hop 15 is further past the schedule's limit when a scheduled turn answers it.
+        for (asked, hop, now) in [(Origin::Schedule, 8, None), (Origin::Human, 15, Some(Prov { origin: Origin::Schedule, hop: 0, msg_id: None }))] {
+            hub.agents().set_prov(2, now).unwrap();
+            let id = hub.store().insert_agent_message(&agents::message_record(&beta, "alpha", Some(1), Route { origin: asked, hop, reply_to: None }, "Status?")).unwrap();
+            hub.store().set_agent_message_delivered(id, now_ms() - 60_000).unwrap();
+            let v = crate::agent_reply::reply(&hub, 2, id, "done".into(), true).await.unwrap();
+            assert_eq!((v["status"].as_str(), v["origin"].as_str(), v["hop"].as_u64()), (Some("delivered"), Some("schedule"), Some(hop as u64 + 1)), "{v}");
+            assert!(v["note"].as_str().unwrap().contains("end-of-chain note"), "{v}");
+        }
+        assert_eq!(hub.store().quiet_count_agent(alpha.id, 0).unwrap(), 2);
+        assert!(hub.store().waiting_quiet_for_agent(alpha.id, 0).unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -1382,11 +1544,11 @@ mod tests {
         hub.set_state_for_test(3, AgentState::Idle);
         let to = hub.session(3).unwrap();
         let route = Route { origin: Origin::Human, hop: 1, reply_to: Some(77) };
-        let r = send_session(&hub, &to, "alpha".into(), Some(1), route, "check the deploy".into(), None, None).unwrap();
+        let r = send_session(&hub, &to, "alpha".into(), Some(1), route, "check the deploy".into(), None, Carrier::Message).unwrap();
         assert_eq!(r["status"], "waiting");
         assert_eq!(hub.session(3).unwrap().quiet_waiting, 1);
         // Two ordinary notes sent while handling one message are two notes.
-        let r2 = send_session(&hub, &to, "alpha".into(), Some(1), route, "and the docs".into(), None, None).unwrap();
+        let r2 = send_session(&hub, &to, "alpha".into(), Some(1), route, "and the docs".into(), None, Carrier::Message).unwrap();
         assert_ne!(r["quiet_id"], r2["quiet_id"]);
         assert_eq!(hub.session(3).unwrap().quiet_waiting, 2);
         let t = take(&hub, 3, None).await.unwrap();
@@ -1402,16 +1564,16 @@ mod tests {
         assert_eq!(hook(&hub, 3, "PostToolUse", json!({})).quiet.unwrap().session.len(), 2);
         // Waiting ones are dropped when its process ends (src/hub.rs `pty_exited`), and an
         // exited session takes none.
-        send_session(&hub, &to, "alpha".into(), Some(1), route, "later".into(), None, None).unwrap();
+        send_session(&hub, &to, "alpha".into(), Some(1), route, "later".into(), None, Carrier::Message).unwrap();
         session_ended(&hub, 3);
         assert_eq!(hub.session(3).unwrap().quiet_waiting, 0);
         assert!(take(&hub, 3, None).await.unwrap()["context"].is_null());
         hub.set_state_for_test(3, AgentState::Exited);
-        let e = send_session(&hub, &hub.session(3).unwrap(), "alpha".into(), Some(1), route, "x".into(), None, None).unwrap_err();
+        let e = send_session(&hub, &hub.session(3).unwrap(), "alpha".into(), Some(1), route, "x".into(), None, Carrier::Message).unwrap_err();
         assert!(e.to_string().contains("has exited"), "{e}");
         // Codex sessions are refused.
         let codex = hub.session(4).unwrap();
-        assert!(send_session(&hub, &codex, "alpha".into(), Some(1), route, "x".into(), None, None).is_err());
+        assert!(send_session(&hub, &codex, "alpha".into(), Some(1), route, "x".into(), None, Carrier::Message).is_err());
     }
 
     /// `send_session` checks the final route itself, whoever calls: the hop limit and a plain
@@ -1421,11 +1583,11 @@ mod tests {
         let (hub, ..) = hub();
         hub.set_state_for_test(3, AgentState::Idle);
         let to = hub.session(3).unwrap();
-        let deep = Route { origin: Origin::Human, hop: crate::mcp::guard::MAX_AGENT_HOPS + 1, reply_to: None };
-        let e = send_session(&hub, &to, "beta".into(), Some(2), deep, "late".into(), None, None).unwrap_err();
+        let deep = Route { origin: Origin::Human, hop: crate::mcp::guard::MAX_AGENT_HOPS_HUMAN + 1, reply_to: None };
+        let e = send_session(&hub, &to, "beta".into(), Some(2), deep, "late".into(), None, Carrier::Message).unwrap_err();
         assert!(e.to_string().contains("too deep"), "{e}");
         let sched = Route { origin: Origin::Schedule, hop: 1, reply_to: None };
-        let e = send_session(&hub, &to, "beta".into(), Some(2), sched, "x".into(), None, None).unwrap_err();
+        let e = send_session(&hub, &to, "beta".into(), Some(2), sched, "x".into(), None, Carrier::Message).unwrap_err();
         assert!(e.to_string().contains("only take work the human started"), "{e}");
         assert_eq!(hub.store().quiet_count(None, 3, Some(0), 0).unwrap(), 0);
     }
@@ -1440,16 +1602,16 @@ mod tests {
         let to = hub.session(3).unwrap();
         let route = Route { origin: Origin::Human, hop: 0, reply_to: None };
         let checked = Bind { run: 0, width: width(ClaudeMode::Default) };
-        send_session(&hub, &to, "alpha".into(), Some(1), route, "for run 0".into(), Some(checked), None).unwrap();
+        send_session(&hub, &to, "alpha".into(), Some(1), route, "for run 0".into(), Some(checked), Carrier::Message).unwrap();
         // A new run (its start's cleanup came before a racing insert, say).
         hub.set_generation_for_test(3, 4);
-        let e = send_session(&hub, &to, "alpha".into(), Some(1), route, "x".into(), Some(checked), None).unwrap_err();
+        let e = send_session(&hub, &to, "alpha".into(), Some(1), route, "x".into(), Some(checked), Carrier::Message).unwrap_err();
         assert!(e.to_string().contains("restarted"), "{e}");
         refresh(&hub, 3);
         assert_eq!(hub.session(3).unwrap().quiet_waiting, 0);
         assert!(take(&hub, 3, None).await.unwrap()["context"].is_null());
         // Its row is dropped, not left waiting.
-        let fresh = send_session(&hub, &to, "alpha".into(), Some(1), route, "for run 4".into(), None, None).unwrap();
+        let fresh = send_session(&hub, &to, "alpha".into(), Some(1), route, "for run 4".into(), None, Carrier::Message).unwrap();
         assert_eq!(hub.session(3).unwrap().quiet_waiting, 1);
         // A backend start keeps what waits for the run still going...
         reconcile(&hub);
@@ -1468,13 +1630,13 @@ mod tests {
         let to = hub.session(3).unwrap();
         let route = Route { origin: Origin::Human, hop: 1, reply_to: Some(42) };
         let text = format!("Late reply to your message 42 (\"{}\"):\n{}", "\u{1F600}".repeat(80), "x".repeat(TEXT_MAX));
-        let a = send_session(&hub, &to, "beta".into(), Some(2), route, text.clone(), None, Some(42)).unwrap();
+        let a = send_session(&hub, &to, "beta".into(), Some(2), route, text.clone(), None, Carrier::Reply { to: 42, terminal: false }).unwrap();
         // Kept again (a resumed delivery): the same row.
-        let b = send_session(&hub, &to, "beta".into(), Some(2), route, text, None, Some(42)).unwrap();
+        let b = send_session(&hub, &to, "beta".into(), Some(2), route, text, None, Carrier::Reply { to: 42, terminal: false }).unwrap();
         assert_eq!(a["quiet_id"], b["quiet_id"]);
         assert_eq!(hub.store().quiet_session_carrier(3, 42).unwrap().map(|c| c.id), a["quiet_id"].as_i64());
         // An ordinary note sent while handling message 42 is its own row, never the reply's.
-        let c = send_session(&hub, &to, "beta".into(), Some(2), route, "fyi".into(), None, None).unwrap();
+        let c = send_session(&hub, &to, "beta".into(), Some(2), route, "fyi".into(), None, Carrier::Message).unwrap();
         assert_ne!(a["quiet_id"], c["quiet_id"]);
         assert_eq!(hub.store().quiet_count(None, 3, Some(0), 0).unwrap(), 2);
     }
@@ -1537,7 +1699,7 @@ mod tests {
         // At the hop limit the chain ends, quietly too.
         let upd: agents::AgentUpdate = serde_json::from_value(json!({"name": "alpha", "accepts": ["human"]})).unwrap();
         agents::update_switch(&hub, upd, false).unwrap();
-        let v = crate::agent_reply::reply(&hub, 2, ask(crate::mcp::guard::MAX_AGENT_HOPS), "deep".into(), false).await.unwrap();
+        let v = crate::agent_reply::reply(&hub, 2, ask(crate::mcp::guard::MAX_AGENT_HOPS_HUMAN), "deep".into(), false).await.unwrap();
         assert_eq!(v["status"], "delivered", "{v}");
         assert!(v["note"].as_str().unwrap().contains("delivered as an end-of-chain note"), "{v}");
         let note = v["delivered_as"].as_i64().unwrap();
@@ -1575,7 +1737,7 @@ mod tests {
     fn only_claude_sessions_take_quiet_messages() {
         assert!(check_receiver(SessionKind::Claude, "beta").is_ok());
         let e = check_receiver(SessionKind::Codex, "beta").unwrap_err();
-        assert!(e.contains("beta is a codex session") && e.contains("wake=true"), "{e}");
+        assert!(e.limit == Limit::Waiting && e.why.contains("beta is a codex session") && e.why.contains("wake=true"), "{e}");
         assert!(check_receiver(SessionKind::Shell, "session 4").is_err());
     }
 
@@ -1651,7 +1813,7 @@ mod tests {
         let m = AgentMessage { id: 12, text: Some(quoted), ..agent_msg(1, 0, "", Origin::Human, 0) };
         let a = crate::agent_reply::Answer {
             text: "l\n".repeat(LINES_MAX - 1) + "l", at: 0, from_session: 3, origin: Origin::Human, hop: 1, origins: vec![],
-            status: crate::agent_reply::AnswerStatus::Pending, note: None, msg: None, session: None, quiet: true,
+            status: crate::agent_reply::AnswerStatus::Pending, note: None, msg: None, session: None, quiet: true, terminal: false, wake_lost: false,
         };
         let full = crate::agent_reply::delivered_text(&m, &a);
         let head = full.split_once('\n').unwrap().0;
@@ -1679,12 +1841,12 @@ mod tests {
             hub.store().set_agent_message_delivered(id, now_ms() - 60_000).unwrap();
             let a = crate::agent_reply::Answer {
                 text: "done".into(), at: now_ms(), from_session: 2, origin: Origin::Human, hop: 2, origins: vec![],
-                status: crate::agent_reply::AnswerStatus::Delivering, note: None, msg: None, session: None, quiet: true,
+                status: crate::agent_reply::AnswerStatus::Delivering, note: None, msg: None, session: None, quiet: true, terminal: false, wake_lost: false,
             };
             hub.store().set_agent_answer(id, &a).unwrap();
             let m = hub.store().agent_message(id).unwrap().unwrap();
             let route = Route { origin: Origin::Human, hop: 2, reply_to: Some(id) };
-            send_session(&hub, &hub.session(3).unwrap(), "beta".into(), Some(2), route, crate::agent_reply::delivered_text(&m, &a), None, Some(id)).unwrap();
+            send_session(&hub, &hub.session(3).unwrap(), "beta".into(), Some(2), route, crate::agent_reply::delivered_text(&m, &a), None, Carrier::Reply { to: id, terminal: false }).unwrap();
             id
         };
         let kept = ask("first");

@@ -6384,7 +6384,7 @@ mod tests {
             a.home_dir = dir.to_string_lossy().into_owned();
         }).unwrap();
         hub.edit_session_for_test(2, |s| s.state = AgentState::Idle);
-        let old = Prov { origin: Origin::Human, hop: crate::mcp::guard::MAX_AGENT_HOPS, msg_id: Some(8) };
+        let old = Prov { origin: Origin::Human, hop: crate::mcp::guard::MAX_AGENT_HOPS_HUMAN, msg_id: Some(8) };
         hub.agents.set_prov(2, Some(old)).unwrap();
         let file = dir.join("handoff.md");
         std::fs::write(&file, "carry on").unwrap();
@@ -6961,7 +6961,7 @@ mod tests {
         hub.inner.lock().sessions.get_mut(&2).unwrap().generation = 42;
         let message = || hub.store.insert_agent_message(&AgentMessage { id: 0, from: "fixture".into(),
             from_session: None, to_agent: 1, to_session: Some(2), origin: Origin::Schedule, hop: 1,
-            reply_to: None, created_at: 1, reply: None, replied_at: None, final_delivery: None, text: None, refused: None, to_name: None, cold_idle_ms: None, answer: None, quiet: false, shown_at: None, expired_at: None }).unwrap();
+            reply_to: None, created_at: 1, reply: None, replied_at: None, final_delivery: None, text: None, refused: None, to_name: None, cold_idle_ms: None, answer: None, quiet: false, shown_at: None, expired_at: None, terminal: false }).unwrap();
         let first = message();
         let next = message();
         let source = |msg| Source::Chain(Prov { origin: Origin::Schedule, hop: 1, msg_id: Some(msg) });
@@ -8887,7 +8887,7 @@ mod tests {
         let msg = hub.store.insert_agent_message(&AgentMessage { id: 0, from: "schedule:1".into(),
             from_session: None, to_agent: 1, to_session: Some(2), origin: Origin::Schedule, hop: 0,
             reply_to: None, created_at: 1, reply: None, replied_at: None, final_delivery: None, text: Some("digest".into()),
-            refused: None, to_name: None, cold_idle_ms: None, answer: None, quiet: false, shown_at: None, expired_at: None }).unwrap();
+            refused: None, to_name: None, cold_idle_ms: None, answer: None, quiet: false, shown_at: None, expired_at: None, terminal: false }).unwrap();
         let mut events = hub.subscribe();
         let prov = Prov { origin: Origin::Schedule, hop: 0, msg_id: Some(msg) };
         hub.note_cold_send(2, prov, false, &format!("msg:{msg}"), idle);
@@ -9395,7 +9395,7 @@ mod tests {
             id: 0, from: "writer".into(), from_session: Some(1), to_agent: agent.id, to_session: Some(2),
             origin: Origin::Lead, hop: 8, reply_to: None, created_at: now_ms(), reply: None, replied_at: None,
             final_delivery: None, text: Some("draft ready".into()), refused: None, to_name: None,
-            cold_idle_ms: None, answer: None, quiet: false, shown_at: None, expired_at: None,
+            cold_idle_ms: None, answer: None, quiet: false, shown_at: None, expired_at: None, terminal: false,
         }).unwrap();
         let lead8 = Prov { origin: Origin::Lead, hop: 8, msg_id: Some(msg) };
         hub.agents.on_delivered(2, Source::Chain(lead8), now_ms()).unwrap();

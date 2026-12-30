@@ -16,6 +16,7 @@ use serde_json::{Value, json};
 use tokio::sync::{broadcast, mpsc};
 use tokio::task::JoinHandle;
 
+use crate::blocked::{End, Receiver};
 use crate::devices::{self, Principal, Scope};
 use crate::hub::{Attach, CreateChannel, Hub, ServerEvent, SpawnSession};
 use crate::inject::{self, SendMode};
@@ -699,14 +700,17 @@ async fn dispatch_inner(hub: &Arc<Hub>, who: &Principal, method: &str, params: V
                 return Err(RpcError("only Claude and Codex sessions can run on OpenRouter".into()));
             }
             let mut p: CreateChannel = parse(params)?;
-            p.prov = spawn_prov(hub, p.from_session, p.agent)?;
+            p.prov = spawn_prov(hub, p.from_session, p.agent).await?;
             // As `session.spawn`: a start that names no session, the owner's only when shown.
             if let Some(kind) = p.agent
                 && p.from_session.is_none()
             {
                 human_into_antigravity(hub, who, via, kind).await?;
             }
-            to_value(hub.create_channel(p).await?)
+            let (from, kind) = (p.from_session, p.agent);
+            let created = hub.create_channel(p).await?;
+            spawned(hub, from, kind).await;
+            to_value(created)
         }
         "channel.rename" => {
             let p: Rename<ChannelId> = parse(params)?;
@@ -837,13 +841,16 @@ async fn dispatch_inner(hub: &Arc<Hub>, who: &Principal, method: &str, params: V
                 return Err(RpcError("only Claude and Codex sessions can run on OpenRouter".into()));
             }
             let mut p: SpawnSession = parse(params)?;
-            p.prov = spawn_prov(hub, p.from_session, Some(p.kind))?;
+            p.prov = spawn_prov(hub, p.from_session, Some(p.kind)).await?;
             // A start that names no session: the owner's only when shown (Hub::spawn_session refuses
             // the rest for Antigravity while the setting is off), with or without a first prompt.
             if p.from_session.is_none() {
                 human_into_antigravity(hub, who, via, p.kind).await?;
             }
-            to_value(hub.spawn_session(p).await?)
+            let (from, kind) = (p.from_session, p.kind);
+            let session = hub.spawn_session(p).await?;
+            spawned(hub, from, Some(kind)).await;
+            to_value(session)
         }
         "session.resize" => {
             #[derive(Deserialize)]
@@ -988,7 +995,7 @@ async fn dispatch_inner(hub: &Arc<Hub>, who: &Principal, method: &str, params: V
                 Caller::Shell(s) => {
                     let source = shell_source(hub, s);
                     if let crate::agents::Source::Chain(prov) = source {
-                        crate::mcp::guard::check_session_route(target.kind, prov.origin, prov.hop, None).map_err(RpcError)?;
+                        crate::mcp::guard::check_session_route(target.kind, prov.origin, prov.hop, None).map_err(|no| RpcError(no.why))?;
                         if let Some(b) = hub.agents().by_session(p.id) {
                             return Err(RpcError(format!("session {} is the agent {}: use `muster ask {}`", p.id, b.name, b.name)));
                         }
@@ -1222,6 +1229,8 @@ async fn dispatch_inner(hub: &Arc<Hub>, who: &Principal, method: &str, params: V
                     check_lead_keys(hub, who, via, target.kind, p.from_session).await?;
                 }
             }
+            // An agent's own `muster keys`: the ledger of blocked work hears how it ends.
+            let agent = if let Caller::Agent(s) = caller { Some(s) } else { None };
             let chain = match caller {
                 // Keys stay on the turn's own origin, a lead's too: a lead's lifted origin is for
                 // its messages and spawns, not raw input (which skips the receiver's accept list).
@@ -1237,7 +1246,10 @@ async fn dispatch_inner(hub: &Arc<Hub>, who: &Principal, method: &str, params: V
                     if target.kind == SessionKind::Claude || hub.agents().by_session(p.id).is_some_and(|a| a.lead || a.merge_pr) {
                         require_human_keys(target.kind, r.origin)?;
                     }
-                    crate::mcp::guard::check_session_route(target.kind, r.origin, r.hop, hub.store().hop_sender(r).as_deref()).map_err(RpcError)?;
+                    if let Err(no) = crate::mcp::guard::check_session_route(target.kind, r.origin, r.hop, hub.store().hop_sender(r).as_deref()) {
+                        if let Some(s) = agent { keys_ended(hub, s, p.id, End::refused(&no)).await }
+                        return Err(RpcError(no.why));
+                    }
                     // Keys can start a turn as well as a prompt can: an OpenRouter session's
                     // spend caps apply to unattended keys too.
                     if r.origin != crate::agents::Origin::Human && target.provider == crate::openrouter::Provider::OpenRouter {
@@ -1264,6 +1276,7 @@ async fn dispatch_inner(hub: &Arc<Hub>, who: &Principal, method: &str, params: V
                 p.data
             };
             hub.write_input_admitted(p.id, data.as_bytes(), admitted)?;
+            if let Some(s) = agent { keys_ended(hub, s, p.id, End::Done).await }
             Ok(json!({}))
         }
         "session.output" => {
@@ -2215,9 +2228,10 @@ fn shell_source(hub: &Hub, s: SessionId) -> crate::agents::Source {
 }
 
 /// Provenance for a session a CLI call starts (`muster new` inside a session): the calling
-/// session's, one hop on, with the Claude origin rule. None: the human's.
-fn spawn_prov(
-    hub: &Hub,
+/// session's, one hop on, with the Claude origin rule. None: the human's. An agent's `muster new` is
+/// its `spawn_session`, so a refusal goes into the ledger of blocked work as one (`spawned` settles it).
+async fn spawn_prov(
+    hub: &Arc<Hub>,
     from: Option<SessionId>,
     kind: Option<SessionKind>,
 ) -> Result<Option<crate::agents::Prov>, RpcError> {
@@ -2229,10 +2243,29 @@ fn spawn_prov(
         },
         Caller::Agent(s) => crate::agents::outgoing(hub.agents().send_prov(s)),
     };
-    if let Some(k) = kind {
-        crate::mcp::guard::check_session_route(k, route.origin, route.hop, hub.store().hop_sender(route).as_deref()).map_err(RpcError)?;
+    if let Some(k) = kind
+        && let Err(no) = crate::mcp::guard::check_session_route(k, route.origin, route.hop, hub.store().hop_sender(route).as_deref())
+    {
+        spawn_ended(hub, from, k, End::refused(&no)).await;
+        return Err(RpcError(no.why));
     }
     Ok(Some(route.prov(None)))
+}
+
+/// `from`'s `muster new` started a session of `kind` (None: only a channel).
+async fn spawned(hub: &Arc<Hub>, from: Option<SessionId>, kind: Option<SessionKind>) {
+    if let Some(k) = kind { spawn_ended(hub, from, k, End::Done).await }
+}
+
+async fn spawn_ended(hub: &Arc<Hub>, from: Option<SessionId>, kind: SessionKind, end: End) {
+    if let Ok(Caller::Agent(s)) = caller(hub, from) {
+        crate::blocked::called(hub, s, "spawn_session", &Value::Null, Some(Receiver::Start(kind)), end).await;
+    }
+}
+
+/// How agent session `caller`'s `muster keys` to session `to` ended. MCP has no tool for it.
+async fn keys_ended(hub: &Arc<Hub>, caller: SessionId, to: SessionId, end: End) {
+    crate::blocked::called(hub, caller, "muster keys", &Value::Null, Some(Receiver::Session(to)), end).await;
 }
 
 /// An MCP tool's text result as the RPC result (JSON when it is JSON).
@@ -3523,6 +3556,50 @@ mod tests {
         assert_eq!(hub.agents().prov(2), None);
     }
 
+    /// `muster new` and `muster keys` don't go through MCP. The human hears of the hop limit all the same.
+    #[tokio::test]
+    async fn the_hop_limit_on_an_agents_cli_is_kept_like_a_tools() {
+        use crate::mcp::guard::Hop;
+        let spawn = json!({"channel_id": 1, "kind": "codex", "from_session": 2});
+        let create = json!({"workspace_id": 1, "agent": "codex", "from_session": 2});
+        let keys = json!({"id": 3, "data": "x", "from_session": 2});
+        for (method, params, tool, target) in [("session.spawn", &spawn, "spawn_session", "codex"), ("channel.create", &create, "spawn_session", "codex"),
+            ("session.input", &keys, "muster keys", "session 3")] {
+            for (origin, max) in [(Origin::Human, 24), (Origin::Lead, 24), (Origin::Schedule, 8), (Origin::Webhook, 8)] {
+                let (hub, _st) = fixture();
+                let events = || hub.store().blocked_events(None, false, 9).unwrap();
+                let told = || hub.timeline(1, None, 50).into_iter().filter(|e| e.data.get("hop_limit").is_some()).count();
+                // At the limit the last hop is still allowed (what fails here is that this hub runs no terminals).
+                hub.agents().set_prov(2, Some(Prov { origin, hop: max - 1, msg_id: None })).unwrap();
+                if let Err(e) = call(&hub, method, params.clone()).await { assert!(!e.contains("too deep"), "{method} {origin:?}: {e}") }
+                assert_eq!((events().len(), told()), (0, 0), "{method} {origin:?}");
+                // Past it: the row, the card and the timeline, once for one call.
+                hub.agents().set_prov(2, Some(Prov { origin, hop: max, msg_id: None })).unwrap();
+                let e = call(&hub, method, params.clone()).await.unwrap_err();
+                assert!(e.contains(&format!("this would be hop {} and the maximum is {max}", max + 1)), "{e}");
+                let row = events().pop().unwrap();
+                assert_eq!((events().len(), row.tool.as_str(), row.target.as_deref(), row.session_id), (1, tool, Some(target), Some(2)));
+                assert_eq!((row.details.hop, told()), (Some(Hop { origin, hop: max + 1 }), 1));
+                let card = || hub.store().cards(Some(crate::cards::WATCHDOG), None, None, None, 9).unwrap().pop().map(|c| json!(c)["status"].clone());
+                assert_eq!(card(), Some(json!("open")), "{method} {origin:?}");
+                // The next one that gets through settles it, whichever way it went.
+                if tool == "muster keys" {
+                    keys_ended(&hub, 2, 3, End::Done).await;
+                } else {
+                    spawned(&hub, Some(2), Some(SessionKind::Codex)).await;
+                }
+                assert_eq!((events()[0].resolved_at.is_some(), card()), (true, Some(json!("withdrawn"))));
+            }
+        }
+        // A person's own shell is no agent: refused, and theirs to see where they typed it.
+        let (hub, _st) = fixture();
+        hub.agents().set_prov(1, Some(Prov { origin: Origin::Human, hop: 24, msg_id: None })).unwrap();
+        for (method, params) in [("session.spawn", json!({"channel_id": 1, "kind": "codex", "from_session": 1})), ("session.input", json!({"id": 3, "data": "x", "from_session": 1}))] {
+            assert!(call(&hub, method, params).await.unwrap_err().contains("too deep"));
+        }
+        assert!(hub.store().blocked_events(None, false, 9).unwrap().is_empty());
+    }
+
     #[tokio::test]
     async fn lead_keys_require_the_owner_or_the_human_origin_senders_own_connection() {
         let (link, _sockets) = window_link();
@@ -3553,15 +3630,15 @@ mod tests {
         assert_eq!(hub.agents().send_prov(2).unwrap().origin, Origin::Lead);
         let e = call(&hub, "session.input", json!({"id": 2, "data": "x", "from_session": 2})).await.unwrap_err();
         assert!(e.contains("origin=schedule"), "{e}");
-        assert_eq!(spawn_prov(&hub, Some(2), Some(SessionKind::Claude)).ok().flatten(), Some(Prov { origin: Origin::Lead, hop: 2, msg_id: None }));
+        assert_eq!(spawn_prov(&hub, Some(2), Some(SessionKind::Claude)).await.ok().flatten(), Some(Prov { origin: Origin::Lead, hop: 2, msg_id: None }));
         // A session on the lead's passed-on work (a builder it started) can't type keys into a
         // Claude session either: they would start a turn that carries no route.
         hub.agents().set_prov(3, Some(Prov { origin: Origin::Lead, hop: 2, msg_id: None })).unwrap();
         let e = call(&hub, "session.input", json!({"id": 2, "data": "x", "from_session": 3})).await.unwrap_err();
         assert!(e.contains("origin=lead") && e.contains("keys typed into a Claude session"), "{e}");
         // At the hop limit, no deeper start.
-        hub.agents().set_prov(2, Some(Prov { origin: Origin::Schedule, hop: crate::mcp::guard::MAX_AGENT_HOPS, msg_id: None })).unwrap();
-        assert!(spawn_prov(&hub, Some(2), Some(SessionKind::Claude)).err().is_some_and(|e| e.0.contains("hop 9")));
+        hub.agents().set_prov(2, Some(Prov { origin: Origin::Schedule, hop: crate::mcp::guard::MAX_AGENT_HOPS_HUMAN, msg_id: None })).unwrap();
+        assert!(spawn_prov(&hub, Some(2), Some(SessionKind::Claude)).await.err().is_some_and(|e| e.0.contains("hop 25")));
     }
 
     /// Every event of kind `kind` (`agent_upserted`, ...) received so far, as JSON.
@@ -4918,12 +4995,12 @@ mod tests {
         // A reminder's turn: what it sends and starts goes as `lead`, one hop on.
         hub.agents().set_prov(2, Some(SCHED)).unwrap();
         assert_eq!(hub.agents().send_prov(2).unwrap().origin, Origin::Lead);
-        assert_eq!(spawn_prov(&hub, Some(2), Some(SessionKind::Claude)).ok().flatten(), Some(Prov { origin: Origin::Lead, hop: 2, msg_id: None }));
-        assert_eq!(spawn_prov(&hub, Some(2), Some(SessionKind::Antigravity)).ok().flatten().map(|p| p.origin), Some(Origin::Lead));
+        assert_eq!(spawn_prov(&hub, Some(2), Some(SessionKind::Claude)).await.ok().flatten(), Some(Prov { origin: Origin::Lead, hop: 2, msg_id: None }));
+        assert_eq!(spawn_prov(&hub, Some(2), Some(SessionKind::Antigravity)).await.ok().flatten().map(|p| p.origin), Some(Origin::Lead));
         // A trigger's work is never lifted.
         hub.agents().set_prov(2, Some(Prov { origin: Origin::Webhook, hop: 1, msg_id: None })).unwrap();
         assert_eq!(hub.agents().send_prov(2).unwrap().origin, Origin::Webhook);
-        assert!(spawn_prov(&hub, Some(2), Some(SessionKind::Claude)).is_err());
+        assert!(spawn_prov(&hub, Some(2), Some(SessionKind::Claude)).await.is_err());
     }
 
     #[tokio::test]

@@ -1,11 +1,12 @@
 //! The ledger of stopped work (`blocked_events`) and the one card about it. src/blocked.rs says
 //! what goes in and when the card opens.
 use super::*;
-use crate::blocked::{Actor, Details, Event, GUARD_LOG, Kind, LogMark, New, PAIR_MS, Pass, Place, Success, WINDOW_MS};
+use crate::blocked::{Actor, Alert, Details, Event, GUARD_LOG, Kind, LogMark, NOTICE_MS, New, PAIR_MS, Pass, Place, Success, WINDOW_MS};
 use crate::cards::{self, Card};
 use std::collections::{HashMap, hash_map::Entry};
 
-/// The most open rows of one kind for one agent, tool and target (`make_room`).
+/// The most open rows of one kind for one agent, tool and target (`make_room`). What the hop limit
+/// stopped counts as a kind of its own.
 const GROUP_MAX: usize = 50;
 /// The most rows one listing returns.
 const LIST_MAX: usize = 500;
@@ -78,13 +79,15 @@ fn insert(conn: &Connection, e: &New, resolved_at: Option<i64>) -> anyhow::Resul
 /// Keep a loop from filling the database. Past `GROUP_MAX` open rows about the same thing the second
 /// oldest goes, and the next one counts it. So a new refusal always has a row of its own, never the
 /// one of a refusal the human has on the card. The oldest row still says since when, and the newest
-/// ones have the exact times that the card's 24 hours go by.
+/// ones have the exact times that the card's 24 hours go by. What the hop limit stopped is on the
+/// card and the other messaging limits aren't, so neither makes room for the other.
 fn make_room(conn: &Connection, e: &New) -> anyhow::Result<()> {
     let who = &e.actor;
     let mut group = read(conn, &format!("kind=?1 AND tool=?2 AND target IS ?3 AND resolved_at IS NULL AND dismissed_at IS NULL
         AND CASE WHEN ?4 IS NOT NULL THEN agent_id=?4 WHEN ?5 IS NOT NULL THEN agent_id IS NULL AND session_id=?5
-            ELSE agent_id IS NULL AND session_id IS NULL AND {} IS ?6 END ORDER BY created_at, id", detail!("dir")),
-        params![e.kind.as_str(), e.tool, e.target, who.agent_id, who.session_id, e.details.dir])?;
+            ELSE agent_id IS NULL AND session_id IS NULL AND {} IS ?6 END
+        AND ({} IS NOT NULL)=?7 ORDER BY created_at, id", detail!("dir"), detail!("hop")),
+        params![e.kind.as_str(), e.tool, e.target, who.agent_id, who.session_id, e.details.dir, e.details.hop.is_some()])?;
     while group.len() > GROUP_MAX {
         let gone = group.remove(1);
         group[1].details.repeats += 1 + gone.details.repeats;
@@ -180,6 +183,39 @@ impl Store {
         };
         tx.commit()?;
         Ok(id)
+    }
+
+    /// Keep what a stopped message leaves for the human. Returns the timeline entries it added, to
+    /// show in open windows.
+    pub fn record_alert(&self, alert: &Alert) -> anyhow::Result<Vec<crate::model::Event>> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        let told = Self::record_alert_on(&tx, alert)?;
+        tx.commit()?;
+        Ok(told)
+    }
+
+    /// The timelines hear of the same call, for the same receiver, once in `NOTICE_MS` while the last
+    /// refusal is open. That is decided in the transaction that adds the row, so of two callers at once
+    /// one tells. A refused reply is kept once, whoever finishes its delivery.
+    pub(super) fn record_alert_on(tx: &Connection, alert: &Alert) -> anyhow::Result<Vec<crate::model::Event>> {
+        if let Some(row) = &alert.row {
+            if row.details.msg.is_some() && tx.prepare(&format!("SELECT 1 FROM blocked_events WHERE kind='mcp_refused' AND tool=?1 AND {}=?2", detail!("msg")))?
+                .exists(params![row.tool, row.details.msg])? {
+                return Ok(Vec::new());
+            }
+            let told = tx.prepare(&format!("SELECT 1 FROM blocked_events WHERE resolved_at IS NULL AND dismissed_at IS NULL
+                AND kind='mcp_refused' AND {} IS NOT NULL AND created_at >= ?1 AND tool=?2
+                AND lower(coalesce(target, ''))=lower(coalesce(?3, '')) AND {}", detail!("hop"), mine("?4", "?5", "'[]'")))?
+                .exists(params![row.created_at - NOTICE_MS, row.tool, row.target, row.actor.agent_id, row.actor.session_id])?;
+            insert(tx, row, None)?;
+            if told { return Ok(Vec::new()) }
+        }
+        let (kind, ts) = (EventKind::System, now_ms());
+        alert.notices.iter().map(|n| {
+            let id = Self::insert_event_on(tx, Some(n.channel), n.session, kind, &n.data, ts)?;
+            Ok(crate::model::Event { id, channel_id: Some(n.channel), session_id: n.session, kind, data: n.data.clone(), ts })
+        }).collect()
     }
 
     /// `who` got through with `tool`: settle what stopped it there before. A messaging limit is
@@ -333,26 +369,25 @@ impl Store {
 
     /// Bring the one card about blocked work in line with the ledger: open it, change it in place,
     /// or withdraw it once everything on it is settled. Works from what is stored, so it can run at
-    /// any time. `bounce_ms`: how long a returned card can wait before it joins. None: nothing
-    /// joins, the card only lets go of what is settled. Returns the card if it changed.
+    /// any time. `bounce_ms`: how long a returned card can wait before it joins. None: only what the
+    /// hop limit stopped joins, and the card lets go of what is settled. Returns the card if it changed.
     pub fn refresh_watchdog_card(&self, now: i64, bounce_ms: Option<i64>) -> anyhow::Result<Option<Card>> {
         let mut conn = self.conn.lock();
         let tx = conn.transaction()?;
         let OwnCard { open, was_open, row } = OwnCard::read(&tx, cards::WATCHDOG_KEY)?;
-        if open.is_none() && bounce_ms.is_none() {
-            return Ok(None);
-        }
         let covered = open.as_ref().map(|c| c.covered_events.clone()).unwrap_or_default();
-        let mut events = read(&tx, "resolved_at IS NULL AND dismissed_at IS NULL AND (kind='card_bounced'
-            OR (kind='guard_denied' AND (created_at >= ?1 OR id IN (SELECT value FROM json_each(?2))))) ORDER BY id",
+        let mut events = read(&tx, &format!("resolved_at IS NULL AND dismissed_at IS NULL AND (kind='card_bounced'
+            OR ((kind='guard_denied' OR (kind='mcp_refused' AND {} IS NOT NULL))
+                AND (created_at >= ?1 OR id IN (SELECT value FROM json_each(?2))))) ORDER BY id", detail!("hop")),
             params![now.saturating_sub(WINDOW_MS), serde_json::to_string(&covered)?])?;
         if bounce_ms.is_none() {
-            events.retain(|e| covered.contains(&e.id));
+            events.retain(|e| covered.contains(&e.id) || e.hop_limit());
         }
         let rollup = crate::blocked::rollup(events, &covered, now, bounce_ms.unwrap_or(i64::MAX));
         let next = match rollup {
             Some(rollup) => cards::watchdog_card(open, rollup, now)?,
-            None if was_open => Some(cards::withdraw_watchdog(open, now)?),
+            // A card that doesn't read waits for the full check, which knows all that is open.
+            None if open.is_some() || (was_open && bounce_ms.is_some()) => Some(cards::withdraw_watchdog(open, now)?),
             None => None,
         };
         let Some(card) = next else { return Ok(None) };

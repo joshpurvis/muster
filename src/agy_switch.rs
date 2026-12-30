@@ -29,6 +29,7 @@ use std::sync::Arc;
 
 use crate::agents::Source;
 use crate::hub::Hub;
+use crate::mcp::guard::{Limit, Refusal};
 use crate::model::{SessionKind, UiPrefs, UiPrefsChange};
 
 /// The setting's name, as the CLI and the docs spell it.
@@ -39,6 +40,11 @@ pub const REFUSAL: &str = "Muster is not sending automated messages to Antigravi
      antigravity-messaging setting is off. The owner turns it on with `muster config antigravity-messaging on` in a \
      terminal outside Muster, or in Muster's window (the ⋯ menu, Automated messages to Antigravity). The owner can \
      still type into an Antigravity tab directly";
+
+/// The refusal of a message this setting stopped.
+pub fn refusal() -> Refusal {
+    Refusal { limit: Limit::Switch, why: REFUSAL.into() }
+}
 
 /// Why turning it on was refused.
 pub const ON_BY_OWNER: &str = "only the owner turns antigravity-messaging on: run `muster config antigravity-messaging on` \
@@ -55,14 +61,14 @@ pub fn blocks(on: bool, kind: SessionKind) -> bool {
 }
 
 /// `REFUSAL` when an automated message to a session of `kind` may not go now.
-pub fn check(hub: &Hub, kind: SessionKind) -> Result<(), String> {
+pub fn check(hub: &Hub, kind: SessionKind) -> Result<(), Refusal> {
     // Only an Antigravity target reads the setting.
-    if kind == SessionKind::Antigravity && blocks(on(hub), kind) { Err(REFUSAL.into()) } else { Ok(()) }
+    if kind == SessionKind::Antigravity && blocks(on(hub), kind) { Err(refusal()) } else { Ok(()) }
 }
 
 /// `check` for named agent `a`: the kind it is saved as and, after a switch not yet applied, the
 /// kind its tab still runs (`agents::reach_kinds`): the message may reach either.
-pub fn check_agent(hub: &Hub, a: &crate::agents::Agent) -> Result<(), String> {
+pub fn check_agent(hub: &Hub, a: &crate::agents::Agent) -> Result<(), Refusal> {
     let session = a.session_id.and_then(|s| hub.session(s));
     crate::agents::reach_kinds(a, session.as_ref()).into_iter().try_for_each(|k| check(hub, k))
 }

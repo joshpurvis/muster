@@ -1242,6 +1242,7 @@ pub fn undo(hub: &Arc<Hub>, number: i64, answered_at: Option<i64>) -> anyhow::Re
     }
     publish(hub, &q);
     retire_reminders(hub);
+    refresh_staging_cards(hub, now_ms());
     Ok(view(hub, &q, true))
 }
 
@@ -1974,6 +1975,7 @@ fn update_follow_through(hub: &Hub, caller: SessionId, args: Progress) -> anyhow
     })?;
     if let Some(c) = card { c.publish(hub); }
     publish(hub, &q);
+    refresh_staging_cards(hub, now_ms());
     Ok(json!({"number": number, "follow_through": q.follow_through}))
 }
 
@@ -2006,8 +2008,22 @@ pub(crate) fn retire_reminders(hub: &Hub) {
     }
 }
 
+/// Keep one card per project about work that was checked on staging and got no further
+/// (`Store::refresh_staging_cards`). Also run when a question leaves staging, so the card never
+/// lists it any longer.
+fn refresh_staging_cards(hub: &Hub, now: i64) {
+    match hub.store().refresh_staging_cards(now, threshold_ms("MUSTER_FOLLOW_THROUGH_STAGING_SECS", 48)) {
+        Ok(cards) => for c in cards {
+            tracing::info!(card = c.id, status = c.status, "changed a staging reminder");
+            c.publish(hub);
+        },
+        Err(e) => tracing::warn!("checking for work left on staging: {e:#}"),
+    }
+}
+
 pub fn check_stalled_follow_through(hub: &Hub, now: i64) -> anyhow::Result<()> {
     retire_reminders(hub);
+    refresh_staging_cards(hub, now);
     let pending = threshold_ms("MUSTER_FOLLOW_THROUGH_PENDING_SECS", 4);
     let merged = threshold_ms("MUSTER_FOLLOW_THROUGH_MERGED_SECS", 24);
     let blocked = threshold_ms("MUSTER_FOLLOW_THROUGH_BLOCKED_SECS", 4);
@@ -2289,7 +2305,9 @@ mod tests {
             assert!(f.note.is_none() && f.url.is_none() && f.blocked_by.is_none());
             assert_eq!(json!(f.stage), stage);
             check_stalled_follow_through(&hub, f.updated_at + 100 * HOUR).unwrap();
-            assert!(reminders(&hub).is_empty());
+            // Work left on staging gets its project's card. The next report closes it.
+            assert_eq!(staging(&hub).is_some(), stage == "staging_verified", "{stage}");
+            assert!(progress(&hub, 1).stalled_card_id.is_none());
         }
     }
 
@@ -2380,6 +2398,259 @@ mod tests {
         assert_eq!(card.status, "open");
         assert!(card.fields.extra.rejected.is_none());
         assert_eq!(reminders(&restarted).len(), 2);
+    }
+
+    // ----- work left on staging -----
+
+    /// Question `n` for `product` (none: ""), answered and verified on staging `hours` ago.
+    async fn staged(hub: &Arc<Hub>, n: usize, product: &str, hours: i64) -> i64 {
+        let mut v = good();
+        v["question"] = json!(format!("Which heading goes on staging page number {n}?"));
+        v["product"] = json!(product);
+        let id = post(hub, 3, v).unwrap()["number"].as_i64().unwrap();
+        tab_answer(hub, id).await;
+        tool(hub, 3, UPDATE, json!({"number":id,"stage":"staging_verified"})).await.unwrap();
+        hub.store().update_question(id, |q| {
+            q.follow_through.as_mut().unwrap().updated_at = now_ms() - hours * HOUR;
+            Ok(())
+        }).unwrap();
+        id
+    }
+
+    fn check_now(hub: &Hub) {
+        check_stalled_follow_through(hub, now_ms()).unwrap();
+    }
+
+    /// The one open reminder there is, as clients see it, and the questions its summary names.
+    fn staging(hub: &Hub) -> Option<(Value, Vec<i64>)> {
+        let mut open: Vec<_> = reminders(hub).into_iter().filter(|c| c.status == "open").collect();
+        assert!(open.len() < 2, "{open:#?}");
+        let card = open.pop()?.view();
+        let named = card["summary"].as_str().unwrap().split(" Q").skip(1)
+            .map(|s| s.split(' ').next().unwrap().parse().unwrap()).collect();
+        Some((card, named))
+    }
+
+    #[tokio::test]
+    async fn work_left_on_staging_gets_one_card_that_repeated_checks_leave_alone() {
+        let hub = fixture();
+        let n = staged(&hub, 1, "Shop", 0).await;
+        let due = progress(&hub, n).updated_at + 48 * HOUR;
+        check_stalled_follow_through(&hub, due - 1).unwrap();
+        assert!(staging(&hub).is_none());
+        let mut events = hub.subscribe();
+        check_stalled_follow_through(&hub, due).unwrap();
+        let (card, named) = staging(&hub).unwrap();
+        assert_eq!(named, [n]);
+        assert_eq!((&card["title"], &card["project"], &card["channel_id"]),
+            (&json!("Verified on staging · Shop (1 item waiting)"), &json!("Shop"), &json!(1)));
+        assert!(card["poster"].is_null() && card.get("blocking_prod").is_none(), "{card}");
+        assert!(card["summary"].as_str().unwrap().contains("Which heading goes on staging page number 1? (2 days ago)"), "{card}");
+        for words in ["Marking this card done or rejecting it silences the reminder for this question until its agent reports again", "Asked by "] {
+            assert!(card["details"].as_str().unwrap().contains(words), "{words}: {card}");
+        }
+        for words in [&format!("Q{n}"), UPDATE, "stage done"] {
+            assert!(card["copy_blocks"][0]["text"].as_str().unwrap().contains(words), "{words}: {card}");
+        }
+        assert!(matches!(events.try_recv().unwrap(), crate::hub::ServerEvent::CardUpserted(v) if v == card));
+        // The question isn't stalled: its own reminders and its label stay out of this.
+        assert!(progress(&hub, n).stalled_card_id.is_none());
+        for hours in [0, 1, 23] {
+            check_stalled_follow_through(&hub, due + hours * HOUR).unwrap();
+        }
+        assert!(events.try_recv().is_err());
+        assert_eq!(staging(&hub).unwrap().0, card);
+        // Only its age moves on, on the same card.
+        check_stalled_follow_through(&hub, due + 24 * HOUR).unwrap();
+        let (later, _) = staging(&hub).unwrap();
+        assert!(later["summary"].as_str().unwrap().contains("(3 days ago)"));
+        assert_eq!((&later["id"], &later["opened_at"]), (&card["id"], &card["opened_at"]));
+        assert_eq!(reminders(&hub).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn the_staging_card_follows_its_questions_in_place_and_goes_with_the_last() {
+        let hub = fixture();
+        let (a, b) = (staged(&hub, 1, "Shop", 50).await, staged(&hub, 2, "Shop", 47).await);
+        let (c, d) = (staged(&hub, 3, "Shop", 60).await, staged(&hub, 4, "Shop", 70).await);
+        check_now(&hub);
+        let (card, named) = staging(&hub).unwrap();
+        assert_eq!((named, &card["title"]), (vec![a, c, d], &json!("Verified on staging · Shop (3 waiting)")));
+        let id = card["id"].as_i64().unwrap();
+        let wake = now_ms() + 9 * HOUR;
+        crate::cards::human(&hub, "card.snooze", json!({"id":id,"snoozed_until":wake})).unwrap();
+
+        // One more has waited long enough.
+        hub.store().update_question(b, |q| { q.follow_through.as_mut().unwrap().updated_at -= HOUR; Ok(()) }).unwrap();
+        let mut events = hub.subscribe();
+        check_now(&hub);
+        let (grown, named) = staging(&hub).unwrap();
+        assert_eq!(named, [a, b, c, d]);
+        assert_eq!((&grown["id"], &grown["opened_at"], &grown["snoozed_until"]), (&json!(id), &card["opened_at"], &json!(wake)));
+        let seen: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+        assert_eq!(seen.iter().filter(|e| matches!(e, crate::hub::ServerEvent::CardUpserted(v) if *v == grown)).count(), 1);
+        assert_eq!(seen.len(), 1, "{seen:?}");
+        // A click on the card as it was before is refused: it would silence more than it showed.
+        assert!(crate::cards::human(&hub, "card.complete", json!({"id":id,"updated_at":card["updated_at"]})).is_err());
+
+        // Each way out of staging takes the question off the card at once, without a check.
+        for (gone, left) in [(b, vec![a, c, d]), (c, vec![a, d]), (d, vec![a])] {
+            match gone {
+                n if n == b => drop(tool(&hub, 3, UPDATE, json!({"number":n,"stage":"done"})).await.unwrap()),
+                // Reported on staging again: a new wait.
+                n if n == c => drop(tool(&hub, 3, UPDATE, json!({"number":n,"stage":"staging_verified"})).await.unwrap()),
+                n => drop(undo(&hub, n, None).unwrap()),
+            }
+            assert_eq!(staging(&hub).unwrap().1, left);
+            check_now(&hub);
+            assert_eq!(staging(&hub).unwrap().1, left);
+        }
+        let mut events = hub.subscribe();
+        tool(&hub, 3, UPDATE, json!({"number":a,"stage":"not_applicable"})).await.unwrap();
+        assert!(staging(&hub).is_none());
+        let closed = hub.store().card(id).unwrap().view();
+        assert!(closed["status"] == "withdrawn" && closed.get("snoozed_until").is_none(), "{closed}");
+        assert!(std::iter::from_fn(|| events.try_recv().ok()).any(|e| matches!(e, crate::hub::ServerEvent::CardUpserted(v) if v == closed)));
+        check_now(&hub);
+        assert!(staging(&hub).is_none());
+
+        // An undone last answer takes the card with it too, and the check does as well.
+        for how in ["undone", "found by the check"] {
+            let last = staged(&hub, 5, "Shop", 48).await;
+            check_now(&hub);
+            assert_eq!(staging(&hub).unwrap().1, [last], "{how}");
+            if how == "undone" {
+                undo(&hub, last, None).unwrap();
+                withdraw(&hub, 3, last, "Asked again").unwrap();
+            } else {
+                hub.store().update_question(last, |q| { q.follow_through.as_mut().unwrap().stage = FollowThroughStage::Done; Ok(()) }).unwrap();
+                check_now(&hub);
+            }
+            assert!(staging(&hub).is_none(), "{how}");
+        }
+        assert_eq!(reminders(&hub).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn closing_the_staging_card_silences_only_the_reports_on_it() {
+        for (action, status) in [("card.complete", "done"), ("card.reject", "rejected")] {
+            let store = crate::store::Store::open_memory().unwrap();
+            let hub = fixture_on(store.clone());
+            let (a, b) = (staged(&hub, 1, "Shop", 50).await, staged(&hub, 2, "Shop", 49).await);
+            let elsewhere = staged(&hub, 3, "Garden", 10).await;
+            let late = staged(&hub, 4, "Shop", 40).await;
+            check_now(&hub);
+            let (card, named) = staging(&hub).unwrap();
+            assert_eq!(named, [a, b]);
+            // Old enough for the card now, but not on it yet: the human hasn't seen it there.
+            let older = |n: i64| hub.store().update_question(n, |q| { q.follow_through.as_mut().unwrap().updated_at -= 10 * HOUR; Ok(()) }).unwrap();
+            older(late);
+            let mut events = hub.subscribe();
+            let id = card["id"].as_i64().unwrap();
+            let closed = crate::cards::human(&hub, action, json!({"id":id,"updated_at":card["updated_at"],"reason":"Handled"})).unwrap();
+            assert_eq!(closed["status"], status);
+            let dismissed = |hub: &Hub| [a, b, elsewhere, late].map(|n| progress(hub, n).dismissed);
+            assert_eq!(dismissed(&hub), [true, true, false, false]);
+            assert!([a, b].iter().all(|n| progress(&hub, *n).stage == FollowThroughStage::StagingVerified));
+            let seen: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+            for n in [a, b] {
+                assert!(seen.iter().any(|e| matches!(e, crate::hub::ServerEvent::QuestionUpserted(v) if v["id"] == n && v["follow_through"]["dismissed"] == true)));
+            }
+
+            // Across a restart: the later one opens the card again, alone.
+            let hub = fixture_on(store);
+            check_now(&hub);
+            let (fresh, named) = staging(&hub).unwrap();
+            assert_eq!(named, [late]);
+            assert!(fresh.get("rejected").is_none() && fresh["opened_at"].as_i64() > card["opened_at"].as_i64(), "{fresh}");
+            assert_eq!(dismissed(&hub), [true, true, false, false]);
+
+            // A new report on a silenced question starts its wait again.
+            tool(&hub, 3, UPDATE, json!({"number":a,"stage":"staging_verified","note":"Checked the new build."})).await.unwrap();
+            assert!(!progress(&hub, a).dismissed);
+            check_now(&hub);
+            assert_eq!(staging(&hub).unwrap().1, [late]);
+            check_stalled_follow_through(&hub, progress(&hub, a).updated_at + 48 * HOUR - 1).unwrap();
+            assert!(!staging_of(&hub, "Shop").contains(&a));
+            check_stalled_follow_through(&hub, progress(&hub, a).updated_at + 48 * HOUR).unwrap();
+            assert_eq!(staging_of(&hub, "Shop"), [a, late]);
+        }
+    }
+
+    /// The questions on `project`'s open reminder.
+    fn staging_of(hub: &Hub, project: &str) -> Vec<i64> {
+        let key = crate::cards::staging_key(project);
+        let card = reminders(hub).into_iter().find(|c| c.status == "open" && c.fields.external_id.as_deref() == Some(&key));
+        card.map(|c| hub.store().questions(Some(Status::Answered), None, 200).unwrap().0.iter().filter(|q| c.covers(q)).map(|q| q.id).collect())
+            .unwrap_or_default()
+    }
+
+    #[tokio::test]
+    async fn projects_with_similar_names_keep_their_own_staging_cards() {
+        let hub = fixture();
+        let names = ["Foo Bar", "Foo-Bar", "foo bar", "FooBar", "Foo_Bar", "Foo/Bar", "Ünïcode ✓", "*", "General "];
+        let mut expected = Vec::new();
+        for (i, name) in names.iter().enumerate() {
+            expected.push((name.trim(), vec![staged(&hub, 1 + i, name, 50).await]));
+        }
+        // Only the spacing differs, and no name at all is General.
+        expected[0].1.push(staged(&hub, 20, "  Foo   Bar ", 50).await);
+        expected[8].1.push(staged(&hub, 21, "", 50).await);
+        // A project beats the product. Names longer than a card shows still differ past the cut.
+        let long = |end: &str| format!("{}{end}", "Long name ".repeat(9));
+        for (i, end) in ["one", "two"].into_iter().enumerate() {
+            let n = staged(&hub, 30 + i, "Shop", 50).await;
+            hub.store().update_question(n, |q| { q.extra.project = Some(long(end)); Ok(()) }).unwrap();
+        }
+        for _ in 0..2 { check_now(&hub); }
+        assert_eq!(reminders(&hub).len(), names.len() + 2);
+        for (name, questions) in &expected {
+            assert_eq!(&staging_of(&hub, name), questions, "{name}");
+        }
+        assert!(["one", "two"].iter().all(|end| staging_of(&hub, &long(end)).len() == 1) && staging_of(&hub, "Shop").is_empty());
+
+        // Closing one leaves the others open and their questions alone.
+        let id = reminders(&hub).iter().find(|c| c.fields.extra.project.as_deref() == Some("Foo Bar")).unwrap().id;
+        crate::cards::human(&hub, "card.complete", json!({"id":id})).unwrap();
+        check_now(&hub);
+        for (name, questions) in &expected {
+            assert_eq!(staging_of(&hub, name).is_empty(), *name == "Foo Bar", "{name}");
+            assert!(questions.iter().all(|n| progress(&hub, *n).dismissed == (*name == "Foo Bar")), "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_long_staging_card_stays_within_the_limits_and_covers_every_question() {
+        let hub = fixture();
+        let mut all = Vec::new();
+        for n in 0..130 {
+            let id = staged(&hub, n, "Shop", 50).await;
+            hub.store().update_question(id, |q| { q.question = format!("{n} {}", "é".repeat(290)); Ok(()) }).unwrap();
+            all.push(id);
+        }
+        check_now(&hub);
+        let card = reminders(&hub).pop().unwrap();
+        let text = json!(card);
+        let (summary, details) = (text["summary"].as_str().unwrap(), text["details"].as_str().unwrap());
+        assert!(summary.chars().count() <= 1200 && summary.ends_with(" more."), "{summary}");
+        assert!(details.contains(&format!("Q{} — ", all[99])) && details.contains("And 30 more."), "{details}");
+        assert!(text["copy_blocks"][0]["text"].as_str().unwrap().contains(&format!("Q{}", all[129])));
+        crate::cards::human(&hub, "card.reject", json!({"id":card.id})).unwrap();
+        assert!(all.iter().all(|n| progress(&hub, *n).dismissed));
+    }
+
+    #[tokio::test]
+    async fn a_staging_card_cannot_hold_up_work() {
+        let hub = fixture();
+        agent(&hub, "manager", SessionKind::Codex, 4);
+        staged(&hub, 1, "Shop", 50).await;
+        let n = ask_n(&hub, 3, 2);
+        tab_answer(&hub, n).await;
+        check_now(&hub);
+        let id = staging(&hub).unwrap().0["id"].as_i64().unwrap();
+        let e = blocked(&hub, 4, n, json!({"blocked_by_card":id})).await.unwrap_err().to_string();
+        assert!(e.contains("own reminder"), "{e}");
+        assert_eq!(progress(&hub, n).stage, FollowThroughStage::Pending);
     }
 
     // ----- blocked work -----

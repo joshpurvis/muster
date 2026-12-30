@@ -210,6 +210,32 @@ async fn closed_keys_need_explicit_reopening_and_alert_once_per_occurrence() {
 }
 
 #[test]
+fn blocking_production_is_off_until_set_and_stays_through_other_updates() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = agent_hub_without_sinks(&dir.path().join("cards.db"));
+    let write = |name: &str, change: Value| {
+        let mut args = if name == "post_card" { order() } else { json!({"id":1}) };
+        args.as_object_mut().unwrap().extend(change.as_object().unwrap().clone());
+        tool(&hub, 1, name, args)
+    };
+    // Stored cards and other clients see the field only when it is true.
+    assert!(write("post_card", json!({})).unwrap().get("blocking_prod").is_none());
+    assert_eq!(write("update_card", json!({"blocking_prod":true})).unwrap()["blocking_prod"], true);
+    let kept = write("update_card", json!({"summary":"Check the weekly order again."})).unwrap();
+    assert_eq!((&kept["blocking_prod"], &kept["id"]), (&json!(true), &json!(1)));
+    human(&hub, "card.toggle_step", json!({"id":1,"index":0})).unwrap();
+    assert!(hub.store().card(1).unwrap().fields.blocking_prod);
+    assert_eq!(tool(&hub, 1, "list_cards", json!({})).unwrap()["cards"][0]["blocking_prod"], true);
+    assert!(write("update_card", json!({"blocking_prod":"soon"})).is_err());
+    assert!(write("update_card", json!({"blocking_prod":false})).unwrap().get("blocking_prod").is_none());
+
+    // A whole new post says it again or it is off, as with the other settings.
+    assert_eq!(write("post_card", json!({"blocking_prod":true})).unwrap()["blocking_prod"], true);
+    assert!(write("post_card", json!({})).unwrap().get("blocking_prod").is_none());
+    assert!(write("post_card", json!({"covers":[{"question":1,"reported_at":1}]})).unwrap_err().to_string().contains("cannot set covers"));
+}
+
+#[test]
 fn nag_bounds_and_post_only_options_are_enforced() {
     let dir = tempfile::tempdir().unwrap();
     let (hub, notes) = agent_hub(&dir.path().join("cards.db"));
@@ -370,7 +396,7 @@ fn adding_or_shortening_an_interval_starts_a_fresh_wait() {
             created_at: 1, opened_at: None, updated_at: 1, poster: None,
             withdraw_reason: None, last_nagged_at: prior.map(|_| 1), pending_alert: false,
             post: 1, rewrite: Default::default(), prov: None,
-            media_version: 0, fields: serde_json::from_value(args).unwrap(),
+            media_version: 0, covers: vec![], fields: serde_json::from_value(args).unwrap(),
         };
         assert!(hub.store().save_card(&mut c, None, |_| Ok(())).unwrap().is_empty());
         let now = now_ms();

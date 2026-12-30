@@ -160,6 +160,28 @@ Deno.test("action alerts show the exact interval only while open and awake", () 
   }
 });
 
+Deno.test("cards that block production are pinned first in every order, longest wait first", () => {
+  const card = (id: number, over: Partial<ActionCard> = {}) => item({
+    id, status: "open", source: "agent:1", kind: "action", project: "Shop", title: "Review the order",
+    summary: "Check the total.", created_at: id, updated_at: id, ...over,
+  });
+  const newer = card(8, { blocking_prod: true, project: "Zebra" });
+  // Reopened at 9: it has waited less than its number says. A deadline doesn't move a pinned card.
+  const reopened = card(1, { blocking_prod: true, opened_at: 9, due_at: 1, project: "Aloe" });
+  const rows = [card(4), newer, card(3, { due_at: 50 }), reopened, card(5, { blocking_prod: false, project: "Aloe" })];
+  for (const [sort, rest] of [
+    ["deadline", [["With a deadline, soonest first", [3]], ["Without a deadline, longest wait first", [4, 5]]]],
+    ["oldest", [["Oldest first", [3, 4, 5]]]],
+    ["newest", [["Newest first", [5, 4, 3]]]],
+    ["project", [["Aloe", [5]], ["Shop", [3, 4]]]],
+  ] as const) {
+    const shown = (list: Item[]) => sections(list, sort).map(([name, group]) => [name, group.map((c) => c.data.id)]);
+    equal(shown(rows), [["Blocking production", [8, 1]], ...rest]);
+    equal(shown(rows.filter((c) => !c.action?.blocking_prod)), rest);
+  }
+  equal(rows.map((c) => c.data.id), [4, 8, 3, 1, 5]);
+});
+
 Deno.test("waiting time and rail order use the current occurrence with a legacy fallback", () => {
   const card = {
     id: 1, status: "open", source: "agent:1", kind: "action", project: "Shop",

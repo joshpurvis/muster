@@ -151,8 +151,17 @@ export function projectColor(name: string) {
   return "var(--project-" + hash % 7 + ")";
 }
 export type Sort = "deadline" | "oldest" | "newest" | "project";
+/** The rail's sections. Whatever the order, cards that block production come first. */
 export function sections(rows: Item[], sort: Sort): [string, Item[]][] {
-  const oldest = (a: Item, b: Item) => waitingSince(a) - waitingSince(b);
+  const { blocking = [], others = [] } = Object.groupBy(
+    rows,
+    (c) => c.action?.blocking_prod === true ? "blocking" : "others",
+  );
+  const rest = sorted(others, sort);
+  return blocking.length ? [["Blocking production", blocking.sort(oldest)], ...rest] : rest;
+}
+const oldest = (a: Item, b: Item) => waitingSince(a) - waitingSince(b);
+function sorted(rows: Item[], sort: Sort): [string, Item[]][] {
   if (sort === "deadline") {
     return [
       [

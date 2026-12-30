@@ -1990,6 +1990,7 @@ async function handle(method: string, p: any, ws?: WebSocket): Promise<unknown> 
   }
   if (method.startsWith("schedule.") || method.startsWith("trigger.")) return sched.handle(method, p);
   if (method === "mock.rail_seed") return seedRail(p.resume_schedule_id);
+  if (method === "mock.action_card") return putAction(p);
   if (method === "card.list") {
     return { cards: [...actions.values()].filter(c=>c.status!=="writing"&&(!p.status||p.status===c.status)) };
   }
@@ -3113,21 +3114,26 @@ function seedRail(resume_schedule_id?: number) {
       snoozed_until: t + 3 * h,
     },
   ];
-  samples.forEach((sample, i) => {
-    const card: ActionCard = {
-      id: i + 1,
-      kind: "action",
-      project: "Beacon",
-      title: "",
-      summary: "",
-      source: "app:demo",
-      created_at: t,
-      updated_at: t,
-      status: "open",
-      ...sample,
-    };
-    actions.set(card.id, card);
-    broadcast("card_upserted", card);
-  });
+  samples.forEach((sample, i) => putAction({ id: i + 1, ...sample }));
   return { count: samples.length };
+}
+/** `mock.action_card {id?, …}`: put in an action card, or change the given fields of card `id`. */
+function putAction(fields: Partial<ActionCard>): ActionCard {
+  const id = fields.id ?? Math.max(0, ...actions.keys()) + 1, old = actions.get(id), t = now();
+  const card: ActionCard = {
+    kind: "action",
+    project: "Beacon",
+    title: "",
+    summary: "",
+    source: "app:demo",
+    created_at: t,
+    status: "open",
+    ...old,
+    ...fields,
+    id,
+    updated_at: old ? Math.max(old.updated_at + 1, t) : t,
+  };
+  actions.set(id, card);
+  broadcast("card_upserted", card);
+  return card;
 }

@@ -1,5 +1,5 @@
 import {
-  afterAnswer, ageText, choose, draftFor, howText, matrixLetters, pickedText, readyToSend, sendsText, sortAnswered, sortOpen, typeWords,
+  afterAnswer, ageText, blockers, choose, draftFor, howText, matrixLetters, pickedText, readyToSend, sendsText, sortAnswered, sortOpen, typeWords,
   notDelivered, progressLabel, questionBadgeCount, whatHappened, whoText,
 } from "./questions_model.ts";
 import { QuestionPictureCache } from "./question_pictures.ts";
@@ -82,6 +82,16 @@ Deno.test("answered questions show progress and mark only open reminders as stal
   const merged = { stage: "merged" as const, updated_at: 1 };
   equal(progressLabel({ ...answered, follow_through: { ...merged, stalled_card_id: 4 } }), "Stalled");
   equal(progressLabel({ ...answered, follow_through: { ...merged, dismissed: true } }), "Merged");
+});
+
+Deno.test("a blocked question links the question and the card it waits for, in that order", () => {
+  const names = (f: Parameters<typeof blockers>[0]) => blockers(f).map((b) => [b.kind, b.id, b.label]);
+  const blocked = { stage: "blocked" as const, updated_at: 1 };
+  equal(names(blocked), []);
+  equal(names({ ...blocked, blocked_by: 12 }), [["question", 12, "Q12"]]);
+  equal(names({ ...blocked, blocked_by_card: 5 }), [["card", 5, "A5"]]);
+  // The two are numbered apart, so both can have the same number.
+  equal(names({ ...blocked, blocked_by_card: 5, blocked_by: 5 }), [["question", 5, "Q5"], ["card", 5, "A5"]]);
 });
 
 Deno.test("open questions: holding up work first, oldest first in each; answered newest first", () => {

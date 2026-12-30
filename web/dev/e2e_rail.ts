@@ -455,6 +455,89 @@ try {
   console.log("Narrow dock, custom and default labels, and Mark done only passed");
 
   await b.size(1600, 1000);
+  // A card that blocks production is pinned above the rest in every order, until it doesn't.
+  const choose = (label: string, value: string) =>
+    b.eval(`(() => {
+      const select = document.querySelector('.a-view select[aria-label="${label}"]');
+      select.value = ${JSON.stringify(value)};
+      select.dispatchEvent(new Event('change', { bubbles: true }));
+    })()`);
+  const blocker = await rpc("mock.action_card", {
+    project: "Northstar", title: "Add the DNS record", summary: "Customers can’t reach the new checkout without it.",
+    blocking_prod: true,
+  });
+  await b.click(".a-types button:first-child");
+  await choose("Project", "");
+  const firstSection = "document.querySelector('.rail-scroll section')";
+  for (const sort of ["deadline", "oldest", "newest", "project"]) {
+    await choose("Sort cards", sort);
+    await b.wait(`${firstSection}?.querySelector('.a-sec').textContent === 'Blocking production1'`);
+    await b.wait(`${firstSection}.querySelector('.a-card.blocking .card-prod')?.textContent === 'Blocking prod'`);
+    await b.wait("document.querySelectorAll('.card-prod').length === 1");
+  }
+  await choose("Sort cards", "deadline");
+
+  // An answered question links the question and the card it waits for. Each opens its own tab.
+  const post = (question: string) =>
+    rpc("mock.question_post", {
+      asker: "builder", asker_session: 44, product: "Northstar", question, context: "The new checkout is ready.",
+      options: [{ text: "Yes" }, { text: "No" }], pick: ["a"], if_no_answer: "Nothing changes.",
+    });
+  const waiting = await post("Move everyone to the new checkout?"), day = await post("Which day should it happen?");
+  await dismiss();
+  const start = (text: string) =>
+    b.eval(`[...document.querySelectorAll('.a-card')].find(c => c.textContent.includes(${JSON.stringify(text)})).querySelector('.a-start').click()`);
+  const shownTitle = (title: string) =>
+    b.wait(`document.querySelector('.pane.focused .card-panel-view .mk-title')?.textContent === ${JSON.stringify(title)}`);
+  const link = (label: string) =>
+    b.eval(`[...document.querySelectorAll('.pane.focused .qv-fate .qv-inline-link')].find(l => l.textContent === '${label}').click()`);
+  await b.wait("[...document.querySelectorAll('.a-card')].some(c => c.textContent.includes('Move everyone to'))");
+  await start("Move everyone to");
+  await shownTitle(waiting.question);
+  const waitingTab = await b.eval("document.querySelector('.pane.focused .tab.active').dataset.tabSid");
+  await rpc("mock.question_record", { id: waiting.id, pick: ["a"] });
+  const blockedBy = (by: Record<string, number>) =>
+    rpc("mock.question_follow_through", { id: waiting.id, follow_through: { stage: "blocked", updated_at: Date.now(), ...by } });
+  const waitsFor = (text: string) =>
+    b.wait(`[...document.querySelectorAll('.pane.focused .qv-fate > div')].some(d => d.textContent === 'Waiting for${text}')`);
+  await blockedBy({ blocked_by_card: blocker.id });
+  await waitsFor(`A${blocker.id}`);
+  await blockedBy({ blocked_by: day.id, blocked_by_card: blocker.id });
+  await waitsFor(`Q${day.id} · A${blocker.id}`);
+  await link(`A${blocker.id}`);
+  await shownTitle(blocker.title);
+  await b.wait("[...document.querySelectorAll('.pane.focused .a-chips .chip')].some(c => c.textContent === 'Blocking production')");
+  const back = async () => {
+    const tab = `.tab[data-tab-sid="${waitingTab}"]`;
+    await b.eval(`document.querySelector('${tab}').scrollIntoView({ inline: 'center' })`);
+    await b.click(tab);
+  };
+  await back();
+  await shownTitle(waiting.question);
+  await link(`Q${day.id}`);
+  await shownTitle(day.question);
+  await back();
+  await shownTitle(waiting.question);
+  // One that isn't there says so, and one card-writer has says when it comes back.
+  await dismiss();
+  await blockedBy({ blocked_by_card: 999 });
+  await waitsFor("A999");
+  await link("A999");
+  await b.wait("document.querySelector('.toast-list')?.textContent.includes('Couldn’t open A999.')");
+  await dismiss();
+  await rpc("card.mock_writing", { id: blocker.id, on: true });
+  await blockedBy({ blocked_by_card: blocker.id });
+  await waitsFor(`A${blocker.id}`);
+  await link(`A${blocker.id}`);
+  await b.wait(`document.querySelector('.toast-list')?.textContent.includes('Card-writer is rewording A${blocker.id}')`);
+  await rpc("card.mock_writing", { id: blocker.id, on: false });
+  await rpc("mock.action_card", { id: blocker.id, blocking_prod: false });
+  await b.wait("!document.querySelector('.card-prod')");
+  await rpc("card.complete", { id: blocker.id });
+  await rpc("mock.question_record", { id: day.id, pick: ["a"] });
+  await dismiss();
+  console.log("Pinned production blockers and the links to what a question waits for passed");
+
   const batch = await rpc("mock.question_batch", {});
   await b.click(".a-types button:first-child");
   await b.wait("Array.from(document.querySelectorAll('.a-view option')).some(o=>o.value==='Drift')");

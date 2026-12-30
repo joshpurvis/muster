@@ -2,7 +2,7 @@
 // page, with no signals, RPC or DOM, so tests import it alone. questions.ts re-exports it.
 
 import { linkLabels } from "./links.ts";
-import type { AgentState, Question, QuestionAnswer, SessionInfo } from "./types.ts";
+import type { AgentState, FollowThrough, Question, QuestionAnswer, SessionInfo } from "./types.ts";
 
 /** How long an answer waits before it is sent (`questions::TAB_HOLD`), for the words on screen. */
 export const HOLD_SECONDS = 8;
@@ -30,6 +30,14 @@ export function progressLabel(q: Question) {
     done: "Done",
     blocked: "Blocked",
   }[f.stage];
+}
+
+/** What a blocked question waits for, each with the name its link shows. */
+export function blockers(f: FollowThrough): { kind: "question" | "card"; id: number; label: string }[] {
+  return [
+    ...(f.blocked_by != null ? [{ kind: "question" as const, id: f.blocked_by, label: `Q${f.blocked_by}` }] : []),
+    ...(f.blocked_by_card != null ? [{ kind: "card" as const, id: f.blocked_by_card, label: `A${f.blocked_by_card}` }] : []),
+  ];
 }
 
 export function hasOptionMedia(q: Question) {

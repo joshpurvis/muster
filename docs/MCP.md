@@ -1346,7 +1346,7 @@ For action cards:
 - Only cards from agents and sessions go through the writer. Cards from apps
   (`source: "app:<slug>"`) post directly.
 - The writer gets the whole card, `copy_blocks` included, without `note_to_self`,
-  `external_id`, `callback_url`, `resume_schedule_id` and the alert settings.
+  `external_id`, `callback_url`, `resume_schedule_id`, `blocking_prod` and the alert settings.
 - It can reword the title, summary, steps, `copy_blocks`, link labels, `changes`,
   `worked_example`, `details`, picture captions and the primary action's label. It can split
   or merge steps, and move a link or a command out of `details` into a step's `links` or
@@ -1449,6 +1449,14 @@ this alert until the first check afterward. With desktop and phone alerts both o
 waits until one is on. Snoozing or closing cancels a pending
 opening alert.
 
+Both also accept `blocking_prod` (default false). Set it to true only while something can’t
+reach production until the human finishes the card, such as a missing DNS record. **Needs you**
+then shows the card under **Blocking production**, above every other card in any order, with the
+longest wait first. A deadline doesn’t change its place, and it sends no alert of its own. Send
+`update_card` with `blocking_prod: false` once production no longer waits. `update_card` keeps
+the value when you leave it out; a new `post_card` with the same `external_id` turns it off
+unless it says so again. Card-writer can’t change it.
+
 An interval also repeats the reminder while the card is open. Editing or reposting an
 open card sends no immediate alert. Adding or shortening an interval starts a full
 wait from the edit. Repeats pause during quiet hours and snoozes, then resume with a
@@ -1533,7 +1541,7 @@ with the card’s id in `blocked_by_card` or the question’s number in `blocked
 - Muster refuses `blocked` without a blocker, and any blocker that is no longer open. One that
   [card-writer](#optional-card-writing) still has counts as open.
 - You can link the questions and cards that `list_questions` and `list_cards` show you. A question
-  can’t block itself, and Muster’s own stall reminders can’t block anything.
+  can’t block itself, and Muster’s own reminders can’t block anything.
 - When a blocker closes, whether answered, done, rejected or withdrawn, Muster removes it from the
   report. After the last one, the question is `pending` again with a new four-hour wait. `note`
   says so without naming what closed, and repeats your last note.
@@ -1554,6 +1562,23 @@ seconds. While the reminder is open, `stalled_card_id` identifies it. A progress
 So does a blocker that opens again: the human takes back its answer, or its card is reopened.
 Done and Reject on the reminder silence it for that update only. The agent’s reported stage stays
 the same.
+
+**Work left on staging.** An answer whose work stays in `staging_verified` for 48 hours goes on a
+card in **Needs you**, one card per project. It lists each question that waits, with its age, and
+has a message to copy for the agents. Set `MUSTER_FOLLOW_THROUGH_STAGING_SECS` to change the wait
+in seconds.
+
+- The project is the question’s `project`, otherwise its `product`, otherwise General. Names that
+  differ only in spacing count as one project. Any other difference, such as capitals or a hyphen,
+  makes another.
+- Muster changes the open card in place when another question has waited long enough, when one
+  leaves `staging_verified`, or when an age moves on by a day. The card keeps its snooze.
+- Any new report, or undoing the answer, takes the question off the card at once. The card closes
+  with its last question.
+- Done and Reject silence the card for the reports it lists. A new report on one of those questions
+  starts a new wait. When another question has waited long enough, the same card opens again with
+  only the questions that aren’t silenced.
+- `stalled_card_id` stays empty for these questions, and the window still shows **Staging verified**.
 
 A question with `changes` opens as a Matrix. Send `changes` with `options[].costs`, `options[].needs_you` or `worked_example` because these fields appear only in the before/after table. The one-line `example` remains required. Lengths below count characters.
 

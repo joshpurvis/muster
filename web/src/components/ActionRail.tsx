@@ -268,11 +268,12 @@ function Row({ c, first }: { c: Item; first: boolean }) {
   const wait = snoozed(c);
   const q = c.question;
   const failed = q?.status === "answered" && notDelivered(q.answer?.delivery);
+  const blocking = c.action?.blocking_prod === true;
   // Open in a tab somewhere is quieter than the card a group is showing right now.
   const shown = open && !!layout.value && allPanes(layout.value.root).some((p) => p.active === c.tab);
   return (
     <article
-      class={"a-card" + (open ? " open" : "") + (shown ? " shown" : "") + (first ? " first" : "")}
+      class={"a-card" + (blocking ? " blocking" : "") + (open ? " open" : "") + (shown ? " shown" : "") + (first ? " first" : "")}
       aria-current={shown ? "true" : undefined}
       data-kind={c.kind}
       style={{ "--pc": projectColor(c.project) }}
@@ -282,6 +283,7 @@ function Row({ c, first }: { c: Item; first: boolean }) {
           <i />
           {c.project}
         </span>
+        {blocking && <span class="card-prod">Blocking prod</span>}
         <CardReminder c={c} />
         <span class="ty">
           <SymbolIcon name={c.kind} />

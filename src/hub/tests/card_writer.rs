@@ -1046,7 +1046,7 @@ async fn a_new_deadline_setting_or_tick_leaves_the_job_in_writing_alone() {
     let due = now_ms() + 3_600_000;
     for change in [
         json!({"due_at":due}), json!({"due_label":"before Monday"}), json!({"est_minutes":9}),
-        json!({"alert":true}), json!({"nag_every_min":30}),
+        json!({"alert":true}), json!({"nag_every_min":30}), json!({"blocking_prod":true}),
         json!({"steps":[{"text":"Make a key (see below)","done":true},{"text":"Store it"}]}),
     ] {
         let mut args = change.clone();
@@ -1065,8 +1065,41 @@ async fn a_new_deadline_setting_or_tick_leaves_the_job_in_writing_alone() {
     assert_eq!(card["status"], "open");
     assert_eq!((&card["due_at"], &card["due_label"], &card["est_minutes"], &card["nag_every_min"]),
         (&json!(due), &json!("before Monday"), &json!(9), &json!(30)));
+    assert_eq!(card["blocking_prod"], true);
     assert_eq!(f.ticked(), [("Create a key".into(), true), ("Save the key".into(), false)]);
     assert_eq!(card["asked_as"]["due_label"], "before Monday");
+}
+
+#[tokio::test]
+async fn card_writer_never_drops_or_flips_blocking_prod() {
+    let flips = |to: bool| format!("CARD\n{}", json!({"title":"Replace the oven key","blocking_prod":to}));
+    for on in [true, false] {
+        let f = Fx::new();
+        let mut args = chore();
+        args["blocking_prod"] = json!(on);
+        f.act("post_card", args);
+        let stored = || f.a().get("blocking_prod").is_some_and(|v| v == true);
+        let msg = f.a_dispatch().await;
+        assert!(!f.rows(f.writer)[0].text.as_deref().unwrap().contains("blocking_prod"), "a setting says nothing about the task");
+        f.reply(msg, &flips(!on)).await;
+        f.a_tick(now_ms()).await;
+        assert_eq!((&f.a()["status"], stored()), (&json!("writing"), on));
+        f.a_write(&chore_reply()).await;
+        let card = f.a();
+        assert_eq!((&card["title"], stored()), (&json!("Replace the oven key before Friday"), on));
+
+        // New words, then a writer that fails twice: the poster's own card comes back as it was set.
+        f.act("update_card", json!({"id":1,"summary":"The oven key expires on Thursday."}));
+        assert_eq!(stored(), on);
+        for _ in 0..2 { f.a_write(&flips(!on)).await; }
+        let card = f.a();
+        assert!(card["status"] == "open" && card["rewritten"]["fallback"].as_str().unwrap().contains("blocking_prod is fixed"), "{card}");
+        assert_eq!(stored(), on);
+
+        // The poster can change it at any time, without another rewrite.
+        f.act("update_card", json!({"id":1,"blocking_prod":!on}));
+        assert_eq!((&f.a()["status"], stored()), (&json!("open"), !on));
+    }
 }
 
 #[tokio::test]

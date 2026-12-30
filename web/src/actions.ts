@@ -93,7 +93,7 @@ import {
 import { drawerHeight, folderChannel, rememberPlace, type TerminalDrawerState } from "./layout/channels.ts";
 import type { ScheduleOverlay } from "./state.ts";
 import * as native from "./native.ts";
-import { isAddonTab, noteId, noteTab, panelId, panelTab, cardTab, parseCardTab, removeSession, discussGroup, placeCard, terminalOf } from "./layout/tree.ts";
+import { type CardKind, isAddonTab, noteId, noteTab, panelId, panelTab, cardTab, parseCardTab, removeSession, discussGroup, placeCard, terminalOf } from "./layout/tree.ts";
 import { refreshPrs, seenPr } from "./prs.ts";
 import { dropCardDrafts } from "./card_drafts.ts";
 import { railSettings, type Rail } from "./layout/channels.ts";
@@ -628,7 +628,7 @@ export function toggleRail() {
 export function moveRail() {
   setRail({ side: channelLayout.peek()?.rail?.side === "left" ? "right" : "left", hidden: false });
 }
-function showCards(kind: "pr" | "question", id?: number) {
+function showCards(kind: CardKind, id?: number) {
   exitFullscreen(false);
   setRail({ hidden: false });
   railType.value = kind;
@@ -642,6 +642,9 @@ export function openPrsTab(id?: number) {
 }
 export function openQuestionsTab(id?: number) {
   showCards("question", id);
+}
+export function openActionsTab(id?: number) {
+  showCards("card", id);
 }
 
 export function startCard(c: Item, discuss = false) {

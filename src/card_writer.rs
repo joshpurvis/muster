@@ -259,7 +259,7 @@ impl Card {
         };
         match self {
             Self::Question(before) => {
-                let (q, changed) = hub.store().update_question(before.id, |q| {
+                let (q, changed, rearmed) = hub.store().close_question(before.id, |q| {
                     if q.status != before.status || q.rewrite != before.rewrite {
                         return Ok(false);
                     }
@@ -280,6 +280,7 @@ impl Card {
                 if changed {
                     questions::publish(hub, &q);
                 }
+                rearmed.publish(hub);
                 Ok(changed)
             }
             Self::Pr(before) => {
@@ -309,7 +310,7 @@ impl Card {
             Self::Action(before) => {
                 let hold = cards::hold_alert(hub, now);
                 let mut alert = false;
-                let (c, changed) = hub.store().update_card(before.id, |c| {
+                let (c, changed, rearmed) = hub.store().update_card(before.id, |c| {
                     if c.status != before.status || c.post != before.post || c.rewrite != before.rewrite {
                         return Ok(false);
                     }
@@ -327,6 +328,7 @@ impl Card {
                 if changed && c.status != "writing" {
                     c.publish(hub);
                 }
+                rearmed.publish(hub);
                 if alert {
                     c.alert(hub, now, "open");
                 }

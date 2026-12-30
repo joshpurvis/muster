@@ -372,7 +372,7 @@ fn adding_or_shortening_an_interval_starts_a_fresh_wait() {
             post: 1, rewrite: Default::default(), prov: None,
             media_version: 0, fields: serde_json::from_value(args).unwrap(),
         };
-        hub.store().save_card(&mut c, None, |_| Ok(())).unwrap();
+        assert!(hub.store().save_card(&mut c, None, |_| Ok(())).unwrap().is_empty());
         let now = now_ms();
         let changed = tool(&hub, 1, "update_card", json!({"id":c.id,"nag_every_min":15})).unwrap();
         assert_eq!(changed["opened_at"], 1);
@@ -401,7 +401,7 @@ async fn quiet_openings_defer_once_across_reload_and_cancel_on_close_or_snooze()
                 "media_version":0,"external_id":"demo-2","project":"Shop","title":"Past order",
                 "summary":"Review the past order."
             })).unwrap();
-            hub.store().save_card(&mut old, None, |_| Ok(())).unwrap();
+            assert!(hub.store().save_card(&mut old, None, |_| Ok(())).unwrap().is_empty());
             args["reopen"] = json!(true);
             args["nag_every_min"] = json!(1440);
         }

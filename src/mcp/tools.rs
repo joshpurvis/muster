@@ -540,7 +540,7 @@ fn question_definitions() -> Vec<Value> {
                 "links":{"type":"array","maxItems":4,"items":{"type":"object","properties":{"label":line(80, "What it opens, e.g. Open the pull request."),"url":{"type":"string","description":"An http(s) address (opens in the browser), or a Muster link to show in Muster's window: muster://panel/<id>, muster://note/<id>, muster://tab/<id> or muster://agent/<name> (the `link` that panel_open, note_write and the other tools return)."}},"required":["label","url"],"additionalProperties":false}}
             },"required":["question","context","example","if_no_answer","note_to_self"],"additionalProperties":false}), false),
         tool("list_questions", "List questions for the human",
-            "List the questions agents posted for the human: number (Q<n>), asker, product, question, options with the asker's pick, what it holds up, and for open ones the asker's state now (running, asleep, cold: whether its next message re-reads its whole conversation). Answered ones carry the answer, who recorded it, how it was delivered and any follow_through updates. Oldest first, the newest limit; shown are those you may read: your own, those of sessions you started, those asked in your workspace or one whose output a sharing rule lets you read (named agents read all). With number: that question in full, including note_to_self and each attachment's original path and stored_path for its reviewed copy. With mine=true: only yours (as a named agent, also those you asked before a restart), e.g. to check an answer before asking again.",
+            "List the questions agents posted for the human: number (Q<n>), asker, product, question, options with the asker's pick, what it holds up, and for open ones the asker's state now (running, asleep, cold: whether its next message re-reads its whole conversation). Answered ones carry the answer, who recorded it, how it was delivered and any follow_through updates (a blocker you may not read is left out). Oldest first, the newest limit; shown are those you may read: your own, those of sessions you started, those asked in your workspace or one whose output a sharing rule lets you read (named agents read all). With number: that question in full, including note_to_self and each attachment's original path and stored_path for its reviewed copy. With mine=true: only yours (as a named agent, also those you asked before a restart), e.g. to check an answer before asking again.",
             json!({"type":"object","properties":{
                 "number":number,
                 "status":{"type":"string","enum":["open","writing","answered","withdrawn","rejected","all"],"default":"open"},
@@ -559,13 +559,14 @@ fn question_definitions() -> Vec<Value> {
                 "option_notes":{"type":"object","propertyNames":{"pattern":"^[a-f]$"},"additionalProperties":{"type":"string","maxLength":500}}
             },"required":["number"],"additionalProperties":false}), false),
         tool("update_question_follow_through", "Report progress after an answer",
-            "Report what happened after the human answered a question. Each report replaces the previous update and clears any stalled reminder. Use blocked when waiting for help, or not_applicable when the answer is for information only. The asker, a named agent or the session that started the asker can report progress.",
+            "Report what happened after the human answered a question. Each report replaces the previous update and clears any stalled reminder. Use blocked only while the human still has something to do or decide: first post an Action Card (post_card) or a Question (post_question) with what you need, then pass its number in blocked_by_card or blocked_by. Muster refuses blocked without an open one. When the last one closes, the question is pending again and waits for your next report. Use not_applicable when the answer is for information only. The asker, a named agent or the session that started the asker can report progress.",
             json!({"type":"object","properties":{
                 "number":number,
                 "stage":{"type":"string","enum":["merged","staging_verified","done","blocked","not_applicable"]},
                 "note":{"type":"string","minLength":1,"maxLength":500},
                 "url":line(2000,"Web address or Muster link to the work."),
-                "blocked_by":{"type":"integer","minimum":1,"description":"Number of another question holding up this work."}
+                "blocked_by":{"type":"integer","minimum":1,"description":"With stage blocked: the number of another question, still open, that holds up this work."},
+                "blocked_by_card":{"type":"integer","minimum":1,"description":"With stage blocked: the id of an action card, still open, that holds up this work."}
             },"required":["number","stage"],"additionalProperties":false}), false),
     ]
 }

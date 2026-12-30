@@ -1074,12 +1074,13 @@ async fn older_links_stay_when_card_writer_leaves_them_alone() {
     let f = Fx::new();
     f.act("post_card", chore());
     let links = json!(vec![json!({"label":"", "url":STAFF_PAGE}); 21]);
-    f.hub.store.update_card(1, |c| {
+    let (.., rearmed) = f.hub.store.update_card(1, |c| {
         let mut raw = json!(c);
         raw["links"] = links.clone();
         *c = serde_json::from_value(raw)?;
         Ok(true)
     }).unwrap();
+    assert!(rearmed.is_empty());
     f.act("update_card", json!({"id":1,"summary":"The oven key expires on Thursday."}));
     f.a_write("CARD\n{\"title\":\"Replace the oven key\"}").await;
     let card = f.a();
@@ -1254,4 +1255,78 @@ async fn action_guards_see_the_whole_card_and_the_poster_hears_its_own_words() {
     let rows = f.rows(f.asker);
     let told = rows[0].text.as_deref().unwrap();
     assert!(told.contains("A1 (Rotate the oven API key) done") && told.contains("9987"), "{told}");
+}
+
+#[tokio::test]
+async fn sending_a_blocker_back_starts_the_question_again() {
+    let f = Fx::new();
+    f.post();
+    f.write(CARD).await;
+    questions::answer_in_tab(&f.hub, 1, vec!["a".into()], "", Default::default(), Duration::from_secs(600)).await.unwrap();
+    let stage = || f.q().follow_through.unwrap().stage;
+    let report = |by: Value| {
+        let mut args = json!({"number":1,"stage":"blocked"});
+        args.as_object_mut().unwrap().extend(by.as_object().unwrap().clone());
+        questions::tool(&f.hub, 2, "update_question_follow_through", args)
+    };
+
+    // Card-writer still has both: the poster may wait for them already.
+    f.act("post_card", chore());
+    report(json!({"blocked_by_card":1})).await.unwrap();
+    f.a_write("MISSING: Which shops?").await;
+    assert_eq!(f.a()["status"], "withdrawn");
+    assert_eq!(stage(), questions::FollowThroughStage::Pending);
+
+    let mut next = facts();
+    next["question"] = json!("Which jam goes into the Friday box?");
+    assert_eq!(questions::post(&f.hub, 2, next).unwrap()["status"], "writing");
+    report(json!({"blocked_by":2})).await.unwrap();
+    writer::step(&f.hub, writer::Kind::Question, 2, now_ms(), false, Default::default()).await;
+    let msg = f.rows(f.writer).iter().map(|m| m.id).max().unwrap();
+    f.reply(msg, "MISSING: How many jars?").await;
+    writer::step(&f.hub, writer::Kind::Question, 2, now_ms(), false, Default::default()).await;
+    assert_eq!(f.hub.store.question(2).unwrap().unwrap().status, questions::Status::Withdrawn);
+    assert_eq!(stage(), questions::FollowThroughStage::Pending);
+}
+
+#[tokio::test]
+async fn completing_a_card_names_the_questions_it_held_up_to_each_agent_once() {
+    for (action, status, held) in [("card.complete", "done", vec![1, 2]), ("card.reject", "rejected", vec![1]), ("card.complete", "done", vec![])] {
+        let f = Fx::new();
+        f.hub.store.save_runtime("card-writer", &"off").unwrap();
+        // Q1 is the poster's own, Q2 another agent's.
+        for (sid, n) in [(2, 1), (1, 2)] {
+            let mut q = facts();
+            q["question"] = json!(format!("Which bread goes into Friday box number {n}?"));
+            questions::post(&f.hub, sid, q).unwrap();
+            questions::answer_in_tab(&f.hub, n, vec!["a".into()], "", Default::default(), Duration::from_secs(600)).await.unwrap();
+        }
+        let id = f.act("post_card", chore())["id"].as_i64().unwrap();
+        for n in &held {
+            questions::tool(&f.hub, 2, "update_question_follow_through", json!({"number":n,"stage":"blocked","blocked_by_card":id})).await.unwrap();
+        }
+        cards::human(&f.hub, action, json!({"id":id})).unwrap();
+        let outcome = format!("The human marked A{id} ");
+        let sent = |agent| f.rows(agent).into_iter().filter_map(|m| m.text).filter(|t| t.contains(&outcome)).collect::<Vec<_>>();
+        let others = usize::from(held.contains(&2));
+        for _ in 0..300 {
+            if sent(f.asker).len() == 1 && sent(f.writer).len() == others { break }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // Long enough for a second message to show up, if one were on its way.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let (poster, other) = (sent(f.asker), sent(f.writer));
+        assert_eq!((poster.len(), other.len()), (1, others), "{poster:?} {other:?}");
+        assert!(poster[0].contains(status) && poster[0].contains(chore()["title"].as_str().unwrap()));
+        let names = held.iter().map(|n| format!("Q{n}")).collect::<Vec<_>>().join(", ");
+        match held.len() {
+            0 => assert!(!poster[0].contains("waiting for"), "{}", poster[0]),
+            1 => assert!(poster[0].contains(&format!("{names} was waiting for A{id}")), "{}", poster[0]),
+            _ => assert!(poster[0].contains(&format!("{names} were waiting for A{id}")), "{}", poster[0]),
+        }
+        if let Some(text) = other.first() {
+            assert!(text.contains(&format!("Q2 was waiting for A{id}")) && !text.contains("Q1"), "{text}");
+            assert!(!text.contains(chore()["title"].as_str().unwrap()), "only the poster gets the card's words: {text}");
+        }
+    }
 }

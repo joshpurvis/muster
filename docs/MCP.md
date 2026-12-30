@@ -1377,7 +1377,9 @@ Use a question for a decision and a PR card for a merge. The three appear in **N
 
 Writes return the card. Muster derives the source from the calling agent or session.
 When the human completes or rejects the card, Muster relays the outcome, summary,
-optional reason and `note_to_self` to the poster or its lead.
+optional reason and `note_to_self` to the poster or its lead. It adds the answered questions
+that waited for the card, if the recipient can report on them
+([blocked work](#questions-for-the-human)).
 
 ```json
 {
@@ -1482,7 +1484,7 @@ an answer the human typed in chat with `record_answer`. Code: `src/questions.rs`
 | `list_questions` | `number?`, `status?` (`open` default, `answered`, `withdrawn`, `all`), `mine?`, `limit?` (newest 200 at most) | `{questions: [{number, id, status, asker, passed_on_by, product, question, kind, options, pick, holding_up, if_no_answer, area, answer, follow_through, withdrawn, asker_now}], shown, total}`, oldest first: the newest `limit` that match (`total`: how many match in all), of those the caller may read (`shown`; see "Who reads" below). `asker_now` (open ones): the asker's `state`, `running`, `asleep`, `cold` (its next message would re-read its whole conversation uncached), `idle_ms`, `new_conversation` (`{why, size_k, asleep, to}` when an answer now would start its recipient in a new conversation, its old one being cold and large, see "A cold, large conversation starts fresh" below; `to`: the lead's name when the answer goes to the lead of an asker that ended; else null). `answer`: `{picked, words, option_notes?, how, recorded_by, at, delivery}`. With `number`: that question whole (the asker's `note_to_self` and its ids included). `mine`: only the caller's (a named agent's across its restarts and fresh starts). |
 | `withdraw_question` | `number`, `reason` | `{number, question, status: "withdrawn"}`. Only the asker, only while open. |
 | `record_answer` | `number`, `words?` (the human's answer, verbatim, at most 4000 characters), `pick?`, `option_notes?` | `{number, question, status: "answered", picked, option_notes, delivery: {status, note, to, msg_id, session_id, at, fresh?, retry_at?}, delivered}` (`fresh: {why, replaces, run}`: the asker was started in a new conversation for it). See below. |
-| `update_question_follow_through` | `number`, `stage`, `note?` (1–500 characters), `url?` (web address or Muster link), `blocked_by?` (another question number you can read) | `{number, follow_through}`. The asker, a named agent or the session that started the asker can report progress on an answered question. |
+| `update_question_follow_through` | `number`, `stage`, `note?` (1–500 characters), `url?` (web address or Muster link), `blocked_by?` (another question number you can read), `blocked_by_card?` (an action card id you can read) | `{number, follow_through}`. The asker, a named agent or the session that started the asker can report progress on an answered question. `blocked` needs `blocked_by`, `blocked_by_card` or both, and each must still be open. No other stage takes them. See below. |
 
 **Reviewing a batch.** Use `pick_several` for a set of candidates, or `pick_one` or `yes_no`
 for a single choice. Each option can have up to eight ordered `pictures` and one `video`.
@@ -1516,16 +1518,42 @@ tracking and closes any reminder.
 
 For Q538, call `update_question_follow_through` with `number=538`. Choose `merged` when the
 change lands, `staging_verified` after checking it on staging, or `done` when the work is complete.
-Use `blocked` to explain what you need in `note` and give the number of the follow-up question
-in `blocked_by` if you asked one. Choose `not_applicable` when the answer is for information only.
-Each report replaces the previous stage, note, link and blocker. The window and `list_questions`
-show the latest report, including `updated_at` in Unix milliseconds.
+Choose `not_applicable` when the answer is for information only. Each report replaces the previous
+stage, note, link and blockers. The window and `list_questions` show the latest report, including
+`updated_at` in Unix milliseconds.
 
-Muster checks shortly after startup and every five minutes. **Needs you** shows a reminder after
-four hours in `pending` or 24 hours in `merged`. Set `MUSTER_FOLLOW_THROUGH_PENDING_SECS` or
-`MUSTER_FOLLOW_THROUGH_MERGED_SECS` to change either wait in seconds. While the reminder is
-open, `stalled_card_id` identifies it. A progress report closes it. Done and Reject on the reminder
-silence it for that update only. The agent’s reported stage stays the same.
+**Blocked work.** Use `blocked` only while the human still has something to do or decide. First
+post it with `post_card` (something to do) or `post_question` (a decision). Then report `blocked`
+with the card’s id in `blocked_by_card` or the question’s number in `blocked_by`:
+
+```json
+{"number": 538, "stage": "blocked", "note": "The mail check needs one more DNS record.", "blocked_by_card": 42}
+```
+
+- Muster refuses `blocked` without a blocker, and any blocker that is no longer open. One that
+  [card-writer](#optional-card-writing) still has counts as open.
+- You can link the questions and cards that `list_questions` and `list_cards` show you. A question
+  can’t block itself, and Muster’s own stall reminders can’t block anything.
+- When a blocker closes, whether answered, done, rejected or withdrawn, Muster removes it from the
+  report. After the last one, the question is `pending` again with a new four-hour wait. `note`
+  says so without naming what closed, and repeats your last note.
+- When the human completes or rejects the card, the message to its poster names the questions
+  that waited for it, as far as the poster can report on them. It says which are `pending` again and
+  which still have another blocker. Their askers get a message about their own questions, unless it
+  would reach the same agent.
+- Muster never shows an agent the number or outcome of a blocker it can’t read. `list_questions`
+  leaves out the number, and an asker who can’t read the card is told only that an action card closed.
+- If the human takes back the answer to a blocking question, the question it unblocked stays
+  `pending`. Report `blocked` again if you still wait for it.
+
+**Reminders.** Muster checks shortly after startup and every five minutes. **Needs you** shows a
+reminder after four hours in `pending`, 24 hours in `merged`, or four hours in `blocked` with nothing
+open to wait for (reports from older versions). Set `MUSTER_FOLLOW_THROUGH_PENDING_SECS`,
+`MUSTER_FOLLOW_THROUGH_MERGED_SECS` or `MUSTER_FOLLOW_THROUGH_BLOCKED_SECS` to change a wait in
+seconds. While the reminder is open, `stalled_card_id` identifies it. A progress report closes it.
+So does a blocker that opens again: the human takes back its answer, or its card is reopened.
+Done and Reject on the reminder silence it for that update only. The agent’s reported stage stays
+the same.
 
 A question with `changes` opens as a Matrix. Send `changes` with `options[].costs`, `options[].needs_you` or `worked_example` because these fields appear only in the before/after table. The one-line `example` remains required. Lengths below count characters.
 

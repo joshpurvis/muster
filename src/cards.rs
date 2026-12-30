@@ -264,13 +264,14 @@ impl Card {
         }
         v
     }
-    fn save(&mut self, hub: &Hub) -> Result<Value> {
+    /// Save and show the card. If that closed it, returns the questions that waited for it too.
+    fn save(&mut self, hub: &Hub) -> Result<(Value, Vec<questions::Question>)> {
         if self.status != "open" || self.fields.extra.snoozed_until.is_some_and(|t| t > now_ms()) {
             self.pending_alert = false;
         }
-        hub.store()
+        let rearmed = hub.store()
             .save_card(self, Some(self.updated_at), |_| Ok(()))?;
-        Ok(self.publish(hub))
+        Ok((self.publish(hub), rearmed.publish(hub)))
     }
 }
 fn local(hub: &Hub, url: &str) -> Result<crate::web_preview::Target> {
@@ -567,7 +568,7 @@ fn post(hub: &Hub, source: &str, poster: Option<Who>, args: Value, patch: bool) 
         fields,
         media_version: old.as_ref().map_or(0, |c| c.media_version),
     };
-    hub.store()
+    let rearmed = hub.store()
         .save_card(&mut c, old.as_ref().map(|c| c.updated_at), |c| {
             if !pictures_changed && !videos_changed {
                 return Ok(());
@@ -575,6 +576,10 @@ fn post(hub: &Hub, source: &str, poster: Option<Who>, args: Value, patch: bool) 
             c.media_version = c.updated_at;
             media::store(hub, c, old.as_ref(), pictures_changed, videos_changed)
         })?;
+    debug_assert!(rearmed.is_empty(), "a post never closes a card");
+    if reopening {
+        questions::retire_reminders(hub);
+    }
     let shown = old.as_ref().is_some_and(|c| c.status == "open");
     if let Some(old) = old {
         if old.media_version != c.media_version {
@@ -667,7 +672,7 @@ pub(crate) fn withdraw_stall(old: Option<Card>) -> Option<Card> {
     Some(c)
 }
 
-pub(crate) fn stall_card(hub: &Hub, q: &questions::Question, stage: questions::FollowThroughStage,
+pub(crate) fn stall_card(hub: &Hub, q: &questions::Question, f: &questions::FollowThrough,
     elapsed_ms: i64, now: i64) -> Result<Card> {
     let id = q.id;
     let project = q.extra.project.as_ref().or(q.product.as_ref())
@@ -679,12 +684,17 @@ pub(crate) fn stall_card(hub: &Hub, q: &questions::Question, stage: questions::F
         s => (s, "second"),
     };
     let age = format!("{amount} {unit}{}", if amount == 1 { "" } else { "s" });
-    let progress = match stage {
+    let progress = match f.stage {
+        // A question that was blocked since starts again on a new clock.
+        questions::FollowThroughStage::Pending if q.answer.as_ref().is_some_and(|a| f.updated_at > a.at) =>
+            format!("This work resumed {age} ago. We’re still waiting for an update."),
         questions::FollowThroughStage::Pending =>
             format!("You answered {age} ago. We’re still waiting for the first update."),
         questions::FollowThroughStage::Merged =>
             format!("The agent reported a merge {age} ago. We’re still waiting for a check on staging."),
-        _ => bail!("Only pending or merged work can stall."),
+        questions::FollowThroughStage::Blocked =>
+            format!("The agent said it was blocked {age} ago, but there is no open question or action card saying what it needs."),
+        _ => bail!("Only pending, merged or blocked work can stall."),
     };
     let asker = &q.asker;
     let agent = asker.agent_id.and_then(|id| relay::agent_then(hub, id, asker.agent_created_at));
@@ -701,7 +711,7 @@ pub(crate) fn stall_card(hub: &Hub, q: &questions::Question, stage: questions::F
             Some(AgentState::Starting | AgentState::Working) => "is working",
         }
     };
-    let nudge = format!("Please check my answer to Q{id}, finish the work and report progress with update_question_follow_through. If you’re blocked, tell me what you need.");
+    let nudge = format!("Please check my answer to Q{id}, finish the work and report progress with update_question_follow_through. If you’re blocked, post an action card or a question with what you need.");
     let fields: Fields = serde_json::from_value(json!({
         "external_id": stall_key(id), "project": project, "channel_id": q.extra.channel_id,
         "title": format!("Stalled after approval · Q{id} ({project})"),
@@ -716,6 +726,27 @@ pub(crate) fn stall_card(hub: &Hub, q: &questions::Question, stage: questions::F
         last_nagged_at: None, pending_alert: false, media_version: 0, fields,
         post: first_post(), rewrite: Default::default(), prov: None,
     })
+}
+
+/// The source of the cards `who` posts.
+fn source_of(who: &Who) -> String {
+    who.agent_id.map_or_else(|| format!("session:{}", who.session_id), |n| format!("agent:{n}"))
+}
+
+/// Does `list_cards` show `me` a card with this source and status? A named agent reads every card
+/// but one card-writer still has for somebody else, an unnamed session its own.
+pub(crate) fn readable(me: &Who, source: &str, status: &str) -> bool {
+    source == source_of(me) || (me.agent_id.is_some() && status != "writing")
+}
+
+/// May `me` say that card `id` holds up its work? `row`: the card in the transaction that stores
+/// the report. The refusal is the same for a card it can't read and for one that doesn't exist.
+pub(crate) fn check_blocker(me: &Who, id: i64, row: Option<&questions::BlockerRow>) -> Result<()> {
+    let source = row.and_then(|r| r.source.as_deref().filter(|s| readable(me, s, &r.status)))
+        .with_context(|| format!("no action card A{id} that you can read (see list_cards)"))?;
+    ensure!(source != FOLLOW_THROUGH,
+        "A{id} is Muster’s own reminder about a stalled question, so it can’t hold up work. Post what you need with post_card and pass that card’s id.");
+    Ok(())
 }
 
 fn id(args: &Value) -> Result<i64> {
@@ -750,7 +781,7 @@ pub fn app(hub: &Hub, method: &str, args: Value) -> Result<Value> {
             }
             ensure!(c.status == "open", "already closed");
             c.status = status.into();
-            c.save(hub)
+            Ok(c.save(hub)?.0)
         }
         "list" => list(hub, &args, args["source"].as_str(), &shown(&args)),
         _ => bail!("unknown operation"),
@@ -776,9 +807,7 @@ pub fn tool(hub: &Hub, caller: SessionId, name: &str, args: Value) -> Result<Val
         me.kind != crate::model::SessionKind::Shell,
         "only agent sessions post cards"
     );
-    let source = me
-        .agent_id
-        .map_or_else(|| format!("session:{caller}"), |n| format!("agent:{n}"));
+    let source = source_of(&me);
     match name {
         "post_card" | "update_card" => post(hub, &source, Some(me), args, name == "update_card"),
         "withdraw_card" => {
@@ -795,7 +824,7 @@ pub fn tool(hub: &Hub, caller: SessionId, name: &str, args: Value) -> Result<Val
             c.status = "withdrawn".into();
             let rewrite = c.rewrite.clone();
             c.rewrite.writing = None;
-            let v = c.save(hub)?;
+            let (v, _) = c.save(hub)?;
             crate::card_writer::take_back(hub, Kind::Action, c.id, c.post, &rewrite)?;
             Ok(v)
         }
@@ -854,6 +883,49 @@ fn notify(hub: &Arc<Hub>, poster: Who, label: String, text: String) {
         tracing::info!(?label,status=?delivery.status,"card outcome");
     });
 }
+
+/// What closing `card` (its name for the reader) means for the questions that waited for it, in
+/// words for `to`. Only the questions `to` can report on, which it can read too. None: none of them.
+fn waited(hub: &Hub, card: &str, qs: &[&questions::Question], to: &Who) -> Option<String> {
+    let (pending, blocked): (Vec<_>, Vec<_>) = qs.iter().copied().filter(|q| questions::may_record(q, to))
+        .partition(|q| q.follow_through.as_ref().is_none_or(|f| f.stage != questions::FollowThroughStage::Blocked));
+    let mut lines = Vec::new();
+    if !pending.is_empty() {
+        let names: Vec<_> = pending.iter().map(|q| format!("Q{}", q.id)).collect();
+        let (was, is, answers) = if names.len() == 1 { ("was", "is", "its answer") } else { ("were", "are", "their answers") };
+        lines.push(format!("{} {was} waiting for {card} and {is} pending again. Carry on from {answers} (list_questions with number shows it whole), \
+            or post what you still need. Report progress with update_question_follow_through.", names.join(", ")));
+    }
+    for q in blocked {
+        let other = q.follow_through.as_ref().and_then(|f| f.blockers().find(|b| questions::reads_blocker(hub, to, *b)))
+            .map_or_else(|| "something else".into(), |b| b.to_string());
+        lines.push(format!("Q{} no longer waits for {card}, but it’s still blocked by {other}.", q.id));
+    }
+    (!lines.is_empty()).then(|| lines.join("\n"))
+}
+
+/// Tell the askers of the questions that waited for `c` that the human closed it. Not one whose
+/// message would go to `poster`, which gets the card's own (an ended session's goes to its lead).
+fn notify_askers(hub: &Arc<Hub>, c: &Card, waiting: &[questions::Question], poster: Option<Who>) {
+    let mut told: Vec<Who> = poster.into_iter().collect();
+    for q in waiting {
+        let Some(to) = relay::recipient(hub, &q.asker).filter(|to| !told.iter().any(|t| relay::same(t, to))) else { continue };
+        let theirs: Vec<_> = waiting.iter().filter(|q| relay::recipient(hub, &q.asker).is_some_and(|r| relay::same(&r, &to))).collect();
+        // Whoever reported it blocked can have named a card this one can't read: say no more than
+        // that it closed. The card's own words go to its poster alone.
+        let own = format!("A{}", c.id);
+        let (label, card, outcome) = if readable(&to, &c.source, &c.status) {
+            (own.clone(), own.as_str(), format!("The human marked {own} {}.\n", c.status))
+        } else {
+            (format!("Q{}", q.id), "an action card the human has now closed", String::new())
+        };
+        if let Some(waited) = waited(hub, card, &theirs, &to) {
+            notify(hub, q.asker.clone(), label, outcome + &waited);
+        }
+        told.push(to);
+    }
+}
+
 fn callback(hub: &Hub, c: &Card, action: &str, reason: Option<&str>, resumed_schedule: Option<&str>) {
     let Some(url) = &c.fields.callback_url else {
         return;
@@ -929,7 +1001,7 @@ pub fn human(hub: &Arc<Hub>, method: &str, args: Value) -> Result<Value> {
     let why = reason.unwrap_or("Reason left blank.");
     match kind {
         "question" => {
-            let (q, ()) = hub.store().update_question(id, |q| {
+            let (q, (), rearmed) = hub.store().close_question(id, |q| {
                 ensure!(
                     q.status == questions::Status::Open,
                     "question already closed"
@@ -941,6 +1013,7 @@ pub fn human(hub: &Arc<Hub>, method: &str, args: Value) -> Result<Value> {
                 Ok(())
             })?;
             questions::publish(hub, &q);
+            rearmed.publish(hub);
             if action == "reject" {
                 notify(
                     hub,
@@ -1011,7 +1084,7 @@ pub fn human(hub: &Arc<Hub>, method: &str, args: Value) -> Result<Value> {
             if c.source == FOLLOW_THROUGH && c.status != "open" {
                 let number = c.fields.external_id.as_deref().and_then(|s| s.strip_prefix("stalled-q-"))
                     .context("Missing question number")?.parse()?;
-                let (q, saved) = hub.store().update_follow_through(number, |q, old| {
+                let (q, saved) = hub.store().update_follow_through(number, |q, old, _| {
                     ensure!(old.is_some_and(|old| old.id == id && old.updated_at == c.updated_at
                         && old.status == "open"), "Check the latest reminder.");
                     let f = q.follow_through.as_mut().filter(|f| f.stalled_card_id == Some(id))
@@ -1022,7 +1095,7 @@ pub fn human(hub: &Arc<Hub>, method: &str, args: Value) -> Result<Value> {
                 questions::publish(hub, &q);
                 return Ok(saved.context("Missing reminder")?.publish(hub));
             }
-            let mut v = c.save(hub)?;
+            let (mut v, waiting) = c.save(hub)?;
             // The card is saved. Report its outcome even if saving the schedule fails.
             let result = c.fields.resume_schedule_id.filter(|_| resume)
                 .map_or(Ok(None), |sid| crate::schedules::resume_from_card(hub, sid));
@@ -1032,6 +1105,10 @@ pub fn human(hub: &Arc<Hub>, method: &str, args: Value) -> Result<Value> {
             }
             // The poster knows the card by its own words.
             let asked = c.asked()?;
+            let to = c.poster.as_ref().filter(|_| !waiting.is_empty()).and_then(|p| relay::recipient(hub, p));
+            let waited = to.as_ref().and_then(|to| waited(hub, &format!("A{id}"), &waiting.iter().collect::<Vec<_>>(), to))
+                .map(|text| format!("\n{text}")).unwrap_or_default();
+            notify_askers(hub, &c, &waiting, to);
             if c.status != "open"
                 && let Some(p) = c.poster
             {
@@ -1040,7 +1117,7 @@ pub fn human(hub: &Arc<Hub>, method: &str, args: Value) -> Result<Value> {
                     p,
                     format!("A{id}"),
                     format!(
-                        "The human marked A{id} ({}) {}{}.\n{}\n{}\n{}",
+                        "The human marked A{id} ({}) {}{}.\n{}\n{}\n{}{waited}",
                         asked.title,
                         c.status,
                         resumed.map(|name| format!(" and resumed schedule {name}")).unwrap_or_default(),

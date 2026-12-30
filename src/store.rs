@@ -195,6 +195,28 @@ pub enum CapHit {
     Waiting(usize),
 }
 
+/// A text column as it is on disk. Damage can leave a BLOB or bytes that aren't UTF-8 there.
+/// Reading a `String` then refuses the whole row, with the columns that are still good.
+struct Record(Option<String>);
+
+impl rusqlite::types::FromSql for Record {
+    fn column_result(v: rusqlite::types::ValueRef<'_>) -> rusqlite::types::FromSqlResult<Self> {
+        Ok(Self(match v {
+            rusqlite::types::ValueRef::Text(t) => String::from_utf8(t.to_vec()).ok(),
+            _ => None,
+        }))
+    }
+}
+
+impl Record {
+    fn text(&self) -> anyhow::Result<&str> {
+        self.0.as_deref().context("the record isn't text")
+    }
+    fn card(&self) -> anyhow::Result<crate::cards::Card> {
+        Ok(serde_json::from_str(self.text()?)?)
+    }
+}
+
 #[derive(Clone)]
 pub struct Store {
     conn: std::sync::Arc<Mutex<Connection>>,
@@ -1685,25 +1707,15 @@ impl Store {
         Ok(out)
     }
 
-    /// The row of the action card that answers to `q` open: its id, revision and status, and the
-    /// card. One that doesn't read counts as none, and the next card takes its row: it must not
-    /// stop the human from answering or from taking an answer back.
-    #[allow(clippy::type_complexity)]
-    fn answer_card_row(tx: &rusqlite::Transaction, q: &crate::questions::Question)
-        -> anyhow::Result<Option<(i64, i64, String, Option<crate::cards::Card>)>> {
-        let row: Option<(i64, i64, String, String)> = tx.query_row("SELECT id, updated_at, status, record FROM cards WHERE source=?1 AND external_id=?2",
-            params![crate::cards::source_of(&q.asker), crate::cards::answer_key(q.id)],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).optional()?;
-        Ok(row.map(|(id, at, status, raw)| (id, at, status, serde_json::from_str(&raw)
-            .inspect_err(|e| tracing::warn!(question = q.id, card = id, "skipping an answer's action card that doesn't read: {e:#}")).ok())))
-    }
-
+    /// Every answer opens a card of its own. Nothing here reads or changes an earlier one: not one
+    /// the human closed, whose outcome can still be on its way to the asker, nor one an agent posted
+    /// under such a key before Muster kept them for itself.
     fn open_answer_card(tx: &rusqlite::Transaction, q: &mut crate::questions::Question) -> anyhow::Result<Option<crate::cards::Card>> {
-        if q.picked_actions().is_empty() { return Ok(None) }
-        let row = Self::answer_card_row(tx, q)?;
-        let previous = row.as_ref().map(|(id, at, ..)| (*id, *at));
-        let old = row.and_then(|(.., card)| card);
-        let mut card = match crate::cards::answer_card(q, old.as_ref(), now_ms()) {
+        let Some(at) = q.answer.as_ref().map(|a| a.at).filter(|_| !q.picked_actions().is_empty()) else { return Ok(None) };
+        let mut taken = tx.prepare("SELECT 1 FROM cards WHERE source=?1 AND external_id=?2")?;
+        let mut key = at;
+        while taken.exists(params![crate::cards::source_of(&q.asker), crate::cards::answer_key(q.id, key)])? { key += 1; }
+        let mut card = match crate::cards::answer_card(q, crate::cards::answer_key(q.id, key), now_ms()) {
             Ok(Some(card)) => card,
             Ok(None) => return Ok(None),
             // The check at post time rules this out. A damaged question still takes its answer,
@@ -1713,8 +1725,7 @@ impl Store {
                 return Ok(None);
             }
         };
-        if let Some((id, _)) = previous { card.id = id; }
-        let rearmed = Self::write_card(tx, &mut card, previous.map(|(_, at)| at), |_| Ok(()))?;
+        let rearmed = Self::write_card(tx, &mut card, None, |_| Ok(()))?;
         debug_assert!(rearmed.is_empty(), "opening a card closes nothing");
         q.wait_for_opened(card.id);
         Ok(Some(card))
@@ -1742,16 +1753,24 @@ impl Store {
         Ok(crate::questions::Undone { question, reminder, opened, rearmed })
     }
 
+    /// Withdraw card `id`, which an answer to `q` opened, unless it is closed. The row says which
+    /// card it is. One whose record doesn't read, or names another card, must not stop the human from
+    /// taking the answer back: what the row still tells replaces it, so it reads again.
     #[allow(clippy::type_complexity)]
-    fn withdraw_answer_card(tx: &rusqlite::Transaction, q: &crate::questions::Question, card: i64)
+    fn withdraw_answer_card(tx: &rusqlite::Transaction, q: &crate::questions::Question, id: i64)
         -> anyhow::Result<(Option<(crate::cards::Card, crate::card_writer::Rewrite)>, crate::questions::Rearmed)> {
-        use crate::questions::{Blocker, is_active};
-        let row = Self::answer_card_row(tx, q)?.filter(|(id, _, status, _)| *id == card && is_active(status));
-        let Some((id, at, _, card)) = row else { return Ok(Default::default()) };
-        let Some(card) = card else {
-            tx.execute("UPDATE cards SET status='withdrawn', snoozed_until=NULL, updated_at=?1 WHERE id=?2",
-                params![now_ms().max(at + 1), id])?;
-            return Ok((None, Self::rearm(tx, Blocker::Card(id))?));
+        let row = tx.query_row("SELECT updated_at, status, created_at, external_id, title, record FROM cards
+                WHERE id=?1 AND source=?2 AND external_id GLOB ?3 || '*'",
+            params![id, crate::cards::source_of(&q.asker), crate::cards::answer_keys(q.id)],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?, r.get::<_, Record>(3)?, r.get::<_, Record>(4)?, r.get::<_, Record>(5)?)))
+            .optional()?.filter(|(_, status, ..)| crate::questions::is_active(status));
+        let Some((at, _, created_at, key, title, record)) = row else { return Ok(Default::default()) };
+        let card = match record.card().and_then(|c| { anyhow::ensure!(c.id == id, "it says it is A{}", c.id); Ok(c) }) {
+            Ok(card) => card,
+            Err(e) => {
+                tracing::warn!(question = q.id, card = id, "withdrawing an answer's action card that doesn't read: {e:#}");
+                crate::cards::lost_answer_card(q, id, key.0, title.0, created_at)?
+            }
         };
         let rewrite = card.rewrite.clone();
         let mut card = crate::cards::withdraw_answer_card(card, q.id);
@@ -1791,14 +1810,14 @@ impl Store {
     /// (`questions::blocker_closed`). Both writes that can close one call this, so no caller can
     /// leave a question blocked by something the human no longer sees.
     fn rearm(tx: &rusqlite::Transaction, closed: crate::questions::Blocker) -> anyhow::Result<crate::questions::Rearmed> {
-        let blocked: Vec<(i64, String)> = tx.prepare(&format!("SELECT id, record FROM questions WHERE status='answered'
+        let blocked: Vec<(i64, Record)> = tx.prepare(&format!("SELECT id, record FROM questions WHERE status='answered'
             AND CASE WHEN json_valid(record) THEN json_extract(record, '$.follow_through.stage')='blocked'
                 AND json_extract(record, '$.follow_through.{}')=?1 ELSE 0 END ORDER BY id", closed.field()))?
             .query_map([closed.id()], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?;
         let mut out = Vec::new();
-        for (id, raw) in blocked {
+        for (id, record) in blocked {
             // The human's click must not fail over another question's damaged record.
-            if let Err(e) = Self::row_question(id, &raw) {
+            if let Err(e) = record.text().and_then(|raw| Self::row_question(id, raw)) {
                 tracing::warn!(question = id, "skipping a blocked question that doesn't read: {e:#}");
                 continue;
             }
@@ -1945,12 +1964,12 @@ impl Store {
         Option<crate::cards::Card>, &crate::questions::ReadBlocker) -> anyhow::Result<Option<crate::cards::Card>>)
         -> anyhow::Result<(crate::questions::Question, Option<crate::cards::Card>)> {
         let (q, card, rearmed) = Self::edit_question(tx, id, |q| {
-            let row: Option<(i64, i64, String)> = tx.query_row("SELECT id, updated_at, record FROM cards WHERE source=?1 AND external_id=?2",
+            let row: Option<(i64, i64, Record)> = tx.query_row("SELECT id, updated_at, record FROM cards WHERE source=?1 AND external_id=?2",
                 params![crate::cards::FOLLOW_THROUGH, crate::cards::stall_key(id)], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional()?;
             let previous = row.as_ref().map(|(card, at, _)| (*card, *at));
             // A damaged reminder counts as none, and the next one takes its row: it must not stop
             // the human from answering or closing what the question waited for.
-            let old: Option<crate::cards::Card> = row.and_then(|(card, _, raw)| serde_json::from_str(&raw)
+            let old: Option<crate::cards::Card> = row.and_then(|(card, _, record)| record.card()
                 .inspect_err(|e| tracing::warn!(question = id, card, "skipping a stall reminder that doesn't read: {e:#}")).ok());
             let Some(mut card) = edit(q, old, &|b| Self::read_blocker(tx, b))? else { return Ok(None) };
             if let Some((id, _)) = previous {
@@ -6195,20 +6214,53 @@ impl Store {
 
     /// Tests: replace a card's stored record, as damage on disk would.
     #[cfg(test)]
-    pub(crate) fn damage_card_for_test(&self, id: i64, record: &str) {
+    pub(crate) fn damage_card_for_test(&self, id: i64, record: impl rusqlite::ToSql) {
         assert_eq!(self.conn.lock().execute("UPDATE cards SET record=?2 WHERE id=?1", params![id, record]).unwrap(), 1);
+    }
+
+    /// Tests: the same, with text that isn't UTF-8.
+    #[cfg(test)]
+    pub(crate) fn garble_card_for_test(&self, id: i64) {
+        assert_eq!(self.conn.lock().execute("UPDATE cards SET record=CAST(x'7b22ff227d' AS TEXT) WHERE id=?1", [id]).unwrap(), 1);
+    }
+
+    /// Tests: give a card the external id an earlier version let its poster choose.
+    #[cfg(test)]
+    pub(crate) fn set_card_key_for_test(&self, id: i64, key: &str) {
+        assert_eq!(self.conn.lock().execute("UPDATE cards SET external_id=?2, record=json_set(record, '$.external_id', ?2) WHERE id=?1", params![id, key]).unwrap(), 1);
+    }
+
+    /// Tests: make a row question `n`'s stall reminder, whatever its record says.
+    #[cfg(test)]
+    pub(crate) fn make_stall_for_test(&self, id: i64, n: i64) {
+        assert_eq!(self.conn.lock().execute("UPDATE cards SET source=?2, external_id=?3 WHERE id=?1",
+            params![id, crate::cards::FOLLOW_THROUGH, crate::cards::stall_key(n)]).unwrap(), 1);
+    }
+
+    /// Tests: give both cards the same revision, so a save that goes to the wrong row succeeds.
+    #[cfg(test)]
+    pub(crate) fn align_revisions_for_test(&self, a: i64, b: i64) {
+        self.conn.lock().execute("UPDATE cards SET updated_at=(SELECT max(updated_at) FROM cards WHERE id IN (?1, ?2)),
+            record=json_set(record, '$.updated_at', (SELECT max(updated_at) FROM cards WHERE id IN (?1, ?2))) WHERE id IN (?1, ?2)", [a, b]).unwrap();
     }
 
     /// Tests: the same for a question.
     #[cfg(test)]
-    pub(crate) fn damage_question_for_test(&self, id: i64, record: &str) {
+    pub(crate) fn damage_question_for_test(&self, id: i64, record: impl rusqlite::ToSql) {
         assert_eq!(self.conn.lock().execute("UPDATE questions SET record=?2 WHERE id=?1", params![id, record]).unwrap(), 1);
     }
 
     pub fn card(&self, id: i64) -> anyhow::Result<crate::cards::Card> {
         let record: String = self.conn.lock().query_row("SELECT record FROM cards WHERE id=?1", [id], |r| r.get(0))
             .with_context(|| format!("unknown action card {id}"))?;
-        Ok(serde_json::from_str(&record)?)
+        Self::row_card(id, &record)
+    }
+
+    /// The row says which card it is, as for a question: a save must never reach another row.
+    fn row_card(id: i64, record: &str) -> anyhow::Result<crate::cards::Card> {
+        let mut c: crate::cards::Card = serde_json::from_str(record)?;
+        c.id = id;
+        Ok(c)
     }
 
     /// Newest first. No `statuses`: any, including cards card-writer still has.
@@ -6216,25 +6268,25 @@ impl Store {
         project: Option<&str>, limit: usize) -> anyhow::Result<Vec<crate::cards::Card>> {
         let statuses = statuses.map(serde_json::to_string).transpose()?;
         let conn = self.conn.lock();
-        let mut stmt = conn.prepare("SELECT record FROM cards WHERE (?1 IS NULL OR source=?1)
+        let mut stmt = conn.prepare("SELECT id, record FROM cards WHERE (?1 IS NULL OR source=?1)
             AND (?2 IS NULL OR external_id=?2) AND (?3 IS NULL OR status IN (SELECT value FROM json_each(?3)))
             AND (?4 IS NULL OR project=?4)
             ORDER BY id DESC LIMIT ?5")?;
-        let rows = stmt.query_map(params![source,external,statuses,project,limit], |r| r.get::<_, String>(0))?;
-        rows.map(|r| Ok(serde_json::from_str(&r?)?)).collect()
+        let rows = stmt.query_map(params![source,external,statuses,project,limit], |r| Ok((r.get(0)?, r.get::<_, String>(1)?)))?;
+        rows.map(|r| { let (id, record) = r?; Self::row_card(id, &record) }).collect()
     }
 
     /// Use the open-card index and only deserialize cards due on this tick.
     pub fn due_card_nags(&self, now: i64) -> anyhow::Result<Vec<crate::cards::Card>> {
         let conn = self.conn.lock();
-        let mut stmt = conn.prepare("SELECT record FROM cards
+        let mut stmt = conn.prepare("SELECT id, record FROM cards
             WHERE status='open' AND (snoozed_until IS NULL OR snoozed_until <= ?1)
             AND (json_extract(record, '$.pending_alert') = 1 OR
                 coalesce(json_extract(record, '$.last_nagged_at'), json_extract(record, '$.opened_at'), created_at)
                     + json_extract(record, '$.nag_every_min') * 60000 <= ?1)
             ORDER BY id")?;
-        let rows = stmt.query_map([now], |r| r.get::<_, String>(0))?;
-        rows.map(|r| Ok(serde_json::from_str(&r?)?)).collect()
+        let rows = stmt.query_map([now], |r| Ok((r.get(0)?, r.get::<_, String>(1)?)))?;
+        rows.map(|r| { let (id, record) = r?; Self::row_card(id, &record) }).collect()
     }
 
     /// Delivery metadata is independent of the revision a human sees. Compare
@@ -6270,7 +6322,7 @@ impl Store {
         let tx = conn.transaction()?;
         let record: String = tx.query_row("SELECT record FROM cards WHERE id=?1", [id], |r| r.get(0))
             .with_context(|| format!("unknown action card {id}"))?;
-        let mut c: crate::cards::Card = serde_json::from_str(&record)?;
+        let mut c = Self::row_card(id, &record)?;
         let revision = c.updated_at;
         let changed = edit(&mut c)?;
         let mut rearmed = Default::default();

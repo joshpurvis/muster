@@ -1370,16 +1370,18 @@ Use a question for a decision and a PR card for a merge. The three appear in **N
 
 | Tool | Arguments and behavior |
 | --- | --- |
-| `post_card` | Supply `title` (4–200 characters), `summary` (10–1200) and `project` (1–80). An optional `external_id` replaces your open card with the same key. |
+| `post_card` | Supply `title` (4–200 characters), `summary` (10–1200) and `project` (1–80). An optional `external_id` replaces your open card with the same key. One that starts with `question-action-` is refused: Muster keeps those for [the cards that answers open](#questions-for-the-human). |
 | `list_cards` | Returns `{cards}`, newest id first. Filter by `project`, `mine` and `status` (`open` by default, `writing`, `done`, `rejected`, `withdrawn` or `all`). With `mine`, the default also lists your cards that [card-writer](#optional-card-writing) still has; nobody else sees those. The default limit is 50, maximum 200. Unnamed sessions see their own cards. |
 | `update_card` | Supply the `id` of your open card and just the fields to change. Arrays replace the previous array. The source and external id stay fixed. |
 | `withdraw_card` | Supply `id` and a short `reason` to retire your open card. |
 
 Writes return the card. Muster derives the source from the calling agent or session.
 When the human completes or rejects the card, Muster relays the outcome, summary,
-optional reason and `note_to_self` to the poster or its lead. It adds the answered questions
-that waited for the card, if the recipient can report on them
-([blocked work](#questions-for-the-human)).
+optional reason and `note_to_self` to the poster, or to its lead once the poster has ended. It
+adds the answered questions that waited for the card, if the recipient can report on them
+([blocked work](#questions-for-the-human)). A lead that isn’t a named agent can’t read the
+poster’s cards. It hears that one closed and which questions are pending again, without the card’s
+number, words or outcome.
 
 ```json
 {
@@ -1609,16 +1611,22 @@ and the question is `blocked` by it. Don’t post that card yourself.
   order, and one `action_blocking_prod` is enough to pin it.
 - The card is the asker’s own: `update_card` and `withdraw_card` work on it, and its outcome goes to
   the asker with the question’s `note_to_self`. Card-writer doesn’t reword it first.
-- Its title is the question’s number with the option’s text, or with the question for several picks.
-  Its summary is the option’s `needs_you`. With several picks, or a `needs_you` that is missing or
-  under 10 characters, it is the question’s `context`.
-- The answer’s message names the card. When the human completes or rejects it, the question is
-  `pending` again, as with any blocker.
+- Its title and summary depend on how many of the picked options have `action_steps`. The other
+  picks don’t count. With one, the title is the question’s number and that option’s text, and the
+  summary is its `needs_you`. With several, the title has the question instead. The summary is then
+  the question’s `context`, as it is when `needs_you` is missing or under 10 characters.
+- The answer’s message names the card to everyone who can read it. An unnamed session that gets the
+  answer because the asker has ended hears only that a card was opened. When the human completes or
+  rejects the card, the question is `pending` again, as with any blocker.
+- If the human also picked an option with `needs_you` but no `action_steps`, add what it needs to the
+  same card with `update_card`. A question has one `blocked_by_card`, so reporting it blocked by a
+  second card takes the first one’s place, and closing the second would make the question `pending`
+  while the first is still open.
 - `track_follow_through: false` still opens the card, but nothing is reported as `blocked`.
 - `record_answer` opens the card too. Sending a failed answer again changes nothing about it.
-- If the human takes the answer back, Muster withdraws the card unless they closed it already. Each
-  question has one such card: a later answer that picks steps opens the same one again, with its
-  steps unticked, also after it was done or rejected.
+- If the human takes the answer back, Muster withdraws the card unless they closed it already. Every
+  answer opens a card of its own, so a later answer that picks steps never reopens or changes an
+  earlier card. Its `external_id` is `question-action-<question>-<time of the answer>`.
 
 A question with `changes` opens as a Matrix. Send `changes` with `options[].costs`, `options[].needs_you` or `worked_example` because these fields appear only in the before/after table. The one-line `example` remains required. Lengths below count characters.
 

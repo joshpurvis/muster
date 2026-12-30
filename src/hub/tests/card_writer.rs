@@ -1422,3 +1422,40 @@ async fn the_steps_an_option_opens_a_card_with_stay_the_posters_own() {
     questions::undo(&f.hub, 1, None).unwrap();
     assert!(f.a()["status"] == "withdrawn" && f.a().get("writing").is_none(), "{}", f.a());
 }
+
+#[tokio::test]
+async fn guards_read_the_steps_of_a_question_card_writer_gives_up_on() {
+    for answered in [true, false] {
+        let f = Fx::new();
+        let mut post = facts();
+        post["options"][0]["action_steps"] = json!([{"text":"Order 5,113 bags"}]);
+        post["options"][0]["action_blocking_prod"] = json!(true);
+        questions::post(&f.hub, 2, post.clone()).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let config = || guards::Config {
+            cwd: dir.path().to_str().unwrap().into(),
+            guards: vec![guards::Guard { matcher: "mcp__muster__post_question".into(), timeout_s: 5,
+                command: "cat > seen.json; if grep -q '5,113' seen.json; then echo 'Say how many bags fit.' >&2; exit 2; fi".into() }],
+            stop: vec![],
+        };
+        if answered {
+            for _ in 0..2 {
+                let msg = f.dispatch().await;
+                f.reply(msg, "CARD\n{\"question\":\"?\"}").await;
+                writer::step(&f.hub, writer::Kind::Question, 1, now_ms(), false, config()).await;
+            }
+        } else {
+            // Card-writer never got to it.
+            writer::step(&f.hub, writer::Kind::Question, 1, now_ms() + 60 * 60_000, false, config()).await;
+        }
+        let q = f.q();
+        let mark = json!(q)["rewritten"].clone();
+        assert_eq!(q.status, questions::Status::Open);
+        assert!(mark["fallback"].is_string() && mark["problems"].to_string().contains("how many bags fit"), "{mark}");
+        let seen: Value = serde_json::from_slice(&std::fs::read(dir.path().join("seen.json")).unwrap()).unwrap();
+        let (first, second) = (&seen["tool_input"]["options"][0], &seen["tool_input"]["options"][1]);
+        assert_eq!((&first["action_steps"], &first["action_blocking_prod"]), (&json!(q.options[0].action_steps), &json!(true)));
+        assert!(second.get("action_steps").is_none() && second.get("action_blocking_prod").is_none(), "{second}");
+        assert_eq!(seen["tool_input"]["note_to_self"], post["note_to_self"]);
+    }
+}

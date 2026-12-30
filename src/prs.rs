@@ -1667,9 +1667,9 @@ fn save_fresh(hub: &Hub, id: i64, index: usize, f: Option<&crate::relay::Fresh>)
 /// gets it in a new one. A stale notice no click sent keeps the conversation.
 fn letter<T>(hub: &Hub, pr: &Pr, index: usize, run: impl FnOnce(&crate::relay::Letter<'_>) -> T) -> T {
     let n = &pr.outbox[index];
-    let text = |note: Option<&str>| note_text(pr, n, note);
+    let text = |to: &crate::relay::Reader<'_>| note_text(pr, n, to.note);
     let id = pr.id;
-    let envelope = move |from: &str, origin: Origin, hop: u32| note_envelope(id, index, from, origin, hop);
+    let envelope = move |_: &crate::relay::Reader<'_>, from: &str, origin: Origin, hop: u32| note_envelope(id, index, from, origin, hop);
     let save = |f: Option<&crate::relay::Fresh>| save_fresh(hub, id, index, f);
     run(&crate::relay::Letter {
         id: Some(crate::relay::LetterId::Pr(id, index)), poster: note_to(pr, n), recorder: None, from: n.from.clone(), from_session: None, prov: note_prov(pr, n),
@@ -1715,8 +1715,8 @@ pub async fn send_notes(hub: &Arc<Hub>, id: i64) {
                 crate::relay::outcome(DeliveryStatus::Undelivered,
                     "not delivered: the poster has ended, and Muster doesn't pass a stale notice on to its lead".into())
             } else {
-                let text = |note: Option<&str>| note_text(&pr, n, note);
-                let envelope = |from: &str, origin: Origin, hop: u32| note_envelope(id, index, from, origin, hop);
+                let text = |to: &crate::relay::Reader<'_>| note_text(&pr, n, to.note);
+                let envelope = |_: &crate::relay::Reader<'_>, from: &str, origin: Origin, hop: u32| note_envelope(id, index, from, origin, hop);
                 let save = |f: Option<&crate::relay::Fresh>| save_fresh(hub, id, index, f);
                 let l = crate::relay::Letter {
                     id: Some(crate::relay::LetterId::Pr(id, index)), poster: note_to(&pr, n), recorder: None, from: n.from.clone(), from_session: None, prov: note_prov(&pr, n),

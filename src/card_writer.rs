@@ -1038,8 +1038,7 @@ async fn send_return(hub: &Arc<Hub>, card: &Card, answer: &str) -> Result<()> {
     let label = card.label();
     let text = format!("Card-writer sent {label} back: {answer}");
     let prefix = format!("[muster card {label} returned ");
-    let envelope =
-        |from: &str, origin: Origin, hop: u32| format!("{prefix}from {from} origin={} hop={hop}]", origin.as_str());
+    let header = |from: &str, origin: Origin, hop: u32| format!("{prefix}from {from} origin={} hop={hop}]", origin.as_str());
     let posted = card.route();
     // Posting advanced the asker's chain once. This notice returns to the turn that posted it.
     let route = Route { hop: posted.hop.saturating_sub(1), ..posted };
@@ -1057,7 +1056,7 @@ async fn send_return(hub: &Arc<Hub>, card: &Card, answer: &str) -> Result<()> {
         prov: None,
         text: &|_| text.clone(),
         prefix: prefix.clone(),
-        envelope: &envelope,
+        envelope: &|_, from, origin, hop| header(from, origin, hop),
         fresh: None,
     };
     // No receipt for this notice: look for its message or prompt from when this writing job began.
@@ -1081,7 +1080,7 @@ async fn send_return(hub: &Arc<Hub>, card: &Card, answer: &str) -> Result<()> {
         relay::Target::Session(s, _) => {
             anyhow::ensure!(s.kind != SessionKind::Shell, "asking session is a shell");
             crate::mcp::guard::check_session_route(s.kind, route.origin, route.hop, hub.store().hop_sender(route).as_deref()).map_err(anyhow::Error::msg)?;
-            let header = envelope("muster", route.origin, route.hop);
+            let header = header("muster", route.origin, route.hop);
             crate::inject::send(hub, s.id, format!("{header}\n{text}"), crate::inject::SendMode::Queue,
                 "muster".into(), agents::Source::Chain(route.prov(None))).await?;
         }
@@ -1134,7 +1133,10 @@ fn reply_outcome(card: &Card, text: &str, config: &guards::Config) -> Outcome {
 fn fallback(card: &Card, reason: String, config: &guards::Config) -> Outcome {
     let mut original = card.job().facts.clone();
     match card {
-        Card::Question(q) => original["note_to_self"] = json!(q.note_to_self),
+        Card::Question(q) => {
+            original["note_to_self"] = json!(q.note_to_self);
+            questions::restore_actions(&mut original, &q.options);
+        }
         Card::Pr(_) => {}
         Card::Action(c) => original = c.fields.input(),
     }

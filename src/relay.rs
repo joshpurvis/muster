@@ -348,15 +348,20 @@ pub fn target(hub: &Hub, poster: &Who, recorder: Option<&Who>, live: &HashSet<Se
     }
 }
 
+/// Named agent `a` as `who` records it, also while it is asleep or stopped and has no session to
+/// ask `who` about.
+fn agent_who(a: &Agent) -> Who {
+    Who {
+        label: a.name.clone(), session_id: a.session_id.unwrap_or_default(), kind: a.kind, agent_id: Some(a.id),
+        agent_created_at: Some(a.created_at), parent_id: None, parent_agent_id: None, parent_agent_created_at: None,
+    }
+}
+
 /// Who reads what Muster sends to `poster` now: `target`, as `who` records it. None: nobody.
 pub fn recipient(hub: &Hub, poster: &Who) -> Option<Who> {
     let live = hub.live_session_ids().into_iter().collect();
     match target(hub, poster, None, &live) {
-        // An agent that is asleep or stopped has no session of its own to ask `who` about.
-        Target::Agent(a, _) => Some(Who {
-            label: a.name, session_id: a.session_id.unwrap_or_default(), kind: a.kind, agent_id: Some(a.id),
-            agent_created_at: Some(a.created_at), parent_id: None, parent_agent_id: None, parent_agent_created_at: None,
-        }),
+        Target::Agent(a, _) => Some(agent_who(&a)),
         Target::Session(s, _) => who(hub, s.id),
         Target::NotNeeded(_) | Target::Gone(_) => None,
     }
@@ -433,16 +438,24 @@ pub struct Letter<'a> {
     pub from_session: Option<SessionId>,
     /// The recorder's provenance (None: the human's own, origin human, hop 0).
     pub prov: Option<Prov>,
-    /// The words, given why they go to someone other than the poster (None: they go to it).
-    pub text: &'a (dyn Fn(Option<&str>) -> String + Sync),
+    /// The words, for whoever gets them.
+    pub text: &'a (dyn Fn(&Reader<'_>) -> String + Sync),
     /// The first line before the words typed into a session that isn't a named agent (no agent
-    /// message row, so no `[muster msg …]` envelope), given the sender, origin and hop.
-    pub envelope: &'a (dyn Fn(&str, Origin, u32) -> String + Sync),
+    /// message row, so no `[muster msg …]` envelope), given the reader, sender, origin and hop.
+    pub envelope: &'a (dyn Fn(&Reader<'_>, &str, Origin, u32) -> String + Sync),
     /// How that first line starts, whatever the sender (to find it in a queue).
     pub prefix: String,
         /// The cold-answer rule, for the deliveries it covers (answers to questions, results of pull
     /// request cards, outcomes of action cards; None for the rest).
     pub fresh: Option<FreshRule<'a>>,
+}
+
+/// Who a letter's words are for, known only once it is delivered. The lead of a poster that ended
+/// can't read everything its poster could, so the words may have to leave something out.
+pub struct Reader<'a> {
+    pub who: &'a Who,
+    /// Why they get it instead of the poster (None: they are the poster).
+    pub note: Option<&'a str>,
 }
 
 /// The cold-answer rule for one delivery (see the module notes).
@@ -501,8 +514,8 @@ pub fn reset_line(why: &str) -> String {
 /// The words `l` carries (given `note`, as `Letter::text`), after the new-conversation line when
 /// one was decided: the same text whenever it is built for the same decision, so a restart finds
 /// the message it sent.
-fn letter_text(l: &Letter<'_>, fresh: Option<&Fresh>, note: Option<&str>) -> String {
-    let text = (l.text)(note);
+fn letter_text(l: &Letter<'_>, fresh: Option<&Fresh>, to: &Reader<'_>) -> String {
+    let text = (l.text)(to);
     match fresh {
         Some(f) => format!("{}\n\n{text}", fresh_line(f)),
         None => text,
@@ -789,7 +802,7 @@ async fn deliver_to_agent(hub: &Arc<Hub>, l: &Letter<'_>, to: Agent, note: Optio
     };
     // Refused: nothing is restarted for it. A fresh start a backend restart cut off is settled
     // first, so the refusal leaves no conversation forgotten.
-    if let Err(e) = agents::precheck(hub, &now, &(l.text)(note.as_deref()), &l.from, l.from_session, l.prov, None) {
+    if let Err(e) = agents::precheck(hub, &now, &(l.text)(&Reader { who: &agent_who(&now), note: note.as_deref() }), &l.from, l.from_session, l.prov, None) {
         if let Some(f) = rule.decided {
             settle_cut_off(hub, &now, f);
         }
@@ -871,7 +884,7 @@ fn failed(to: &Agent, fresh: Option<Fresh>, e: anyhow::Error) -> Delivery {
 /// `held`: the caller holds the start lock).
 async fn send_to_agent(hub: &Arc<Hub>, l: &Letter<'_>, to: &Agent, note: Option<&str>, fresh: Option<Fresh>,
     held: Option<&agents::StartHeld<'_>>) -> Delivery {
-    let text = letter_text(l, fresh.as_ref(), note);
+    let text = letter_text(l, fresh.as_ref(), &Reader { who: &agent_who(to), note });
     let mut d = outcome(DeliveryStatus::Delivered, String::new());
     d.to = Some(to.name.clone());
     d.fresh = fresh.clone();
@@ -951,7 +964,11 @@ pub async fn deliver(hub: &Arc<Hub>, l: &Letter<'_>) -> Delivery {
             if let Err(why) = crate::mcp::guard::check_session_route(s.kind, route.origin, route.hop, hub.store().hop_sender(route).as_deref()) {
                 return outcome(DeliveryStatus::Refused, format!("not delivered to session {}: {why}", s.id));
             }
-            let text = format!("{}\n{}", (l.envelope)(&l.from, route.origin, route.hop), (l.text)(note.as_deref()));
+            let Some(me) = who(hub, s.id) else {
+                return outcome(DeliveryStatus::Undelivered, format!("not delivered: session {} is gone", s.id));
+            };
+            let to = Reader { who: &me, note: note.as_deref() };
+            let text = format!("{}\n{}", (l.envelope)(&to, &l.from, route.origin, route.hop), (l.text)(&to));
             let source = Source::Chain(Prov { origin: route.origin, hop: route.hop, msg_id: None });
             // The human's own words (a tab) are logged as theirs.
             let log_from = l.from_session.map_or_else(|| l.from.clone(), |s| format!("session:{s}"));
@@ -1029,7 +1046,7 @@ pub fn found_after_restart(hub: &Arc<Hub>, l: &Letter<'_>, claim: &Delivery, cre
     Ok(match target(hub, l.poster, l.recorder, &live) {
         Target::Agent(to, note) => {
             let fresh = l.fresh.as_ref().and_then(|r| r.decided);
-            let text = crate::mcp::tools::clean_text(&letter_text(l, fresh, note.as_deref()));
+            let text = crate::mcp::tools::clean_text(&letter_text(l, fresh, &Reader { who: &agent_who(&to), note: note.as_deref() }));
             match hub.store().find_question_delivery(to.id, &l.from, &text)? {
                 None => None,
                 Some(n) => match hub.store().agent_message(n)? {
@@ -1217,25 +1234,26 @@ mod tests {
 
     #[test]
     fn the_new_conversation_line_comes_first_and_the_old_text_is_unchanged_without_one() {
-        let text = |n: Option<&str>| format!("Answer to your question Q1: a.{}", n.unwrap_or(""));
-        let envelope = |_: &str, _: Origin, _: u32| String::new();
+        let text = |to: &Reader<'_>| format!("Answer to your question Q1: a.{}", to.note.unwrap_or(""));
+        let envelope = |_: &Reader<'_>, _: &str, _: Origin, _: u32| String::new();
         let save = |_: Option<&Fresh>| Ok(());
         let poster = Who { label: "builder-2".into(), session_id: 2, kind: SessionKind::Claude, agent_id: None,
             agent_created_at: None, parent_id: None, parent_agent_id: None, parent_agent_created_at: None };
         let l = Letter { id: Some(LetterId::Answer(1, 0)), poster: &poster, recorder: None, from: "human".into(), from_session: None, prov: None,
             text: &text, envelope: &envelope, prefix: String::new(),
             fresh: Some(FreshRule { asked: false, decided: None, save: &save }) };
-        assert_eq!(letter_text(&l, None, None), "Answer to your question Q1: a.");
+        let to = Reader { who: &poster, note: None };
+        assert_eq!(letter_text(&l, None, &to), "Answer to your question Q1: a.");
         let f = Fresh { why: "the old one was cold and large, about 216k tokens and idle 3 h".into(), replaces: Some("c-1".into()), run: None, kept: None };
-        let t = letter_text(&l, Some(&f), None);
+        let t = letter_text(&l, Some(&f), &to);
         assert!(t.starts_with("Muster started you in a new conversation for this message, because the old one was cold and large, \
             about 216k tokens and idle 3 h. Read your memory/ notes first;"), "{t}");
         assert!(t.ends_with("\n\nAnswer to your question Q1: a."), "{t}");
         // Built again for the same decision (after a restart): the same text, so it is found.
-        assert_eq!(t, letter_text(&l, Some(&f.clone()), None));
+        assert_eq!(t, letter_text(&l, Some(&f.clone()), &to));
         // The old conversation's file, when Muster found it: to search, never to resume.
         let kept = Fresh { kept: Some("/home/u/brain/c-1/transcript_full.jsonl".into()), ..f };
-        let t = letter_text(&l, Some(&kept), None);
+        let t = letter_text(&l, Some(&kept), &to);
         assert!(t.contains("the message below has everything it is about. The old conversation is kept in \
             /home/u/brain/c-1/transcript_full.jsonl: if a detail is missing, search that file for it (never read it whole, \
             and never resume it: that re-reads all of it at full price).\n\nAnswer to your question Q1: a."), "{t}");

@@ -459,6 +459,12 @@ fn post(hub: &Hub, source: &str, poster: Option<Who>, args: Value, patch: bool) 
             "reopen requires post_card with external_id"
         );
     }
+    // Whatever an earlier version let an agent post under such a key stays its own card.
+    ensure!(
+        patch || poster.is_none() || !args["external_id"].as_str().is_some_and(|key| key.starts_with(ANSWER_KEY)),
+        "external_id can't start with {ANSWER_KEY}: Muster gives those to the cards an answer opens. \
+         Use another one, or update_card with the id of a card you have already"
+    );
     let old = if patch {
         Some(hub.store().card(id(&args)?)?)
     } else if args.get("external_id").is_some() || poster.is_none() {
@@ -899,9 +905,16 @@ pub(crate) fn staging_card(open: Option<Card>, project: &str, waiting: &[questio
     Ok((!same).then_some(Card { fields, covers, ..open }))
 }
 
-/// The external id of the action card an answer to question `number` opens.
-pub(crate) fn answer_key(number: i64) -> String {
-    format!("question-action-{number}")
+/// How the external ids of the action cards that answers open start. Only Muster gives these out.
+const ANSWER_KEY: &str = "question-action-";
+/// How they start for question `number`.
+pub(crate) fn answer_keys(number: i64) -> String {
+    format!("{ANSWER_KEY}{number}-")
+}
+/// The external id of the card opened by the answer given at `at`. Each answer has its own card, so
+/// what an agent hears about one card is never about the next.
+pub(crate) fn answer_key(number: i64, at: i64) -> String {
+    format!("{}{at}", answer_keys(number))
 }
 
 /// `text` on a line that shows no links: each `[label](url)` becomes its label.
@@ -928,10 +941,10 @@ fn link_labels(text: &str) -> String {
 }
 
 /// The asker's action card with the `action_steps` of the options the human picked on `q`. None:
-/// they have none. `old`: the card an earlier answer to `q` opened. This one takes its place.
+/// they have none. `key`: its external id.
 ///
 /// `questions::check` bounds everything it is made of, so what a question passed fits on it.
-pub(crate) fn answer_card(q: &questions::Question, old: Option<&Card>, now: i64) -> Result<Option<Card>> {
+pub(crate) fn answer_card(q: &questions::Question, key: String, now: i64) -> Result<Option<Card>> {
     let picked = q.picked_actions();
     let (title, needs) = match picked[..] {
         [] => return Ok(None),
@@ -950,21 +963,25 @@ pub(crate) fn answer_card(q: &questions::Question, old: Option<&Card>, now: i64)
     let steps: Vec<Step> = picked.iter().flat_map(|o| &o.action_steps).take(MAX_STEPS)
         .map(|s| Step { done: false, ..s.clone() }).collect();
     let fields: Fields = serde_json::from_value(json!({
-        "external_id": answer_key(q.id), "project": project_of(q), "channel_id": q.extra.channel_id,
+        "external_id": key, "project": project_of(q), "channel_id": q.extra.channel_id,
         "title": clip(&title, 200), "summary": summary, "details": clip(details.trim_end(), 4000),
         "note_to_self": clip(&q.note_to_self, 4000), "steps": steps,
         "blocking_prod": picked.iter().any(|o| o.action_blocking_prod),
     }))?;
     let found = problems(&fields, true);
     ensure!(found.is_empty(), "{}", found.join("\n"));
-    Ok(Some(Card {
-        source: source_of(&q.asker),
-        poster: Some(q.asker.clone()),
-        post: old.map_or_else(first_post, |c| c.post.saturating_add(1)),
-        created_at: old.map_or(now, |c| c.created_at),
-        media_version: old.map_or(0, |c| c.media_version),
-        ..reminder(fields, now)
-    }))
+    Ok(Some(Card { source: source_of(&q.asker), poster: Some(q.asker.clone()), ..reminder(fields, now) }))
+}
+
+/// Stands in for card `id`, which an answer to `q` opened and whose record doesn't read any more:
+/// what its row still says about it, so lists and windows can show it closed.
+pub(crate) fn lost_answer_card(q: &questions::Question, id: i64, key: Option<String>, title: Option<String>, created_at: i64) -> Result<Card> {
+    let title = title.filter(|t| length(t, 4, 200) && !t.contains(['\r', '\n'])).unwrap_or_else(|| format!("Follow-up steps for Q{}", q.id));
+    let fields = serde_json::from_value(json!({
+        "external_id": key, "project": project_of(q), "channel_id": q.extra.channel_id, "title": title,
+        "summary": "Muster couldn't read what was saved for this card, so its steps are gone.",
+    }))?;
+    Ok(Card { id, source: source_of(&q.asker), poster: Some(q.asker.clone()), ..reminder(fields, created_at) })
 }
 
 /// `card`, opened by the answer to question `number`, once the human takes that answer back.
@@ -1107,10 +1124,12 @@ pub fn read(hub: &Hub, method: &str, args: Value) -> Result<Value> {
         _ => bail!("unknown method"),
     }
 }
-fn notify(hub: &Arc<Hub>, poster: Who, label: String, text: String) {
+/// Send `poster` what `words` say to whoever gets it: the card's name for the first line, and the
+/// text. Only the delivery knows who that is, because a poster's lead stands in once it has ended.
+fn notify(hub: &Arc<Hub>, poster: Who, words: impl Fn(&Hub, &Who) -> (String, String) + Send + Sync + 'static) {
     let h = hub.clone();
     tokio::spawn(async move {
-        let prefix = format!("[muster card {label} ");
+        let prefix = "[muster card ";
         let letter = relay::Letter {
             id: None,
             poster: &poster,
@@ -1118,25 +1137,35 @@ fn notify(hub: &Arc<Hub>, poster: Who, label: String, text: String) {
             from: "human".into(),
             from_session: None,
             prov: None,
-            text: &|note| format!("{text}\n{}", note.unwrap_or_default()),
-            envelope: &|from, origin, hop| {
-                format!("{prefix}from={from} origin={} hop={hop}]", origin.as_str())
+            text: &|to| format!("{}\n{}", words(&h, to.who).1, to.note.unwrap_or_default()),
+            envelope: &|to, from, origin, hop| {
+                format!("{prefix}{} from={from} origin={} hop={hop}]", words(&h, to.who).0, origin.as_str())
             },
-            prefix: prefix.clone(),
+            prefix: prefix.into(),
             // The cold-answer rule (src/relay.rs): a cold, large conversation gets the outcome
             // in a new one. Nothing is saved for it: an outcome a backend restart cuts off is
             // not sent again either way.
             fresh: Some(relay::FreshRule { asked: false, decided: None, save: &|_| Ok(()) }),
         };
         let delivery = relay::deliver(&h, &letter).await;
-        tracing::info!(?label,status=?delivery.status,"card outcome");
+        tracing::info!(poster = poster.label, status = ?delivery.status, "card outcome");
     });
+}
+
+/// How closed card `c` is called in words for `to`, and whether they can read it. The number of one
+/// they can't read stays out, and so does what the human did with it.
+fn closed_name(c: &Card, to: &Who) -> (String, bool) {
+    if readable(to, &c.source, &c.status) {
+        (format!("A{}", c.id), true)
+    } else {
+        ("an action card the human has now closed".into(), false)
+    }
 }
 
 /// What closing `card` (its name for the reader) means for the questions that waited for it, in
 /// words for `to`. Only the questions `to` can report on, which it can read too. None: none of them.
-fn waited(hub: &Hub, card: &str, qs: &[&questions::Question], to: &Who) -> Option<String> {
-    let (pending, blocked): (Vec<_>, Vec<_>) = qs.iter().copied().filter(|q| questions::may_record(q, to))
+fn waited(hub: &Hub, card: &str, qs: &[questions::Question], to: &Who) -> Option<String> {
+    let (pending, blocked): (Vec<_>, Vec<_>) = qs.iter().filter(|q| questions::may_record(q, to))
         .partition(|q| q.follow_through.as_ref().is_none_or(|f| f.stage != questions::FollowThroughStage::Blocked));
     let mut lines = Vec::new();
     if !pending.is_empty() {
@@ -1159,17 +1188,16 @@ fn notify_askers(hub: &Arc<Hub>, c: &Card, waiting: &[questions::Question], post
     let mut told: Vec<Who> = poster.into_iter().collect();
     for q in waiting {
         let Some(to) = relay::recipient(hub, &q.asker).filter(|to| !told.iter().any(|t| relay::same(t, to))) else { continue };
-        let theirs: Vec<_> = waiting.iter().filter(|q| relay::recipient(hub, &q.asker).is_some_and(|r| relay::same(&r, &to))).collect();
-        // Whoever reported it blocked can have named a card this one can't read: say no more than
-        // that it closed. The card's own words go to its poster alone.
-        let own = format!("A{}", c.id);
-        let (label, card, outcome) = if readable(&to, &c.source, &c.status) {
-            (own.clone(), own.as_str(), format!("The human marked {own} {}.\n", c.status))
-        } else {
-            (format!("Q{}", q.id), "an action card the human has now closed", String::new())
-        };
-        if let Some(waited) = waited(hub, card, &theirs, &to) {
-            notify(hub, q.asker.clone(), label, outcome + &waited);
+        let theirs: Vec<_> = waiting.iter().filter(|q| relay::recipient(hub, &q.asker).is_some_and(|r| relay::same(&r, &to))).cloned().collect();
+        if waited(hub, "", &theirs, &to).is_some() {
+            let (c, number) = (c.clone(), q.id);
+            // Whoever reported it blocked can have named a card this one can't read: say no more
+            // than that it closed. The card's own words go to its poster alone.
+            notify(hub, q.asker.clone(), move |hub, to| {
+                let (card, shown) = closed_name(&c, to);
+                let waited = waited(hub, &card, &theirs, to).unwrap_or_default();
+                if shown { (card, format!("The human marked A{} {}.\n{waited}", c.id, c.status)) } else { (format!("Q{number}"), waited) }
+            });
         }
         told.push(to);
     }
@@ -1264,15 +1292,9 @@ pub fn human(hub: &Arc<Hub>, method: &str, args: Value) -> Result<Value> {
             questions::publish(hub, &q);
             rearmed.publish(hub);
             if action == "reject" {
-                notify(
-                    hub,
-                    q.asker.clone(),
-                    format!("Q{id}"),
-                    format!(
-                        "The human rejected Q{id}: {}\n{why}\n{}",
-                        q.question, q.note_to_self
-                    ),
-                );
+                // Whoever gets it reads the question too: its asker, or the lead that started them.
+                let text = format!("The human rejected Q{id}: {}\n{why}\n{}", q.question, q.note_to_self);
+                notify(hub, q.asker.clone(), move |_, _| (format!("Q{id}"), text.clone()));
             }
             Ok(questions::view(hub, &q, true))
         }
@@ -1291,15 +1313,11 @@ pub fn human(hub: &Arc<Hub>, method: &str, args: Value) -> Result<Value> {
             })?;
             prs::publish(hub, &p);
             if action == "reject" {
-                notify(
-                    hub,
-                    p.poster.clone(),
-                    format!("P{id}"),
-                    format!(
-                        "The human rejected the card for {} #{}. The pull request is unchanged.\n{why}\n{}",
-                        p.repo, p.number, p.summary
-                    ),
+                let text = format!(
+                    "The human rejected the card for {} #{}. The pull request is unchanged.\n{why}\n{}",
+                    p.repo, p.number, p.summary
                 );
+                notify(hub, p.poster.clone(), move |_, _| (format!("P{id}"), text.clone()));
             }
             Ok(prs::view(&p))
         }
@@ -1362,26 +1380,30 @@ pub fn human(hub: &Arc<Hub>, method: &str, args: Value) -> Result<Value> {
             // The poster knows the card by its own words.
             let asked = c.asked()?;
             let to = c.poster.as_ref().filter(|_| !waiting.is_empty()).and_then(|p| relay::recipient(hub, p));
-            let waited = to.as_ref().and_then(|to| waited(hub, &format!("A{id}"), &waiting.iter().collect::<Vec<_>>(), to))
-                .map(|text| format!("\n{text}")).unwrap_or_default();
             notify_askers(hub, &c, &waiting, to);
             if c.status != "open"
-                && let Some(p) = c.poster
+                && let Some(p) = c.poster.clone()
             {
-                notify(
-                    hub,
-                    p,
-                    format!("A{id}"),
-                    format!(
-                        "The human marked A{id} ({}) {}{}.\n{}\n{}\n{}{waited}",
-                        asked.title,
-                        c.status,
-                        resumed.map(|name| format!(" and resumed schedule {name}")).unwrap_or_default(),
-                        asked.summary,
-                        reason.unwrap_or_default(),
-                        asked.note_to_self.unwrap_or_default()
-                    ),
+                let outcome = format!(
+                    "The human marked A{id} ({}) {}{}.\n{}\n{}\n{}",
+                    asked.title,
+                    c.status,
+                    resumed.map(|name| format!(" and resumed schedule {name}")).unwrap_or_default(),
+                    asked.summary,
+                    reason.unwrap_or_default(),
+                    asked.note_to_self.unwrap_or_default()
                 );
+                let poster = p.label.clone();
+                notify(hub, p, move |hub, to| {
+                    let (card, shown) = closed_name(&c, to);
+                    let waited = waited(hub, &card, &waiting, to).map(|text| format!("\n{text}")).unwrap_or_default();
+                    if shown {
+                        (card, format!("{outcome}{waited}"))
+                    } else {
+                        // An unnamed session that started the poster can't read its cards.
+                        ("closed".into(), format!("The human closed an action card that {poster} posted. You can't read that card, so its details stay out of this message.{waited}"))
+                    }
+                });
             }
             if let Some(name) = result.context("Card marked done, but the schedule could not resume")? {
                 v["resumed_schedule"] = json!(name);

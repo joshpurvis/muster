@@ -1134,7 +1134,7 @@ pub async fn record(hub: &Arc<Hub>, caller: SessionId, args: Record) -> anyhow::
     // An asker that records its own answer gets no message, so this tells it about the card.
     if let Some(id) = a.action_card_id.filter(|id| reads_blocker(hub, &me, Blocker::Card(*id))) {
         v["action_card_id"] = json!(id);
-        v["note"] = json!(opened_card(&q, a, same(&q.asker, &me)));
+        v["note"] = json!(opened_card(&q, a, if same(&q.asker, &me) { Opened::Own } else { Opened::Shown }));
     }
     Ok(v)
 }
@@ -1413,6 +1413,14 @@ pub struct Undone {
     pub rearmed: Rearmed,
 }
 
+/// Put back what `drop_actions` took from the facts card-writer got: `options` are the stored ones.
+pub(crate) fn restore_actions(facts: &mut Value, options: &[Choice]) {
+    for (fact, o) in facts["options"].as_array_mut().into_iter().flatten().zip(options) {
+        if !o.action_steps.is_empty() { fact["action_steps"] = json!(o.action_steps); }
+        if o.action_blocking_prod { fact["action_blocking_prod"] = json!(true); }
+    }
+}
+
 /// Remove what opens an action card from a question's options, as posted or as stored.
 pub(crate) fn drop_actions(question: &mut Value) {
     for option in question.get_mut("options").and_then(Value::as_array_mut).into_iter().flatten() {
@@ -1496,10 +1504,28 @@ fn picked_comparison(q: &Question, o: &Choice, text: &mut String) {
     }
 }
 
+/// What the reader of a message about an answer can do with the action card that answer opened.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Opened {
+    /// It is the reader's own: they posted the question.
+    Own,
+    /// They can read it, but only its poster can change it.
+    Shown,
+    /// They can't read it, so they don't hear its number either.
+    Hidden,
+}
+
+fn opened_for(hub: &Hub, a: &Answer, to: &crate::relay::Reader<'_>) -> Opened {
+    match a.action_card_id {
+        _ if to.note.is_none() => Opened::Own,
+        Some(id) if reads_blocker(hub, to.who, Blocker::Card(id)) => Opened::Shown,
+        _ => Opened::Hidden,
+    }
+}
+
 /// What an agent has to know about the action card answer `a` opened. It holds whenever it is read,
-/// also once that card is closed: a delivery can come late, and after a restart Muster looks for a
-/// message with exactly these words. `asker`: for the card's own poster, which alone can change it.
-fn opened_card(q: &Question, a: &Answer, asker: bool) -> Option<String> {
+/// also once that card is closed: a delivery can come late.
+fn opened_card(q: &Question, a: &Answer, to: Opened) -> Option<String> {
     let id = a.action_card_id?;
     let letters: Vec<&str> = q.options.iter().filter(|o| !o.action_steps.is_empty() && a.picked.contains(&o.letter))
         .map(|o| o.letter.as_str()).collect();
@@ -1507,20 +1533,53 @@ fn opened_card(q: &Question, a: &Answer, asker: bool) -> Option<String> {
         [rest @ .., last] if !rest.is_empty() => format!("options {} and {last}", rest.join(", ")),
         _ => format!("option {}", letters.concat()),
     };
-    let (marked, then) = if q.follow_through.is_some() {
-        (format!(" and marked Q{} blocked by A{id}", q.id), format!(" Q{} is then pending again.", q.id))
+    let (opened, it) = match to {
+        Opened::Hidden => ("an action card".to_string(), "it".to_string()),
+        _ => (format!("action card A{id}"), format!("A{id}")),
+    };
+    // What the answer did, whatever has been reported since: a question nobody tracked can have a
+    // report by the time its answer is sent.
+    let (marked, then) = if q.track_follow_through != Some(false) {
+        (format!(" and marked Q{} blocked by {it}", q.id), format!(" Q{} is then pending again.", q.id))
     } else {
         Default::default()
     };
-    let change = if asker { format!(" If plans change, use update_card or withdraw_card on A{id}.") } else { String::new() };
-    Some(format!("Muster opened action card A{id} in Needs you with the action_steps of {options}{marked}. \
-        Do not post a duplicate card for those steps. When the human marks A{id} done or rejects it, Muster sends a message, which can arrive before this one.{then} \
-        Until then, do only what doesn't depend on those steps.{change}"))
+    let more = match to {
+        Opened::Own => format!(" If plans change, use update_card or withdraw_card on A{id}."),
+        Opened::Shown => String::new(),
+        Opened::Hidden => format!(" That card belongs to {}, so you can't read or change it.", q.asker.label),
+    };
+    Some(format!("Muster opened {opened} in Needs you with the action_steps of {options}{marked}. \
+        Do not post a duplicate card for those steps. When the human marks {it} done or rejects it, Muster sends a message, which can arrive before this one.{then} \
+        Until then, do only what doesn't depend on those steps.{more}"))
+}
+
+/// What to do about something the human has to do that no action card asks them for yet. A question
+/// has one `blocked_by_card`: a second card there would take the place of the one the answer opened.
+fn uncovered_need(q: &Question, a: &Answer, to: Opened) -> String {
+    let n = q.id;
+    let Some(id) = a.action_card_id else {
+        return "The option the human picked needs something from them. Unless that is done already, post it as an Action Card so it shows in Needs You.".into();
+    };
+    let (card, whose) = match to {
+        Opened::Own => (format!("A{id}"), ""),
+        Opened::Shown => (format!("A{id}"), ", which only its poster can change"),
+        Opened::Hidden => ("the card Muster opened".into(), ""),
+    };
+    let what = format!("The human also picked an option that needs something from them and has no steps on {card}{whose}. Unless that is done already,");
+    let one = format!("Q{n} takes one blocked_by_card, so another card there would take the place of {card}, and Q{n} could be pending again while {card} is still open.");
+    match to {
+        Opened::Own => format!("{what} add it to {card} rather than posting another card: update_card replaces the whole steps list, \
+            so send the steps list_cards shows, ticks included, with the new ones. {one} If {card} is closed already, post a new card."),
+        _ => format!("{what} post it as an Action Card so it shows in Needs You, but leave Q{n} blocked by {card} until Muster tells you that one has closed. \
+            {one} Once it has closed, report Q{n} blocked by your card if that is still open."),
+    }
 }
 
 /// The message an answer is delivered with: the answer, who recorded it and how, then the whole
 /// question and the asker's note to itself. `note`: why it goes to someone other than the asker.
-pub fn delivered_text(q: &Question, a: &Answer, note: Option<&str>) -> String {
+/// `opened`: what the reader can do with the action card the answer opened.
+pub fn delivered_text(q: &Question, a: &Answer, note: Option<&str>, opened: Opened) -> String {
     let mut t = String::new();
     let chosen: Vec<String> = q.options.iter().enumerate().filter(|(_, o)| a.picked.contains(&o.letter))
         .map(|(i, _)| answer_option(q, i, true)).collect();
@@ -1551,8 +1610,8 @@ pub fn delivered_text(q: &Question, a: &Answer, note: Option<&str>) -> String {
             t.push_str(&format!("- {letter}: {text}\n"));
         }
     }
-    if let Some(opened) = opened_card(q, a, note.is_none()) {
-        t.push_str(&format!("{opened}\n"));
+    if let Some(card) = opened_card(q, a, opened) {
+        t.push_str(&format!("{card}\n"));
     }
     if let Some(n) = note {
         t.push_str(&format!("{n}. The question below was asked by {}, not you.\n", q.asker.label));
@@ -1616,9 +1675,7 @@ pub fn delivered_text(q: &Question, a: &Answer, note: Option<&str>) -> String {
         // Something the human has to do that no card asks them for yet.
         let uncovered = |o: &Choice| if o.action_steps.is_empty() { o.needs_you.is_some() } else { a.action_card_id.is_none() };
         if q.options.iter().any(|o| a.picked.contains(&o.letter) && uncovered(o)) {
-            let what = a.action_card_id.map_or_else(|| "The option the human picked needs something from them.".into(),
-                |id| format!("The human also picked an option that needs something from them and has no steps on A{id}."));
-            t.push_str(&format!("{what} Unless that is done already, post it as an Action Card so it shows in Needs You.\n"));
+            t.push_str(&format!("{}\n", uncovered_need(q, a, opened)));
         }
     }
     // Plain text only, wherever it is typed: no control character, such as the end of a
@@ -1707,8 +1764,8 @@ fn save_fresh(hub: &Hub, id: i64, at: i64, f: Option<&crate::relay::Fresh>) -> a
 /// human asked for one).
 fn deliver_with<T>(hub: &Hub, q: &Question, a: &Answer, run: impl FnOnce(&crate::relay::Letter<'_>) -> T) -> T {
     let (from, from_session) = sender(hub, a);
-    let text = |note: Option<&str>| delivered_text(q, a, note);
-    let envelope = |from: &str, origin: Origin, hop: u32| answer_envelope(q.id, from, origin, hop);
+    let text = |to: &crate::relay::Reader<'_>| delivered_text(q, a, to.note, opened_for(hub, a, to));
+    let envelope = |_: &crate::relay::Reader<'_>, from: &str, origin: Origin, hop: u32| answer_envelope(q.id, from, origin, hop);
     let save = |f: Option<&crate::relay::Fresh>| save_fresh(hub, q.id, a.at, f);
     run(&crate::relay::Letter {
         id: Some(crate::relay::LetterId::Answer(q.id, a.at)), poster: &q.asker, recorder: a.recorded_by.as_ref(), from, from_session, prov: a.prov,
@@ -1722,8 +1779,8 @@ fn deliver_with<T>(hub: &Hub, q: &Question, a: &Answer, run: impl FnOnce(&crate:
 /// Deliver answer `a` to `q`'s asker: the delivery with its final status.
 async fn deliver(hub: &Arc<Hub>, q: &Question, a: &Answer) -> Delivery {
     let (from, from_session) = sender(hub, a);
-    let text = |note: Option<&str>| delivered_text(q, a, note);
-    let envelope = |from: &str, origin: Origin, hop: u32| answer_envelope(q.id, from, origin, hop);
+    let text = |to: &crate::relay::Reader<'_>| delivered_text(q, a, to.note, opened_for(hub, a, to));
+    let envelope = |_: &crate::relay::Reader<'_>, from: &str, origin: Origin, hop: u32| answer_envelope(q.id, from, origin, hop);
     let save = |f: Option<&crate::relay::Fresh>| save_fresh(hub, q.id, a.at, f);
     let l = crate::relay::Letter {
         id: Some(crate::relay::LetterId::Answer(q.id, a.at)), poster: &q.asker, recorder: a.recorded_by.as_ref(), from, from_session, prov: a.prov,
@@ -2343,7 +2400,7 @@ mod tests {
         assert_eq!(tab["follow_through"]["stage"], "pending");
         assert_eq!(tab["follow_through"]["updated_at"], tab["answer"]["at"]);
         let q = hub.store().question(1).unwrap().unwrap();
-        let text = delivered_text(&q, q.answer.as_ref().unwrap(), None);
+        let text = delivered_text(&q, q.answer.as_ref().unwrap(), None, Opened::Own);
         assert!(text.contains(UPDATE) && text.contains("number=1") && text.contains("not_applicable"));
         let at = progress(&hub, 1).updated_at;
         check_stalled_follow_through(&hub, at + 4 * HOUR).unwrap();
@@ -2372,7 +2429,7 @@ mod tests {
         let q = hub.store().question(1).unwrap().unwrap();
         assert_eq!(q.track_follow_through, Some(false));
         assert!(q.follow_through.is_none());
-        assert!(!delivered_text(&q, q.answer.as_ref().unwrap(), None).contains(UPDATE));
+        assert!(!delivered_text(&q, q.answer.as_ref().unwrap(), None, Opened::Own).contains(UPDATE));
         undo(&hub, 1, None).unwrap();
         tool(&hub, 3, "record_answer", json!({"number":1,"words":"Q1 a","pick":"a"})).await.unwrap();
         assert!(get(&hub, 1, None).unwrap().get("follow_through").is_none());
@@ -3319,7 +3376,11 @@ mod tests {
         crate::cards::human(&hub, "card.reject", json!({"id":card})).unwrap();
         let [lead, asker] = queues(&hub, [2, 3], 3).await;
         assert_eq!((lead.len(), asker.len()), (1, 2), "one message for the lead, though it also stands in for the asker");
-        assert!(lead[0].contains(&format!("Q{own} was waiting for A{card}")) && !lead[0].contains(&format!("Q{q1}")), "{}", lead[0]);
+        // It has no name, so it can't read the card, only the question it stands in for.
+        assert!(lead[0].contains(&format!("Q{own} was waiting for an action card the human has now closed")), "{}", lead[0]);
+        for private in [&format!("A{card}"), &format!("Q{q1}"), "rejected", "DNS record"] {
+            assert!(!lead[0].contains(private), "{private}: {}", lead[0]);
+        }
         assert!(!asker[1].contains(&format!("A{card}")) && !asker[1].contains("rejected"), "{}", asker[1]);
     }
 
@@ -3400,7 +3461,7 @@ mod tests {
         assert!(note.chars().count() == 500 && note.contains("has closed") && note.ends_with("é…"), "{note}");
 
         let mut q = hub.store().question(n).unwrap().unwrap();
-        let text = |q: &Question| delivered_text(q, q.answer.as_ref().unwrap(), None);
+        let text = |q: &Question| delivered_text(q, q.answer.as_ref().unwrap(), None, Opened::Own);
         for words in ["blocked_by_card", "blocked_by", "post_card", "post_question", "Muster refuses blocked without an open one"] {
             assert!(text(&q).contains(words), "{words}");
         }
@@ -3443,7 +3504,7 @@ mod tests {
 
     fn message(hub: &Hub, n: i64) -> String {
         let q = hub.store().question(n).unwrap().unwrap();
-        delivered_text(&q, q.answer.as_ref().unwrap(), None)
+        delivered_text(&q, q.answer.as_ref().unwrap(), None, Opened::Own)
     }
 
     fn step_texts(card: &Value) -> Vec<&str> {
@@ -3529,7 +3590,7 @@ mod tests {
             let card = &cards[0];
             assert_eq!(card["id"], id);
             for (key, want) in [
-                ("status", json!("open")), ("source", json!("session:3")), ("external_id", json!(format!("question-action-{n}"))),
+                ("status", json!("open")), ("source", json!("session:3")), ("external_id", json!(format!("question-action-{n}-{}", answered["answer"]["at"]))),
                 ("project", json!("Shop")), ("channel_id", json!(1)), ("kind", json!("action")), ("blocking_prod", json!(true)),
                 ("title", json!(format!("Q{n}: See who sends email as your domain"))),
                 ("summary", v["context"].clone()), ("note_to_self", v["note_to_self"].clone()),
@@ -3613,20 +3674,18 @@ mod tests {
         let text = message(&hub, n);
         assert!(text.contains("the action_steps of options a and c") && !text.contains("post it as an Action Card"), "{text}");
 
-        // Only c: production doesn't wait for it. Option b needs something no card has.
+        // Only c has steps now: its title, and production doesn't wait for it.
         undo(&hub, n, None).unwrap();
         pick(&hub, n, &["b", "c"]).await;
-        let cards = action_cards(&hub);
-        assert_eq!((cards.len(), step_texts(&cards[0])), (1, vec!["Choose the six headings"]));
-        assert!(cards[0].get("blocking_prod").is_none(), "{}", cards[0]);
-        assert_eq!(cards[0]["title"], format!("Q{n}: A heading per page"));
-        let text = message(&hub, n);
-        assert!(text.contains("the action_steps of option c") && text.contains(&format!("has no steps on A{}", cards[0]["id"])), "{text}");
+        let card = action_cards(&hub).pop().unwrap();
+        assert_eq!(step_texts(&card), ["Choose the six headings"]);
+        assert!(card.get("blocking_prod").is_none(), "{card}");
+        assert_eq!(card["title"], format!("Q{n}: A heading per page"));
 
         // With one option, its own words on what it needs say more than the question's context.
         undo(&hub, n, None).unwrap();
         pick(&hub, n, &["a"]).await;
-        assert_eq!(action_cards(&hub)[0]["summary"], "Add a DNS record");
+        assert_eq!(action_cards(&hub).pop().unwrap()["summary"], "Add a DNS record");
     }
 
     #[tokio::test]
@@ -3679,12 +3738,16 @@ mod tests {
         assert_eq!(action_cards(&hub)[0]["status"], "open");
         let text = message(&hub, n);
         assert!(text.contains(&format!("opened action card A{id}")) && !text.contains("blocked") && !text.contains("pending"), "{text}");
+        // A report before a late delivery doesn't change what the answer did.
+        tool(&hub, 3, UPDATE, json!({"number":n,"stage":"merged"})).await.unwrap();
+        let text = message(&hub, n);
+        assert!(text.contains("the action_steps of option a. Do not post") && !text.contains(&format!("marked Q{n}")) && !text.contains("then pending"), "{text}");
         undo(&hub, n, None).unwrap();
         assert_eq!(action_cards(&hub)[0]["status"], "withdrawn");
     }
 
     #[tokio::test]
-    async fn undo_withdraws_the_open_card_and_the_next_answer_opens_it_again() {
+    async fn undo_withdraws_the_open_card_and_the_next_answer_opens_its_own() {
         let hub = fixture();
         let n = post_as(&hub, 3, with_actions());
         let id = pick(&hub, n, &["a"]).await["action_card_id"].as_i64().unwrap();
@@ -3711,16 +3774,19 @@ mod tests {
         }).collect::<Vec<_>>();
         assert_eq!((shown(n), shown(other)), (vec!["open"], vec!["answered"]));
 
-        // Another option this time: the same card, with its steps.
-        assert_eq!(pick(&hub, n, &["c"]).await["action_card_id"], id);
-        let cards = action_cards(&hub);
-        assert_eq!((cards.len(), &cards[0]["status"], step_texts(&cards[0])), (1, &json!("open"), vec!["Choose the six headings"]));
-        assert!(cards[0]["withdraw_reason"].is_null() && cards[0].get("blocking_prod").is_none(), "{}", cards[0]);
-        assert_eq!((&cards[0]["created_at"], cards[0]["post"].as_i64()), (&card["created_at"], Some(2)));
-        undo(&hub, n, None).unwrap();
-        pick(&hub, n, &["a"]).await;
-        assert!(action_cards(&hub)[0]["steps"].as_array().unwrap().iter().all(|s| s["done"] == false), "no tick comes back");
-        assert_eq!(progress(&hub, n).blocked_by_card, Some(id));
+        // Another option this time: a new card, and the withdrawn one stays as it was. Both answers
+        // can come in the same millisecond.
+        for _ in 0..3 {
+            let next = pick(&hub, n, &["a"]).await["action_card_id"].as_i64().unwrap();
+            let cards = action_cards(&hub);
+            assert_eq!(cards[0], card);
+            let newest = cards.last().unwrap();
+            assert!(next > id && newest["id"] == next && newest["status"] == "open" && newest["withdraw_reason"].is_null(), "{newest}");
+            assert!(newest["steps"].as_array().unwrap().iter().all(|s| s["done"] == false), "no tick comes back");
+            assert_eq!(cards.iter().filter(|c| c["status"] == "open").count(), 1);
+            assert_eq!(progress(&hub, n).blocked_by_card, Some(next));
+            undo(&hub, n, None).unwrap();
+        }
     }
 
     #[tokio::test]
@@ -3738,54 +3804,148 @@ mod tests {
             assert_eq!(action_cards(&hub), closed);
             undo(&hub, n, None).unwrap();
             assert_eq!(action_cards(&hub), closed);
-            // Picking the steps again asks for them again.
-            pick(&hub, n, &["a"]).await;
-            let card = &action_cards(&hub)[0];
-            assert_eq!((&card["id"], &card["status"]), (&json!(id), &json!("open")), "{status}");
-            assert!(card.get("rejected").is_none(), "{card}");
+            // Picking the steps again asks for them again, on a card of its own.
+            let next = pick(&hub, n, &["a"]).await["action_card_id"].as_i64().unwrap();
+            let cards = action_cards(&hub);
+            assert_eq!((cards.len(), &cards[0]), (2, &closed[0]), "{status}");
+            assert!(next != id && cards[1]["id"] == next && cards[1]["status"] == "open" && cards[1].get("rejected").is_none(), "{}", cards[1]);
         }
     }
 
+    /// Session `sid`'s own card under a key Muster keeps for itself, as an earlier version let it post.
+    fn legacy_card(hub: &Hub, sid: SessionId, key: &str) -> i64 {
+        let id = action_card(hub, sid, "old");
+        hub.store().set_card_key_for_test(id, key);
+        id
+    }
+
     #[tokio::test]
-    async fn undo_takes_back_only_the_card_its_own_answer_opened() {
+    async fn an_answer_never_touches_a_card_the_asker_posted_itself() {
         let hub = fixture();
         let n = post_as(&hub, 3, with_actions());
-        // The asker used the same key for a card of its own.
-        let own = action_card(&hub, 3, &crate::cards::answer_key(n));
-        pick(&hub, n, &["b"]).await;
-        undo(&hub, n, None).unwrap();
-        assert_eq!(hub.store().card(own).unwrap().status, "open");
-        // Card-writer has the opened card again, for new words from its poster: undo still closes it.
+        // Only Muster gives these keys out, before the answer and after it.
+        let post_card = |key: String, more: Value| {
+            let mut v = json!({"title":"Add the DNS record","project":"Shop","external_id":key,"summary":"The mail check needs one more DNS record."});
+            v.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            crate::cards::tool(&hub, 3, "post_card", v)
+        };
+        for key in [format!("question-action-{n}"), format!("question-action-{n}-1"), "question-action-".into()] {
+            for more in [json!({}), json!({"reopen":true})] {
+                let e = post_card(key.clone(), more).unwrap_err().to_string();
+                assert!(e.contains("external_id can't start with question-action-") && e.contains("update_card"), "{e}");
+            }
+        }
+        assert!(action_cards(&hub).is_empty());
+        post_card("my-question-action-1".into(), json!({})).unwrap();
+
+        // One from before that rule, with exactly the keys the next answers would take. The human
+        // rejected it, or it is still open and another question waits for it.
+        let waiting = ask_n(&hub, 3, 1);
+        tab_answer(&hub, waiting).await;
+        for reject in [true, false] {
+            let id = legacy_card(&hub, 3, &format!("question-action-{n}"));
+            if reject {
+                crate::cards::human(&hub, "card.reject", json!({"id":id,"reason":"Not now"})).unwrap();
+            } else {
+                blocked(&hub, 3, waiting, json!({"blocked_by_card":id})).await.unwrap();
+            }
+            let own = json!(hub.store().card(id).unwrap());
+            let opened = pick(&hub, n, &["a"]).await["action_card_id"].as_i64().unwrap();
+            let at = hub.store().question(n).unwrap().unwrap().answer.unwrap().at;
+            assert_ne!(opened, id);
+            // Taken already: the next free one.
+            undo(&hub, n, None).unwrap();
+            let same = hub.store().answer_question(n, |q| {
+                set_answer(q, Answer { action_card_id: None, option_notes: Default::default(), picked: vec!["a".into()], words: String::new(), how: How::Tab,
+                    recorded_by: None, at, prov: None, from_label: None, into: Conversation::Current, delivery: Delivery::pending(None) });
+                Ok(true)
+            }).unwrap().1.unwrap();
+            assert_eq!(same.fields.external_id, Some(format!("question-action-{n}-{}", at + 1)));
+            undo(&hub, n, None).unwrap();
+            assert_eq!(json!(hub.store().card(id).unwrap()), own);
+            if !reject { assert_eq!(progress(&hub, waiting).blocked_by_card, Some(id)); }
+            hub.store().set_card_key_for_test(id, &format!("done with {id}"));
+        }
+
+        // The asker can still refine the card an answer opened. Undo closes it even while
+        // card-writer has it for those words.
         let id = pick(&hub, n, &["a"]).await["action_card_id"].as_i64().unwrap();
-        assert_eq!(id, own);
+        let v = crate::cards::tool(&hub, 3, "update_card", json!({"id":id,"summary":"The mail check needs this record by Friday."})).unwrap();
+        assert!(v["external_id"].as_str().unwrap().starts_with(&format!("question-action-{n}-")), "{v}");
         assert!(hub.store().update_card(id, |c| { c.status = "writing".into(); Ok(true) }).unwrap().2.is_empty());
         undo(&hub, n, None).unwrap();
         assert_eq!(hub.store().card(id).unwrap().status, "withdrawn");
     }
 
     #[tokio::test]
+    async fn a_card_done_before_the_undo_stays_done_and_its_message_names_no_later_card() {
+        let hub = fixture();
+        at_work(&hub, &[3]);
+        let n = post_as(&hub, 3, with_actions());
+        // The human finishes the steps while the answer is still held back.
+        let first = pick(&hub, n, &["a"]).await["action_card_id"].as_i64().unwrap();
+        crate::cards::human(&hub, "card.complete", json!({"id":first})).unwrap();
+        let [asker] = queues(&hub, [3], 1).await;
+        assert!(asker[0].contains(&format!("The human marked A{first} ")), "{}", asker[0]);
+        undo(&hub, n, None).unwrap();
+        let v = answer_in_tab(&hub, n, vec!["a".into()], "", Default::default(), std::time::Duration::ZERO).await.unwrap();
+        let second = v["action_card_id"].as_i64().unwrap();
+        let [asker] = queues(&hub, [3], 2).await;
+        assert_ne!(first, second);
+        assert!(asker[1].contains(&format!("Muster opened action card A{second} ")) && !asker[1].contains(&format!("A{first}")), "{}", asker[1]);
+        assert_eq!(["done", "open"], [first, second].map(|id| hub.store().card(id).unwrap().status));
+        assert_eq!(progress(&hub, n).blocked_by_card, Some(second));
+    }
+
+    #[tokio::test]
     async fn a_damaged_card_never_stops_an_answer_or_its_undo() {
-        for record in ["not JSON", "{}", "[1]"] {
+        use rusqlite::types::Value as Sql;
+        let blob = |s: &[u8]| Sql::Blob(s.to_vec());
+        for record in [Sql::Text("not JSON".into()), Sql::Text("{}".into()), Sql::Text("[1]".into()), Sql::Null,
+            blob(b"not JSON"), blob(b"\xff\xfe\x00"), blob(b"{\"id\":1}")]
+        {
+            // The column takes no NULL. This one is text that isn't UTF-8 instead.
+            let invalid = record == Sql::Null;
             let hub = fixture();
+            let damage = |id: i64| if invalid { hub.store().garble_card_for_test(id) } else { hub.store().damage_card_for_test(id, &record) };
             let n = post_as(&hub, 3, with_actions());
             let id = pick(&hub, n, &["a"]).await["action_card_id"].as_i64().unwrap();
+            let created = hub.store().card(id).unwrap().created_at;
             let other = ask_n(&hub, 3, 1);
             tab_answer(&hub, other).await;
             blocked(&hub, 3, other, json!({"blocked_by_card":id})).await.unwrap();
-            hub.store().damage_card_for_test(id, record);
-            assert_eq!(undo(&hub, n, None).unwrap()["status"], "open", "{record}");
-            // The row is closed, so lists of open cards read again and nothing waits for it.
-            assert!(hub.store().cards(None, None, Some(&["open"]), None, 50).unwrap().is_empty(), "{record}");
+            damage(id);
+            assert!(hub.store().card(id).is_err());
+            let mut events = hub.subscribe();
+            assert_eq!(undo(&hub, n, None).unwrap()["status"], "open", "{record:?}");
             assert_eq!(progress(&hub, other).stage, FollowThroughStage::Pending);
-            // The next answer repairs it.
-            assert_eq!(pick(&hub, n, &["c"]).await["action_card_id"], id);
-            let card = &action_cards(&hub)[0];
-            assert_eq!((&card["status"], step_texts(card)), (&json!("open"), vec!["Choose the six headings"]), "{record}");
-            // One the human closed stays closed.
-            crate::cards::human(&hub, "card.complete", json!({"id":id})).unwrap();
-            hub.store().damage_card_for_test(id, record);
+
+            // It reads again, and open windows hear that it closed.
+            let card = crate::cards::read(&hub, "card.get", json!({"id":id})).unwrap();
+            for (key, want) in [("id", json!(id)), ("status", json!("withdrawn")), ("source", json!("session:3")), ("project", json!("Shop")),
+                ("created_at", json!(created)), ("title", json!(format!("Q{n}: See who sends email as your domain"))),
+                ("withdraw_reason", json!(format!("The answer to Q{n} was undone.")))]
+            {
+                assert_eq!(card[key], want, "{key} {record:?}");
+            }
+            let published: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).filter_map(|e| match e {
+                crate::hub::ServerEvent::CardUpserted(c) => Some(c),
+                _ => None,
+            }).collect();
+            assert_eq!(published, std::slice::from_ref(&card));
+            for status in ["withdrawn", "all"] {
+                let listed = crate::cards::tool(&hub, 3, "list_cards", json!({"status":status})).unwrap();
+                assert_eq!(listed["cards"], json!([card]), "{record:?}");
+            }
+
+            // The next answer opens its own. One the human closed is left as it is, damaged or not.
+            let next = pick(&hub, n, &["c"]).await["action_card_id"].as_i64().unwrap();
+            assert_eq!(step_texts(&json!(hub.store().card(next).unwrap())), ["Choose the six headings"]);
+            crate::cards::human(&hub, "card.complete", json!({"id":next})).unwrap();
+            damage(next);
             undo(&hub, n, None).unwrap();
-            assert!(hub.store().cards(None, None, Some(&["withdrawn", "open"]), None, 50).unwrap().is_empty(), "{record}");
+            assert!(hub.store().card(next).is_err());
+            assert!(pick(&hub, n, &["c"]).await["action_card_id"].as_i64().unwrap() > next);
         }
         // Steps no check would have passed: the answer is stored, and the agent posts the card.
         let hub = fixture();
@@ -3794,6 +3954,90 @@ mod tests {
         let v = pick(&hub, n, &["a"]).await;
         assert!(v["status"] == "answered" && v.get("action_card_id").is_none() && v["follow_through"]["stage"] == "pending", "{v}");
         assert!(message(&hub, n).contains("post it as an Action Card"));
+    }
+
+    #[tokio::test]
+    async fn other_damaged_records_dont_stop_an_undo_either() {
+        let hub = fixture();
+        let n = post_as(&hub, 3, with_actions());
+        let id = pick(&hub, n, &["a"]).await["action_card_id"].as_i64().unwrap();
+        // Another question waits for the same card, but isn't text any more.
+        let other = ask_n(&hub, 3, 1);
+        tab_answer(&hub, other).await;
+        blocked(&hub, 3, other, json!({"blocked_by_card":id})).await.unwrap();
+        let record = serde_json::to_vec(&hub.store().question(other).unwrap().unwrap()).unwrap();
+        hub.store().damage_question_for_test(other, record);
+        // Nor is the reminder this question once had.
+        let reminder = action_card(&hub, 3, "stall");
+        hub.store().damage_card_for_test(reminder, vec![0xff_u8, 0]);
+        hub.store().make_stall_for_test(reminder, n);
+        assert_eq!(undo(&hub, n, None).unwrap()["status"], "open");
+        assert_eq!(hub.store().card(id).unwrap().status, "withdrawn");
+        assert_eq!(pick(&hub, n, &["a"]).await["status"], "answered");
+    }
+
+    #[tokio::test]
+    async fn undo_goes_by_the_row_and_not_by_the_id_in_its_record() {
+        let hub = fixture();
+        let n = post_as(&hub, 3, with_actions());
+        let id = pick(&hub, n, &["a"]).await["action_card_id"].as_i64().unwrap();
+        // A card another question waits for, as new as the damaged one says it is.
+        let bystander = action_card(&hub, 3, "dns");
+        let waiting = ask_n(&hub, 3, 1);
+        tab_answer(&hub, waiting).await;
+        blocked(&hub, 3, waiting, json!({"blocked_by_card":bystander})).await.unwrap();
+        let before = json!(hub.store().card(bystander).unwrap());
+        for wrong in [bystander, 4711] {
+            let id = if wrong == bystander { id } else { pick(&hub, n, &["a"]).await["action_card_id"].as_i64().unwrap() };
+            let mut record = json!(hub.store().card(id).unwrap());
+            record["id"] = json!(wrong);
+            hub.store().damage_card_for_test(id, record.to_string());
+            hub.store().align_revisions_for_test(id, bystander);
+            // Anything else that saves the card reaches its own row too.
+            crate::cards::human(&hub, "card.toggle_step", json!({"id":id,"index":0})).unwrap();
+            hub.store().damage_card_for_test(id, record.to_string());
+            hub.store().align_revisions_for_test(id, bystander);
+            assert_eq!(undo(&hub, n, None).unwrap()["status"], "open");
+            let card = hub.store().card(id).unwrap();
+            assert_eq!((card.id, card.status.as_str()), (id, "withdrawn"));
+            let mut after = json!(hub.store().card(bystander).unwrap());
+            after["updated_at"] = before["updated_at"].clone();
+            assert_eq!(after, before);
+            assert_eq!(progress(&hub, waiting).blocked_by_card, Some(bystander));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_need_without_steps_goes_on_the_opened_card_not_in_its_place() {
+        let hub = fixture();
+        agent(&hub, "manager", SessionKind::Codex, 4);
+        let mut v = with_actions();
+        v["kind"] = json!("pick_several");
+        v["changes"] = json!([{"what":"Heading","today":{"number":"6","text":"headings"},"after":{}}]);
+        v["options"][1]["needs_you"] = json!("Tell support about it");
+        let n = post_as(&hub, 5, v);
+        let id = pick(&hub, n, &["b", "c"]).await["action_card_id"].as_i64().unwrap();
+        let q = hub.store().question(n).unwrap().unwrap();
+        let text = |note, to| delivered_text(&q, q.answer.as_ref().unwrap(), note, to);
+        let has = |text: &str, words: &[String]| for w in words { assert!(text.contains(w.as_str()), "{w}: {text}"); };
+        // The poster adds it there. A second card would take A's place as the blocker.
+        let own = text(None, Opened::Own);
+        has(&own, &["the action_steps of option c".into(), format!("has no steps on A{id}. Unless that is done already, add it to A{id} rather than posting another card"),
+            "update_card replaces the whole steps list".into(), format!("another card there would take the place of A{id}")]);
+        assert!(!own.contains("post it as an Action Card"), "{own}");
+        // What it says works: the new step is on the card, and the question still waits for it.
+        let mut steps = crate::cards::tool(&hub, 5, "list_cards", json!({"mine":true})).unwrap()["cards"][0]["steps"].clone();
+        steps.as_array_mut().unwrap().push(json!({"text":"Tell support about it"}));
+        let card = crate::cards::tool(&hub, 5, "update_card", json!({"id":id,"steps":steps})).unwrap();
+        assert_eq!(step_texts(&card), ["Choose the six headings", "Tell support about it"]);
+        assert_eq!(progress(&hub, n).blocked_by_card, Some(id));
+        // Nobody else can change A, so their card comes second.
+        let note = Some("The session that asked has ended");
+        let shown = text(note, Opened::Shown);
+        has(&shown, &[format!("A{id}, which only its poster can change"), format!("leave Q{n} blocked by A{id} until Muster tells you that one has closed")]);
+        let hidden = text(note, Opened::Hidden);
+        has(&hidden, &["has no steps on the card Muster opened.".into(), format!("leave Q{n} blocked by the card Muster opened until")]);
+        assert!(!hidden.contains(&format!("A{id}")), "{hidden}");
     }
 
     #[tokio::test]
@@ -3859,10 +4103,68 @@ mod tests {
             }
         }
         assert!(!OPENED_NOTE.contains(char::is_numeric));
-        // Its lead gets the message once the asker has ended, but can't change the asker's card.
-        let q = hub.store().question(n).unwrap().unwrap();
-        let text = delivered_text(&q, q.answer.as_ref().unwrap(), Some("The session that asked has ended"));
-        assert!(text.contains(&format!("opened action card A{id}")) && !text.contains("withdraw_card"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn a_lead_that_stands_in_hears_only_of_cards_it_can_read() {
+        // Session 2 started session 5, which asks and has ended by the time anything is sent.
+        for named in [false, true] {
+            let hub = fixture();
+            if named { agent(&hub, "manager", SessionKind::Claude, 2); }
+            at_work(&hub, &[2]);
+            let mut v = with_actions();
+            v["kind"] = json!("pick_several");
+            v["changes"] = json!([{"what":"Heading","today":{"number":"6","text":"headings"},"after":{}}]);
+            v["options"][1]["needs_you"] = json!("Tell support about it");
+            let n = post_as(&hub, 5, v);
+            let id = answer_in_tab(&hub, n, vec!["b".into(), "c".into()], "", Default::default(), std::time::Duration::ZERO).await.unwrap()
+                ["action_card_id"].as_i64().unwrap();
+            let a = format!("A{id}");
+            let sent = |want: usize| { let hub = hub.clone(); async move {
+                for _ in 0..300 {
+                    if to_lead(&hub, named).len() >= want { break }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+                to_lead(&hub, named)
+            } };
+            let answer = sent(1).await.remove(0);
+            assert_eq!(answer.contains(&a), named, "{answer}");
+            assert!(answer.contains("in Needs you with the action_steps of option c") && answer.contains("Do not post a duplicate card"), "{answer}");
+            assert!(answer.contains("something from them and has no steps on") && !answer.contains("update_card or withdraw_card"), "{answer}");
+            assert_eq!(answer.contains("you can't read or change it"), !named, "{answer}");
+
+            // The card's own outcome, and one no question waits for.
+            crate::cards::human(&hub, "card.complete", json!({"id":id,"reason":"Handled by phone"})).unwrap();
+            let closed = sent(2).await.remove(1);
+            let other = action_card(&hub, 5, "dns");
+            crate::cards::human(&hub, "card.reject", json!({"id":other,"reason":"Not this week"})).unwrap();
+            let rejected = sent(3).await.remove(2);
+            if named {
+                assert!(closed.contains(&format!("The human marked {a} (")) && closed.contains(&format!("Q{n} was waiting for {a}")), "{closed}");
+                assert!(rejected.contains(&format!("The human marked A{other} (Add the DNS record) rejected")), "{rejected}");
+            } else {
+                assert!(closed.contains(&format!("Q{n} was waiting for an action card the human has now closed and is pending again")), "{closed}");
+                for text in [&closed, &rejected] {
+                    assert!(text.contains("The human closed an action card that") && text.contains("You can't read that card"), "{text}");
+                    // Not its number, title, summary, outcome, reason or note.
+                    for private in [&a, &format!("A{other}"), "heading per page", "DNS record", "bounce-error", "done", "rejected", "Handled", "Not this week", "night-104.md"] {
+                        assert!(!text.contains(private), "{private}: {text}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// What Muster sent session 2, a named agent or not.
+    fn to_lead(hub: &Hub, named: bool) -> Vec<String> {
+        if named {
+            let id = hub.agents().by_session(2).unwrap().id;
+            let mut rows = hub.store().agent_messages(Some(id), None, 50).unwrap();
+            rows.sort_by_key(|m| m.id);
+            rows.into_iter().filter_map(|m| m.text).collect()
+        } else {
+            serde_json::from_value(crate::inject::inspect(hub, 2)["queued"].clone()).unwrap()
+        }
     }
 
     #[tokio::test]
@@ -4143,7 +4445,7 @@ mod tests {
         post(&hub, 3, v).unwrap();
         answer_in_tab(&hub, 1, vec!["b".into()], "", Default::default(), TAB_HOLD).await.unwrap();
         let q = hub.store().question(1).unwrap().unwrap();
-        let text = delivered_text(&q, q.answer.as_ref().unwrap(), None);
+        let text = delivered_text(&q, q.answer.as_ref().unwrap(), None, Opened::Own);
         assert!(text.starts_with("Answer to your question Q1: b) Reserve two shelves."));
         assert!(text.contains(&[
             "  a) Keep one shelf (your pick) - There is no extra work.",
@@ -4176,7 +4478,7 @@ mod tests {
             action_card_id: None, option_notes: BTreeMap::new(), picked: vec!["a".into()], words: "Q1 a".into(), how: How::Chat, recorded_by: Some(me), at: 0, prov: None, from_label: None,
             into: Conversation::Current, delivery: interrupted(),
         };
-        let text = delivered_text(&q, &a, None);
+        let text = delivered_text(&q, &a, None, Opened::Own);
         for needle in ["Answer to your question Q1: a) See who sends email as your domain.", "manager recorded this as the human's answer",
             "Muster can't check that",
             "\"Q1 a\"", &q.question, &q.context, &q.example, "a) See who sends email as your domain (your pick)",
@@ -4293,7 +4595,7 @@ mod tests {
         q.pictures = vec![Picture { side: None, focus: None, path: evil.to_str().unwrap().into(), caption: "x".into() }];
         let a = Answer { action_card_id: None, option_notes: BTreeMap::new(), picked: vec![], words: "ok\u{1b}[201~".into(), how: How::Chat, recorded_by: who(&hub, 2), at: 0,
             prov: None, from_label: None, into: Conversation::Current, delivery: interrupted() };
-        let text = delivered_text(&q, &a, None);
+        let text = delivered_text(&q, &a, None, Opened::Own);
         assert!(!text.chars().any(|c| c.is_control() && c != '\n' && c != '\t'), "{text:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -4462,7 +4764,7 @@ mod tests {
         // Its carrying message got in and was typed in before the restart.
         let route = agents::Route { origin: Origin::Human, hop: 1, reply_to: None };
         let carried = hub.store().insert_agent_message(&agents::message_record(&writer, "manager", Some(2), route,
-            &delivered_text(&q, &a, None))).unwrap();
+            &delivered_text(&q, &a, None, Opened::Own))).unwrap();
         hub.store().set_agent_message_delivered(carried, now_ms()).unwrap();
         // The recorder is removed before the restart: the label it was sent with is kept.
         agents::remove(&hub, "manager").unwrap();
@@ -4526,13 +4828,13 @@ mod tests {
         // The same path as a recorded answer: the asking agent by name (this fixture has no
         // terminal host, so the send itself fails, and says so; the smoke test types it in).
         assert_eq!(a.delivery.to.as_deref(), Some("writer"), "{:?}", a.delivery);
-        let text = delivered_text(&q, a, None);
+        let text = delivered_text(&q, a, None, Opened::Own);
         assert!(text.contains("Answer to your question Q1: a) See who sends email as your domain.") &&
             text.contains("The human answered it in Muster's Questions tab") && text.contains("\"and keep it short\"")
             && text.contains(&q.note_to_self), "{text}");
         let mut clicked = a.clone();
         clicked.words.clear();
-        assert!(delivered_text(&q, &clicked, None).contains("The human picked it in Muster's Questions tab"));
+        assert!(delivered_text(&q, &clicked, None, Opened::Own).contains("The human picked it in Muster's Questions tab"));
         // Once only, whoever tries next.
         let e = answer_in_tab(&hub, 1, vec!["b".into()], "", Default::default(), none).await.unwrap_err().to_string();
         assert!(e.contains("answered already in the Questions tab"), "{e}");
@@ -4630,7 +4932,7 @@ mod tests {
             let listed = tool(&hub, 3, "list_questions", json!({"status":"answered"})).await.unwrap();
             assert_eq!(listed["questions"][0]["answer"]["option_notes"], json!({"a":"Too dark","b":"Less red"}));
             let q = hub.store().question(1).unwrap().unwrap();
-            let text = delivered_text(&q, q.answer.as_ref().unwrap(), None);
+            let text = delivered_text(&q, q.answer.as_ref().unwrap(), None, Opened::Own);
             assert!(text.contains("no options selected."));
             assert!(text.contains("Notes by option:\n- a: Too dark\n- b: Less red\n"));
         }
@@ -4766,7 +5068,7 @@ mod tests {
             let q = sent(&hub, 1).await;
             let answer = q.answer.as_ref().unwrap();
             assert!(answer.delivery.fresh.is_some());
-            let text = delivered_text(&q, answer, None);
+            let text = delivered_text(&q, answer, None, Opened::Own);
             assert!(text.contains("shared.webm (Shared cut)") && text.contains("- a: Shorten the intro"));
             let detail = tool(&hub, 2, "list_questions", json!({"number":1})).await.unwrap();
             assert_eq!(detail["videos"][0]["path"], json!(shared));
@@ -5261,7 +5563,7 @@ mod tests {
         // The new conversation had started (it has an id of its own), and the message was typed in.
         hub.agents().update(hub.store(), a.id, |b| b.resume_id = Some("conv-new".into())).unwrap();
         let q = hub.store().question(n).unwrap().unwrap();
-        let text = format!("{}\n\n{}", crate::relay::fresh_line(&decided()), delivered_text(&q, &ans, None));
+        let text = format!("{}\n\n{}", crate::relay::fresh_line(&decided()), delivered_text(&q, &ans, None, Opened::Own));
         let route = agents::Route { origin: Origin::Human, hop: 0, reply_to: None };
         let carried = hub.store().insert_agent_message(&agents::message_record(&a, HUMAN, None, route, &text)).unwrap();
         hub.store().set_agent_message_delivered(carried, now_ms()).unwrap();

@@ -2342,7 +2342,8 @@ fn card_definitions() -> Vec<Value> {
     let mut step = step_schema();
     step["properties"]["done"] = json!({"type":"boolean","description":"Leave out to keep the human's tick when you repost the same text."});
     let mut fields = json!({
-        "title":card_text(200),"summary":card_text(1200),"external_id":card_text(200),
+        "title":card_text(200),"summary":card_text(1200),
+        "external_id":{"type":"string","minLength":1,"maxLength":200,"description":"Your key for this card. One that starts with question-action- is refused: Muster gives those to the cards that answers open."},
         "reopen":{"type":"boolean","description":"Reopen your done or withdrawn card with this external_id. Rejected cards stay closed. Supplied steps start unchecked."},
         "alert":{"type":"boolean","description":"Alert on creation or reopening, deferred during quiet hours. Defaults to false."},
         "nag_every_min":{"type":["integer","null"],"minimum":15,"maximum":1440,"description":"Implies an alert. Repeat outside quiet hours while open and awake. Use null to stop repeating."},

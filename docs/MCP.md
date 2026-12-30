@@ -1625,8 +1625,8 @@ another path, or to `off`.
 
 **Unlisted pull requests.** A pull request can be open on GitHub without a card in **PRs to merge**,
 because no agent posted it. Muster compares the two a minute after startup and every 30 minutes,
-without a model. It asks `gh` for the open pull requests of each GitHub repository that is a workspace
-(the workspace's `origin` on github.com), and one card in **Needs you** lists those that:
+without a model. It asks github.com through `gh` for the open pull requests of each repository that is
+a workspace's `origin`, and one card in **Needs you** lists those that:
 
 - were opened at least an hour ago and aren't drafts;
 - have no card that is `waiting`, `writing`, `stale` or `merging`. After Ask changes, Reject or
@@ -1635,7 +1635,7 @@ without a model. It asks `gh` for the open pull requests of each GitHub reposito
 
 The card has one step for each repository, with a link to each pull request and a message to copy for
 an agent that works there. It holds at most 100 pull requests, those open the longest, and says how
-many more there are.
+many more there are. The next one joins when one leaves.
 
 | Variable | Default | Meaning |
 |---|---|---|
@@ -1647,9 +1647,13 @@ many more there are.
   leaves at the next check. The card is withdrawn after the last one.
 - Done and Reject put aside what is on the card at that moment, each pull request at the commit it has
   there. A new commit on one of them, or another unlisted pull request, opens the card again.
-- When GitHub doesn't answer for a repository (`gh` is missing or signed out, a rate limit, no
-  network, more than 20 seconds), its pull requests stay on the card as they are. The backend's log
-  says why.
+- Muster keeps what GitHub last said about each repository. When GitHub doesn't answer (`gh` is missing
+  or signed out, a rate limit, no network, more than 20 seconds), that repository's pull requests stay
+  on the card and in its count as they are. The backend's log says why.
+- A check reads the oldest pull requests first, at most 1,000 of one repository. The next check goes on
+  from there, so a longer list takes several.
+- A workspace whose folder can't be read for now counts with the repository it had before. Once its
+  `origin` is elsewhere, or the workspace is removed, Muster no longer asks about the old one.
 - Like the card about blocked work, it can't block a question, and `list_cards` leaves it out.
 
 Muster reads the log at the five-minute check, at most 8 MiB at a time. From a log it hasn’t read before

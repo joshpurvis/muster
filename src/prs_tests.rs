@@ -1900,3 +1900,32 @@ async fn a_click_or_a_read_that_ends_a_pull_request_keeps_it_off_the_card_about_
     assert_eq!(hub.store().pr(1).unwrap().unwrap().status, Status::Closed);
     assert_eq!(open_title(&hub), None);
 }
+
+#[tokio::test]
+async fn a_merge_that_finds_the_pull_request_closed_keeps_it_off_the_card_about_unlisted_ones() {
+    use crate::unlisted::tests::swept;
+    let closed = view_with(|v| v["state"] = json!("CLOSED"));
+    // The read before the human's merge.
+    let hub = fixture();
+    let gh = FakeGh::new(CHECKS_PASSED);
+    post(&hub, 3, good()).unwrap();
+    first_read(&hub, &gh, 1).await;
+    gh.set("view.json", &closed);
+    assert_eq!(click(&hub, &gh, 1, HEAD).await.unwrap()["status"], "closed");
+    assert!(gh.merges().is_empty());
+    assert_eq!(swept(&hub, "acme/notes-app", 15068).await, None, "GitHub's list can lag behind");
+
+    // The read after a restart that cut a merge off, before or after GitHub was asked to merge.
+    for (sent, view, status) in [(false, &closed, Status::Closed), (true, &merged_view(), Status::Merged)] {
+        let hub = fixture();
+        post(&hub, 3, good()).unwrap();
+        hub.store().update_pr(1, |p| {
+            p.status = Status::Merging;
+            p.merge = Some(MergeTry { at: now_ms(), sha: HEAD.into(), post: 1, base: "trunk".into(), sent_at: sent.then(now_ms), done_at: None, commit: None });
+            Ok(())
+        }).unwrap();
+        resume_one(&hub, &FakeGh::new(view).gh, &unfinished(&hub)[0]).await.unwrap();
+        assert_eq!(hub.store().pr(1).unwrap().unwrap().status, status);
+        assert_eq!(swept(&hub, "acme/notes-app", 15068).await, None, "{status:?}");
+    }
+}

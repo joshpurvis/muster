@@ -1258,13 +1258,19 @@ async fn apply_read(hub: &Arc<Hub>, id: i64, post: u32, r: Result<Read, ReadErro
         Ok(p.outbox.len() > before)
     })?;
     publish(hub, &pr);
-    if matches!(pr.status, Status::Merged | Status::Closed) {
-        crate::unlisted::ended(hub, &pr.repo, pr.number);
-    }
+    if_ended(hub, &pr);
     if notes {
         send_notes(hub, id).await;
     }
     Ok(())
+}
+
+/// Call after anything GitHub said settled `p`: a pull request that was merged or closed is no
+/// longer an unlisted one (src/unlisted.rs).
+fn if_ended(hub: &Hub, p: &Pr) {
+    if matches!(p.status, Status::Merged | Status::Closed) {
+        crate::unlisted::ended(hub, &p.repo, p.number);
+    }
 }
 
 fn push(p: &mut Pr, kind: NoteKind, from: &str, text: String) {
@@ -1589,9 +1595,7 @@ async fn run_merge(hub: &Arc<Hub>, gh: &Arc<Gh>, id: i64) -> anyhow::Result<Pr> 
         Ok(())
     })?;
     publish(hub, &pr);
-    if pr.status == Status::Merged {
-        crate::unlisted::ended(hub, &pr.repo, pr.number);
-    }
+    if_ended(hub, &pr);
     send_notes(hub, id).await;
     Ok(hub.store().pr(id)?.unwrap_or(pr))
 }
@@ -1876,6 +1880,7 @@ async fn resume_one(hub: &Arc<Hub>, gh: &Arc<Gh>, u: &Unfinished) -> anyhow::Res
             Ok(())
         })?;
         publish(hub, &stored);
+        if_ended(hub, &stored);
     }
     // Messages the previous backend was delivering when it stopped: what got through? (Only
     // those: one this backend has claimed since is its own.)

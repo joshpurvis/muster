@@ -912,9 +912,39 @@ const MIGRATIONS: &[&str] = &[
         matched INTEGER NOT NULL
     );
     "#,
-    // v48: open pull requests without a card that the human put aside, each at one commit
-    // (src/unlisted.rs). `repo` is in lower case, as in `prs`. An older backend never reads it.
+    // v48: open pull requests without a card (src/unlisted.rs). Repository names are in lower case, as
+    // in `prs`. An older backend never reads these.
+    // `workspace_repos`: the repository on GitHub that a workspace's `origin` was when git last told.
+    // `unlisted_repos`: `asked`, the name such a repository is asked for by, is `github` by now. If a
+    // sweep didn't get to its end, the next one goes on after pull request `number` (`cursor` is
+    // GitHub's name for that place).
+    // `unlisted_open`: the pull requests that count, by what GitHub last said, with a card or not.
+    // `spelled` is `repo` as GitHub writes it.
+    // `unlisted_dismissals`: those the human put aside, each at one commit.
     r#"
+    CREATE TABLE workspace_repos (
+        workspace_id INTEGER PRIMARY KEY,
+        repo TEXT NOT NULL
+    );
+    CREATE TABLE unlisted_repos (
+        asked TEXT PRIMARY KEY,
+        github TEXT NOT NULL,
+        cursor TEXT,
+        created_at INTEGER,
+        number INTEGER
+    );
+    CREATE TABLE unlisted_open (
+        repo TEXT NOT NULL,
+        number INTEGER NOT NULL,
+        created_at INTEGER NOT NULL,
+        head_sha TEXT NOT NULL,
+        spelled TEXT NOT NULL,
+        title TEXT NOT NULL,
+        branch TEXT NOT NULL,
+        author TEXT NOT NULL,
+        base TEXT NOT NULL,
+        PRIMARY KEY (repo, number)
+    );
     CREATE TABLE unlisted_dismissals (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         repo TEXT NOT NULL,

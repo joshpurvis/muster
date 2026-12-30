@@ -265,7 +265,7 @@ fn is_spinner_row(line: &str) -> bool {
 }
 
 fn is_working(lines: &[String], box_row: Option<usize>) -> bool {
-    let end = box_row.unwrap_or(lines.len());
+    let end = box_row.unwrap_or_else(|| tui::content_lines(lines).len());
     // The spinner sits just above the input box (a tip line may follow it).
     let start = end.saturating_sub(8);
     lines[start..end].iter().any(|l| is_spinner_row(l))
@@ -664,6 +664,12 @@ mod tests {
                 AgentState::Working
             );
         }
+    }
+
+    #[test]
+    fn tall_screen_spinner_without_a_box() {
+        let screen = tui::testutil::tall_snap("✽ Misting… (1s · thinking)");
+        assert_eq!(detect(&screen, AgentState::Idle), Some(StateUpdate::new(AgentState::Working)));
     }
 
     #[test]

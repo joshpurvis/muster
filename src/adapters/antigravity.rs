@@ -424,7 +424,7 @@ const MENU_HINT: &str = "↑/↓ Navigate · enter Select · tab Complete";
 /// a distance limit. The results and wrapped hint can fill the visible area
 /// between the box and that row.
 fn menu_cancel(lines: &[String], bottom: usize) -> Option<usize> {
-    let below = &lines[bottom + 1..];
+    let below = tui::content_lines(&lines[bottom + 1..]);
     let cancel = tui::rfind(below, |l| l.starts_with("esc to cancel"))?;
     if below.len() - cancel > FOOTER_ROWS { return None }
     let above = &below[..cancel];
@@ -440,13 +440,14 @@ fn menu_cancel(lines: &[String], bottom: usize) -> Option<usize> {
 }
 
 /// agy's footer says it works: `esc to cancel` (or `esc to interrupt`) heads a line, in column 0,
-/// below the last solid rule (under the input box and any status rows), within the last 15 lines.
+/// below the last solid rule (under the input box and any status rows), within the last 15 rows of content.
 /// Only there: a prompt in the box that mentions it ("The UI says esc to cancel") is indented
 /// under its `> ` and above that rule, and read as working it took itself back out forever.
 /// agy's command menu (a typed slash command) ends with its own `esc to cancel` line, right under
 /// `↑/↓ Navigate · enter Select · tab Complete`: that one closes the menu and says nothing about a
 /// turn (#95: read as working, a queued `/exit` was taken back until the queue stopped).
 fn working_footer(lines: &[String]) -> bool {
+    let lines = tui::content_lines(lines);
     let bottom = tui::rfind(lines, tui::is_solid_rule);
     let menu = bottom.and_then(|i| menu_cancel(lines, i));
     let tail = &lines[bottom.map_or(0, |i| i + 1)..];
@@ -602,7 +603,7 @@ impl Adapter for AntigravityAdapter {
         screen: &ScreenSnapshot,
         current: AgentState,
     ) -> Option<StateUpdate> {
-        let lines = &screen.lines;
+        let lines = tui::content_lines(&screen.lines);
         let dialog = active_dialog_lines(lines);
         if let Some(detail) = manual_dialog(dialog) {
             return Some(StateUpdate::with(AgentState::AskingQuestion, detail));
@@ -716,7 +717,7 @@ impl Adapter for AntigravityAdapter {
 
 #[cfg(test)]
 mod tests {
-    use super::tui::testutil::snap;
+    use super::tui::testutil::{snap, tall_snap};
     use super::*;
     use crate::model::Permissions;
     use std::os::unix::fs::PermissionsExt;
@@ -852,6 +853,45 @@ mod tests {
             );
         }
         assert_eq!(AntigravityAdapter.interrupt_bytes(), [0x1b]);
+    }
+
+    #[test]
+    fn tall_screen_slash_menu_keeps_the_composer_visible() {
+        let screen = tall_snap(include_str!("fixtures/antigravity_slash_menu.txt"));
+        assert_eq!(AntigravityAdapter.composer_text(&screen).as_deref(), Some("/clear"));
+        assert!(!working_footer(&screen.lines));
+    }
+
+    #[test]
+    fn tall_screen_working_footer() {
+        let screen = tall_snap(include_str!("fixtures/antigravity_working_typed_task.txt"));
+        assert!(working_footer(&screen.lines));
+        assert_eq!(AntigravityAdapter.detect_from_screen(&screen, AgentState::Idle),
+            Some(StateUpdate::new(AgentState::Working)));
+    }
+
+    #[test]
+    fn tall_screen_idle_footer() {
+        let screen = tall_snap(include_str!("fixtures/antigravity_startup.txt"));
+        assert_eq!(AntigravityAdapter.detect_from_screen(&screen, AgentState::Starting),
+            Some(StateUpdate::new(AgentState::Idle)));
+        assert_eq!(AntigravityAdapter.detect_from_screen(&screen, AgentState::Error), None);
+    }
+
+    #[test]
+    fn tall_screen_ignores_only_trailing_blank_rows() {
+        let rule = "─".repeat(34);
+        let menu = format!("{rule}\n> /mcp\n{rule}\n> /mcp  Manage MCP servers\n\n  {MENU_HINT}\nesc to cancel");
+        // A later row makes the intervening blanks count toward the footer limits.
+        let stale = tall_snap(&format!("esc to cancel\n? for shortcuts{}later output", "\n".repeat(FOOTER_ROWS)));
+        assert!(!working_footer(&stale.lines));
+        assert_eq!(AntigravityAdapter.detect_from_screen(&stale, AgentState::Working), None);
+        let stale_menu = tall_snap(&format!("{menu}{}later output", "\n".repeat(FOOTER_ROWS)));
+        assert_eq!(AntigravityAdapter.composer_text(&stale_menu), None);
+        let transcript = tall_snap(&format!("esc to cancel\n{rule}\n> draft\n{rule}"));
+        assert!(!working_footer(&transcript.lines));
+        assert_eq!(AntigravityAdapter.composer_text(&transcript), None);
+        assert_eq!(AntigravityAdapter.detect_from_screen(&tall_snap(""), AgentState::Starting), None);
     }
 
     #[test]

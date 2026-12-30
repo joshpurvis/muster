@@ -1586,6 +1586,45 @@ in seconds.
   only the questions that aren’t silenced.
 - `stalled_card_id` stays empty for these questions, and the window still shows **Staging verified**.
 
+**Blocked work.** An agent can be stopped without the human seeing it. Muster keeps each such stop in
+`blocked_events` in `muster.db`, on this machine only:
+
+| `kind` | What stopped the agent | What settles it |
+|---|---|---|
+| `card_bounced` | Card-writer sent a card back (`MISSING:`, `SPLIT:` or `NOT A CARD:`). | The same poster gets another card of that kind through, the same pull request gets a card or is merged, or the poster withdraws the returned card. |
+| `guard_denied` | A guard refused a tool call or held the end of a turn. | The same agent gets through with that tool. |
+| `mcp_refused` | A messaging limit refused a message (hop limit, daily or unattended cap, origin rule, `antigravity-messaging` off), or `update_question_follow_through` refused a report. | The same agent gets through with that tool and the same target. |
+
+One card in **Needs you** lists what stays stopped. Muster checks shortly after startup and every five
+minutes, and puts these on it:
+
+- a returned card that nobody has settled for two hours. Set `MUSTER_WATCHDOG_BOUNCE_SECS` to change
+  the wait in seconds;
+- a tool that guards refused the same agent twice within 24 hours, with no success since.
+
+One refusal alone never opens the card, and neither does `mcp_refused`. The card changes in place and
+keeps its snooze. An item leaves it as soon as it is settled, and the card is withdrawn after the last
+one. Done and Reject put aside what is on the card at that moment and nothing else, so a later stop
+opens it again. The card can't block a question, and `list_cards` leaves it out, because it can name
+agents of several workspaces.
+
+To give up a card that came back, withdraw it with `withdraw_question`, `withdraw_pr` or
+`withdraw_card`, though it is closed already.
+
+Guard refusals come from three places: Muster's checks on `post_question`, `post_pr`, `post_card` and
+`update_card`; the guards it runs in Antigravity and Codex (`POST /hook/guard_denied`,
+[PROTOCOL](PROTOCOL.md)); and a log that a guard script can keep, one JSON object a line with `at`,
+`tool`, `cwd`, `card` and `why`. The log is the only source for Claude Code, which runs its hooks
+without Muster. Muster reads `~/.local/state/card-guard/refused.jsonl`. Set `MUSTER_CARD_GUARD_LOG` to
+another path, or to `off`.
+
+A script that Muster runs can log the refusal that Muster records too. Muster counts these once: a log
+line joins a recorded refusal of the same tool in the same folder, at most ten minutes apart, whose
+reason contains the line’s `why`. Each refusal takes one line per guard that gave that reason, so two
+equal refusals still count as two.
+
+Settled and dismissed rows are deleted after 30 days. Open rows stay.
+
 **Options that open an action card.** Give an option `action_steps` when picking it leaves the
 human something to do. Their answer opens an action card with those steps in **Needs you** at once,
 and the question is `blocked` by it. Don’t post that card yourself.

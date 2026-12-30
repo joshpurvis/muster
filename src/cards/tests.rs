@@ -396,7 +396,7 @@ fn adding_or_shortening_an_interval_starts_a_fresh_wait() {
             created_at: 1, opened_at: None, updated_at: 1, poster: None,
             withdraw_reason: None, last_nagged_at: prior.map(|_| 1), pending_alert: false,
             post: 1, rewrite: Default::default(), prov: None,
-            media_version: 0, covers: vec![], fields: serde_json::from_value(args).unwrap(),
+            media_version: 0, covers: vec![], covered_events: vec![], fields: serde_json::from_value(args).unwrap(),
         };
         assert!(hub.store().save_card(&mut c, None, |_| Ok(())).unwrap().is_empty());
         let now = now_ms();

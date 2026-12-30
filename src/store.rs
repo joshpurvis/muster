@@ -13,6 +13,8 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 use crate::model::*;
 use crate::usage_history::{Change, Point, Sample};
 
+mod blocked;
+
 /// A persisted window row.
 #[derive(Debug, Clone, PartialEq)]
 pub struct StoredWindow {
@@ -871,6 +873,27 @@ const MIGRATIONS: &[&str] = &[
     r#"
     ALTER TABLE ended_sessions ADD COLUMN model TEXT;
     ALTER TABLE ended_sessions ADD COLUMN effort TEXT;
+    "#,
+    // v47: work a guard, card-writer or a messaging limit stopped (src/blocked.rs). A row is open
+    // until its agent gets through (`resolved_at`) or the human puts it aside (`dismissed_at`).
+    // `details` is JSON (`blocked::Details`). An older backend never reads the table.
+    r#"
+    CREATE TABLE blocked_events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        created_at INTEGER NOT NULL,
+        kind TEXT NOT NULL,
+        agent_id INTEGER,
+        agent_name TEXT,
+        session_id INTEGER,
+        tool TEXT NOT NULL,
+        target TEXT,
+        reason TEXT NOT NULL,
+        source TEXT NOT NULL,
+        resolved_at INTEGER,
+        dismissed_at INTEGER,
+        details TEXT
+    );
+    CREATE INDEX blocked_events_kind ON blocked_events(created_at, kind, resolved_at);
     "#,
 ];
 
@@ -4668,6 +4691,7 @@ impl Store {
     /// Retention: delete noise events (`NOISE_EVENT_KINDS`) older than `cutoff_ts`, and all but
     /// the newest `per_channel` noise events of each channel. The channel's history (notes,
     /// prompts, agent posts, approvals, session start/exit, system notices) is never pruned.
+    /// Blocked work (`blocked_events`) that was settled before `cutoff_ts` goes too.
     /// Returns the number of rows deleted.
     pub fn prune_events(&self, cutoff_ts: i64, per_channel: usize) -> anyhow::Result<usize> {
         let conn = self.conn.lock();
@@ -4687,7 +4711,7 @@ impl Store {
             ),
             [per_channel as i64],
         )?;
-        Ok(old + over)
+        Ok(old + over + Self::prune_blocked(&conn, cutoff_ts)?)
     }
 
     /// On session removal: drop its hook and state-change rows (the rest of the timeline,
@@ -6352,7 +6376,7 @@ impl Store {
             c.updated_at = now_ms().max(at + 1);
             // A reminder can land between reading this revision and saving an edit.
             // Preserve its timestamp and never resurrect a delivered pending alert.
-            let (before, last, pending): (String, Option<i64>, bool) = tx.query_row(
+            let (before, last, pending): (Record, Option<i64>, bool) = tx.query_row(
                 "UPDATE cards SET updated_at=?1 WHERE id=?2 AND updated_at=?3
                  RETURNING status,
                     CASE WHEN json_valid(record) AND typeof(json_extract(record, '$.last_nagged_at')) = 'integer'
@@ -6361,6 +6385,8 @@ impl Store {
                          THEN json_extract(record, '$.pending_alert') != 0 ELSE 0 END",
                 params![c.updated_at, c.id, at], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))
             ).optional()?.context("This card changed. Check it again.")?;
+            // A status that doesn't read must not keep the card from being replaced.
+            let before = before.0.unwrap_or_default();
             was_active = is_active(&before);
             if before == "open" {
                 c.last_nagged_at = c.last_nagged_at.max(last);
@@ -6376,8 +6402,8 @@ impl Store {
         tx.execute("UPDATE cards SET status=?1,kind=?2,project=?3,title=?4,due_at=?5,snoozed_until=?6,record=?7 WHERE id=?8",
             params![c.status,c.fields.kind,c.fields.extra.project,c.fields.title,c.fields.extra.due_at,
                 c.fields.extra.snoozed_until,serde_json::to_string(c)?,c.id])?;
-        // Nothing can wait for a stall reminder.
-        if was_active && !is_active(&c.status) && c.source != crate::cards::FOLLOW_THROUGH {
+        // Nothing can wait for one of Muster's own reminders.
+        if was_active && !is_active(&c.status) && !crate::cards::own_reminder(&c.source) {
             return Self::rearm(tx, Blocker::Card(c.id));
         }
         Ok(Default::default())

@@ -85,6 +85,20 @@ pub fn evaluate(event: &str, raw: &Arc<Vec<u8>>, until: Instant) -> Option<Value
     })
 }
 
+/// Tell the backend about a refusal, or about the first call of that tool to pass after one.
+pub(crate) fn report(event: &str, raw: &[u8], decision: Option<&Value>) -> Option<()> {
+    let dir = crate::paths::session_dir(std::env::var("MUSTER_SESSION_ID").ok()?.trim().parse().ok()?);
+    let p: Value = serde_json::from_slice(raw).ok()?;
+    let tool = if event == "Stop" { event } else { p["tool_name"].as_str()? };
+    let refused = decision.map(|d| d["reason"].as_str()
+        .or_else(|| d["hookSpecificOutput"]["permissionDecisionReason"].as_str()).unwrap_or_default());
+    // The guards ran in the snapshot's folder.
+    let config = refused.and_then(|_| read_config(dir.join(CONFIG)));
+    let cwd = config.as_ref().map(|c| c.cwd.as_str()).or_else(|| p["cwd"].as_str()).unwrap_or_default();
+    super::report::tell(&super::report::Decided { agent: "codex", dir: &dir, tool, input: &p["tool_input"], cwd, refused });
+    Some(())
+}
+
 fn decide(dir: Option<&Path>, required: bool, event: &str, raw: &[u8], until: Instant) -> Option<Value> {
     let path = dir.map(|d| d.join(CONFIG));
     if !required

@@ -1,0 +1,295 @@
+//! The ledger of stopped work (`blocked_events`) and the one card about it. src/blocked.rs says
+//! what goes in and when the card opens.
+use super::*;
+use crate::blocked::{Actor, Details, Event, GUARD_LOG, Kind, LogMark, New, PAIR_MS, WINDOW_MS, squash};
+use crate::cards::{self, Card};
+
+/// The most open rows of one kind for one agent and tool. A loop past that counts up the newest
+/// row (`Details::repeats`), so it can't fill the database or the card.
+const GROUP_MAX: i64 = 50;
+/// The most rows one listing returns.
+const LIST_MAX: usize = 500;
+const COLUMNS: &str = "id, created_at, kind, agent_id, agent_name, session_id, tool, target, reason, source,
+    resolved_at, dismissed_at, details";
+/// `details.<field>`, or NULL when the details don't read.
+macro_rules! detail {
+    ($field:literal) => {
+        concat!("CASE WHEN json_valid(details) THEN json_extract(details, '$.", $field, "') END")
+    };
+}
+
+fn row_event(r: &Row<'_>) -> rusqlite::Result<Option<Event>> {
+    let text = |i: usize| -> rusqlite::Result<Option<String>> { Ok(r.get::<_, Record>(i)?.0) };
+    // A kind a newer backend added.
+    let Some(kind) = text(2)?.as_deref().and_then(Kind::parse) else { return Ok(None) };
+    Ok(Some(Event {
+        id: r.get(0)?,
+        created_at: r.get(1)?,
+        kind,
+        agent_id: r.get(3)?,
+        agent_name: text(4)?,
+        session_id: r.get(5)?,
+        tool: text(6)?.unwrap_or_default(),
+        target: text(7)?,
+        reason: text(8)?.unwrap_or_default(),
+        source: text(9)?.unwrap_or_default(),
+        resolved_at: r.get(10)?,
+        dismissed_at: r.get(11)?,
+        details: text(12)?.and_then(|d| serde_json::from_str(&d).ok()).unwrap_or_default(),
+    }))
+}
+
+/// The events `filter` picks. A damaged row is left out: it must not hide the others.
+fn read(conn: &Connection, filter: &str, params: impl rusqlite::Params) -> anyhow::Result<Vec<Event>> {
+    let mut stmt = conn.prepare(&format!("SELECT {COLUMNS} FROM blocked_events WHERE {filter}"))?;
+    let rows = stmt.query_map(params, row_event)?;
+    Ok(rows.filter_map(|r| r.unwrap_or_else(|e| {
+        tracing::warn!("skipping a blocked work row that doesn't read: {e}");
+        None
+    })).collect())
+}
+
+fn save_details(conn: &Connection, id: i64, details: &Details) -> anyhow::Result<()> {
+    conn.execute("UPDATE blocked_events SET details=?2 WHERE id=?1", params![id, serde_json::to_string(details)?])?;
+    Ok(())
+}
+
+fn insert(conn: &Connection, e: &New) -> anyhow::Result<i64> {
+    let who = &e.actor;
+    let open = format!("kind=?1 AND tool=?2 AND resolved_at IS NULL AND dismissed_at IS NULL
+        AND CASE WHEN ?3 IS NOT NULL THEN agent_id=?3 WHEN ?4 IS NOT NULL THEN agent_id IS NULL AND session_id=?4
+            ELSE agent_id IS NULL AND session_id IS NULL AND {} IS ?5 END ORDER BY id DESC LIMIT ?6", detail!("dir"));
+    let group = read(conn, &open, params![e.kind.as_str(), e.tool, who.agent_id, who.session_id, e.details.dir, GROUP_MAX])?;
+    if let Some(newest) = group.first().filter(|_| group.len() as i64 >= GROUP_MAX) {
+        let details = Details { repeats: newest.details.repeats.saturating_add(1), ..e.details.clone() };
+        conn.execute("UPDATE blocked_events SET created_at=max(created_at, ?2), reason=?3, target=?4, details=?5 WHERE id=?1",
+            params![newest.id, e.created_at, e.reason, e.target, serde_json::to_string(&details)?])?;
+        return Ok(newest.id);
+    }
+    conn.execute("INSERT INTO blocked_events(created_at, kind, agent_id, agent_name, session_id, tool, target, reason, source, details)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        params![e.created_at, e.kind.as_str(), who.agent_id, who.name, who.session_id, e.tool, e.target, e.reason, e.source,
+            serde_json::to_string(&e.details)?])?;
+    Ok(conn.last_insert_rowid())
+}
+
+/// Refusals of `e`'s tool in `e`'s folder around the same time, logged (`logged`) or recorded by
+/// Muster itself.
+fn around(conn: &Connection, e: &New, logged: bool) -> anyhow::Result<Vec<Event>> {
+    read(conn, &format!("kind='guard_denied' AND tool=?1 AND (source=?2)=?3 AND created_at BETWEEN ?4 AND ?5 AND {}=?6 ORDER BY id", detail!("cwd")),
+        params![e.tool, GUARD_LOG, logged, e.created_at.saturating_sub(PAIR_MS), e.created_at.saturating_add(PAIR_MS), e.details.cwd])
+}
+
+/// The refusal Muster recorded that `line`, from the guard log, is about. It takes the line, once
+/// for each guard that said it.
+fn claim(conn: &Connection, line: &New) -> anyhow::Result<bool> {
+    let why = squash(&line.reason);
+    for mut e in around(conn, line, false)? {
+        if e.details.logs(&why) {
+            e.details.logged.push(why);
+            save_details(conn, e.id, &e.details)?;
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+impl Store {
+    /// Keep one stopped call. Returns its id.
+    ///
+    /// The guard log can name the same refusal. Whichever comes second joins the first: a line
+    /// finds its refusal in `take_guard_log`, and a refusal finds its lines here.
+    pub fn record_blocked(&self, e: &New) -> anyhow::Result<i64> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        let mut e = e.clone();
+        let mut lines = Vec::new();
+        if e.kind == Kind::GuardDenied {
+            for line in around(&tx, &e, true)?.into_iter().filter(Event::open) {
+                let why = squash(&line.reason);
+                if e.details.logs(&why) {
+                    e.details.logged.push(why);
+                    lines.push(line.id);
+                }
+            }
+        }
+        let id = if let Some((first, rest)) = lines.split_first() {
+            // The line's row stays, so a card about it still names it.
+            let who = &e.actor;
+            tx.execute("UPDATE blocked_events SET agent_id=?2, agent_name=?3, session_id=?4, target=?5, reason=?6, source=?7, details=?8 WHERE id=?1",
+                params![first, who.agent_id, who.name, who.session_id, e.target, e.reason, e.source, serde_json::to_string(&e.details)?])?;
+            for id in rest {
+                tx.execute("DELETE FROM blocked_events WHERE id=?1", [id])?;
+            }
+            *first
+        } else {
+            insert(&tx, &e)?
+        };
+        tx.commit()?;
+        Ok(id)
+    }
+
+    /// `who` got through with `tool`: settle what stopped it there before. A messaging limit is
+    /// about one receiver, so only the same `target` settles its refusals. `kinds`: which to settle.
+    /// A line of the guard log can name the wrong session of its folder, so any session that works
+    /// there settles it. Returns how many it settled.
+    pub fn resolve_blocked(&self, who: &Actor, tool: &str, target: Option<&str>, kinds: &[Kind], now: i64) -> anyhow::Result<usize> {
+        Ok(self.conn.lock().execute(&format!("UPDATE blocked_events SET resolved_at=?1 WHERE resolved_at IS NULL AND tool=?2
+            AND kind IN (SELECT value FROM json_each(?3))
+            AND (kind<>'mcp_refused' OR lower(coalesce(target, ''))=lower(coalesce(?4, '')))
+            AND (agent_id=?5 OR session_id=?6 OR (source=?7 AND {} IN (SELECT value FROM json_each(?8))))", detail!("dir")),
+            params![now, tool, serde_json::to_string(kinds)?, target, who.agent_id, who.session_id, GUARD_LOG,
+                serde_json::to_string(&who.dirs)?])?)
+    }
+
+    /// Settle cards card-writer sent back: all that `who` posted with `tool`, and any about
+    /// `target`. Returns how many.
+    pub fn resolve_bounced(&self, who: Option<&Actor>, tool: &str, target: &str, now: i64) -> anyhow::Result<usize> {
+        Ok(self.conn.lock().execute("UPDATE blocked_events SET resolved_at=?1 WHERE resolved_at IS NULL
+            AND kind='card_bounced' AND tool=?2 AND (lower(target)=lower(?3) OR agent_id=?4 OR session_id=?5)",
+            params![now, tool, target, who.and_then(|w| w.agent_id), who.and_then(|w| w.session_id)])?)
+    }
+
+    /// `who` no longer wants `target`, a card of theirs that card-writer sent back. Returns how many
+    /// rows that settled.
+    pub fn give_up_bounced(&self, who: &Actor, tool: &str, target: &str, now: i64) -> anyhow::Result<usize> {
+        Ok(self.conn.lock().execute("UPDATE blocked_events SET resolved_at=?1 WHERE resolved_at IS NULL
+            AND kind='card_bounced' AND tool=?2 AND lower(target)=lower(?3) AND (agent_id=?4 OR session_id=?5)",
+            params![now, tool, target, who.agent_id, who.session_id])?)
+    }
+
+    /// The ledger, newest first, at most `limit` (never more than `LIST_MAX`). `open`: only what is
+    /// neither settled nor put aside.
+    #[cfg_attr(not(test), allow(dead_code))] // The window's list of blocked work will read it.
+    pub fn blocked_events(&self, kind: Option<Kind>, open: bool, limit: usize) -> anyhow::Result<Vec<Event>> {
+        read(&self.conn.lock(), "(?1 IS NULL OR kind=?1) AND (?2=0 OR (resolved_at IS NULL AND dismissed_at IS NULL))
+            ORDER BY id DESC LIMIT ?3", params![kind.map(Kind::as_str), open, limit.min(LIST_MAX)])
+    }
+
+    /// The human puts exactly these aside. Returns how many were still open.
+    #[cfg_attr(not(test), allow(dead_code))] // As above.
+    pub fn dismiss_blocked(&self, ids: &[i64], now: i64) -> anyhow::Result<usize> {
+        Self::dismiss_blocked_on(&self.conn.lock(), ids, now)
+    }
+
+    fn dismiss_blocked_on(conn: &Connection, ids: &[i64], now: i64) -> anyhow::Result<usize> {
+        Ok(conn.execute("UPDATE blocked_events SET dismissed_at=?1 WHERE resolved_at IS NULL AND dismissed_at IS NULL
+            AND id IN (SELECT value FROM json_each(?2))", params![now, serde_json::to_string(ids)?])?)
+    }
+
+    /// Retention: what was settled or put aside before `cutoff`. Open rows stay, whatever their age.
+    pub(super) fn prune_blocked(conn: &Connection, cutoff: i64) -> anyhow::Result<usize> {
+        Ok(conn.execute("DELETE FROM blocked_events WHERE coalesce(resolved_at, dismissed_at) < ?1", [cutoff])?)
+    }
+
+    /// How far the guard log has been read. None: never, or the note about it is damaged.
+    pub fn guard_log_mark(&self) -> anyhow::Result<Option<LogMark>> {
+        Self::guard_log_mark_on(&self.conn.lock())
+    }
+
+    fn guard_log_mark_on(conn: &Connection) -> anyhow::Result<Option<LogMark>> {
+        let raw: Option<Record> = conn.query_row("SELECT record FROM runtime_state WHERE key=?1", [LogMark::KEY], |r| r.get(0)).optional()?;
+        Ok(raw.and_then(|r| r.0).and_then(|raw| serde_json::from_str(&raw).ok()))
+    }
+
+    /// Keep `lines` of the guard log and how far it is read now, together: a crash neither loses a
+    /// line nor counts it twice. False, with nothing kept: another pass moved on from `before`.
+    pub fn take_guard_log(&self, before: Option<&LogMark>, after: &LogMark, lines: &[New]) -> anyhow::Result<bool> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        if Self::guard_log_mark_on(&tx)?.as_ref() != before {
+            return Ok(false);
+        }
+        for line in lines {
+            if !claim(&tx, line)? {
+                insert(&tx, line)?;
+            }
+        }
+        tx.execute("INSERT INTO runtime_state(key, record) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET record=excluded.record",
+            params![LogMark::KEY, serde_json::to_string(after)?])?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// Agents card-writer's jobs went to since `since`.
+    pub fn card_writers(&self, since: i64) -> anyhow::Result<Vec<i64>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare("SELECT DISTINCT to_agent FROM agent_messages WHERE card_source IS NOT NULL AND created_at >= ?1")?;
+        Ok(stmt.query_map([since], |r| r.get(0))?.collect::<Result<_, _>>()?)
+    }
+
+    /// Has `who` posted with `tool` since `at`?
+    pub fn posted_since(&self, who: &Actor, tool: &str, at: i64) -> anyhow::Result<bool> {
+        let sql = match tool {
+            "post_question" => "SELECT 1 FROM questions WHERE (asker_agent=?1 OR (?1 IS NULL AND asker_session=?2)) AND created_at >= ?3",
+            // Posting again keeps the row, so only the record has the time of the newest post.
+            "post_pr" => "SELECT 1 FROM prs WHERE (poster_agent=?1 OR (?1 IS NULL AND poster_session=?2))
+                AND coalesce(CASE WHEN json_valid(record) THEN json_extract(record, '$.created_at') END, created_at) >= ?3",
+            "post_card" | "update_card" => "SELECT 1 FROM cards WHERE source=coalesce('agent:' || ?1, 'session:' || ?2) AND updated_at >= ?3",
+            _ => return Ok(false),
+        };
+        Ok(self.conn.lock().prepare(sql)?.exists(params![who.agent_id, who.session_id, at])?)
+    }
+
+    /// Bring the one card about blocked work in line with the ledger: open it, change it in place,
+    /// or withdraw it once everything on it is settled. Works from what is stored, so it can run at
+    /// any time. `bounce_ms`: how long a returned card can wait before it joins. None: nothing
+    /// joins, the card only lets go of what is settled. Returns the card if it changed.
+    pub fn refresh_watchdog_card(&self, now: i64, bounce_ms: Option<i64>) -> anyhow::Result<Option<Card>> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        let row: Option<(i64, i64, Record, Record)> = tx.query_row("SELECT id, updated_at, status, record FROM cards WHERE source=?1 AND external_id=?2",
+            [cards::WATCHDOG, cards::WATCHDOG_KEY], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).optional()?;
+        let previous = row.as_ref().map(|(id, at, ..)| (*id, *at));
+        let was_open = row.as_ref().is_some_and(|(_, _, status, _)| status.0.as_deref() == Some("open"));
+        // A damaged card counts as none, and the next one takes its row.
+        let open = row.filter(|_| was_open).and_then(|(id, _, _, record)| record.card()
+            .inspect_err(|e| tracing::warn!(card = id, "replacing a blocked work card that doesn't read: {e:#}")).ok())
+            .filter(|c| c.status == "open");
+        if open.is_none() && bounce_ms.is_none() {
+            return Ok(None);
+        }
+        let covered = open.as_ref().map(|c| c.covered_events.clone()).unwrap_or_default();
+        let mut events = read(&tx, "resolved_at IS NULL AND dismissed_at IS NULL AND (kind='card_bounced'
+            OR (kind='guard_denied' AND (created_at >= ?1 OR id IN (SELECT value FROM json_each(?2))))) ORDER BY id",
+            params![now.saturating_sub(WINDOW_MS), serde_json::to_string(&covered)?])?;
+        if bounce_ms.is_none() {
+            events.retain(|e| covered.contains(&e.id));
+        }
+        let rollup = crate::blocked::rollup(events, &covered, now, bounce_ms.unwrap_or(i64::MAX));
+        let next = match rollup {
+            Some(rollup) => cards::watchdog_card(open, rollup, now)?,
+            None if was_open => Some(cards::withdraw_watchdog(open, now)?),
+            None => None,
+        };
+        let Some(mut card) = next else { return Ok(None) };
+        if let Some((id, _)) = previous {
+            card.id = id;
+        }
+        let rearmed = Self::write_card(&tx, &mut card, previous.map(|(_, at)| at), |_| Ok(()))?;
+        debug_assert!(rearmed.is_empty(), "nothing waits for the blocked work card");
+        tx.commit()?;
+        Ok(Some(card))
+    }
+
+    /// Save the blocked work card the human closed, and put aside what it was about and nothing else.
+    pub fn dismiss_watchdog_card(&self, mut card: Card) -> anyhow::Result<Card> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        let revision = card.updated_at;
+        let rearmed = Self::write_card(&tx, &mut card, Some(revision), |_| Ok(()))?;
+        debug_assert!(rearmed.is_empty(), "nothing waits for the blocked work card");
+        Self::dismiss_blocked_on(&tx, &card.covered_events, now_ms())?;
+        tx.commit()?;
+        Ok(card)
+    }
+
+    /// Tests: run SQL on the ledger, as damage on disk would.
+    #[cfg(test)]
+    pub(crate) fn blocked_sql_for_test(&self, sql: &str) {
+        self.conn.lock().execute_batch(sql).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod tests;

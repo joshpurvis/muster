@@ -879,7 +879,10 @@ pub fn post(hub: &Hub, caller: SessionId, args: Value) -> anyhow::Result<Value> 
         hub.card_work.notify_one();
         // A repost removes the old version from any window already showing it.
         if replaced { hub.emit(crate::hub::ServerEvent::PrUpserted(json!({"id":pr.id,"updated_at":pr.updated_at,"status":"writing"}))); }
-    } else { publish(hub, &pr); }
+    } else {
+        publish(hub, &pr);
+        crate::blocked::card_landed(hub, crate::blocked::Posted::pr(&pr));
+    }
     let to = match (pr.poster.agent_id, hub.agents().by_session(caller)) {
         (Some(_), Some(a)) => format!("you, the agent {}, by name: also after a restart or a fresh start", a.name),
         _ => match pr.poster.parent_id {
@@ -972,8 +975,11 @@ pub fn withdraw(hub: &Hub, caller: SessionId, repo: &str, number: u64, reason: &
     let me = crate::relay::who(hub, caller).context("calling session no longer exists")?;
     let reason = clean(reason);
     anyhow::ensure!((5..=500).contains(&reason.chars().count()), "reason: say in a few words why (5 to 500 characters)");
-    let open = hub.store().open_pr(repo.trim(), number)?
-        .with_context(|| format!("no card for {} #{number} is open", repo.trim()))?;
+    let Some(open) = hub.store().open_pr(repo.trim(), number)? else {
+        anyhow::ensure!(crate::blocked::gives_up(hub, &me, "post_pr", &format!("{}#{number}", repo.trim()))?,
+            "no card for {} #{number} is open", repo.trim());
+        return Ok(json!({"repo": repo.trim(), "number": number, "status": Status::Withdrawn}));
+    };
     // Outside the store's lock, as in `post`; then checked to be the same card and poster.
     let may = may_act(hub, &open.poster, &me);
     let (pr, ()) = hub.store().update_pr(open.id, |p| {
@@ -988,6 +994,7 @@ pub fn withdraw(hub: &Hub, caller: SessionId, repo: &str, number: u64, reason: &
         Ok(())
     })?;
     crate::card_writer::take_back(hub,crate::card_writer::Kind::Pr,pr.id,pr.post,&pr.rewrite)?;
+    crate::blocked::card_withdrawn(hub, crate::blocked::Posted::pr(&pr));
     // A withdrawn card is never shown again: its pictures go (posting and withdrawing again and
     // again can't fill the disk).
     let _ = std::fs::remove_dir_all(hub.store().pr_dir(pr.id));

@@ -118,10 +118,22 @@ pub const AGENT_CAP_WINDOW_MS: i64 = 24 * 60 * 60 * 1000;
 /// (`schedules::Settings::unattended_cap`, at most `AGENT_DAILY_PROMPT_CAP`).
 pub const UNATTENDED_DAILY_CAP_DEFAULT: u32 = 24;
 
+// What each refusal below says and no other error does, so `messaging_refusal` knows them.
+const DAY_CAP: &str = "messages in the last 24 hours";
+const AGENT_ORIGIN: &str = "messages, and this one is origin=";
+const CLAUDE_ORIGIN: &str = "and Claude agents only take work the human started";
+const TOO_DEEP: &str = "agent message chain too deep";
+
+/// Does `why`, the error of a tool call, say that a messaging limit refused it: the daily or
+/// unattended cap, where the work started, the hop limit, or the Antigravity switch?
+pub fn messaging_refusal(why: &str) -> bool {
+    [DAY_CAP, AGENT_ORIGIN, CLAUDE_ORIGIN, TOO_DEEP, crate::agy_switch::REFUSAL].iter().any(|s| why.contains(s))
+}
+
 /// Why an unattended message was refused at the unattended cap.
 pub fn unattended_cap_refusal(agent: &str, recent: usize, cap: u32) -> String {
     format!(
-        "agent {agent} already got {recent} unattended (scheduled or triggered) messages in the last 24 hours \
+        "agent {agent} already got {recent} unattended (scheduled or triggered) {DAY_CAP} \
          (cap {cap}, set in the scheduling settings). The next one goes through once the oldest is a day old."
     )
 }
@@ -133,7 +145,7 @@ pub fn check_agent_delivery(agent: &str, accepts: &[Origin], origin: Origin, hop
         let list: Vec<&str> = accepts.iter().map(|o| o.as_str()).collect();
         let lead = if origin == Origin::Schedule { ", or to make the sending agent a lead agent" } else { "" };
         return Err(format!(
-            "agent {agent} accepts only {} messages, and this one is origin={} (the chain it belongs to was started by a {}, not the human). \
+            "agent {agent} accepts only {} {AGENT_ORIGIN}{} (the chain it belongs to was started by a {}, not the human). \
              Claude agents take human-started work only by default; route scheduled or triggered work to a Codex agent, or ask the human \
              to run it (or to recreate the agent with --accepts{lead}).",
             if list.is_empty() { "no".to_string() } else { list.join("/") },
@@ -155,7 +167,7 @@ pub fn daily_cap_refusal(agent: &str, usage: crate::store::DailyUsage) -> String
         .map(|t| t.to_zoned(jiff::tz::TimeZone::system()).strftime("%F %T%.3f %Z").to_string())
         .unwrap_or_else(|_| cutoff.to_string());
     let count = usage.count;
-    format!("agent {agent} already got {count} new messages in the last 24 hours (cap {AGENT_DAILY_PROMPT_CAP}; answers to its own messages don't count). Retry after {time}, or use note_append to leave an update in a shared note that {agent} reads.")
+    format!("agent {agent} already got {count} new {DAY_CAP} (cap {AGENT_DAILY_PROMPT_CAP}; answers to its own messages don't count). Retry after {time}, or use note_append to leave an update in a shared note that {agent} reads.")
 }
 
 /// Claude agents that aren't agents (no accepts list of their own) take human-rooted work only,
@@ -169,7 +181,7 @@ pub fn check_claude_origin(kind: SessionKind, origin: Origin) -> Result<(), Stri
             ""
         };
         return Err(format!(
-            "you are handling an origin={} message, and Claude agents only take work the human started. Use a Codex agent or agent \
+            "you are handling an origin={} message, {CLAUDE_ORIGIN}. Use a Codex agent or agent \
              for it, or ask the human{lead}.",
             origin.as_str()
         ));
@@ -184,7 +196,7 @@ pub fn check_hop(hop: u32, sender: Option<&str>) -> Result<(), String> {
     if hop > MAX_AGENT_HOPS {
         let sender = sender.unwrap_or("whoever sent the message you're handling");
         return Err(format!(
-            "agent message chain too deep: this would be hop {hop} and the maximum is {MAX_AGENT_HOPS}. Put your answer in this turn's final message for {sender}: a waiting ask_agent gets it, and a Claude sender can get it as a quiet note after tell_agent(wake=true). For others, use note_append on a shared note or ask the human with post_to_channel (the human's next message starts at hop 0)."
+            "{TOO_DEEP}: this would be hop {hop} and the maximum is {MAX_AGENT_HOPS}. Put your answer in this turn's final message for {sender}: a waiting ask_agent gets it, and a Claude sender can get it as a quiet note after tell_agent(wake=true). For others, use note_append on a shared note or ask the human with post_to_channel (the human's next message starts at hop 0)."
         ));
     }
     Ok(())

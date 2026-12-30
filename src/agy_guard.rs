@@ -177,16 +177,40 @@ fn stdin_payload() -> Vec<u8> {
 pub fn run(config_file: Option<&str>, is_stop: bool) -> i32 {
     let payload = stdin_payload();
     let config = config_file.and_then(read_config);
+    let dir = config_file.and_then(|p| Path::new(p).parent());
+    let cwd = config.as_ref().map(|c| c.cwd.clone()).unwrap_or_default();
     let answer = if is_stop {
-        config_file.and_then(|p| Path::new(p).parent()).and_then(|dir| {
-            stop::decide(&payload, config?, dir).ok()
-        }).unwrap_or_else(|| json!({"decision": "allow"}))
+        dir.and_then(|dir| stop::decide(&payload, config?, dir).ok()).unwrap_or_else(|| json!({"decision": "allow"}))
     } else {
         decide(&payload, config)
     };
     let mut out = std::io::stdout();
     let _ = writeln!(out, "{answer}").and_then(|()| out.flush());
+    if let Some(dir) = dir.map(Path::to_path_buf) {
+        let sent = crate::guards::report::beside(move || { report(&dir, &payload, &cwd, &answer, is_stop); });
+        let _ = sent.recv_timeout(crate::guards::report::WAIT);
+    }
     0
+}
+
+/// Tell the backend about a refusal, or about the first call of that tool to pass after one.
+/// Asking the human is neither.
+fn report(dir: &Path, payload: &[u8], cwd: &str, answer: &Value, is_stop: bool) -> Option<()> {
+    let refused = match answer["decision"].as_str()? {
+        "deny" | "continue" => Some(answer["reason"].as_str().unwrap_or_default()),
+        "allow" => None,
+        _ => return None,
+    };
+    let p: Value = serde_json::from_slice(payload).ok()?;
+    let (tool, input) = if is_stop {
+        ("Stop".into(), Value::Null)
+    } else {
+        claude_call(p.pointer("/toolCall/name")?.as_str()?, p.pointer("/toolCall/args").unwrap_or(&Value::Null)).ok()??
+    };
+    // A Stop guard runs in the payload's folder.
+    let cwd = if cwd.is_empty() || is_stop { p["cwd"].as_str().unwrap_or("/") } else { cwd };
+    crate::guards::report::tell(&crate::guards::report::Decided { agent: "antigravity", dir, tool: &tool, input: &input, cwd, refused });
+    Some(())
 }
 
 #[cfg(test)]

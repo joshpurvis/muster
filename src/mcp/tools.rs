@@ -23,7 +23,8 @@ pub struct ToolOutput {
 pub(super) enum AuditMode {
     Normal,
     RedactArgs,
-    GuardRefused,
+    /// `cwd`: the folder the guards ran in. `said`: what each said.
+    GuardRefused { cwd: String, said: Vec<String> },
 }
 
 impl ToolOutput {
@@ -747,7 +748,7 @@ pub(crate) fn clean_card_input(value: &mut Value) {
 /// Only guard decisions may suppress the audit. Setup errors leave a redacted event.
 async fn guard_card<B: Backend>(
     st: &McpState<B>, caller: SessionId, name: &str, map: &Map<String, Value>,
-) -> Result<Vec<String>, String> {
+) -> Result<Option<AuditMode>, String> {
     let me = caller_session(st, caller)?;
     if me.kind == SessionKind::Shell {
         return Err("only agent sessions post cards".into());
@@ -764,7 +765,8 @@ async fn guard_card<B: Backend>(
         // Disconnecting the client must not release the slot while the guards still run.
         let _permit = permit;
         clean_card_input(&mut args);
-        crate::guards::mcp_card_problems(me.kind, std::path::Path::new(&cwd), &name, &args)
+        let said = crate::guards::mcp_card_problems(me.kind, std::path::Path::new(&cwd), &name, &args);
+        (!said.is_empty()).then_some(AuditMode::GuardRefused { cwd, said })
     }).await.map_err(|error| {
         tracing::warn!(caller, %error, "MCP card guard task failed");
         "could not check card guards".to_string()
@@ -773,6 +775,33 @@ async fn guard_card<B: Backend>(
 
 /// Err(()) = unknown tool (a protocol error per spec).
 pub async fn call_tool<B: Backend>(
+    st: &McpState<B>,
+    caller: SessionId,
+    name: &str,
+    args: &Value,
+) -> Result<ToolOutput, ()> {
+    use crate::blocked::End;
+    let out = run_tool(st, caller, name, args).await?;
+    let unsent = refused_reply(name, &out);
+    let end = match &out.audit {
+        AuditMode::GuardRefused { cwd, said } => Some(End::Guarded { cwd, said }),
+        _ if out.is_error => (name == "update_question_follow_through" || super::guard::messaging_refusal(&out.text))
+            .then_some(End::Refused(&out.text)),
+        _ => Some(unsent.as_deref().map_or(End::Done, End::Refused)),
+    };
+    if let Some(end) = end {
+        st.backend.called(caller, name, args, end);
+    }
+    Ok(out)
+}
+
+/// A `reply` that was refused still succeeds as a call: its status and note say why.
+fn refused_reply(name: &str, out: &ToolOutput) -> Option<String> {
+    let v: Value = (name == "reply" && !out.is_error).then(|| serde_json::from_str(&out.text).ok()).flatten()?;
+    (v["status"] == "refused").then(|| v["note"].as_str().unwrap_or("refused").to_string())
+}
+
+async fn run_tool<B: Backend>(
     st: &McpState<B>,
     caller: SessionId,
     name: &str,
@@ -793,12 +822,12 @@ pub async fn call_tool<B: Backend>(
     };
     if card_write(name) {
         match guard_card(st, caller, name, map).await {
-            Ok(problems) if problems.is_empty() => {}
-            Ok(problems) => {
+            Ok(Some(AuditMode::GuardRefused { cwd, said })) => {
                 tracing::info!(caller, tool = name, "card guard refused MCP call");
-                let text = format!("Card refused by owner guards:\n- {}", problems.join("\n- "));
-                return Ok(ToolOutput { text, is_error: true, audit: AuditMode::GuardRefused });
+                let text = format!("Card refused by owner guards:\n- {}", said.join("\n- "));
+                return Ok(ToolOutput { text, is_error: true, audit: AuditMode::GuardRefused { cwd, said } });
             }
+            Ok(_) => {}
             Err(text) => return Ok(ToolOutput { text, is_error: true, audit: AuditMode::RedactArgs }),
         }
     }

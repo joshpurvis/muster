@@ -1,5 +1,6 @@
 //! Claude Code command guards shared by Antigravity, Codex, MCP and the card writer.
 pub mod codex;
+pub mod report;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};

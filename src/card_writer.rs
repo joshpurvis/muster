@@ -221,11 +221,32 @@ impl Card {
         }
     }
 
-    // Publish only the transition out of writing. A concurrent withdrawal or repost wins.
+    fn posted(&self) -> crate::blocked::Posted<'_> {
+        use crate::blocked::Posted;
+        match self {
+            Self::Question(q) => Posted::question(q),
+            Self::Pr(p) => Posted::pr(p),
+            Self::Action(c) => Posted::card(c).expect("checked on load"),
+        }
+    }
+
     fn save(&self, hub: &Hub, outcome: Outcome, now: i64) -> Result<bool> {
+        let changed = self.publish(hub, &outcome, now)?;
+        if changed {
+            match &outcome {
+                Outcome::Return(text) => crate::blocked::card_bounced(hub, self.posted(), text, now),
+                Outcome::Written(_) | Outcome::Fallback(..) => crate::blocked::card_landed(hub, self.posted()),
+                Outcome::Retry(_) | Outcome::Resume => {}
+            }
+        }
+        Ok(changed)
+    }
+
+    // Publish only the transition out of writing. A concurrent withdrawal or repost wins.
+    fn publish(&self, hub: &Hub, outcome: &Outcome, now: i64) -> Result<bool> {
         let next_rewrite = |r: &mut Rewrite| {
             let job = r.writing.as_mut().unwrap();
-            match &outcome {
+            match outcome {
                 Outcome::Retry(errors) => {
                     job.retry = errors.clone();
                     job.since = now;
@@ -252,7 +273,7 @@ impl Card {
                 }
             }
         };
-        let reason = || match &outcome {
+        let reason = || match outcome {
             Outcome::Return(s) => Some(format!(
                 "sent back by card-writer: {}",
                 s.split(':').next().unwrap_or(s)
@@ -265,7 +286,7 @@ impl Card {
                     if q.status != before.status || q.rewrite != before.rewrite {
                         return Ok(false);
                     }
-                    if let Outcome::Written(Words::Question(c)) = &outcome {
+                    if let Outcome::Written(Words::Question(c)) = outcome {
                         apply_question(q, c);
                     }
                     if let Some(reason) = reason() {
@@ -290,7 +311,7 @@ impl Card {
                     if p.status != before.status || p.post != before.post || p.rewrite != before.rewrite {
                         return Ok(false);
                     }
-                    if let Outcome::Written(Words::Pr(c, captions)) = &outcome {
+                    if let Outcome::Written(Words::Pr(c, captions)) = outcome {
                         apply_pr(p, c, captions);
                     }
                     if let Some(reason) = reason() {
@@ -316,7 +337,7 @@ impl Card {
                     if c.status != before.status || c.post != before.post || c.rewrite != before.rewrite {
                         return Ok(false);
                     }
-                    if let Outcome::Written(Words::Action(written)) = &outcome {
+                    if let Outcome::Written(Words::Action(written)) = outcome {
                         c.take_words(written);
                     }
                     next_rewrite(&mut c.rewrite);

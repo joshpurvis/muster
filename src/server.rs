@@ -589,10 +589,12 @@ async fn hook(State(hub): State<Arc<Hub>>, Path(event): Path<String>, headers: H
         serde_json::from_slice(&body)
             .unwrap_or_else(|_| serde_json::Value::String(String::from_utf8_lossy(&body).into_owned()))
     };
-    if hub.session_by_token(token).is_none() {
+    let Some(caller) = hub.session_by_token(token) else {
         return unauthorized();
-    }
-    match hub.handle_hook_at(token, &event, payload, arrival) {
+    };
+    // From Muster's own guard processes, not the agent's hooks (src/guards/report.rs).
+    let guard = crate::blocked::hook(&hub, caller, &event, &payload);
+    match guard.unwrap_or_else(|| hub.handle_hook_at(token, &event, payload, arrival)) {
         Ok(()) => axum::Json(json!({})).into_response(),
         Err(e) => (
             StatusCode::BAD_REQUEST,
@@ -1110,6 +1112,41 @@ pub(crate) mod tests {
             assert_eq!(http(port,"POST","/api/cards/resolve",&auth,&resolve.to_string()).0,200);
             assert_eq!(upsert(&args).0,200);
             assert_eq!(hub.store().card(1).unwrap().status,"done");
+        }).await.unwrap();
+    }
+
+    /// A guard process's report needs its session's token and never reaches the agent's own hooks.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn guard_reports_reach_the_ledger_under_their_own_session() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let store = crate::store::Store::open_memory().unwrap();
+        let mut ch = crate::mcp::guard::test_channel(0);
+        ch.workspace_id = store.insert_workspace("Shop", "/demo", false, 0).unwrap();
+        store.insert_channel(&ch).unwrap();
+        let mut info = crate::mcp::guard::test_session(0, None);
+        info.kind = crate::model::SessionKind::Codex;
+        store.insert_session(&crate::store::StoredSession { info, extra_args: vec![] }).unwrap();
+        let hub = Hub::new(crate::hub::HubConfig {
+            port, client_token: "tok".into(), muster_bin: "/bin/true".into(), terminal_host: None, openrouter_key: None,
+        }, store).unwrap();
+        hub.register_hook_for_test("run", 1);
+        let app = router(hub.clone()).unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).await.unwrap()
+        });
+        tokio::task::spawn_blocking(move || {
+            let send = |event: &str, token: &str, body: &str|
+                http(port, "POST", &format!("/hook/{event}"), &[&format!("Authorization: Bearer {token}")], body).0;
+            let denied = r#"{"tool":"Bash","cwd":"/work/shop","reason":"Name the tests."}"#;
+            assert_eq!(send("guard_denied", "tok", denied), 401);
+            assert_eq!(send("guard_denied", "run", "{}"), 400);
+            assert_eq!(send("guard_denied", "run", denied), 200);
+            let open = || hub.store().blocked_events(None, true, 9).unwrap();
+            let row = open().remove(0);
+            assert_eq!((row.session_id, row.tool.as_str(), row.reason.as_str(), row.source.as_str()), (Some(1), "Bash", "Name the tests.", "codex-guard"));
+            assert_eq!(send("guard_passed", "run", r#"{"tool":"Bash"}"#), 200);
+            assert!(open().is_empty());
         }).await.unwrap();
     }
 

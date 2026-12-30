@@ -14,6 +14,7 @@ use crate::model::*;
 use crate::usage_history::{Change, Point, Sample};
 
 mod blocked;
+mod unlisted;
 
 /// A persisted window row.
 #[derive(Debug, Clone, PartialEq)]
@@ -909,6 +910,48 @@ const MIGRATIONS: &[&str] = &[
         at INTEGER NOT NULL,
         seen INTEGER NOT NULL,
         matched INTEGER NOT NULL
+    );
+    "#,
+    // v48: open pull requests without a card (src/unlisted.rs). Repository names are in lower case, as
+    // in `prs`. An older backend never reads these.
+    // `workspace_repos`: the repository on GitHub that a workspace's `origin` was when git last told.
+    // `unlisted_repos`: `asked`, the name such a repository is asked for by, is `github` by now. If a
+    // sweep didn't get to its end, the next one goes on after pull request `number` (`cursor` is
+    // GitHub's name for that place).
+    // `unlisted_open`: the pull requests that count, by what GitHub last said, with a card or not.
+    // `spelled` is `repo` as GitHub writes it.
+    // `unlisted_dismissals`: those the human put aside, each at one commit.
+    r#"
+    CREATE TABLE workspace_repos (
+        workspace_id INTEGER PRIMARY KEY,
+        repo TEXT NOT NULL
+    );
+    CREATE TABLE unlisted_repos (
+        asked TEXT PRIMARY KEY,
+        github TEXT NOT NULL,
+        cursor TEXT,
+        created_at INTEGER,
+        number INTEGER
+    );
+    CREATE TABLE unlisted_open (
+        repo TEXT NOT NULL,
+        number INTEGER NOT NULL,
+        created_at INTEGER NOT NULL,
+        head_sha TEXT NOT NULL,
+        spelled TEXT NOT NULL,
+        title TEXT NOT NULL,
+        branch TEXT NOT NULL,
+        author TEXT NOT NULL,
+        base TEXT NOT NULL,
+        PRIMARY KEY (repo, number)
+    );
+    CREATE TABLE unlisted_dismissals (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        repo TEXT NOT NULL,
+        number INTEGER NOT NULL,
+        head_sha TEXT NOT NULL,
+        dismissed_at INTEGER NOT NULL,
+        UNIQUE (repo, number, head_sha)
     );
     "#,
 ];
@@ -1839,10 +1882,10 @@ impl Store {
     fn read_blocker(conn: &Connection, blocker: crate::questions::Blocker) -> anyhow::Result<Option<crate::questions::BlockerRow>> {
         use crate::questions::{Blocker, BlockerRow};
         let sql = match blocker {
-            Blocker::Question(_) => "SELECT status, NULL FROM questions WHERE id=?1",
-            Blocker::Card(_) => "SELECT status, source FROM cards WHERE id=?1",
+            Blocker::Question(_) => "SELECT status, NULL, NULL FROM questions WHERE id=?1",
+            Blocker::Card(_) => "SELECT status, source, external_id FROM cards WHERE id=?1",
         };
-        Ok(conn.query_row(sql, [blocker.id()], |r| Ok(BlockerRow { status: r.get(0)?, source: r.get(1)? })).optional()?)
+        Ok(conn.query_row(sql, [blocker.id()], |r| Ok(BlockerRow { status: r.get(0)?, source: r.get(1)?, key: r.get::<_, Record>(2)?.0 })).optional()?)
     }
 
     /// `closed` closes in `tx`: update every answered question blocked by it

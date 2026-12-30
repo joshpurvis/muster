@@ -537,7 +537,8 @@ const VIEW_TIMEOUT: Duration = Duration::from_secs(20);
 pub const MERGE_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_VIEW_OUTPUT: usize = 4 << 20;
 
-/// `gh` for the PRs tab: `view` reads one pull request, `merge` merges it. Blocking: run it on a
+/// `gh` for the PRs tab: `view` reads one pull request, `merge` merges it. `open_prs` lists a
+/// repository's for the check for unlisted ones (src/unlisted.rs). Blocking: run it on a
 /// blocking thread. `cwd` is a directory of Muster's own, so `gh` never picks up a repository
 /// from wherever the daemon was started; `--repo` names the one it acts on.
 #[derive(Debug, Clone)]
@@ -611,6 +612,22 @@ impl Gh {
         Ok(v)
     }
 
+    /// A page of `repo`'s open pull requests on github.com, drafts included and the oldest first:
+    /// GitHub's own JSON of the repository (`OPEN_Q`). `after`: where the page before it ended. `gh pr
+    /// list` only has the newest first, and without a host it asks the one in `GH_HOST`.
+    pub fn open_prs(&self, repo: &str, after: Option<&str>) -> Result<Value, GhError> {
+        let (owner, name) = split_repo(repo).ok_or_else(|| GhError::Other(format!("not OWNER/NAME: {repo:?}")))?;
+        let what = format!("listing the open pull requests of {repo}");
+        let mut args = vec!["api".into(), "graphql".into(), "--hostname=github.com".into(), "-f".into(), format!("query={OPEN_Q}"),
+            "-f".into(), format!("owner={owner}"), "-f".into(), format!("name={name}")];
+        if let Some(after) = after { args.extend(["-f".into(), format!("after={after}")]) }
+        let out = self.run(&what, args, self.view_timeout)?;
+        let mut v: Value = serde_json::from_slice(&out).map_err(|e| GhError::Other(format!("{what}: gh's reply is not JSON: {e}")))?;
+        if v.get("errors").is_some_and(|e| !e.is_null()) { return Err(GhError::Other(format!("{what}: GitHub answered with an error"))) }
+        v.pointer_mut("/data/repository").map(Value::take).filter(Value::is_object)
+            .ok_or_else(|| GhError::Other(format!("{what}: GitHub's reply has no repository")))
+    }
+
     /// Whether pull request `repo` #`number` merges through a merge queue (`isMergeQueueEnabled`,
     /// what gh itself asks before a merge: there `gh pr merge` queues it or turns on auto-merge
     /// instead of merging), together with the target and state at the same instant.
@@ -649,6 +666,12 @@ pub fn merge_args(repo: &str, number: u64, sha: &str) -> Vec<String> {
 /// `Gh::queue`'s question (variables, never text in the query).
 const QUEUE_Q: &str = "query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) { \
     pullRequest(number: $number) { isMergeQueueEnabled isInMergeQueue state isDraft headRefOid baseRefName url } } }";
+
+/// `Gh::open_prs`'s question. A page is as long as GitHub allows.
+const OPEN_Q: &str = "query($owner: String!, $name: String!, $after: String) { repository(owner: $owner, name: $name) { \
+    nameWithOwner url pullRequests(states: OPEN, first: 100, after: $after, orderBy: {field: CREATED_AT, direction: ASC}) { \
+    pageInfo { hasNextPage endCursor } \
+    nodes { number title url isDraft createdAt headRefOid headRefName baseRefName author { login } } } } }";
 
 fn s<'a>(v: &'a Value, k: &str) -> &'a str { v.get(k).and_then(Value::as_str).unwrap_or("") }
 fn n(v: &Value, k: &str) -> u64 { v.get(k).and_then(Value::as_u64).unwrap_or(0) }

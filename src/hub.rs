@@ -569,6 +569,7 @@ pub struct Hub {
     pub(crate) detector: Mutex<crate::detect::Progress>,
     /// Mutually exclusive lead merges and card posts. Never hold the mutex across GitHub I/O.
     pub(crate) pr_claims: Mutex<HashSet<(String, u64)>>,
+    pub(crate) ended_prs: crate::unlisted::Ended,
     generation_floor: u64,
     terminal_records: Mutex<BTreeMap<SessionId, StoredTerminal>>,
     retire_signalled: Mutex<BTreeSet<RunId>>,
@@ -1122,6 +1123,7 @@ impl Hub {
             state_seq,
             detector: Mutex::new(crate::detect::Progress::load(&store)),
             pr_claims: Mutex::default(),
+            ended_prs: Default::default(),
             store,
             tx,
             inner: Mutex::new(inner),

@@ -159,6 +159,26 @@ pub async fn is_git_repo(path: &Path) -> bool {
     )
 }
 
+/// How long `origin_url` waits for git, which only reads a file for it.
+const ORIGIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The address of `origin` in the repository that `dir` is in. None: `dir` is in no repository, or
+/// that one has no `origin`. An error: git couldn't tell, because the folder is gone (a disk that
+/// isn't mounted, say), the repository is damaged or it took too long. An address can hold a
+/// password, so never log one.
+pub async fn origin_url(dir: &Path) -> anyhow::Result<Option<String>> {
+    // Only git looks at the folder: on a dead network disk that would hang a thread of ours for good.
+    let out = tokio::time::timeout(ORIGIN_TIMEOUT, git(dir).args(["remote", "get-url", "origin"]).output()).await
+        .context("git took too long")?.context("running git")?;
+    if out.status.success() {
+        return Ok(Some(String::from_utf8_lossy(&out.stdout).trim().to_string()).filter(|url| !url.is_empty()));
+    }
+    // A linked worktree whose main checkout is gone says "not a git repository: <path>" instead.
+    let said = String::from_utf8_lossy(&out.stderr);
+    anyhow::ensure!(["No such remote", "not a git repository (or any"].iter().any(|none| said.contains(none)), "git couldn't read the repository");
+    Ok(None)
+}
+
 /// Is `dir` the top folder of a linked worktree (`git worktree add`) of the repository whose main
 /// checkout is `repo`? Both paths must be canonical. Git keeps the link in two files, and both
 /// must agree:

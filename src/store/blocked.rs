@@ -113,6 +113,41 @@ fn claim(conn: &Connection, line: &New) -> anyhow::Result<bool> {
     Ok(false)
 }
 
+/// One of the cards Muster keeps itself (`cards::WATCHDOG`), as its row has it.
+pub(super) struct OwnCard {
+    /// The card, while it is open. A damaged one counts as none, and the next one takes its row.
+    pub open: Option<Card>,
+    /// The row says it is open, whether or not the card reads.
+    pub was_open: bool,
+    /// The row's id and revision.
+    pub row: Option<(i64, i64)>,
+}
+
+impl OwnCard {
+    pub(super) fn read(conn: &Connection, key: &str) -> anyhow::Result<Self> {
+        let row: Option<(i64, i64, Record, Record)> = conn.query_row("SELECT id, updated_at, status, record FROM cards WHERE source=?1 AND external_id=?2",
+            [cards::WATCHDOG, key], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).optional()?;
+        let was_open = row.as_ref().is_some_and(|(_, _, status, _)| status.0.as_deref() == Some("open"));
+        Ok(OwnCard {
+            was_open,
+            row: row.as_ref().map(|(id, at, ..)| (*id, *at)),
+            open: row.filter(|_| was_open).and_then(|(id, _, _, record)| record.card()
+                .inspect_err(|e| tracing::warn!(card = id, key, "replacing a card of Muster's own that doesn't read: {e:#}")).ok())
+                .filter(|c| c.status == "open"),
+        })
+    }
+
+    /// Save `card` in this row, or in a new one if there is none.
+    pub(super) fn write(row: Option<(i64, i64)>, tx: &rusqlite::Transaction, mut card: Card) -> anyhow::Result<Card> {
+        if let Some((id, _)) = row {
+            card.id = id;
+        }
+        let rearmed = Store::write_card(tx, &mut card, row.map(|(_, at)| at), |_| Ok(()))?;
+        debug_assert!(rearmed.is_empty(), "nothing waits for a card of Muster's own");
+        Ok(card)
+    }
+}
+
 impl Store {
     /// Keep one stopped call. Returns its id.
     ///
@@ -303,14 +338,7 @@ impl Store {
     pub fn refresh_watchdog_card(&self, now: i64, bounce_ms: Option<i64>) -> anyhow::Result<Option<Card>> {
         let mut conn = self.conn.lock();
         let tx = conn.transaction()?;
-        let row: Option<(i64, i64, Record, Record)> = tx.query_row("SELECT id, updated_at, status, record FROM cards WHERE source=?1 AND external_id=?2",
-            [cards::WATCHDOG, cards::WATCHDOG_KEY], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).optional()?;
-        let previous = row.as_ref().map(|(id, at, ..)| (*id, *at));
-        let was_open = row.as_ref().is_some_and(|(_, _, status, _)| status.0.as_deref() == Some("open"));
-        // A damaged card counts as none, and the next one takes its row.
-        let open = row.filter(|_| was_open).and_then(|(id, _, _, record)| record.card()
-            .inspect_err(|e| tracing::warn!(card = id, "replacing a blocked work card that doesn't read: {e:#}")).ok())
-            .filter(|c| c.status == "open");
+        let OwnCard { open, was_open, row } = OwnCard::read(&tx, cards::WATCHDOG_KEY)?;
         if open.is_none() && bounce_ms.is_none() {
             return Ok(None);
         }
@@ -327,23 +355,17 @@ impl Store {
             None if was_open => Some(cards::withdraw_watchdog(open, now)?),
             None => None,
         };
-        let Some(mut card) = next else { return Ok(None) };
-        if let Some((id, _)) = previous {
-            card.id = id;
-        }
-        let rearmed = Self::write_card(&tx, &mut card, previous.map(|(_, at)| at), |_| Ok(()))?;
-        debug_assert!(rearmed.is_empty(), "nothing waits for the blocked work card");
+        let Some(card) = next else { return Ok(None) };
+        let card = OwnCard::write(row, &tx, card)?;
         tx.commit()?;
         Ok(Some(card))
     }
 
     /// Save the blocked work card the human closed, and put aside what it was about and nothing else.
-    pub fn dismiss_watchdog_card(&self, mut card: Card) -> anyhow::Result<Card> {
+    pub fn dismiss_watchdog_card(&self, card: Card) -> anyhow::Result<Card> {
         let mut conn = self.conn.lock();
         let tx = conn.transaction()?;
-        let revision = card.updated_at;
-        let rearmed = Self::write_card(&tx, &mut card, Some(revision), |_| Ok(()))?;
-        debug_assert!(rearmed.is_empty(), "nothing waits for the blocked work card");
+        let card = OwnCard::write(Some((card.id, card.updated_at)), &tx, card)?;
         Self::dismiss_blocked_on(&tx, &card.covered_events, now_ms())?;
         tx.commit()?;
         Ok(card)

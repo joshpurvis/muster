@@ -106,10 +106,23 @@ pub const AGENTS_MAY_APPROVE: bool = false;
 
 // ----- agents (PLAN.md §10) -----
 
-/// Max hop of an agent message: a message from the human or a trigger is hop 0, a message an agent
-/// sends while handling a hop-N message is hop N+1. Deeper chains are refused, a lead agent's
-/// messages included (`agents::sending_prov` keeps the hop).
-pub const MAX_AGENT_HOPS: u32 = 8;
+/// Max hop (`max_agent_hops`) on work the human started, and on scheduled work a lead agent passed
+/// on: 12 round trips between a lead and a worker.
+pub const MAX_AGENT_HOPS_HUMAN: u32 = 24;
+/// Max hop on any other work nobody is watching: a schedule's, a trigger's or an add-on's.
+pub const MAX_AGENT_HOPS_UNATTENDED: u32 = 8;
+
+/// Max hop of an agent message on work of `origin`: a message from the human or a trigger is hop 0,
+/// a message an agent sends while handling a hop-N message is hop N+1. Deeper chains are refused, a
+/// lead agent's messages included (`agents::sending_prov` keeps the hop). A stricter origin never
+/// allows more: where chains meet, the stricter origin's limit is the one that counts.
+pub const fn max_agent_hops(origin: Origin) -> u32 {
+    match origin {
+        Origin::Human | Origin::Lead => MAX_AGENT_HOPS_HUMAN,
+        Origin::Schedule | Origin::Webhook | Origin::Addon(_) => MAX_AGENT_HOPS_UNATTENDED,
+    }
+}
+
 /// New messages per agent per rolling 24 hours, from any origin. Answers to its own messages are exempt.
 pub const AGENT_DAILY_PROMPT_CAP: usize = 200;
 pub const AGENT_CAP_WINDOW_MS: i64 = 24 * 60 * 60 * 1000;
@@ -122,13 +135,52 @@ pub const UNATTENDED_DAILY_CAP_DEFAULT: u32 = 24;
 const DAY_CAP: &str = "messages in the last 24 hours";
 const AGENT_ORIGIN: &str = "messages, and this one is origin=";
 const CLAUDE_ORIGIN: &str = "and Claude agents only take work the human started";
-const TOO_DEEP: &str = "agent message chain too deep";
+pub(crate) const TOO_DEEP: &str = "agent message chain too deep";
 
 /// Does `why`, the error of a tool call, say that a messaging limit refused it: the daily or
 /// unattended cap, where the work started, the hop limit, the Antigravity switch, or a lead agent's
 /// passed-on work sent to wait for a later turn?
 pub fn messaging_refusal(why: &str) -> bool {
     [DAY_CAP, AGENT_ORIGIN, CLAUDE_ORIGIN, TOO_DEEP, crate::agy_switch::REFUSAL, crate::quiet::LEAD_CANT_WAIT].iter().any(|s| why.contains(s))
+}
+
+/// The start of every refusal at the hop limit.
+pub fn too_deep(origin: Origin, hop: u32) -> String {
+    format!("{TOO_DEEP}: this would be hop {hop} and the maximum is {} for origin={}.", max_agent_hops(origin), origin.as_str())
+}
+
+/// Does `why` say that the hop limit was in the way (`too_deep`)?
+pub fn hop_refusal(why: &str) -> bool {
+    why.contains(TOO_DEEP)
+}
+
+/// The origin and the hop that `why`, a refusal with `too_deep`, names. A tool's error and a late
+/// reply's note are plain text, so this is where the route is read back.
+pub fn refused_hop(why: &str) -> Option<(Origin, u32)> {
+    let rest = why.split_once(TOO_DEEP)?.1.strip_prefix(": this would be hop ")?;
+    let (hop, rest) = rest.split_once(' ')?;
+    let origin = rest.split_once(" for origin=")?.1.split('.').next()?;
+    Some((Origin::parse(origin)?, hop.parse().ok()?))
+}
+
+/// What the sender is told when `who` (in session `session`) gets its message on the last hop:
+/// the message goes, but nothing `who` sends from there can come back. None below the limit. `lead`:
+/// `who` is a lead agent, whose answer to scheduled work goes on as `lead` (`Origin::lifted`).
+pub fn dead_end_warning(who: &str, session: Option<SessionId>, route: crate::agents::Route, lead: bool) -> Option<String> {
+    let back = if lead { route.origin.lifted() } else { route.origin };
+    let (hop, next) = (route.hop, route.hop.saturating_add(1));
+    if next <= max_agent_hops(back) {
+        return None;
+    }
+    let (origin, max) = (route.origin.as_str(), max_agent_hops(route.origin));
+    let id = session.map(|s| format!("(session_id={s})")).unwrap_or_default();
+    Some(format!(
+        "{who} gets this at the maximum hop limit (hop {hop} of {max} for origin={origin}) and cannot message back from it: \
+         a message it sends or a session it starts there would be hop {next}, which is refused, and a reply from it \
+         can only wait as a quiet note that wakes nobody. Don't end your turn to wait for it. \
+         Use wait_for_state{id}, then get_recent_output{id} to read what it did, or ask the human to continue \
+         (the human's next message starts at hop 0)."
+    ))
 }
 
 /// Why an unattended message was refused at the unattended cap.
@@ -154,7 +206,7 @@ pub fn check_agent_delivery(agent: &str, accepts: &[Origin], origin: Origin, hop
             origin.as_str()
         ));
     }
-    check_hop(hop, sender)?;
+    check_hop(origin, hop, sender)?;
     if recent.count >= AGENT_DAILY_PROMPT_CAP {
         return Err(daily_cap_refusal(agent, recent));
     }
@@ -193,11 +245,12 @@ pub fn check_claude_origin(kind: SessionKind, origin: Origin) -> Result<(), Stri
 /// The hop limit for what reaches a session without an agent's accept list (a spawned session's
 /// start, `send_message`, keys, a reply typed into a session): a turn there may not start deeper
 /// than an agent message could.
-pub fn check_hop(hop: u32, sender: Option<&str>) -> Result<(), String> {
-    if hop > MAX_AGENT_HOPS {
+pub fn check_hop(origin: Origin, hop: u32, sender: Option<&str>) -> Result<(), String> {
+    if hop > max_agent_hops(origin) {
         let sender = sender.unwrap_or("whoever sent the message you're handling");
         return Err(format!(
-            "{TOO_DEEP}: this would be hop {hop} and the maximum is {MAX_AGENT_HOPS}. Put your answer in this turn's final message for {sender}: a waiting ask_agent gets it, and a Claude sender can get it as a quiet note after tell_agent(wake=true). For others, use note_append on a shared note or ask the human with post_to_channel (the human's next message starts at hop 0)."
+            "{} Put your answer in this turn's final message for {sender}: a waiting ask_agent gets it, and a Claude sender can get it as a quiet note after tell_agent(wake=true). For others, use note_append on a shared note or ask the human with post_to_channel (the human's next message starts at hop 0).",
+            too_deep(origin, hop)
         ));
     }
     Ok(())
@@ -206,7 +259,7 @@ pub fn check_hop(hop: u32, sender: Option<&str>) -> Result<(), String> {
 /// `check_claude_origin` and `check_hop` for a route into a session.
 pub fn check_session_route(kind: SessionKind, origin: Origin, hop: u32, sender: Option<&str>) -> Result<(), String> {
     check_claude_origin(kind, origin)?;
-    check_hop(hop, sender)
+    check_hop(origin, hop, sender)
 }
 
 /// Number of ancestors of `id` (0 for a human-started session). Cycle-safe.
@@ -646,16 +699,67 @@ mod tests {
     }
 
     #[test]
-    fn agent_hop_limit_and_daily_cap() {
+    fn each_origin_has_its_own_hop_limit() {
+        let addon = Origin::parse("addon:counter").unwrap();
+        for (origin, max) in [(Origin::Human, 24), (Origin::Lead, 24), (Origin::Schedule, 8), (Origin::Webhook, 8), (addon, 8)] {
+            assert_eq!(max_agent_hops(origin), max);
+            let accepts = [origin.accepted_as()];
+            // A plain Codex session takes every origin, so only the hop decides.
+            let checks = |hop| [
+                check_hop(origin, hop, Some("baker")),
+                check_agent_delivery("a", &accepts, origin, hop, Default::default(), Some("baker")),
+                check_session_route(SessionKind::Codex, origin, hop, Some("baker")),
+            ];
+            for hop in [0, max - 1, max] {
+                assert!(checks(hop).iter().all(Result::is_ok), "{origin:?} hop {hop}");
+            }
+            for hop in [max + 1, max + 7] {
+                for e in checks(hop) {
+                    let e = e.unwrap_err();
+                    let limit = format!("this would be hop {hop} and the maximum is {max} for origin={}.", origin.as_str());
+                    assert!(e.contains(&limit) && e.contains("final message for baker"), "{e}");
+                    // The ledger reads the route back from the text, whatever a tool puts before it.
+                    assert!(hop_refusal(&e) && messaging_refusal(&e));
+                    assert_eq!(refused_hop(&format!("could not deliver to agent baker: {e}")), Some((origin, hop)));
+                }
+            }
+        }
+        // A plain Claude session takes the human's work, and what a lead passes on, just as deep.
+        for origin in [Origin::Human, Origin::Lead] {
+            assert!(check_session_route(SessionKind::Claude, origin, 24, None).is_ok());
+            assert!(hop_refusal(&check_session_route(SessionKind::Claude, origin, 25, None).unwrap_err()));
+        }
+        for other in ["queue is full", TOO_DEEP, "agent message chain too deep: this would be hop x and the maximum is 8 for origin=human."] {
+            assert_eq!(refused_hop(other), None);
+        }
+        // The stricter origin of a mixed chain decides, so it must never allow more.
+        let order = [Origin::Human, Origin::Lead, Origin::Schedule, Origin::Webhook, addon];
+        assert!(order.windows(2).all(|w| w[0] < w[1] && max_agent_hops(w[0]) >= max_agent_hops(w[1])));
+    }
+
+    #[test]
+    fn only_a_message_on_the_last_hop_is_a_dead_end() {
+        let warn = |origin, hop, lead| dead_end_warning("baker", Some(5), crate::agents::Route { origin, hop, reply_to: None }, lead);
+        for (origin, max) in [(Origin::Human, 24), (Origin::Lead, 24), (Origin::Schedule, 8), (Origin::Webhook, 8)] {
+            for hop in 0..max { assert_eq!(warn(origin, hop, false), None, "{origin:?} hop {hop}"); }
+            let w = warn(origin, max, false).unwrap();
+            for part in ["baker gets this".into(), format!("hop {max} of {max} for origin={}", origin.as_str()), format!("would be hop {}", max + 1),
+                "wait_for_state(session_id=5)".into(), "get_recent_output(session_id=5)".into(), "ask the human".into()] {
+                assert!(w.contains(&part), "{part}: {w}");
+            }
+        }
+        // A lead agent sends scheduled work on as `lead`, so it can answer from there. Nobody lifts
+        // a trigger's work.
+        assert_eq!(warn(Origin::Schedule, 8, true), None);
+        assert!(warn(Origin::Webhook, 8, true).is_some() && warn(Origin::Human, 24, true).is_some());
+        // No session yet: the tools are named without one.
+        let route = crate::agents::Route { origin: Origin::Human, hop: 24, reply_to: None };
+        assert!(dead_end_warning("baker", None, route, false).unwrap().contains("Use wait_for_state, then get_recent_output to"));
+    }
+
+    #[test]
+    fn agent_daily_cap() {
         let all = [Origin::Human];
-        // Eight hops pass, the ninth is refused.
-        assert_eq!(MAX_AGENT_HOPS, 8);
-        assert!(check_agent_delivery("a", &all, Origin::Human, 8, Default::default(), None).is_ok());
-        let e = check_agent_delivery("a", &all, Origin::Human, 9, Default::default(), None).unwrap_err();
-        assert!(e.contains("hop 9") && e.contains("maximum is 8"), "{e}");
-        assert!(check_agent_delivery("a", &all, Origin::Human, MAX_AGENT_HOPS, Default::default(), None).is_ok());
-        let e = check_agent_delivery("a", &all, Origin::Human, MAX_AGENT_HOPS + 1, Default::default(), None).unwrap_err();
-        assert!(e.contains("too deep"), "{e}");
         assert!(check_agent_delivery("a", &all, Origin::Human, 0, crate::store::DailyUsage { count: AGENT_DAILY_PROMPT_CAP - 1, oldest: 1_800_000_012_345 }, None).is_ok());
         let e = check_agent_delivery("a", &all, Origin::Human, 0, crate::store::DailyUsage { count: AGENT_DAILY_PROMPT_CAP, oldest: 1_800_000_012_345 }, None).unwrap_err();
         let cutoff = jiff::Timestamp::from_millisecond(1_800_086_412_345).unwrap().to_zoned(jiff::tz::TimeZone::system());

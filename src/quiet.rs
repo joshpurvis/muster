@@ -42,6 +42,7 @@ use serde_json::{Value, json};
 
 use crate::agents::{AgentMessage, Origin, Prov, Route};
 use crate::hub::Hub;
+use crate::mcp::guard::max_agent_hops;
 use crate::model::*;
 
 /// The longest quiet message, in characters and lines: one always fits Claude Code's limit for
@@ -106,13 +107,17 @@ pub enum Carrier {
 }
 
 impl Carrier {
-    pub fn guard_hop(self, hop: u32) -> u32 {
-        if self != Self::Message && end_of_chain(hop) { hop - 1 } else { hop }
+    /// The hop the hop limit judges this carrier by.
+    pub fn guard_hop(self, origin: Origin, hop: u32) -> u32 {
+        if self == Self::Message { hop } else { hop.min(max_agent_hops(origin)) }
     }
 }
 
-pub fn end_of_chain(hop: u32) -> bool {
-    hop == crate::mcp::guard::MAX_AGENT_HOPS + 1
+/// Is `hop` past the last one `origin` allows? Almost always by one. An answer keeps its question's
+/// hop but takes the stricter origin, so one to the human's question at hop 15, given in a scheduled
+/// turn, is further past the schedule's limit.
+pub fn end_of_chain(origin: Origin, hop: u32) -> bool {
+    hop > max_agent_hops(origin)
 }
 
 /// What a quiet message to an agent is kept with (`Store::insert_agent_message_capped_waiting`):
@@ -212,13 +217,13 @@ impl Shown {
         let base = prov.unwrap_or(Prov { origin: Origin::Human, hop: 0, msg_id: None });
         let mut next = base;
         for (origin, hop) in &self.routes {
-            if end_of_chain(*hop) { continue; }
+            if end_of_chain(*origin, *hop) { continue; }
             next.origin = next.origin.max(*origin);
             if !typed { next.hop = next.hop.max(*hop); }
         }
         match prov {
             Some(p) if p == next => prov,
-            None if self.routes.iter().all(|(_, hop)| end_of_chain(*hop)) => None,
+            None if self.routes.iter().all(|(origin, hop)| end_of_chain(*origin, *hop)) => None,
             _ => Some(next),
         }
     }
@@ -370,10 +375,10 @@ pub fn context(agent: &[AgentMessage], session: &[SessionQuiet], named: bool, no
         .collect();
     items.sort_by_key(|(at, _)| *at);
     let mut out = String::from(HEAD);
-    if named && agent.iter().any(|m| !end_of_chain(m.hop)) {
+    if named && agent.iter().any(|m| !end_of_chain(m.origin, m.hop)) {
         out.push_str(HEAD_REPLY);
     }
-    if agent.iter().any(|m| end_of_chain(m.hop)) || session.iter().any(|q| end_of_chain(q.hop)) {
+    if agent.iter().any(|m| end_of_chain(m.origin, m.hop)) || session.iter().any(|q| end_of_chain(q.origin, q.hop)) {
         out.push_str(" End-of-chain notes cannot be answered with reply.");
     }
     let empty = out.clone();
@@ -496,7 +501,7 @@ pub async fn take_run(hub: &Hub, id: SessionId, run: u64, msg: Option<i64>, widt
         hub.agents().offer_quiet(hub.store(), id, run, msg, arrival, width, after(now), now - REOFFER_MS, now, |turn, named, a, s| {
             let fits = |o: Origin, hop: u32| match turn {
                 None => o == Origin::Human,
-                Some(t) => (hop <= t.hop || end_of_chain(hop)) && (o == Origin::Human || (o == t.origin && (!bills || cleared == Some(o)))),
+                Some(t) => (hop <= t.hop || end_of_chain(o, hop)) && (o == Origin::Human || (o == t.origin && (!bills || cleared == Some(o)))),
             };
             let a: Vec<AgentMessage> = a.iter()
                 .filter(|m| fits(m.origin, m.hop) && named.is_none_or(|ag| ag.accepts_origins.contains(&m.origin.accepted_as())))
@@ -617,7 +622,7 @@ pub(crate) fn send_session_carrier(hub: &Hub, to: &SessionInfo, from: String, fr
     crate::agy_switch::check(hub, to.kind).map_err(|e| anyhow::anyhow!(e))?;
     check_receiver(to.kind, &format!("session {}", to.id)).map_err(|e| anyhow::anyhow!(e))?;
     check_quiet_origin(route.origin).map_err(|e| anyhow::anyhow!(e))?;
-    crate::mcp::guard::check_hop(carrier.guard_hop(route.hop), hub.store().hop_sender(route).as_deref())
+    crate::mcp::guard::check_hop(route.origin, carrier.guard_hop(route.origin, route.hop), hub.store().hop_sender(route).as_deref())
         .map_err(anyhow::Error::msg)?;
     crate::mcp::guard::check_claude_origin(to.kind, route.origin).map_err(|e| anyhow::anyhow!(e))?;
     check_message(&text, carrier != Carrier::Message).map_err(|e| anyhow::anyhow!(e))?;
@@ -1314,7 +1319,7 @@ mod tests {
         // The origin rule and hop limit, whoever calls (`quiet` checks them itself).
         let e = agents::quiet(&hub, out_on(&beta, "x", Origin::Schedule, 1)).await.unwrap_err().to_string();
         assert!(e.contains("accepts only human"), "{e}");
-        let e = agents::quiet(&hub, out(&beta, "x", crate::mcp::guard::MAX_AGENT_HOPS + 1)).await.unwrap_err().to_string();
+        let e = agents::quiet(&hub, out(&beta, "x", crate::mcp::guard::MAX_AGENT_HOPS_HUMAN + 1)).await.unwrap_err().to_string();
         assert!(e.contains("too deep"), "{e}");
         let refused = hub.store().agent_messages(None, None, 50).unwrap().into_iter().filter(|m| m.refused.is_some()).count();
         assert_eq!(refused, 4);
@@ -1322,6 +1327,55 @@ mod tests {
         // Expired ones stop counting: a week later there is room again.
         hub.store().expire_quiet(now_ms() + 1, now_ms(), now_ms()).unwrap();
         assert!(agents::quiet(&hub, out(&beta, "room again", 0)).await.is_ok());
+    }
+
+    /// Each origin's chain ends one past its own limit, in the rules here and in the database.
+    #[tokio::test]
+    async fn each_origins_chain_ends_at_its_own_hop() {
+        use crate::mcp::guard::max_agent_hops;
+        let (hub, _, beta, _) = hub();
+        let mut waking = Vec::new();
+        for (origin, max) in [(Origin::Human, 24), (Origin::Lead, 24), (Origin::Schedule, 8), (Origin::Webhook, 8), (Origin::parse("addon:counter").unwrap(), 8)] {
+            assert_eq!(max_agent_hops(origin), max);
+            assert!(!end_of_chain(origin, max) && end_of_chain(origin, max + 1));
+            for (hop, judged) in [(0, 0), (max, max), (max + 1, max), (max + 9, max)] {
+                assert_eq!(Carrier::Reply(1).guard_hop(origin, hop), judged);
+                assert_eq!(Carrier::Final(1).guard_hop(origin, hop), judged);
+                assert_eq!(Carrier::Message.guard_hop(origin, hop), hop);
+            }
+            let parent = hub.store().insert_agent_message(&agents::message_record(&beta, "alpha", Some(1), Route { origin, hop: 1, reply_to: None }, "Status?")).unwrap();
+            for hop in [1, max, max + 1] {
+                let route = Route { origin, hop, reply_to: Some(parent) };
+                let mut m = agents::message_record(&beta, "alpha", Some(1), route, "kept");
+                m.quiet = true;
+                let keep = Keep { carrier: Carrier::Message, after: 0, max: WAITING_MAX, width: 0 };
+                let id = hub.store().insert_agent_message_capped_waiting(&m, 0, 200, None, Some(&keep)).unwrap().unwrap();
+                // A switch hands over only what may still start a turn.
+                if hop <= max { waking.push(id); }
+                assert_eq!(hub.store().hop_sender(route), (hop > max).then(|| "alpha".to_string()));
+            }
+        }
+        let waiting = hub.store().waiting_quiet_for_agent(beta.id, 0).unwrap();
+        assert_eq!(waiting.iter().map(|m| m.id).collect::<Vec<_>>(), waking);
+    }
+
+    /// The answer to a scheduled question at that origin's last hop still arrives, as a note.
+    #[tokio::test]
+    async fn a_scheduled_answer_past_hop_eight_is_an_end_of_chain_note() {
+        let (hub, alpha, beta, _) = hub();
+        let upd: agents::AgentUpdate = serde_json::from_value(json!({"name": "alpha", "accepts": ["human", "schedule"]})).unwrap();
+        agents::update_switch(&hub, upd, false).unwrap();
+        // The human's question at hop 15 is further past the schedule's limit when a scheduled turn answers it.
+        for (asked, hop, now) in [(Origin::Schedule, 8, None), (Origin::Human, 15, Some(Prov { origin: Origin::Schedule, hop: 0, msg_id: None }))] {
+            hub.agents().set_prov(2, now).unwrap();
+            let id = hub.store().insert_agent_message(&agents::message_record(&beta, "alpha", Some(1), Route { origin: asked, hop, reply_to: None }, "Status?")).unwrap();
+            hub.store().set_agent_message_delivered(id, now_ms() - 60_000).unwrap();
+            let v = crate::agent_reply::reply(&hub, 2, id, "done".into(), true).await.unwrap();
+            assert_eq!((v["status"].as_str(), v["origin"].as_str(), v["hop"].as_u64()), (Some("delivered"), Some("schedule"), Some(hop as u64 + 1)), "{v}");
+            assert!(v["note"].as_str().unwrap().contains("end-of-chain note"), "{v}");
+        }
+        assert_eq!(hub.store().quiet_count_agent(alpha.id, 0).unwrap(), 2);
+        assert!(hub.store().waiting_quiet_for_agent(alpha.id, 0).unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -1421,7 +1475,7 @@ mod tests {
         let (hub, ..) = hub();
         hub.set_state_for_test(3, AgentState::Idle);
         let to = hub.session(3).unwrap();
-        let deep = Route { origin: Origin::Human, hop: crate::mcp::guard::MAX_AGENT_HOPS + 1, reply_to: None };
+        let deep = Route { origin: Origin::Human, hop: crate::mcp::guard::MAX_AGENT_HOPS_HUMAN + 1, reply_to: None };
         let e = send_session(&hub, &to, "beta".into(), Some(2), deep, "late".into(), None, None).unwrap_err();
         assert!(e.to_string().contains("too deep"), "{e}");
         let sched = Route { origin: Origin::Schedule, hop: 1, reply_to: None };
@@ -1537,7 +1591,7 @@ mod tests {
         // At the hop limit the chain ends, quietly too.
         let upd: agents::AgentUpdate = serde_json::from_value(json!({"name": "alpha", "accepts": ["human"]})).unwrap();
         agents::update_switch(&hub, upd, false).unwrap();
-        let v = crate::agent_reply::reply(&hub, 2, ask(crate::mcp::guard::MAX_AGENT_HOPS), "deep".into(), false).await.unwrap();
+        let v = crate::agent_reply::reply(&hub, 2, ask(crate::mcp::guard::MAX_AGENT_HOPS_HUMAN), "deep".into(), false).await.unwrap();
         assert_eq!(v["status"], "delivered", "{v}");
         assert!(v["note"].as_str().unwrap().contains("delivered as an end-of-chain note"), "{v}");
         let note = v["delivered_as"].as_i64().unwrap();

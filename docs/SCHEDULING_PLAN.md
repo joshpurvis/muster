@@ -67,7 +67,7 @@ Choices made while building it:
 - A trigger URL is `POST /api/trigger/<name>` with a Bearer secret (64 hex), loopback only; the
   secret never appears in `schedule.list` (only `trigger.secret`, the human's).
 - "Then…" steps: a success step and a failure step per level (failure may just notify), nested up
-  to 8 levels in the API (4 at first: the hop limit) (the UI and CLI offer one level). Each is a run of kind `chain` one hop
+  to 8 levels in the API (4 at first: the hop limit of scheduled and triggered work) (the UI and CLI offer one level). Each is a run of kind `chain` one hop
   further, so the hop limit (8) bounds chains. Steps don't count toward the schedule's daily cap or
   floor and don't hold back its next run.
 - Spend is read from OpenRouter's `GET /api/v1/key` (`usage_daily` for the overall cap; per agent,
@@ -214,7 +214,7 @@ The "Today" section below describes the code before Phase 1.
 ## Today (before Phase 1)
 
 - **No triggers.** Nothing in the daemon fires on time or on events. Schedules and webhooks are listed as deferred in PLAN.md §10.
-- **The policy exists.** There are three origins: human, schedule and webhook. Each agent has a list of the origins it accepts. Claude agents default to human only, Codex agents to all three. The New/Edit agent dialog shows an amber warning when you tick Schedule or Webhook on a Claude agent. Chains stop after 8 hops (4 at first), and each agent takes at most 200 new messages per rolling 24 hours. Answers to its own messages are exempt from the daily cap and still follow the hop limit. Both limits cover every origin, the human's included.
+- **The policy exists.** There are three origins: human, schedule and webhook. Each agent has a list of the origins it accepts. Claude agents default to human only, Codex agents to all three. The New/Edit agent dialog shows an amber warning when you tick Schedule or Webhook on a Claude agent. Chains stop after 8 hops (4 at first; since then 24 on the human's work and what a lead agent passes on), and each agent takes at most 200 new messages per rolling 24 hours. Answers to its own messages are exempt from the daily cap and still follow the hop limit. Both limits cover every origin, the human's included.
 - **The plumbing is there.** The daemon's internal "ask an agent" call already takes an origin, delivers through the same queue as everything else, and waits for the reply. Each message is stored with its text, origin, hop, reply and any refusal reason, so the agents panel's message log is already a history of runs.
 - **An outcome is already detected.** A finished ask ends in one of these: replied; blocked (stopped on an approval prompt, a question or an error); no reply; agent ended; timed out.
 - **Alerts are thin.** Desktop notifications fire only when a session needs you, and there are in-app notices. Phone push is planned (Android phase 2) but not built.
@@ -343,7 +343,7 @@ they can't waste usage.
 | Run outcome (replied/blocked/no reply/ended/waiting) | src/agents.rs:656, src/agents.rs:670 |
 | Autostart at daemon start | src/agents.rs:1404, src/main.rs:1093 |
 | Background worker / PR reviewer templates | src/agents.rs:1871, src/agents.rs:1884 |
-| Hop limit 8, daily cap of 200 new messages | src/mcp/guard.rs:112, src/mcp/guard.rs:114 |
+| Hop limit (8 on scheduled and triggered work, 24 on the human's and a lead's), daily cap of 200 new messages | `guard::max_agent_hops`, `guard::AGENT_DAILY_PROMPT_CAP` in src/mcp/guard.rs |
 | Origin refusal text; Claude non-agent rule | src/mcp/guard.rs:121, src/mcp/guard.rs:144 |
 | Stored message history (text, reply, refused) | src/agents.rs:123, src/store.rs:266 |
 | Amber warning for Claude + Schedule | docs/UI.md:400 |

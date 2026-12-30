@@ -3,6 +3,7 @@
 use super::*;
 use crate::blocked::{Actor, Details, Event, GUARD_LOG, Kind, LogMark, New, PAIR_MS, Pass, Place, Success, WINDOW_MS};
 use crate::cards::{self, Card};
+use crate::mcp::guard::TOO_DEEP;
 use std::collections::{HashMap, hash_map::Entry};
 
 /// The most open rows of one kind for one agent, tool and target (`make_room`).
@@ -182,6 +183,15 @@ impl Store {
         Ok(id)
     }
 
+    /// Has the hop limit stopped the same call as `e`, for the same receiver, since `since`, and is
+    /// that still open?
+    pub fn hop_refused_since(&self, e: &New, since: i64) -> anyhow::Result<bool> {
+        Ok(self.conn.lock().prepare(&format!("SELECT 1 FROM blocked_events WHERE resolved_at IS NULL AND dismissed_at IS NULL
+            AND kind='mcp_refused' AND instr(reason, ?1) > 0 AND created_at >= ?2 AND tool=?3
+            AND lower(coalesce(target, ''))=lower(coalesce(?4, '')) AND {}", mine("?5", "?6", "'[]'")))?
+            .exists(params![TOO_DEEP, since, e.tool, e.target, e.actor.agent_id, e.actor.session_id])?)
+    }
+
     /// `who` got through with `tool`: settle what stopped it there before. A messaging limit is
     /// about one receiver, so only the same `target` settles its refusals. `kinds`: which to settle.
     /// `log`: where the guard log ended then. It is kept, so that a line from before the success
@@ -333,26 +343,25 @@ impl Store {
 
     /// Bring the one card about blocked work in line with the ledger: open it, change it in place,
     /// or withdraw it once everything on it is settled. Works from what is stored, so it can run at
-    /// any time. `bounce_ms`: how long a returned card can wait before it joins. None: nothing
-    /// joins, the card only lets go of what is settled. Returns the card if it changed.
+    /// any time. `bounce_ms`: how long a returned card can wait before it joins. None: only what the
+    /// hop limit stopped joins, and the card lets go of what is settled. Returns the card if it changed.
     pub fn refresh_watchdog_card(&self, now: i64, bounce_ms: Option<i64>) -> anyhow::Result<Option<Card>> {
         let mut conn = self.conn.lock();
         let tx = conn.transaction()?;
         let OwnCard { open, was_open, row } = OwnCard::read(&tx, cards::WATCHDOG_KEY)?;
-        if open.is_none() && bounce_ms.is_none() {
-            return Ok(None);
-        }
         let covered = open.as_ref().map(|c| c.covered_events.clone()).unwrap_or_default();
         let mut events = read(&tx, "resolved_at IS NULL AND dismissed_at IS NULL AND (kind='card_bounced'
-            OR (kind='guard_denied' AND (created_at >= ?1 OR id IN (SELECT value FROM json_each(?2))))) ORDER BY id",
-            params![now.saturating_sub(WINDOW_MS), serde_json::to_string(&covered)?])?;
+            OR ((kind='guard_denied' OR (kind='mcp_refused' AND instr(reason, ?3) > 0))
+                AND (created_at >= ?1 OR id IN (SELECT value FROM json_each(?2))))) ORDER BY id",
+            params![now.saturating_sub(WINDOW_MS), serde_json::to_string(&covered)?, TOO_DEEP])?;
         if bounce_ms.is_none() {
-            events.retain(|e| covered.contains(&e.id));
+            events.retain(|e| covered.contains(&e.id) || e.hop_limit());
         }
         let rollup = crate::blocked::rollup(events, &covered, now, bounce_ms.unwrap_or(i64::MAX));
         let next = match rollup {
             Some(rollup) => cards::watchdog_card(open, rollup, now)?,
-            None if was_open => Some(cards::withdraw_watchdog(open, now)?),
+            // A card that doesn't read waits for the full check, which knows all that is open.
+            None if open.is_some() || (was_open && bounce_ms.is_some()) => Some(cards::withdraw_watchdog(open, now)?),
             None => None,
         };
         let Some(card) = next else { return Ok(None) };

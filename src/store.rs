@@ -2832,17 +2832,20 @@ impl Store {
     /// Agent `agent`'s quiet messages still waiting (never shown, expired or refused) whose send
     /// was checked against a permission mode at least `width` wide (`quiet::width`), oldest
     /// first: what a switch to Antigravity or Codex may hand over as waking messages. A final-message
-    /// carrier and an end-of-chain note must never start a turn.
+    /// carrier and an end-of-chain note (each origin has its own last hop) must never start a turn.
     pub fn waiting_quiet_for_agent(&self, agent: i64, width: i64) -> anyhow::Result<Vec<crate::agents::AgentMessage>> {
+        use crate::{agents::Origin, mcp::guard::max_agent_hops};
         let conn = self.conn.lock();
         let mut st = conn.prepare(&format!(
             "{AGENT_MESSAGE_SELECT} WHERE m.to_agent = ?1 AND m.quiet = 1 AND m.shown_at IS NULL
              AND m.expired_at IS NULL AND m.refused IS NULL AND m.width >= ?2
-             AND m.hop <= ?3 AND NOT EXISTS (SELECT 1 FROM agent_messages question
+             AND m.hop <= CASE WHEN m.origin IN (?3, ?4) THEN ?5 ELSE ?6 END AND NOT EXISTS (SELECT 1 FROM agent_messages question
                 WHERE question.id=m.reply_to AND json_extract(question.final_delivery, '$.agent.msg')=m.id)
              ORDER BY m.id"
         ))?;
-        let rows = st.query_map(params![agent, width, crate::mcp::guard::MAX_AGENT_HOPS], Self::row_agent_message)?;
+        let rows = st.query_map(params![
+            agent, width, Origin::Human.as_str(), Origin::Lead.as_str(), max_agent_hops(Origin::Human), max_agent_hops(Origin::Schedule)
+        ], Self::row_agent_message)?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
@@ -3420,7 +3423,7 @@ impl Store {
 
     /// The sender of the parent message, looked up only for a hop-limit refusal.
     pub fn hop_sender(&self, route: crate::agents::Route) -> Option<String> {
-        if route.hop <= crate::mcp::guard::MAX_AGENT_HOPS { return None; }
+        if route.hop <= crate::mcp::guard::max_agent_hops(route.origin) { return None; }
         let id = route.reply_to?;
         self.conn.lock().query_row("SELECT from_label FROM agent_messages WHERE id = ?1", [id], |row| row.get(0)).ok()
     }

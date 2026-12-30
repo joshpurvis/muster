@@ -3560,8 +3560,8 @@ mod tests {
         let e = call(&hub, "session.input", json!({"id": 2, "data": "x", "from_session": 3})).await.unwrap_err();
         assert!(e.contains("origin=lead") && e.contains("keys typed into a Claude session"), "{e}");
         // At the hop limit, no deeper start.
-        hub.agents().set_prov(2, Some(Prov { origin: Origin::Schedule, hop: crate::mcp::guard::MAX_AGENT_HOPS, msg_id: None })).unwrap();
-        assert!(spawn_prov(&hub, Some(2), Some(SessionKind::Claude)).err().is_some_and(|e| e.0.contains("hop 9")));
+        hub.agents().set_prov(2, Some(Prov { origin: Origin::Schedule, hop: crate::mcp::guard::MAX_AGENT_HOPS_HUMAN, msg_id: None })).unwrap();
+        assert!(spawn_prov(&hub, Some(2), Some(SessionKind::Claude)).err().is_some_and(|e| e.0.contains("hop 25")));
     }
 
     /// Every event of kind `kind` (`agent_upserted`, ...) received so far, as JSON.

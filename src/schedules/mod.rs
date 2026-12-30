@@ -171,7 +171,7 @@ pub enum GhEvent {
 
 /// The "Then…" steps of a schedule: what runs after a run (or a step) ends, on success (a
 /// reply) or on failure. Each step is one hop further down the same chain, so the hop limit
-/// (`guard::MAX_AGENT_HOPS`, 8) bounds chains.
+/// (`guard::max_agent_hops`, 8 for a schedule or a trigger) bounds chains.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Then {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1456,9 +1456,9 @@ pub struct StepInput {
 }
 
 /// Check "Then…" steps: each asks an agent that takes work of `origin` with a prompt (or, on
-/// failure, notifies), at most `MAX_AGENT_HOPS` levels deep (each level is one hop further).
+/// failure, notifies), at most `max_agent_hops` levels deep (each level is one hop further).
 fn resolve_then(hub: &Hub, t: &ThenInput, origin: Origin, depth: u32) -> anyhow::Result<Option<Then>> {
-    let max = crate::mcp::guard::MAX_AGENT_HOPS;
+    let max = crate::mcp::guard::max_agent_hops(origin);
     ensure!(depth <= max, "a chain is at most {max} steps deep (each step is one hop, and messages stop after {max} hops)");
     let step = |s: &StepInput, failure: bool| -> anyhow::Result<Option<Step>> {
         if s.notify {

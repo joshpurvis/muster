@@ -314,33 +314,27 @@ async fn a_late_reply_is_logged_and_cannot_change_a_visible_card() {
 }
 
 #[tokio::test]
-async fn hop_nine_card_is_written_at_hop_eight() {
-    let f = Fx::new();
-    f.hub
-        .agents
-        .set_prov(
-            2,
-            Some(agents::Prov {
-                origin: agents::Origin::Human,
-                hop: 8,
-                msg_id: None,
-            }),
-        )
-        .unwrap();
-    f.post();
-    f.write(CARD).await;
-    assert_eq!((f.q().hop, f.rows(f.writer)[0].hop), (9, 8));
-    assert!(f.q().rewrite.asked_as.is_some());
+async fn a_card_past_the_hop_limit_is_written_at_the_last_hop() {
+    for (origin, max) in [(agents::Origin::Human, 24), (agents::Origin::Lead, 24), (agents::Origin::Schedule, 8)] {
+        let f = Fx::new();
+        f.hub.agents.update(f.hub.store(), f.writer, |a| a.accepts_origins.push(agents::Origin::Schedule)).unwrap();
+        f.hub.agents.set_prov(2, Some(agents::Prov { origin, hop: max, msg_id: None })).unwrap();
+        f.post();
+        f.write(CARD).await;
+        let job = &f.rows(f.writer)[0];
+        assert_eq!((f.q().hop, job.origin, job.hop), (max + 1, origin, max));
+        assert!(f.q().rewrite.asked_as.is_some());
+    }
 }
 
 #[tokio::test]
-async fn hop_nine_missing_reaches_the_asker_on_its_original_hop() {
+async fn a_card_returned_past_the_hop_limit_reaches_the_asker_on_its_original_hop() {
     let f = Fx::new();
-    f.hub.agents.set_prov(2, Some(agents::Prov { origin: agents::Origin::Human, hop: 8, msg_id: None })).unwrap();
+    f.hub.agents.set_prov(2, Some(agents::Prov { origin: agents::Origin::Human, hop: 24, msg_id: None })).unwrap();
     f.post();
     f.write("MISSING: Which orders are affected?").await;
     let rows = f.rows(f.asker);
-    assert_eq!((f.q().hop, rows[0].hop), (9, 8));
+    assert_eq!((f.q().hop, rows[0].hop), (25, 24));
     assert_eq!(rows[0].text.as_deref(), Some("Card-writer sent Q1 back: MISSING: Which orders are affected?"));
     assert!(f.hub.store.agent_message_delivered_at(rows[0].id).unwrap().is_some());
     assert_eq!(f.q().status, questions::Status::Withdrawn);

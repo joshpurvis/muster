@@ -31,7 +31,7 @@
 //! next hop. A typed human turn stays at its root when it reads quiet context. A hand-back
 //! keeps its route and counts ordinary notes it sees. End-of-chain notes never raise a route.
 //! An answer given later with the `reply` tool is src/agent_reply.rs.
-//! Delivery is refused when the agent doesn't accept the origin, past `guard::MAX_AGENT_HOPS`, or
+//! Delivery is refused when the agent doesn't accept the origin, past `guard::max_agent_hops`, or
 //! at the daily cap for new messages. Answers to this agent's own messages are exempt from
 //! the daily cap. The store rechecks the cap atomically with the insert.
 
@@ -349,10 +349,10 @@ pub fn is_lead(a: &Agent) -> bool {
 
 /// The provenance a session's messages and spawns start from: its own (`prov`), except that a lead
 /// agent's session (`lead`) handling scheduled work sends it on as `lead` (`Origin::lifted`),
-/// which accept lists take like the human's: its hop kept, so the chain still ends at
-/// `guard::MAX_AGENT_HOPS`. A trigger's or an add-on's work is never lifted. Reminders and
-/// schedules read the session's own provenance, and `lead` downstream, so neither a lead nor
-/// anything it reaches can make one from that work.
+/// which accept lists take like the human's and which has the human's hop limit
+/// (`guard::max_agent_hops`). Its hop is kept, so the chain still ends. A trigger's or an add-on's
+/// work is never lifted. Reminders and schedules read the session's own provenance, and `lead`
+/// downstream, so neither a lead nor anything it reaches can make one from that work.
 pub fn sending_prov(prov: Option<Prov>, lead: bool) -> Option<Prov> {
     match prov {
         Some(p) if lead => Some(Prov { origin: p.origin.lifted(), ..p }),
@@ -419,9 +419,14 @@ pub const LEAD_SECTION: &str = "\n## Lead agent\n\n\
      (`spawn_session`) and message other agents and sessions (`ask_agent`, `tell_agent`, \
      `send_message`, `reply`, with wake=true: a message that waits for a later turn is refused there). \
      They get your messages as origin=lead, which they take like the human's. \
-     Each message still counts one hop, and a chain ends after 8. Work a trigger started \
-     (origin=webhook) keeps the usual rules, and no scheduled work, yours or what it reaches, can set \
-     reminders or schedules.\n";
+     Each message still counts one hop, and a chain ends after 24 (after 8 if a trigger started it). \
+     Work a trigger started (origin=webhook) keeps the usual rules, and no scheduled work, yours or \
+     what it reaches, can set reminders or schedules.\n";
+
+/// The hop limits in `LEAD_SECTION`, and the one it named before each origin had its own
+/// (`update_lead_sentence`).
+const LEAD_HOPS: &str = "a chain ends after 24 (after 8 if a trigger started it).";
+const OLD_LEAD_HOPS: &str = "a chain ends after 8.";
 
 pub const MERGE_PR_SECTION: &str = "\n## Merge plumbing PRs\n\n\
      Only on human-origin turns may you use `merge_pr` for plumbing PRs without an active card. \
@@ -770,8 +775,20 @@ fn add_links_section(text: &str) -> String {
     }
 }
 
+/// A lead agent's older file names one hop limit for every origin. Replaced in the generated
+/// "## Lead agent" section only, as `update_answer_sentence` does.
+fn update_lead_sentence(text: &str) -> String {
+    if !text.contains("a persistent muster agent") {
+        return text.to_owned();
+    }
+    let Some(start) = text.rfind("\n## Lead agent\n").map(|i| i + 1) else { return text.to_owned() };
+    let end = text[start + 1..].find("\n## ").map_or(text.len(), |i| start + 1 + i);
+    let section = text[start..end].replacen(OLD_LEAD_HOPS, LEAD_HOPS, 1);
+    format!("{}{section}{}", &text[..start], &text[end..])
+}
+
 fn upgraded_persona(text: &str, kind: SessionKind) -> String {
-    let mut text = update_memory_sentence(&add_links_section(text));
+    let mut text = update_lead_sentence(&update_memory_sentence(&add_links_section(text)));
     if kind == SessionKind::Claude {
         text = add_quiet_sentence(&text);
     }
@@ -2507,7 +2524,11 @@ fn only_generated_changes(actual: &str, generated: &str, persona: &str, kind: Se
 }
 
 fn historical_section(heading: &str, body: &str, current: &str, kind: SessionKind) -> bool {
+    // Every version of the lead section named one hop limit, until each origin had its own.
+    let hops = body.replacen(OLD_LEAD_HOPS, LEAD_HOPS, 1);
+    let body = if heading == "Lead agent" { hops.as_str() } else { body };
     match heading {
+        "Lead agent" if body == current => true,
         "Memory" => OLD_MEMORY_INSTRUCTIONS.contains(&body),
         "Schedules" => kind != SessionKind::Antigravity && body == current.replace("Muster's sidebar", "the Agents panel"),
         "Links" => body == current.replace(" in your replies,", ",").replace(" in Muster's terminal", ""),
@@ -2521,8 +2542,8 @@ fn historical_section(heading: &str, body: &str, current: &str, kind: SessionKin
                     your turn. In a turn a reminder, a schedule or a trigger started, you can still start sessions \
                     (`spawn_session`) and message Claude agents and sessions (`ask_agent`, `tell_agent`, \
                     `send_message`, `reply`); they get your messages as origin=human. Each message still counts one \
-                    hop, and a chain ends after 8. Reminders and schedules keep their rule: none from a scheduled or \
-                    triggered turn."
+                    hop, and a chain ends after 24 (after 8 if a trigger started it). Reminders and schedules keep \
+                    their rule: none from a scheduled or triggered turn."
         }
         "Messages" => {
             // Migrations replaced the answer sentence independently of the quiet-message suffix.
@@ -4405,7 +4426,7 @@ pub(crate) async fn quiet_carrier(hub: &Hub, out: Outgoing, width: Option<i64>, 
     if let Err(why) = crate::quiet::check_receiver(a.kind, &a.name) {
         return Err(refuse(why));
     }
-    if !crate::quiet::end_of_chain(out.route.hop) && let Err(why) = crate::quiet::check_quiet_origin(out.route.origin) {
+    if !crate::quiet::end_of_chain(out.route.origin, out.route.hop) && let Err(why) = crate::quiet::check_quiet_origin(out.route.origin) {
         return Err(refuse(why));
     }
     // Give a generated answer header its own line of room in the quiet size limit.
@@ -4413,7 +4434,7 @@ pub(crate) async fn quiet_carrier(hub: &Hub, out: Outgoing, width: Option<i64>, 
     crate::quiet::check_message(&text, late).map_err(|e| anyhow::anyhow!(e))?;
     // The origin rule and hop limit of the waking path (`route`); the daily cap is counted below.
     if let Err(why) = guard::check_agent_delivery(
-        &a.name, &a.accepts_origins, out.route.origin, carrier.guard_hop(out.route.hop),
+        &a.name, &a.accepts_origins, out.route.origin, carrier.guard_hop(out.route.origin, out.route.hop),
         Default::default(), hub.store().hop_sender(out.route).as_deref(),
     ) {
         return Err(refuse(why));
@@ -5538,9 +5559,20 @@ mod tests {
             let preview = format!("{} Only on human-origin turns may you use `merge_pr` for plumbing PRs \
                 without an active card. Give the exact pushed commit, target branch and a short reason.", old.trim_end());
             assert!(only_generated_changes(&preview, &old, &a.persona, kind));
+            // A file from when one hop limit held for every origin is brought up to date, in the
+            // generated section alone, and still counts as Muster's own.
+            assert_eq!(LEAD_SECTION.matches(LEAD_HOPS).count(), 1);
+            let eight = old.replace(LEAD_HOPS, OLD_LEAD_HOPS);
+            assert!(eight != old && only_generated_changes(&eight, &old, &a.persona, kind));
+            assert_eq!(update_lead_sentence(&eight), old);
+            assert_eq!(update_lead_sentence(&old), old);
+            let quoted = eight.replacen("## Persona\n\n", &format!("## Persona\n\nIt says {OLD_LEAD_HOPS} "), 1);
+            assert_eq!(update_lead_sentence(&quoted), quoted.replace(&format!("one hop, and {OLD_LEAD_HOPS}"), &format!("one hop, and {LEAD_HOPS}")));
+            assert_eq!(update_lead_sentence(&base), base);
             a.merge_pr = true;
             let granted = persona_text_for(&a);
             assert_eq!(granted, format!("{old}{MERGE_PR_SECTION}"));
+            assert_eq!(update_lead_sentence(&granted.replace(LEAD_HOPS, OLD_LEAD_HOPS)), granted);
             assert!(only_generated_changes(&old, &granted, &a.persona, kind));
             assert!(only_generated_changes(&granted, &granted, &a.persona, kind));
             assert!(!only_generated_changes(&format!("{granted}Extra instructions"), &granted, &a.persona, kind));
@@ -5671,7 +5703,7 @@ mod tests {
         let stored = store.agent_message(id).unwrap().unwrap();
         assert_eq!((stored.origin, stored.hop), (origin, 0));
         let mut prov = route.prov(Some(id));
-        prov.hop = guard::MAX_AGENT_HOPS;
+        prov.hop = guard::MAX_AGENT_HOPS_UNATTENDED;
         assert!(super::route(&a, Some(prov), None, Default::default(), None).is_err());
     }
 
@@ -5839,8 +5871,11 @@ mod tests {
         assert!(route(&claude, None, Some(Origin::Schedule), Default::default(), None).is_err());
         assert_eq!(route(&codex, Some(sched), Some(Origin::Webhook), Default::default(), None).unwrap().hop, 0);
         // Hop limit and daily cap.
-        let deep = Prov { msg_id: None, origin: Origin::Human, hop: guard::MAX_AGENT_HOPS };
-        assert!(route(&claude, Some(deep), None, Default::default(), None).unwrap_err().contains("too deep"));
+        for (agent, origin, max) in [(&claude, Origin::Human, 24), (&claude, Origin::Lead, 24), (&codex, Origin::Schedule, 8), (&codex, Origin::Webhook, 8)] {
+            let at = |hop| route(agent, Some(Prov { msg_id: None, origin, hop }), None, Default::default(), None);
+            assert_eq!(at(max - 1).unwrap().hop, max, "{origin:?}");
+            assert!(at(max).unwrap_err().contains("too deep"), "{origin:?}");
+        }
         assert!(route(&claude, None, None, crate::store::DailyUsage { count: guard::AGENT_DAILY_PROMPT_CAP, oldest: 1 }, None).is_err());
     }
 

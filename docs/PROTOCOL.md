@@ -247,7 +247,7 @@ type LateAnswer = { text: string; at: number; from_session: number; origin: Orig
              status: "pending" | "delivering" | "returned" | "delivered" | "shown" | "refused" | "undelivered";
              note?: string /* how it went, in words */; msg?: number /* the message that carried it to an agent */;
              session?: number /* the session it was typed into (or, quiet, waits for) */;
-             quiet?: boolean /* sent with wake=false or delivered at hop 9 as an end-of-chain note */;
+             quiet?: boolean /* sent with wake=false or delivered past the hop limit as an end-of-chain note */;
              quiet_state?: QuietState /* sent quietly and kept for the asker (status "delivered"): where the
                                          carrying message stands now, whatever page of the log holds it */ };
 type QuietState = { state: "waiting" | "shown" | "expired" | "dropped";
@@ -963,7 +963,7 @@ type Then = { on_success: Step | null; on_failure: Step | null };
 
 | Method | Params | Result |
 |---|---|---|
-| `schedule.create` / `.update` | also `when: TriggerWhen`, `then: {on_success?: {agent, prompt}, on_failure?: {notify: true} \| {agent, prompt}} \| null` (steps may nest `then`, at most 8 levels: the hop limit) | `Schedule`. A trigger needs an agent that accepts `webhook` (a step's agent the schedule's origin); `daily_cap` defaults to 10 for a trigger. A URL trigger gets a secret. |
+| `schedule.create` / `.update` | also `when: TriggerWhen`, `then: {on_success?: {agent, prompt}, on_failure?: {notify: true} \| {agent, prompt}} \| null` (steps may nest `then`, at most 8 levels: the hop limit of scheduled and triggered work) | `Schedule`. A trigger needs an agent that accepts `webhook` (a step's agent the schedule's origin); `daily_cap` defaults to 10 for a trigger. A URL trigger gets a secret. |
 | `schedule.preview` | also `id` (the schedule being edited) and `then_agents` (the steps' agents) | For a trigger: `{reading, trigger: true, next: [], note_triggers_off, daily_cap_default, expires, …}` |
 | `schedule.settings.set` | also `spend_cap` (dollars, 0.01..1000; it can't be cleared) and `agent_spend_caps: {name: dollars \| null}` | `ScheduleSettings`. `schedule.settings.get` also reads the key again when the last reading is over a minute old (a `schedule_settings` event follows). |
 | `trigger.fire` | `{name, payload?}` | `{queued, trigger, runs_at}`. `muster trigger`: the human's client, no secret. |
@@ -1639,6 +1639,11 @@ Only the optional card writer sets
 A guard that can't start, times out or exits with a code other than 0 or 2 refuses the card. Both `deny` and `ask` return a tool error with the reasons before
 the card is saved or published. The refusal itself is kept in the `blocked_events` ledger (see
 [MCP](MCP.md), "Blocked work"). A client hook can also run the same command locally.
+
+**Hop limit in the timeline.** When the hop limit stops an agent's message, reply or new session, the
+channels it is about get a `system` event with `text`, `level: "warn"` and `hop_limit: {from,
+from_session, to: string|null, tool, origin, hop, max, quiet}`. `quiet: true`: a reply that is kept as
+an end-of-chain note and wakes nobody. See [MCP](MCP.md), "Hop limit".
 
 **Prompt attribution** (`muster-prompt` in `antigravity-workspace/.agents/hooks.json`). At every
 launch with the private workspace, Muster registers a `PreInvocation` hook running

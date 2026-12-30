@@ -8,7 +8,10 @@
 //! - a card that came back and wasn't posted again within `MUSTER_WATCHDOG_BOUNCE_SECS` (2 hours);
 //! - a tool that guards refused the same agent twice within 24 hours, with no success since.
 //!
-//! Messaging limits are kept for the record. They never open the card.
+//! The hop limit doesn't wait for that check. Whoever the stopped message was for never hears of it
+//! and can stay idle for good, so one refusal goes on the card at once (`mcp_refused`) and in the
+//! timelines of the channels it is about (`hop_notice`). The other messaging limits are kept for the
+//! record. They never open the card.
 //!
 //! Where guard refusals come from:
 //! - Muster's own card guard on MCP calls (`mcp-card-guard`);
@@ -22,13 +25,15 @@
 //! tool, from around the same time, whose reason is part of what one guard said, joins the row
 //! instead of adding one. Each guard takes one line, so two equal refusals stay two.
 use crate::{
+    agents::{Origin, Route},
     hub::Hub,
-    model::{SessionId, SessionKind, now_ms},
+    mcp::guard,
+    model::{ChannelId, EventKind, SessionId, SessionKind, now_ms},
     relay::{self, Who},
 };
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::sync::Arc;
 
 mod log;
@@ -45,6 +50,9 @@ pub const PAIR_MS: i64 = 10 * 60_000;
 /// Two refusals within this time open the card.
 pub const WINDOW_MS: i64 = 24 * 3_600_000;
 const DENIED_MIN: usize = 2;
+/// A caller that keeps trying at the hop limit is in the timelines again after this long without a
+/// try. The card counts every one.
+const NOTICE_MS: i64 = 10 * 60_000;
 
 const REASON_MAX: usize = 1000;
 const NAME_MAX: usize = 200;
@@ -221,6 +229,11 @@ impl Event {
         self.resolved_at.is_none() && self.dismissed_at.is_none()
     }
 
+    /// Did the hop limit stop a message?
+    pub(crate) fn hop_limit(&self) -> bool {
+        self.kind == Kind::McpRefused && guard::hop_refusal(&self.reason)
+    }
+
     /// The same for every event of one agent, session or, for lines that name neither, folder.
     fn actor_key(&self) -> String {
         match (self.agent_id, self.session_id, &self.details.dir) {
@@ -365,8 +378,69 @@ fn guard_denied(hub: &Hub, caller: SessionId, tool: &str, target: Option<&str>, 
 }
 
 fn mcp_refused(hub: &Hub, caller: SessionId, tool: &str, target: Option<&str>, why: &str) {
-    let e = New::at(now_ms(), Kind::McpRefused, Actor::session(hub, caller), tool, target, why, "mcp");
+    let now = now_ms();
+    let e = New::at(now, Kind::McpRefused, Actor::session(hub, caller), tool, target, why, "mcp");
+    let hops = guard::hop_refusal(why);
+    let known = hops && keep("reading earlier refusals", hub.store().hop_refused_since(&e, now - NOTICE_MS)).unwrap_or(false);
     keep("keeping a refused call", hub.store().record_blocked(&e));
+    if !hops { return }
+    if !known {
+        let (origin, hop) = guard::refused_hop(why).unwrap_or_else(|| {
+            let route = crate::agents::outgoing(hub.agents().send_prov(caller));
+            (route.origin, route.hop)
+        });
+        hop_notice(hub, caller, &e.tool, e.target.as_deref(), origin, hop, false);
+    }
+    // Whoever it was for waits without knowing: the human hears now, not at the next check.
+    keep("updating the blocked work card", refresh(hub, now, None));
+}
+
+/// `caller`'s reply to `asker`, sent to wake it, was past the hop limit on `route` and is kept as a
+/// quiet note instead. Nothing was refused, so this is for the timelines only.
+pub fn woke_nobody(hub: &Hub, caller: SessionId, asker: &str, route: Route) {
+    hop_notice(hub, caller, "reply", Some(&asker.replace("session:", "session ")), route.origin, route.hop, true);
+}
+
+/// Say in the timelines that the hop limit stopped `caller`'s `tool` call for `target`: in the
+/// caller's channel, in its parent's and in the target's, once each. It is an event for the human.
+/// It is typed into no session, starts no turn and has no hop of its own, so it can't add to a loop.
+/// `quiet`: a reply that waits as a note.
+fn hop_notice(hub: &Hub, caller: SessionId, tool: &str, target: Option<&str>, origin: Origin, hop: u32, quiet: bool) {
+    let Some(me) = hub.session(caller) else { return };
+    let from = relay::who(hub, caller).map_or_else(|| format!("session {caller}"), |who| who.label);
+    let (max, on) = (guard::max_agent_hops(origin), origin.as_str());
+    let spawn = matches!(tool, "spawn_session" | "spawn_agent");
+    let to = target.unwrap_or(if spawn { "a session" } else { "its receiver" });
+    let limit = format!("hop {hop}, and the maximum is {max} for origin={on}");
+    let text = match (quiet, spawn) {
+        (true, _) => format!("{from}’s {tool} to {to} is past the hop limit ({limit}). It waits as a quiet note and wakes nobody. \
+            Your next message to {to} starts again at hop 0."),
+        (_, true) => format!("The hop limit stopped {from}’s {tool} ({to}): {limit}. No session was started. \
+            Your next message to {from} starts again at hop 0."),
+        _ => format!("The hop limit stopped {from}’s {tool} to {to}: {limit}. {to} didn’t get it and wasn’t woken. \
+            Your next message to either of them starts again at hop 0."),
+    };
+    let data = json!({"text": text, "level": "warn", "hop_limit": {
+        "from": from, "from_session": caller, "to": target, "tool": tool, "origin": on, "hop": hop, "max": max, "quiet": quiet,
+    }});
+    let parent = me.parent_id.and_then(|id| hub.session(id)).map(|s| (s.channel_id, Some(s.id)));
+    let receiver = target.filter(|_| !spawn).and_then(|t| place(hub, t));
+    let mut told: Vec<ChannelId> = Vec::new();
+    for (channel, session) in [Some((me.channel_id, Some(caller))), parent, receiver].into_iter().flatten() {
+        if told.contains(&channel) { continue }
+        told.push(channel);
+        hub.log_event(Some(channel), session, EventKind::System, data.clone());
+    }
+}
+
+/// The channel and session of `target`, an agent's name or `session 5`.
+fn place(hub: &Hub, target: &str) -> Option<(ChannelId, Option<SessionId>)> {
+    let session = |id: SessionId| hub.session(id).map(|s| (s.channel_id, Some(id)));
+    if let Some(id) = target.strip_prefix("session ").and_then(|id| id.parse().ok()) {
+        return session(id);
+    }
+    let agent = hub.agents().get(target)?;
+    agent.session_id.and_then(session).or_else(|| Some((agent.channel_id?, None)))
 }
 
 /// `caller` got through with `tool`. Refusals from before this can still wait in the guard log. This
@@ -380,7 +454,7 @@ fn succeeded(hub: &Hub, caller: SessionId, tool: &str, target: Option<&str>, kin
 }
 
 /// Something on the card may be settled: change the card now instead of at the next check. Only
-/// the check adds to it, so an agent on its next try isn't on the card in between.
+/// the check and the hop limit add to it, so an agent on its next try isn't on the card in between.
 fn settle(hub: &Hub, settled: usize, now: i64) {
     if settled > 0 {
         keep("updating the blocked work card", refresh(hub, now, None));
@@ -508,7 +582,8 @@ pub(crate) struct Rollup {
     pub covers: Vec<i64>,
 }
 
-/// A returned card, or everything guards refused one agent on one tool.
+/// A returned card, everything guards refused one agent on one tool, or everything the hop limit
+/// stopped of one agent's calls of one tool for one receiver.
 struct Incident(Vec<Event>);
 
 impl Incident {
@@ -526,6 +601,11 @@ impl Incident {
             return format!("card-writer sent {card} back {ago} ago");
         }
         let times = self.0.iter().map(|e| 1 + e.details.repeats as usize).sum::<usize>();
+        if e.hop_limit() {
+            let to = e.target.as_deref().map(|t| if e.tool.starts_with("spawn_") { format!(" ({t})") } else { format!(" to {t}") });
+            let often = if times > 1 { format!(" {times} times, last") } else { String::new() };
+            return format!("the hop limit stopped its {}{}{often} {ago} ago", clip(&e.tool, 80), clip(&to.unwrap_or_default(), 80));
+        }
         format!("a guard refused {} {times} times, last {ago} ago", clip(&e.tool, 80))
     }
 }
@@ -536,12 +616,14 @@ pub(crate) fn rollup(events: Vec<Event>, covered: &[i64], now: i64, bounce_ms: i
     let covered: std::collections::HashSet<i64> = covered.iter().copied().collect();
     let on_card = |e: &Event| covered.contains(&e.id);
     let mut all: Vec<Incident> = Vec::new();
-    let mut denied: std::collections::HashMap<(String, String), usize> = Default::default();
+    let mut groups: std::collections::HashMap<(String, String, Option<String>), usize> = Default::default();
     for e in events {
         match e.kind {
             Kind::CardBounced if on_card(&e) || now.saturating_sub(e.created_at) >= bounce_ms => all.push(Incident(vec![e])),
-            Kind::GuardDenied => {
-                let at = *denied.entry((e.actor_key(), e.tool.clone())).or_insert_with(|| {
+            Kind::GuardDenied | Kind::McpRefused if e.kind == Kind::GuardDenied || e.hop_limit() => {
+                // A refused message is about its receiver, as in `Store::resolve_blocked`.
+                let to = e.hop_limit().then(|| e.target.as_deref().unwrap_or_default().to_lowercase());
+                let at = *groups.entry((e.actor_key(), e.tool.clone(), to)).or_insert_with(|| {
                     all.push(Incident(vec![]));
                     all.len() - 1
                 });
@@ -550,7 +632,7 @@ pub(crate) fn rollup(events: Vec<Event>, covered: &[i64], now: i64, bounce_ms: i
             _ => {}
         }
     }
-    all.retain(|i| i.0[0].kind == Kind::CardBounced || i.0.len() >= DENIED_MIN || i.0.iter().any(on_card));
+    all.retain(|i| i.0[0].kind != Kind::GuardDenied || i.0.len() >= DENIED_MIN || i.0.iter().any(on_card));
     (!all.is_empty()).then(|| words(&all, now))
 }
 
@@ -582,20 +664,23 @@ fn words(all: &[Incident], now: i64) -> Rollup {
         format!("{}: {}.{card} The reason: “{}”\n\n", e.starts(), i.what(now), reason(e, 400))
     }));
 
-    let mut messages: Vec<(String, String, String)> = Vec::new();
+    const AGAIN: &str = " This message starts at hop 0, so what the hop limit stopped can go now.";
+    let mut messages: Vec<(String, String, String, bool)> = Vec::new();
     for i in all {
         let e = i.latest();
         let key = e.actor_key();
         let line = format!("\n- {}. The reason: “{}”", capital(&i.what(now)), reason(e, 400));
-        if let Some((_, _, text)) = messages.iter_mut().find(|(k, ..)| *k == key) {
+        if let Some((_, _, text, hops)) = messages.iter_mut().find(|(k, ..)| *k == key) {
             // Past this the agent has enough to start on.
             if text.chars().count() + line.chars().count() <= 3400 { text.push_str(&line) }
+            *hops |= e.hop_limit();
         } else if messages.len() < MESSAGES {
-            messages.push((key, e.who(), format!("You were stopped here and haven’t got through since:{line}")));
+            messages.push((key, e.who(), format!("You were stopped here and haven’t got through since:{line}"), e.hop_limit()));
         }
     }
-    let messages = messages.into_iter().map(|(_, who, text)| (who, format!("{text}\n\nFix what each reason names and try again. \
-        If you no longer need a card that came back, withdraw it. If you can’t fix it, tell me what is in the way."))).collect();
+    let messages = messages.into_iter().map(|(_, who, text, hops)| (who, format!("{text}\n\nFix what each reason names and try again.{} \
+        If you no longer need a card that came back, withdraw it. If you can’t fix it, tell me what is in the way.",
+        if hops { AGAIN } else { "" }))).collect();
     Rollup {
         title: format!("Blocked work · {} stopped", if all.len() == 1 { "1 item".into() } else { format!("{} items", all.len()) }),
         summary, details, messages,

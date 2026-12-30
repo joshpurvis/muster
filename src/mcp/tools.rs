@@ -290,7 +290,7 @@ pub fn tool_definitions() -> Vec<Value> {
         tool(
             "ask_agent",
             "Ask agent",
-            "Ask an agent something and wait for its answer. Starts the agent if it isn't running (or wakes it if asleep: woke is true), delivers the text (after a one-line [muster msg ...] header naming you, the origin and the hop) through its input queue, waits until its turn ends, and returns {reply, state, timed_out, msg_id}. reply is the agent's final message for that turn (null if it stopped on a permission prompt or question: check state). If the ask times out, its later final message is logged and can reach a Claude sender as a quiet note. Refused when the agent doesn't accept your origin (a chain started by a schedule or webhook can't reach a Claude agent by default; scheduled work a lead agent passes on goes as origin=lead, which is taken like the human's), when the chain is more than 8 hops deep, or past the agent's 200 new messages per rolling 24 hours (answers to its own messages are exempt). Rate limited with send_message (20 per minute). While the human has automated messages to Antigravity turned off (the default), messages to Antigravity agents and sessions are refused.",
+            "Ask an agent something and wait for its answer. Starts the agent if it isn't running (or wakes it if asleep: woke is true), delivers the text (after a one-line [muster msg ...] header naming you, the origin and the hop) through its input queue, waits until its turn ends, and returns {reply, state, timed_out, msg_id}. reply is the agent's final message for that turn (null if it stopped on a permission prompt or question: check state). If the ask times out, its later final message is logged and can reach a Claude sender as a quiet note. Refused when the agent doesn't accept your origin (a chain started by a schedule or webhook can't reach a Claude agent by default; scheduled work a lead agent passes on goes as origin=lead, which is taken like the human's), when the chain is more than 24 hops deep (8 when its origin is schedule or webhook), or past the agent's 200 new messages per rolling 24 hours (answers to its own messages are exempt). Rate limited with send_message (20 per minute). While the human has automated messages to Antigravity turned off (the default), messages to Antigravity agents and sessions are refused.",
             json!({
                 "type": "object",
                 "properties": {
@@ -322,7 +322,7 @@ pub fn tool_definitions() -> Vec<Value> {
         tool(
             "reply",
             "Reply to a message later",
-            "Answer a message you received (its first line is [muster msg <id> from ...]) after the turn that received it ended, e.g. once a long job finishes: say so in that turn's reply, then call this with the result. Only for messages delivered to you, once per message. If the sender's ask_agent is still waiting, it returns this text, but only when your answer brings no scheduled or webhook origin the question didn't have; otherwise it is delivered to the sender as a new message (\"Late reply to your message <id>\") with the same origin rule, hop limit, caps and input queue as ask_agent. Replies travel one hop beyond their question, even from a deeper turn. At hop 9 the answer goes as a quiet end-of-chain note to a sender that can take it. That note never deepens a turn and cannot be answered with reply. A message from a schedule (schedule:<id>, trigger:<id>) takes this as its run's reply under the same origin rule, also within the turn that received it, or, if the human asked, shown in the sidebar's message log. With wake=false, unless a waiting ask takes it, the sender gets it at the start of its next turn that can take it instead of a new turn; like tell_agent's, it can wait several turns, so choose it only when the sender needn't act now (Claude senders only; at most 6,000 characters (an emoji such as 😀 counts as two) and 150 lines; a reply rooted in both scheduled and webhook work goes with wake=true; so does one on scheduled work a lead agent passes on (origin=lead) when an existing agent or a live session asked, even if its ask is still waiting). It is stored first: a refused delivery is reported, never lost. Rate limited with send_message (20 per minute).",
+            "Answer a message you received (its first line is [muster msg <id> from ...]) after the turn that received it ended, e.g. once a long job finishes: say so in that turn's reply, then call this with the result. Only for messages delivered to you, once per message. If the sender's ask_agent is still waiting, it returns this text, but only when your answer brings no scheduled or webhook origin the question didn't have; otherwise it is delivered to the sender as a new message (\"Late reply to your message <id>\") with the same origin rule, hop limit, caps and input queue as ask_agent. Replies travel one hop beyond their question, even from a deeper turn. Past the hop limit (24, or 8 when its origin is schedule or webhook) the answer goes as a quiet end-of-chain note to a sender that can take it, and wakes nobody. That note never deepens a turn and cannot be answered with reply. A message from a schedule (schedule:<id>, trigger:<id>) takes this as its run's reply under the same origin rule, also within the turn that received it, or, if the human asked, shown in the sidebar's message log. With wake=false, unless a waiting ask takes it, the sender gets it at the start of its next turn that can take it instead of a new turn; like tell_agent's, it can wait several turns, so choose it only when the sender needn't act now (Claude senders only; at most 6,000 characters (an emoji such as 😀 counts as two) and 150 lines; a reply rooted in both scheduled and webhook work goes with wake=true; so does one on scheduled work a lead agent passes on (origin=lead) when an existing agent or a live session asked, even if its ask is still waiting). It is stored first: a refused delivery is reported, never lost. Rate limited with send_message (20 per minute).",
             json!({
                 "type": "object",
                 "properties": {
@@ -1335,6 +1335,15 @@ fn agent_args(kind: SessionKind, a: &Args<'_>) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
+/// `out`, with a `warning` if the message went on the last hop, so the caller doesn't wait for one
+/// back (`guard::dead_end_warning`).
+fn with_dead_end(mut out: Value, who: &str, session: Option<SessionId>, route: crate::agents::Route, lead: bool) -> Value {
+    if let Some(warning) = guard::dead_end_warning(who, session, route, lead) {
+        out["warning"] = json!(warning);
+    }
+    out
+}
+
 async fn spawn_session<B: Backend>(st: &McpState<B>, caller: SessionId, a: &Args<'_>) -> TResult {
     let kind_s = a.req_str("kind")?;
     let kind = SessionKind::parse(kind_s)
@@ -1567,12 +1576,17 @@ async fn spawn_session<B: Backend>(st: &McpState<B>, caller: SessionId, a: &Args
     // The spawn's prompt may have named an auto-named channel: report it as it is now.
     let channel = st.backend.channel(channel.id).unwrap_or(channel);
     let ws = st.backend.workspace(channel.workspace_id);
-    Ok(pretty(&json!({
+    let out = json!({
         "session": session_json(&info, caller),
         "channel": channel_json(&channel, ws.as_ref()),
         "channel_created": created,
         "next": format!("Use wait_for_state(session_id={}) to wait until it finishes or needs help.", info.id),
-    })))
+    });
+    // A shell sends nothing by itself.
+    if kind == SessionKind::Shell {
+        return Ok(pretty(&out));
+    }
+    Ok(pretty(&with_dead_end(out, &format!("session {}", info.id), Some(info.id), route, false)))
 }
 
 async fn send_message<B: Backend>(st: &McpState<B>, caller: SessionId, a: &Args<'_>) -> TResult {
@@ -1647,7 +1661,7 @@ async fn send_message<B: Backend>(st: &McpState<B>, caller: SessionId, a: &Args<
         let from = crate::agents::sender_label(st.backend.agents().iter().find(|b| b.session_id == Some(caller)), caller);
         let bind = run.zip(width).map(|(run, width)| crate::quiet::Bind { run, width });
         return match st.backend.session_quiet(&info, from, Some(caller), route, text, bind) {
-            Ok(v) => Ok(pretty(&v)),
+            Ok(v) => Ok(pretty(&with_dead_end(v, &format!("session {target}"), Some(target), route, false))),
             Err(e) => {
                 if let Err(error) = st.edit_guard(|g| g.sends.refund(caller)) { tracing::warn!("{error}"); }
                 Err(format!("{e:#}"))
@@ -1710,12 +1724,16 @@ async fn send_message<B: Backend>(st: &McpState<B>, caller: SessionId, a: &Args<
     if !out.delivered {
         if let Err(error) = st.edit_guard(|g| g.note_queued(target, out.queued)) { tracing::warn!("{error}"); }
     }
-    Ok(pretty(&json!({
+    let sent = json!({
         "session_id": target,
         "delivered": out.delivered,
         "queued": out.queued,
         "sent_at_ms": now,
-    })))
+    });
+    if info.kind == SessionKind::Shell {
+        return Ok(pretty(&sent));
+    }
+    Ok(pretty(&with_dead_end(sent, &format!("session {target}"), Some(target), route, false)))
 }
 
 fn read_screen<B: Backend>(st: &McpState<B>, caller: SessionId, a: &Args<'_>) -> TResult {
@@ -1994,7 +2012,8 @@ async fn ask_agent<B: Backend>(st: &McpState<B>, caller: SessionId, a: &Args<'_>
     let tail = (verdict == crate::agents::AskVerdict::Unattributed)
         .then(|| st.backend.recent_output(d.session_id, AGENT_FALLBACK_LINES))
         .flatten();
-    Ok(pretty(&crate::agents::ask_result(&agent.name, &d, route, &info, &verdict, waited_ms, tail)))
+    let out = crate::agents::ask_result(&agent.name, &d, route, &info, &verdict, waited_ms, tail);
+    Ok(pretty(&with_dead_end(out, &agent.name, Some(d.session_id), route, crate::agents::is_lead(&agent))))
 }
 
 /// `tell_agent`: an agent message nobody waits for. wake=true delivers it as `ask_agent` does,
@@ -2018,7 +2037,7 @@ async fn tell_agent<B: Backend>(st: &McpState<B>, caller: SessionId, a: &Args<'_
     let route = out.route;
     if !wake {
         return match st.backend.agent_quiet(out, width).await {
-            Ok(q) => Ok(pretty(&json!({
+            Ok(q) => Ok(pretty(&with_dead_end(json!({
                 "agent": agent.name,
                 "msg_id": q.msg_id,
                 "wake": false,
@@ -2028,7 +2047,7 @@ async fn tell_agent<B: Backend>(st: &McpState<B>, caller: SessionId, a: &Args<'_
                 "hop": route.hop,
                 "sent_at_ms": q.sent_at_ms,
                 "note": format!("{} sees this at the start of its next turn that can take it; it was not woken", agent.name),
-            }))),
+            }), &agent.name, q.session_id, route, crate::agents::is_lead(&agent)))),
             Err(e) => {
                 if let Err(error) = st.edit_guard(|g| g.sends.refund(caller)) { tracing::warn!("{error}"); }
                 Err(format!("could not keep the message for agent {}: {e:#}", agent.name))
@@ -2054,7 +2073,7 @@ async fn tell_agent<B: Backend>(st: &McpState<B>, caller: SessionId, a: &Args<'_
         (_, _, true) => format!("typed into {}'s input", agent.name),
         _ => format!("queued for {}: typed in when its current turn ends", agent.name),
     };
-    Ok(pretty(&json!({
+    Ok(pretty(&with_dead_end(json!({
         "agent": agent.name,
         "msg_id": d.msg_id,
         "wake": true,
@@ -2066,7 +2085,7 @@ async fn tell_agent<B: Backend>(st: &McpState<B>, caller: SessionId, a: &Args<'_
         "hop": route.hop,
         "sent_at_ms": d.sent_at_ms,
         "note": note,
-    })))
+    }), &agent.name, Some(d.session_id), route, crate::agents::is_lead(&agent))))
 }
 
 /// The caller (a named agent) answers a message it received, after the turn that received it

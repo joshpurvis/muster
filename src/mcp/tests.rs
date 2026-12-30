@@ -664,7 +664,8 @@ fn messaging_refusals_are_told_from_mistakes() {
     use crate::agents::Origin;
     let usage = |count| crate::store::DailyUsage { count, oldest: 0 };
     let refusals = [
-        check_hop(9, None).unwrap_err(),
+        check_hop(Origin::Human, 25, None).unwrap_err(),
+        check_hop(Origin::Schedule, 9, None).unwrap_err(),
         check_claude_origin(SessionKind::Claude, Origin::Webhook).unwrap_err(),
         check_agent_delivery("baker", &[Origin::Human], Origin::Schedule, 0, usage(0), None).unwrap_err(),
         check_agent_delivery("baker", &[], Origin::Webhook, 0, usage(0), None).unwrap_err(),
@@ -2565,7 +2566,7 @@ async fn ask_agent_origin_rule_hops_and_cap() {
     assert!(err && t.contains("origin=schedule"), "{t}");
     assert!(call_as(&st, "tok2", "ask_agent", json!({"agent": "ada", "text": "x"})).await.1 == false);
     // Hop limit.
-    inbound(&m, 1, Origin::Human, crate::mcp::guard::MAX_AGENT_HOPS);
+    inbound(&m, 1, Origin::Human, crate::mcp::guard::MAX_AGENT_HOPS_HUMAN);
     let (t, err) = call(&st, "ask_agent", json!({"agent": "ada", "text": "x"})).await;
     assert!(err && t.contains("too deep"), "{t}");
     m.d.lock().prov.clear();
@@ -2577,6 +2578,61 @@ async fn ask_agent_origin_rule_hops_and_cap() {
     let refused = m.d.lock().refused.clone();
     assert_eq!(refused.len(), 4, "{refused:?}");
     assert!(refused[0].1.contains("accepts only human") && refused[3].1.contains("last 24 hours"));
+}
+
+/// A message that goes out on the last hop is allowed, and says that nothing can come back.
+#[tokio::test]
+async fn a_message_on_the_last_hop_warns_its_sender() {
+    use crate::agents::Origin;
+    let fresh = || {
+        let (m, st) = state();
+        with_agents(&m);
+        m.d.lock().sessions.insert(8, session(8, 10, SessionKind::Codex, None));
+        m.d.lock().live.insert(8);
+        (m, st)
+    };
+    for (origin, max) in [(Origin::Human, 24), (Origin::Lead, 24), (Origin::Schedule, 8), (Origin::Webhook, 8)] {
+        let (m, st) = fresh();
+        for (tool, args) in [
+            ("spawn_session", json!({"kind": "codex", "prompt": "build"})),
+            ("send_message", json!({"session_id": 8, "text": "build"})),
+            ("ask_agent", json!({"agent": "cody", "text": "build"})),
+            ("tell_agent", json!({"agent": "cody", "text": "build", "wake": true})),
+        ] {
+            inbound(&m, 2, origin, max - 2);
+            let (t, err) = call_as(&st, "tok2", tool, args.clone()).await;
+            assert!(!err && parse(&t).get("warning").is_none(), "{tool} on {origin:?} work below the limit: {t}");
+            inbound(&m, 2, origin, max - 1);
+            let (t, err) = call_as(&st, "tok2", tool, args.clone()).await;
+            let v = parse(&t);
+            let session = v["session_id"].as_u64().or_else(|| v["session"]["id"].as_u64()).unwrap();
+            let warning = v["warning"].as_str().unwrap_or_else(|| panic!("{tool} on {origin:?} work: {t}"));
+            assert!(!err && warning.contains(&format!("hop {max} of {max} for origin={}", origin.as_str())), "{t}");
+            assert!(warning.contains(&format!("wait_for_state(session_id={session})")) && warning.contains("get_recent_output"), "{t}");
+            inbound(&m, 2, origin, max);
+            let (t, err) = call_as(&st, "tok2", tool, args).await;
+            assert!(err && t.contains(&format!("hop {} and the maximum is {max} for origin={}", max + 1, origin.as_str())), "{tool}: {t}");
+        }
+    }
+    // The same for a message that waits for a later turn.
+    let (m, st) = fresh();
+    for (tool, args) in [
+        ("tell_agent", json!({"agent": "ada", "text": "built", "wake": false})),
+        ("send_message", json!({"session_id": 1, "text": "built", "wake": false})),
+    ] {
+        for (hop, warned) in [(22, false), (23, true)] {
+            inbound(&m, 2, Origin::Human, hop);
+            let (t, err) = call_as(&st, "tok2", tool, args.clone()).await;
+            assert!(!err && parse(&t).get("warning").is_some() == warned, "{tool} after hop {hop}: {t}");
+        }
+    }
+    // A lead agent answers scheduled work as `lead`, which has hops left. A trigger's work it can't.
+    m.d.lock().agents.iter_mut().find(|a| a.name == "cody").unwrap().lead = true;
+    for (origin, warned) in [(Origin::Schedule, false), (Origin::Webhook, true)] {
+        inbound(&m, 2, origin, 7);
+        let (t, err) = call_as(&st, "tok2", "tell_agent", json!({"agent": "cody", "text": "build", "wake": true})).await;
+        assert!(!err && parse(&t).get("warning").is_some() == warned, "{origin:?}: {t}");
+    }
 }
 
 /// A lead agent (`Agent::lead`) passes its scheduled work on as `lead`, which Claude agents and
@@ -2667,17 +2723,17 @@ async fn a_lead_agents_scheduled_turn_counts_as_the_humans() {
     assert!(err && t.contains("origin=webhook"), "{t}");
     let (t, err) = call_as(&st, "tok3", "send_message", json!({"session_id": 7, "text": "x"})).await;
     assert!(err && t.contains("origin=webhook"), "{t}");
-    // The hop limit holds for a lead: at hop 8 its next message would be hop 9, and that goes
+    // The hop limit holds for a lead: at hop 24 its next message would be hop 25, and that goes
     // for a plain session and a spawn as much as for an agent.
-    inbound(&m, 3, Origin::Schedule, crate::mcp::guard::MAX_AGENT_HOPS);
+    inbound(&m, 3, Origin::Schedule, crate::mcp::guard::MAX_AGENT_HOPS_HUMAN);
     let (t, err) = call_as(&st, "tok3", "ask_agent", json!({"agent": "bea", "text": "x"})).await;
-    assert!(err && t.contains("hop 9") && t.contains("maximum is 8"), "{t}");
+    assert!(err && t.contains("hop 25") && t.contains("maximum is 24 for origin=lead"), "{t}");
     let (t, err) = call_as(&st, "tok3", "send_message", json!({"session_id": 7, "text": "x"})).await;
-    assert!(err && t.contains("hop 9"), "{t}");
+    assert!(err && t.contains("hop 25"), "{t}");
     let (t, err) = call_as(&st, "tok3", "send_message", json!({"session_id": 7, "text": "x", "wake": false})).await;
-    assert!(err && t.contains("hop 9"), "{t}");
+    assert!(err && t.contains("hop 25"), "{t}");
     let (t, err) = call_as(&st, "tok3", "spawn_session", json!({"kind": "codex"})).await;
-    assert!(err && t.contains("hop 9"), "{t}");
+    assert!(err && t.contains("hop 25"), "{t}");
     // Turned off, the reminder turn is refused again.
     inbound(&m, 3, Origin::Schedule, 1);
     set_lead("ada", false);
@@ -2779,7 +2835,7 @@ async fn codex_lead_lifts_only_scheduled_work_and_keeps_delivery_limits() {
         assert!(err && t.contains(crate::agy_switch::REFUSAL), "{t}");
     }
     for (origin, hop, reason) in [
-        (Origin::Schedule, 8, "hop 9"),
+        (Origin::Schedule, 24, "hop 25"),
         (Origin::Webhook, 1, "origin=webhook"),
         (Origin::parse("addon:counter").unwrap(), 1, "origin=addon:counter"),
     ] {
@@ -2834,7 +2890,7 @@ async fn tell_agent_wakes_or_waits_as_the_sender_says_with_ask_agents_guards() {
     let (t, err) = call_as(&st, "tok2", "tell_agent", json!({"agent": "ada", "text": "x", "wake": false})).await;
     assert!(err && t.contains("accepts only human"), "{t}");
     m.d.lock().prov.clear();
-    inbound(&m, 1, Origin::Human, crate::mcp::guard::MAX_AGENT_HOPS);
+    inbound(&m, 1, Origin::Human, crate::mcp::guard::MAX_AGENT_HOPS_HUMAN);
     let (t, err) = call(&st, "tell_agent", json!({"agent": "ada", "text": "x", "wake": false})).await;
     assert!(err && t.contains("too deep"), "{t}");
     m.d.lock().prov.clear();

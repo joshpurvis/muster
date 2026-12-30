@@ -6384,7 +6384,7 @@ mod tests {
             a.home_dir = dir.to_string_lossy().into_owned();
         }).unwrap();
         hub.edit_session_for_test(2, |s| s.state = AgentState::Idle);
-        let old = Prov { origin: Origin::Human, hop: crate::mcp::guard::MAX_AGENT_HOPS, msg_id: Some(8) };
+        let old = Prov { origin: Origin::Human, hop: crate::mcp::guard::MAX_AGENT_HOPS_HUMAN, msg_id: Some(8) };
         hub.agents.set_prov(2, Some(old)).unwrap();
         let file = dir.join("handoff.md");
         std::fs::write(&file, "carry on").unwrap();

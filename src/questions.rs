@@ -2634,7 +2634,8 @@ mod tests {
         let (summary, details) = (text["summary"].as_str().unwrap(), text["details"].as_str().unwrap());
         assert!(summary.chars().count() <= 1200 && summary.ends_with(" more."), "{summary}");
         assert!(details.contains(&format!("Q{} — ", all[99])) && details.contains("And 30 more."), "{details}");
-        assert!(text["copy_blocks"][0]["text"].as_str().unwrap().contains(&format!("Q{}", all[129])));
+        let copy = text["copy_blocks"][0]["text"].as_str().unwrap();
+        assert!(copy.contains(&format!("Q{}", all[99])) && copy.contains("and 30 more") && !copy.contains(&format!("Q{}", all[100])), "{copy}");
         crate::cards::human(&hub, "card.reject", json!({"id":card.id})).unwrap();
         assert!(all.iter().all(|n| progress(&hub, *n).dismissed));
     }

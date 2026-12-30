@@ -79,7 +79,13 @@ export async function update(c: Item, action: string, args?: Record<string, unkn
   }
 }
 function CardPopover(
-  { c, button, reject, close }: { c: Item; button: HTMLElement; reject: boolean; close: () => void },
+  { c, button, reject, updated_at, close }: {
+    c: Item;
+    button: HTMLElement;
+    reject: boolean;
+    updated_at: number;
+    close: () => void;
+  },
 ) {
   const ref = useRef<HTMLDivElement>(null);
   const [value, show] = useState(reject ? rejectDraft(c.tab) : "");
@@ -170,7 +176,7 @@ function CardPopover(
                 class="pb1 danger"
                 onClick={() => {
                   close();
-                  void update(c, "reject", { reason: value.trim() || undefined })
+                  void update(c, "reject", { reason: value.trim() || undefined, updated_at })
                     .then((sent) => sent && setRejectDraft(c.tab, ""));
                 }}
               >
@@ -225,7 +231,7 @@ export function CardReminder({ c }: { c: Item }) {
 }
 
 export function QuickActions({ c, dock = false }: { c: Item; dock?: boolean }) {
-  const [popover, set] = useState<{ button: HTMLElement; reject: boolean } | null>(null);
+  const [popover, set] = useState<{ button: HTMLElement; reject: boolean; updated_at: number } | null>(null);
   if (!c.pr && c.data.status !== "open" || c.pr && !["waiting", "stale", "merging"].includes(c.pr.status)) {
     return null;
   }
@@ -247,7 +253,7 @@ export function QuickActions({ c, dock = false }: { c: Item; dock?: boolean }) {
           onClick={(e) =>
             name === "Discuss"
               ? startCard(c, true)
-              : set({ button: e.currentTarget, reject: name === "Reject" })}
+              : set({ button: e.currentTarget, reject: name === "Reject", updated_at: c.data.updated_at })}
         >
           <SymbolIcon name={name} />
           {dock && <span>{name}</span>}
@@ -427,9 +433,9 @@ export function ActionRail() {
         </div>
       </header>
       <div class="rail-scroll" key={[railType.value, project, railSort.value, sleeping.value].join("-")}>
-        {groups.map(([name, list]) =>
+        {groups.map(([name, list], i) =>
           list.length > 0 && (
-            <section key={name}>
+            <section key={i + ":" + name}>
               <div class="a-sec">
                 {name}
                 <span>{list.length}</span>

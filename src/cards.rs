@@ -819,11 +819,15 @@ pub(crate) fn staging_card(open: Option<Card>, project: &str, waiting: &[questio
         Another question that waits too long opens the card again.",
         details.trim_end(), if one { "this question" } else { "each of these questions" });
 
-    let names: Vec<_> = waiting.iter().map(|q| format!("Q{}", q.id)).collect();
-    let nudge = format!("Please check {}: the work was verified on staging, but it isn’t reported as done. \
+    let names: Vec<_> = waiting.iter().take(LISTED).map(|q| format!("Q{}", q.id)).collect();
+    let listed = if waiting.len() > LISTED {
+        format!("{}, and {} more", names.join(", "), waiting.len() - LISTED)
+    } else {
+        names.join(", ")
+    };
+    let nudge = format!("Please check {listed}: the work was verified on staging, but it isn’t reported as done. \
         If it’s live in production, call update_question_follow_through with the question’s number and stage done. \
-        If it isn’t, finish the work. If you’re blocked, post an action card or a question with what you need, then report blocked.",
-        names.join(", "));
+        If it isn’t, finish the work. If you’re blocked, post an action card or a question with what you need, then report blocked.");
     let mut askers: Vec<&str> = Vec::new();
     for q in waiting {
         if !askers.contains(&q.asker.label.as_str()) { askers.push(&q.asker.label) }

@@ -359,7 +359,7 @@ function CardBody({ c }: { c: Item }) {
               {" · " + c.number}
               {d.est_minutes != null && " · about " + d.est_minutes + " min"}
             </span>
-            {a?.blocking_prod && <span class="chip bad">Blocking production</span>}
+            {open && a?.blocking_prod && <span class="chip bad">Blocking production</span>}
             <CardReminder c={c} />
             {d.due_at != null && (
               <span class="chip warn" title={new Date(d.due_at).toLocaleString()}>

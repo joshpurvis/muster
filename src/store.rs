@@ -1768,29 +1768,39 @@ impl Store {
         let mut conn = self.conn.lock();
         let tx = conn.transaction()?;
         // By external id: the project's name and questions, and its card's row, open or closed.
-        type Project = (String, Vec<crate::questions::Question>, Option<(i64, i64, String)>);
+        type Project = (String, Vec<crate::questions::Question>, Option<(i64, i64, String, String)>);
         let mut projects: std::collections::BTreeMap<String, Project> = Default::default();
         for q in Self::on_staging(&tx)? {
             let name = cards::project_of(&q);
             projects.entry(cards::staging_key(&name)).or_insert_with(|| (name, vec![], None)).1.push(q);
         }
-        let rows: Vec<(String, (i64, i64, String))> = tx.prepare("SELECT external_id, id, updated_at, record FROM cards
+        let rows: Vec<(String, (i64, i64, String, String))> = tx.prepare("SELECT external_id, id, updated_at, status, record FROM cards
             WHERE source=?1 AND external_id GLOB ?2 || '*'")?
-            .query_map(params![cards::FOLLOW_THROUGH, cards::STAGING_KEY], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?, r.get(3)?))))?
+            .query_map(params![cards::FOLLOW_THROUGH, cards::STAGING_KEY], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))))?
             .collect::<Result<_, _>>()?;
         for (key, row) in rows {
             projects.entry(key).or_default().2 = Some(row);
         }
         let mut changed = Vec::new();
         for (key, (name, mut waiting, row)) in projects {
-            let previous = row.as_ref().map(|(id, at, _)| (*id, *at));
+            let previous = row.as_ref().map(|(id, at, _, _)| (*id, *at));
+            let was_open_row = row.as_ref().is_some_and(|(_, _, status, _)| status == "open");
             // A damaged card counts as none, and the next reminder takes its row.
-            let open: Option<Card> = row.and_then(|(id, _, raw)| serde_json::from_str::<Card>(&raw)
+            let open: Option<Card> = row.and_then(|(id, _, _, raw)| serde_json::from_str::<Card>(&raw)
                 .inspect_err(|e| tracing::warn!(card = id, "skipping a staging reminder that doesn't read: {e:#}")).ok())
                 .filter(|c| c.status == "open");
             waiting.retain(|q| open.as_ref().is_some_and(|c| c.covers(q))
                 || q.follow_through.as_ref().is_some_and(|f| now.saturating_sub(f.updated_at) >= threshold));
             let next = if waiting.is_empty() {
+                if open.is_none() && was_open_row
+                    && let Some((id, at)) = previous
+                {
+                    let updated_at = now_ms().max(at + 1);
+                    tx.execute(
+                        "UPDATE cards SET status='withdrawn', snoozed_until=NULL, updated_at=?1 WHERE id=?2",
+                        params![updated_at, id],
+                    )?;
+                }
                 cards::withdraw_stall(open)
             } else {
                 cards::staging_card(open, &name, &waiting, now).unwrap_or_else(|e| {
@@ -4818,17 +4828,21 @@ mod tests {
         assert_eq!(silenced.iter().map(|q| q.id).collect::<Vec<_>>(), [5, 6]);
         assert!(open(1000).is_none());
 
-        // A damaged card counts as none, open or closed: the next reminder takes its row.
+        // A damaged card counts as none, open or closed: the next reminder takes its row,
+        // including rows with unexpected JSON field types for nag metadata.
         s.update_question(6, |q| { let f = q.follow_through.as_mut().unwrap(); (f.dismissed, f.updated_at) = (false, 2000); Ok(()) }).unwrap();
-        for record in ["not JSON", "{}", r#"{"covers":7}"#] {
+        for record in ["not JSON", "{}", r#"{"covers":7}"#, r#"{"pending_alert":"yes","last_nagged_at":{}}"#] {
             s.damage_card_for_test(done.id, record);
             let next = open(2100).unwrap();
             assert_eq!((next.id, next.status.as_str()), (done.id, "open"), "{record}");
             assert!(open(2100).is_none(), "{record}");
         }
+        // When the last question leaves, a damaged open row is retired so open-card queries keep working.
         s.damage_card_for_test(done.id, "not JSON");
         s.update_question(6, |q| { q.follow_through = None; Ok(()) }).unwrap();
         assert!(open(2100).is_none());
+        assert!(s.cards(None, None, Some(&["open"]), None, 50).unwrap().is_empty());
+        assert!(s.due_card_nags(2100).unwrap().is_empty());
     }
 
     #[test]
@@ -6163,8 +6177,11 @@ impl Store {
             // Preserve its timestamp and never resurrect a delivered pending alert.
             let (before, last, pending): (String, Option<i64>, bool) = tx.query_row(
                 "UPDATE cards SET updated_at=?1 WHERE id=?2 AND updated_at=?3
-                 RETURNING status, CASE WHEN json_valid(record) THEN json_extract(record, '$.last_nagged_at') END,
-                    coalesce(CASE WHEN json_valid(record) THEN json_extract(record, '$.pending_alert') END, 0)",
+                 RETURNING status,
+                    CASE WHEN json_valid(record) AND typeof(json_extract(record, '$.last_nagged_at')) = 'integer'
+                         THEN json_extract(record, '$.last_nagged_at') END,
+                    CASE WHEN json_valid(record) AND typeof(json_extract(record, '$.pending_alert')) = 'integer'
+                         THEN json_extract(record, '$.pending_alert') != 0 ELSE 0 END",
                 params![c.updated_at, c.id, at], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))
             ).optional()?.context("This card changed. Check it again.")?;
             was_active = is_active(&before);

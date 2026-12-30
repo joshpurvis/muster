@@ -1377,8 +1377,9 @@ Use a question for a decision and a PR card for a merge. The three appear in **N
 
 Writes return the card. Muster derives the source from the calling agent or session.
 When the human completes or rejects the card, Muster relays the outcome, summary,
-optional reason, `note_to_self` and any answered questions that waited for the card
-([blocked work](#questions-for-the-human)) to the poster or its lead.
+optional reason and `note_to_self` to the poster or its lead. It adds the answered questions
+that waited for the card, if the recipient can report on them
+([blocked work](#questions-for-the-human)).
 
 ```json
 {
@@ -1534,10 +1535,14 @@ with the card’s id in `blocked_by_card` or the question’s number in `blocked
 - You can link the questions and cards that `list_questions` and `list_cards` show you. A question
   can’t block itself, and Muster’s own stall reminders can’t block anything.
 - When a blocker closes, whether answered, done, rejected or withdrawn, Muster removes it from the
-  report. After the last one, the question is `pending` again with a new four-hour wait, and `note`
-  says what closed and repeats your last note.
+  report. After the last one, the question is `pending` again with a new four-hour wait. `note`
+  says so without naming what closed, and repeats your last note.
 - When the human completes or rejects the card, the message to its poster names the questions
-  that waited for it. Their askers get a message too, unless it would reach the same agent.
+  that waited for it, as far as the poster can report on them. It says which are `pending` again and
+  which still have another blocker. Their askers get a message about their own questions, unless it
+  would reach the same agent.
+- Muster never shows an agent the number or outcome of a blocker it can’t read. `list_questions`
+  leaves out the number, and an asker who can’t read the card is told only that an action card closed.
 - If the human takes back the answer to a blocking question, the question it unblocked stays
   `pending`. Report `blocked` again if you still wait for it.
 
@@ -1546,6 +1551,7 @@ reminder after four hours in `pending`, 24 hours in `merged`, or four hours in `
 open to wait for (reports from older versions). Set `MUSTER_FOLLOW_THROUGH_PENDING_SECS`,
 `MUSTER_FOLLOW_THROUGH_MERGED_SECS` or `MUSTER_FOLLOW_THROUGH_BLOCKED_SECS` to change a wait in
 seconds. While the reminder is open, `stalled_card_id` identifies it. A progress report closes it.
+So does a blocker that opens again: the human takes back its answer, or its card is reopened.
 Done and Reject on the reminder silence it for that update only. The agent’s reported stage stays
 the same.
 

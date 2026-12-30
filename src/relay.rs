@@ -348,6 +348,20 @@ pub fn target(hub: &Hub, poster: &Who, recorder: Option<&Who>, live: &HashSet<Se
     }
 }
 
+/// Who reads what Muster sends to `poster` now: `target`, as `who` records it. None: nobody.
+pub fn recipient(hub: &Hub, poster: &Who) -> Option<Who> {
+    let live = hub.live_session_ids().into_iter().collect();
+    match target(hub, poster, None, &live) {
+        // An agent that is asleep or stopped has no session of its own to ask `who` about.
+        Target::Agent(a, _) => Some(Who {
+            label: a.name, session_id: a.session_id.unwrap_or_default(), kind: a.kind, agent_id: Some(a.id),
+            agent_created_at: Some(a.created_at), parent_id: None, parent_agent_id: None, parent_agent_created_at: None,
+        }),
+        Target::Session(s, _) => who(hub, s.id),
+        Target::NotNeeded(_) | Target::Gone(_) => None,
+    }
+}
+
 /// The rule `ask_agent` and `send_message` apply: the recorder can't reach, through an answer,
 /// an agent or session that runs with more than the recorder's own channel allows (its words
 /// would steer an agent with wider permissions).

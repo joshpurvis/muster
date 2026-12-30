@@ -1687,33 +1687,27 @@ impl Store {
                 params![id, after.status.as_str(), after.updated_at, serde_json::to_string(&after)?])?;
         }
         let closed = is_active(before.status.as_str()) && !is_active(after.status.as_str());
-        let rearmed = if closed { Self::rearm(tx, Blocker::Question(id), after.status.as_str())? } else { Default::default() };
+        let rearmed = if closed { Self::rearm(tx, Blocker::Question(id))? } else { Default::default() };
         Ok((after, out, rearmed))
     }
 
-    /// None for what can't hold up work: a number nobody has, or Muster's own stall reminder.
-    fn blocker_status(conn: &Connection, blocker: crate::questions::Blocker) -> anyhow::Result<Option<String>> {
-        use crate::questions::Blocker;
-        Ok(match blocker {
-            Blocker::Question(id) => conn.query_row("SELECT status FROM questions WHERE id=?1", [id], |r| r.get(0)),
-            Blocker::Card(id) => conn.query_row("SELECT status FROM cards WHERE id=?1 AND source<>?2",
-                params![id, crate::cards::FOLLOW_THROUGH], |r| r.get(0)),
-        }.optional()?)
+    fn read_blocker(conn: &Connection, blocker: crate::questions::Blocker) -> anyhow::Result<Option<crate::questions::BlockerRow>> {
+        use crate::questions::{Blocker, BlockerRow};
+        let sql = match blocker {
+            Blocker::Question(_) => "SELECT status, NULL FROM questions WHERE id=?1",
+            Blocker::Card(_) => "SELECT status, source FROM cards WHERE id=?1",
+        };
+        Ok(conn.query_row(sql, [blocker.id()], |r| Ok(BlockerRow { status: r.get(0)?, source: r.get(1)? })).optional()?)
     }
 
-    /// `closed` closes in `tx` with `status`: update every answered question blocked by it
+    /// `closed` closes in `tx`: update every answered question blocked by it
     /// (`questions::blocker_closed`). Both writes that can close one call this, so no caller can
     /// leave a question blocked by something the human no longer sees.
-    fn rearm(tx: &rusqlite::Transaction, closed: crate::questions::Blocker, status: &str) -> anyhow::Result<crate::questions::Rearmed> {
-        use crate::questions::Blocker;
-        let (field, blocker) = match closed {
-            Blocker::Question(id) => ("blocked_by", id),
-            Blocker::Card(id) => ("blocked_by_card", id),
-        };
+    fn rearm(tx: &rusqlite::Transaction, closed: crate::questions::Blocker) -> anyhow::Result<crate::questions::Rearmed> {
         let blocked: Vec<(i64, String)> = tx.prepare(&format!("SELECT id, record FROM questions WHERE status='answered'
             AND CASE WHEN json_valid(record) THEN json_extract(record, '$.follow_through.stage')='blocked'
-                AND json_extract(record, '$.follow_through.{field}')=?1 ELSE 0 END ORDER BY id"))?
-            .query_map([blocker], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?;
+                AND json_extract(record, '$.follow_through.{}')=?1 ELSE 0 END ORDER BY id", closed.field()))?
+            .query_map([closed.id()], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?;
         let mut out = Vec::new();
         for (id, raw) in blocked {
             // The human's click must not fail over another question's damaged record.
@@ -1721,8 +1715,8 @@ impl Store {
                 tracing::warn!(question = id, "skipping a blocked question that doesn't read: {e:#}");
                 continue;
             }
-            out.push(Self::edit_follow_through(tx, id, |q, reminder, now| {
-                crate::questions::blocker_closed(q, closed, status, now)?;
+            out.push(Self::edit_follow_through(tx, id, |q, reminder, read| {
+                crate::questions::blocker_closed(q, closed, read)?;
                 let pending = q.follow_through.as_ref().is_some_and(|f| f.stage != crate::questions::FollowThroughStage::Blocked);
                 Ok(pending.then(|| crate::cards::withdraw_stall(reminder)).flatten())
             })?);
@@ -1730,14 +1724,24 @@ impl Store {
         Ok(crate::questions::Rearmed(out))
     }
 
-    /// Scan the whole history, independent of the Questions tab's display limit.
+    /// Answered questions the stall check may post a reminder for.
     pub fn follow_through_candidates(&self) -> anyhow::Result<Vec<crate::questions::Question>> {
-        let conn = self.conn.lock();
-        let mut stmt = conn.prepare("SELECT id, record FROM questions WHERE status = 'answered'
-            AND json_valid(record)
-            AND json_extract(record, '$.follow_through.stage') IN ('pending','merged','blocked')
+        self.scan_follow_through("json_extract(record, '$.follow_through.stage') IN ('pending','merged','blocked')
             AND json_extract(record, '$.follow_through.stalled_card_id') IS NULL
-            AND coalesce(json_extract(record, '$.follow_through.dismissed'), 0) = 0 ORDER BY id")?;
+            AND coalesce(json_extract(record, '$.follow_through.dismissed'), 0) = 0")
+    }
+
+    /// Blocked questions with an open stall reminder.
+    pub fn reminded_blocked_questions(&self) -> anyhow::Result<Vec<crate::questions::Question>> {
+        self.scan_follow_through("json_extract(record, '$.follow_through.stage') = 'blocked'
+            AND json_extract(record, '$.follow_through.stalled_card_id') IS NOT NULL")
+    }
+
+    /// Scan the whole history, independent of the Questions tab's display limit.
+    fn scan_follow_through(&self, filter: &str) -> anyhow::Result<Vec<crate::questions::Question>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(&format!("SELECT id, record FROM questions WHERE status = 'answered'
+            AND json_valid(record) AND {filter} ORDER BY id"))?;
         let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
         let mut out = Vec::new();
         for row in rows {
@@ -1752,10 +1756,10 @@ impl Store {
 
     /// The reminder and its question change together, including on undo and human dismissal.
     /// Returning None leaves the card alone. Only an open reminder gets a link from the question.
-    /// `edit` also gets the status of any blocker in this transaction, so none can close between
-    /// that check and the write.
+    /// `edit` can also read any blocker in this transaction, so none can close or change hands
+    /// between that check and the write.
     pub fn update_follow_through(&self, id: i64, edit: impl FnOnce(&mut crate::questions::Question,
-        Option<crate::cards::Card>, &crate::questions::BlockerStatus) -> anyhow::Result<Option<crate::cards::Card>>)
+        Option<crate::cards::Card>, &crate::questions::ReadBlocker) -> anyhow::Result<Option<crate::cards::Card>>)
         -> anyhow::Result<(crate::questions::Question, Option<crate::cards::Card>)> {
         let mut conn = self.conn.lock();
         let tx = conn.transaction()?;
@@ -1765,14 +1769,17 @@ impl Store {
     }
 
     fn edit_follow_through(tx: &rusqlite::Transaction, id: i64, edit: impl FnOnce(&mut crate::questions::Question,
-        Option<crate::cards::Card>, &crate::questions::BlockerStatus) -> anyhow::Result<Option<crate::cards::Card>>)
+        Option<crate::cards::Card>, &crate::questions::ReadBlocker) -> anyhow::Result<Option<crate::cards::Card>>)
         -> anyhow::Result<(crate::questions::Question, Option<crate::cards::Card>)> {
         let (q, card, rearmed) = Self::edit_question(tx, id, |q| {
-            let raw: Option<String> = tx.query_row("SELECT record FROM cards WHERE source=?1 AND external_id=?2",
-                params![crate::cards::FOLLOW_THROUGH, crate::cards::stall_key(id)], |r| r.get(0)).optional()?;
-            let old: Option<crate::cards::Card> = raw.as_deref().map(serde_json::from_str).transpose()?;
-            let previous = old.as_ref().map(|c| (c.id, c.updated_at));
-            let Some(mut card) = edit(q, old, &|b| Self::blocker_status(tx, b))? else { return Ok(None) };
+            let row: Option<(i64, i64, String)> = tx.query_row("SELECT id, updated_at, record FROM cards WHERE source=?1 AND external_id=?2",
+                params![crate::cards::FOLLOW_THROUGH, crate::cards::stall_key(id)], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional()?;
+            let previous = row.as_ref().map(|(card, at, _)| (*card, *at));
+            // A damaged reminder counts as none, and the next one takes its row: it must not stop
+            // the human from answering or closing what the question waited for.
+            let old: Option<crate::cards::Card> = row.and_then(|(card, _, raw)| serde_json::from_str(&raw)
+                .inspect_err(|e| tracing::warn!(question = id, card, "skipping a stall reminder that doesn't read: {e:#}")).ok());
+            let Some(mut card) = edit(q, old, &|b| Self::read_blocker(tx, b))? else { return Ok(None) };
             if let Some((id, _)) = previous {
                 card.id = id;
             }
@@ -5929,6 +5936,12 @@ impl Store {
         self.directory.join("cards").join(id.to_string())
     }
 
+    /// Tests: replace a card's stored record, as damage on disk would.
+    #[cfg(test)]
+    pub(crate) fn damage_card_for_test(&self, id: i64, record: &str) {
+        assert_eq!(self.conn.lock().execute("UPDATE cards SET record=?2 WHERE id=?1", params![id, record]).unwrap(), 1);
+    }
+
     pub fn card(&self, id: i64) -> anyhow::Result<crate::cards::Card> {
         let record: String = self.conn.lock().query_row("SELECT record FROM cards WHERE id=?1", [id], |r| r.get(0))
             .with_context(|| format!("unknown action card {id}"))?;
@@ -6026,8 +6039,8 @@ impl Store {
             // Preserve its timestamp and never resurrect a delivered pending alert.
             let (before, last, pending): (String, Option<i64>, bool) = tx.query_row(
                 "UPDATE cards SET updated_at=?1 WHERE id=?2 AND updated_at=?3
-                 RETURNING status, json_extract(record, '$.last_nagged_at'),
-                    coalesce(json_extract(record, '$.pending_alert'), 0)",
+                 RETURNING status, CASE WHEN json_valid(record) THEN json_extract(record, '$.last_nagged_at') END,
+                    coalesce(CASE WHEN json_valid(record) THEN json_extract(record, '$.pending_alert') END, 0)",
                 params![c.updated_at, c.id, at], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))
             ).optional()?.context("This card changed. Check it again.")?;
             was_active = is_active(&before);
@@ -6047,7 +6060,7 @@ impl Store {
                 c.fields.extra.snoozed_until,serde_json::to_string(c)?,c.id])?;
         // Nothing can wait for a stall reminder.
         if was_active && !is_active(&c.status) && c.source != crate::cards::FOLLOW_THROUGH {
-            return Self::rearm(tx, Blocker::Card(c.id), &c.status);
+            return Self::rearm(tx, Blocker::Card(c.id));
         }
         Ok(Default::default())
     }

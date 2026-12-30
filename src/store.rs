@@ -1261,10 +1261,13 @@ impl Store {
         for &(letter, reason) in outcomes {
             use crate::relay::LetterId;
             match letter {
-                LetterId::Answer(id, at) => Self::edit_question(&tx, id, |q| {
-                    if let Some(a) = q.answer.as_mut().filter(|a| a.at == at) { a.delivery.left_queue(reason, at, true); }
-                    Ok(())
-                }).map(|_| ())?,
+                LetterId::Answer(id, at) => {
+                    let (.., rearmed) = Self::edit_question(&tx, id, |q| {
+                        if let Some(a) = q.answer.as_mut().filter(|a| a.at == at) { a.delivery.left_queue(reason, at, true); }
+                        Ok(())
+                    })?;
+                    debug_assert!(rearmed.is_empty(), "a delivery never closes a question");
+                }
                 LetterId::Pr(id, index) => Self::edit_pr(&tx, id, |p| {
                     if let Some(n) = p.outbox.get_mut(index) {
                         n.delivery.left_queue(reason, n.at, n.kind != crate::prs::NoteKind::Stale);
@@ -1650,8 +1653,18 @@ impl Store {
 
     /// Change question `id` with `edit`, read and written in one transaction (so two callers
     /// can't both answer it). An error from `edit` changes nothing. Returns the question after.
+    /// An edit that can close the question goes through `close_question`.
     pub fn update_question<T>(&self, id: i64, edit: impl FnOnce(&mut crate::questions::Question) -> anyhow::Result<T>)
         -> anyhow::Result<(crate::questions::Question, T)> {
+        let (q, out, rearmed) = self.close_question(id, edit)?;
+        debug_assert!(rearmed.is_empty(), "Q{id} closed: use close_question and publish the questions it unblocked");
+        Ok((q, out))
+    }
+
+    /// `update_question`, for an edit that can close it. Returns the questions that waited for it
+    /// as well, changed in the same transaction (`rearm`).
+    pub fn close_question<T>(&self, id: i64, edit: impl FnOnce(&mut crate::questions::Question) -> anyhow::Result<T>)
+        -> anyhow::Result<(crate::questions::Question, T, crate::questions::Rearmed)> {
         let mut conn = self.conn.lock();
         let tx = conn.transaction()?;
         let out = Self::edit_question(&tx, id, edit)?;
@@ -1660,7 +1673,8 @@ impl Store {
     }
 
     fn edit_question<T>(tx: &rusqlite::Transaction, id: i64, edit: impl FnOnce(&mut crate::questions::Question) -> anyhow::Result<T>)
-        -> anyhow::Result<(crate::questions::Question, T)> {
+        -> anyhow::Result<(crate::questions::Question, T, crate::questions::Rearmed)> {
+        use crate::questions::{Blocker, is_active};
         let raw: Option<String> = tx.query_row("SELECT record FROM questions WHERE id = ?1", [id], |r| r.get(0)).optional()?;
         let raw = raw.with_context(|| format!("no question Q{id} (see list_questions)"))?;
         let before = Self::row_question(id, &raw)?;
@@ -1672,7 +1686,48 @@ impl Store {
             tx.execute("UPDATE questions SET status = ?2, updated_at = ?3, record = ?4 WHERE id = ?1",
                 params![id, after.status.as_str(), after.updated_at, serde_json::to_string(&after)?])?;
         }
-        Ok((after, out))
+        let closed = is_active(before.status.as_str()) && !is_active(after.status.as_str());
+        let rearmed = if closed { Self::rearm(tx, Blocker::Question(id), after.status.as_str())? } else { Default::default() };
+        Ok((after, out, rearmed))
+    }
+
+    /// None for what can't hold up work: a number nobody has, or Muster's own stall reminder.
+    fn blocker_status(conn: &Connection, blocker: crate::questions::Blocker) -> anyhow::Result<Option<String>> {
+        use crate::questions::Blocker;
+        Ok(match blocker {
+            Blocker::Question(id) => conn.query_row("SELECT status FROM questions WHERE id=?1", [id], |r| r.get(0)),
+            Blocker::Card(id) => conn.query_row("SELECT status FROM cards WHERE id=?1 AND source<>?2",
+                params![id, crate::cards::FOLLOW_THROUGH], |r| r.get(0)),
+        }.optional()?)
+    }
+
+    /// `closed` closes in `tx` with `status`: update every answered question blocked by it
+    /// (`questions::blocker_closed`). Both writes that can close one call this, so no caller can
+    /// leave a question blocked by something the human no longer sees.
+    fn rearm(tx: &rusqlite::Transaction, closed: crate::questions::Blocker, status: &str) -> anyhow::Result<crate::questions::Rearmed> {
+        use crate::questions::Blocker;
+        let (field, blocker) = match closed {
+            Blocker::Question(id) => ("blocked_by", id),
+            Blocker::Card(id) => ("blocked_by_card", id),
+        };
+        let blocked: Vec<(i64, String)> = tx.prepare(&format!("SELECT id, record FROM questions WHERE status='answered'
+            AND CASE WHEN json_valid(record) THEN json_extract(record, '$.follow_through.stage')='blocked'
+                AND json_extract(record, '$.follow_through.{field}')=?1 ELSE 0 END ORDER BY id"))?
+            .query_map([blocker], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?;
+        let mut out = Vec::new();
+        for (id, raw) in blocked {
+            // The human's click must not fail over another question's damaged record.
+            if let Err(e) = Self::row_question(id, &raw) {
+                tracing::warn!(question = id, "skipping a blocked question that doesn't read: {e:#}");
+                continue;
+            }
+            out.push(Self::edit_follow_through(tx, id, |q, reminder, now| {
+                crate::questions::blocker_closed(q, closed, status, now)?;
+                let pending = q.follow_through.as_ref().is_some_and(|f| f.stage != crate::questions::FollowThroughStage::Blocked);
+                Ok(pending.then(|| crate::cards::withdraw_stall(reminder)).flatten())
+            })?);
+        }
+        Ok(crate::questions::Rearmed(out))
     }
 
     /// Scan the whole history, independent of the Questions tab's display limit.
@@ -1680,7 +1735,7 @@ impl Store {
         let conn = self.conn.lock();
         let mut stmt = conn.prepare("SELECT id, record FROM questions WHERE status = 'answered'
             AND json_valid(record)
-            AND json_extract(record, '$.follow_through.stage') IN ('pending','merged')
+            AND json_extract(record, '$.follow_through.stage') IN ('pending','merged','blocked')
             AND json_extract(record, '$.follow_through.stalled_card_id') IS NULL
             AND coalesce(json_extract(record, '$.follow_through.dismissed'), 0) = 0 ORDER BY id")?;
         let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
@@ -1697,28 +1752,39 @@ impl Store {
 
     /// The reminder and its question change together, including on undo and human dismissal.
     /// Returning None leaves the card alone. Only an open reminder gets a link from the question.
+    /// `edit` also gets the status of any blocker in this transaction, so none can close between
+    /// that check and the write.
     pub fn update_follow_through(&self, id: i64, edit: impl FnOnce(&mut crate::questions::Question,
-        Option<crate::cards::Card>) -> anyhow::Result<Option<crate::cards::Card>>)
+        Option<crate::cards::Card>, &crate::questions::BlockerStatus) -> anyhow::Result<Option<crate::cards::Card>>)
         -> anyhow::Result<(crate::questions::Question, Option<crate::cards::Card>)> {
         let mut conn = self.conn.lock();
         let tx = conn.transaction()?;
-        let out = Self::edit_question(&tx, id, |q| {
+        let out = Self::edit_follow_through(&tx, id, edit)?;
+        tx.commit()?;
+        Ok(out)
+    }
+
+    fn edit_follow_through(tx: &rusqlite::Transaction, id: i64, edit: impl FnOnce(&mut crate::questions::Question,
+        Option<crate::cards::Card>, &crate::questions::BlockerStatus) -> anyhow::Result<Option<crate::cards::Card>>)
+        -> anyhow::Result<(crate::questions::Question, Option<crate::cards::Card>)> {
+        let (q, card, rearmed) = Self::edit_question(tx, id, |q| {
             let raw: Option<String> = tx.query_row("SELECT record FROM cards WHERE source=?1 AND external_id=?2",
                 params![crate::cards::FOLLOW_THROUGH, crate::cards::stall_key(id)], |r| r.get(0)).optional()?;
             let old: Option<crate::cards::Card> = raw.as_deref().map(serde_json::from_str).transpose()?;
             let previous = old.as_ref().map(|c| (c.id, c.updated_at));
-            let Some(mut card) = edit(q, old)? else { return Ok(None) };
+            let Some(mut card) = edit(q, old, &|b| Self::blocker_status(tx, b))? else { return Ok(None) };
             if let Some((id, _)) = previous {
                 card.id = id;
             }
-            Self::write_card(&tx, &mut card, previous.map(|(_, at)| at), |_| Ok(()))?;
+            let rearmed = Self::write_card(tx, &mut card, previous.map(|(_, at)| at), |_| Ok(()))?;
+            debug_assert!(rearmed.is_empty(), "nothing waits for a stall reminder");
             if let Some(f) = &mut q.follow_through {
                 f.stalled_card_id = (card.status == "open").then_some(card.id);
             }
             Ok(Some(card))
         })?;
-        tx.commit()?;
-        Ok(out)
+        debug_assert!(rearmed.is_empty(), "progress on an answer never closes an open question");
+        Ok((q, card))
     }
 
     /// Questions whose answer a previous backend stored but didn't finish delivering.
@@ -4620,6 +4686,27 @@ mod tests {
     }
 
     #[test]
+    fn closing_a_blocker_skips_a_blocked_question_that_doesnt_read() {
+        use crate::questions::{FollowThroughStage, Question, Status};
+        use serde_json::json;
+        let s = Store::open_memory().unwrap();
+        for (n, status) in [(1, "open"), (2, "answered"), (3, "answered"), (4, "answered")] {
+            let mut q = json!({"status":status,"created_at":1,"updated_at":1,"asker":{"label":"planner","session_id":3,"kind":"codex"},
+                "origin":"human","hop":0,"question":format!("Question {n}?"),"context":"c","example":"e","if_no_answer":"w","note_to_self":"n"});
+            if n > 1 { q["follow_through"] = json!({"stage":"blocked","updated_at":1,"blocked_by":1}); }
+            let q: Question = serde_json::from_value(q).unwrap();
+            assert_eq!(s.insert_question(&q, 20, 200).unwrap().unwrap(), n);
+        }
+        let damage = |id: i64, record: &str| s.conn.lock().execute("UPDATE questions SET record=?2 WHERE id=?1", params![id, record]).unwrap();
+        damage(2, r#"{"follow_through":{"stage":"blocked","blocked_by":1}}"#);
+        damage(3, "not JSON");
+        let (q, (), rearmed) = s.close_question(1, |q| { q.status = Status::Withdrawn; Ok(()) }).unwrap();
+        assert_eq!(q.status, Status::Withdrawn);
+        assert_eq!(rearmed.0.iter().map(|(q, _)| q.id).collect::<Vec<_>>(), [4]);
+        assert_eq!(s.question(4).unwrap().unwrap().follow_through.unwrap().stage, FollowThroughStage::Pending);
+    }
+
+    #[test]
     fn migration_v39_discards_only_legacy_antigravity_cache_clocks() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("muster.db");
@@ -5900,8 +5987,9 @@ impl Store {
     }
 
     /// Read, edit and save a card in one transaction. `edit` returns false to leave it as it is.
+    /// Returns the questions that waited for the card as well, if this closed it.
     pub fn update_card(&self, id: i64, edit: impl FnOnce(&mut crate::cards::Card) -> anyhow::Result<bool>)
-        -> anyhow::Result<(crate::cards::Card, bool)> {
+        -> anyhow::Result<(crate::cards::Card, bool, crate::questions::Rearmed)> {
         let mut conn = self.conn.lock();
         let tx = conn.transaction()?;
         let record: String = tx.query_row("SELECT record FROM cards WHERE id=?1", [id], |r| r.get(0))
@@ -5909,36 +5997,41 @@ impl Store {
         let mut c: crate::cards::Card = serde_json::from_str(&record)?;
         let revision = c.updated_at;
         let changed = edit(&mut c)?;
+        let mut rearmed = Default::default();
         if changed {
-            Self::write_card(&tx, &mut c, Some(revision), |_| Ok(()))?;
+            rearmed = Self::write_card(&tx, &mut c, Some(revision), |_| Ok(()))?;
             tx.commit()?;
         }
-        Ok((c, changed))
+        Ok((c, changed, rearmed))
     }
 
     /// Compare the revision inside the transaction. A delayed app sync must never undo a click.
+    /// Returns the questions that waited for the card, if this closed it.
     pub fn save_card(&self, c: &mut crate::cards::Card, expected: Option<i64>,
-        media: impl FnOnce(&mut crate::cards::Card) -> anyhow::Result<()>) -> anyhow::Result<()> {
+        media: impl FnOnce(&mut crate::cards::Card) -> anyhow::Result<()>) -> anyhow::Result<crate::questions::Rearmed> {
         let mut conn = self.conn.lock();
         let tx = conn.transaction()?;
-        Self::write_card(&tx, c, expected, media)?;
+        let rearmed = Self::write_card(&tx, c, expected, media)?;
         tx.commit()?;
-        Ok(())
+        Ok(rearmed)
     }
 
     fn write_card(tx: &rusqlite::Transaction, c: &mut crate::cards::Card, expected: Option<i64>,
-        media: impl FnOnce(&mut crate::cards::Card) -> anyhow::Result<()>) -> anyhow::Result<()> {
+        media: impl FnOnce(&mut crate::cards::Card) -> anyhow::Result<()>) -> anyhow::Result<crate::questions::Rearmed> {
+        use crate::questions::{Blocker, is_active};
+        let mut was_active = false;
         if let Some(at) = expected {
             c.updated_at = now_ms().max(at + 1);
             // A reminder can land between reading this revision and saving an edit.
             // Preserve its timestamp and never resurrect a delivered pending alert.
-            let (was_open, last, pending): (bool, Option<i64>, bool) = tx.query_row(
+            let (before, last, pending): (String, Option<i64>, bool) = tx.query_row(
                 "UPDATE cards SET updated_at=?1 WHERE id=?2 AND updated_at=?3
-                 RETURNING status='open', json_extract(record, '$.last_nagged_at'),
+                 RETURNING status, json_extract(record, '$.last_nagged_at'),
                     coalesce(json_extract(record, '$.pending_alert'), 0)",
                 params![c.updated_at, c.id, at], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))
             ).optional()?.context("This card changed. Check it again.")?;
-            if was_open {
+            was_active = is_active(&before);
+            if before == "open" {
                 c.last_nagged_at = c.last_nagged_at.max(last);
                 c.pending_alert &= pending;
             }
@@ -5952,6 +6045,10 @@ impl Store {
         tx.execute("UPDATE cards SET status=?1,kind=?2,project=?3,title=?4,due_at=?5,snoozed_until=?6,record=?7 WHERE id=?8",
             params![c.status,c.fields.kind,c.fields.extra.project,c.fields.title,c.fields.extra.due_at,
                 c.fields.extra.snoozed_until,serde_json::to_string(c)?,c.id])?;
-        Ok(())
+        // Nothing can wait for a stall reminder.
+        if was_active && !is_active(&c.status) && c.source != crate::cards::FOLLOW_THROUGH {
+            return Self::rearm(tx, Blocker::Card(c.id), &c.status);
+        }
+        Ok(Default::default())
     }
 }

@@ -45,6 +45,8 @@ pub const MAX_OPEN_PER_ASKER: usize = 20;
 pub const MAX_OPEN: usize = 200;
 /// Most questions a listing returns.
 pub const LIST_MAX: usize = 200;
+/// Longest note on a progress report, in characters.
+const NOTE_MAX: usize = 500;
 /// How long an answer given in the Questions tab waits before it is sent: the human can take it
 /// back meanwhile (`undo`), whatever the asker is doing.
 pub const TAB_HOLD: std::time::Duration = std::time::Duration::from_secs(8);
@@ -72,6 +74,11 @@ impl Status {
             Status::Withdrawn => "withdrawn",
         }
     }
+}
+
+/// The states, of a question or an action card, in which something is still coming to the human.
+pub(crate) fn is_active(status: &str) -> bool {
+    matches!(status, "open" | "writing")
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -317,13 +324,106 @@ pub struct FollowThrough {
     pub note: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
+    /// Only with `Blocked`: the open question and the open action card this work waits for. Each
+    /// goes when it closes; after the last one the stage is `Pending` again (`Rearmed`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blocked_by: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked_by_card: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stalled_card_id: Option<i64>,
     // Belongs to this update only. Each new report starts a new clock.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub dismissed: bool,
+}
+
+/// Something in the human's inbox that holds up an answered question's work.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Blocker {
+    Question(i64),
+    Card(i64),
+}
+
+impl std::fmt::Display for Blocker {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Blocker::Question(id) => write!(f, "Q{id}"),
+            Blocker::Card(id) => write!(f, "A{id}"),
+        }
+    }
+}
+
+/// A blocker's status as the current transaction sees it (`Store::update_follow_through`). None:
+/// there is no such question or card, or it is Muster's own stall reminder.
+pub type BlockerStatus<'a> = dyn Fn(Blocker) -> anyhow::Result<Option<String>> + 'a;
+
+impl FollowThrough {
+    fn new(stage: FollowThroughStage, updated_at: i64) -> Self {
+        FollowThrough {
+            stage, updated_at, note: None, url: None, blocked_by: None, blocked_by_card: None,
+            stalled_card_id: None, dismissed: false,
+        }
+    }
+
+    fn blockers(&self) -> impl Iterator<Item = Blocker> {
+        self.blocked_by.map(Blocker::Question).into_iter().chain(self.blocked_by_card.map(Blocker::Card))
+    }
+
+    /// Does the human still have one of its blockers in front of them?
+    fn waits(&self, status: &BlockerStatus) -> anyhow::Result<bool> {
+        for b in self.blockers() {
+            if status(b)?.is_some_and(|s| is_active(&s)) { return Ok(true) }
+        }
+        Ok(false)
+    }
+}
+
+/// Answered questions that changed because a blocker closed, each with the stall reminder that
+/// closed with it. The store saved them in the transaction that closed the blocker.
+#[must_use = "publish them, or the window goes on showing the questions as blocked"]
+#[derive(Debug, Default)]
+pub struct Rearmed(pub(crate) Vec<(Question, Option<crate::cards::Card>)>);
+
+impl Rearmed {
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Show the changes in the window. Returns the questions that are pending again: one that
+    /// still waits for its other blocker isn't among them.
+    pub fn publish(self, hub: &Hub) -> Vec<Question> {
+        let mut pending = Vec::new();
+        for (q, reminder) in self.0 {
+            if let Some(c) = reminder { c.publish(hub); }
+            publish(hub, &q);
+            if q.follow_through.as_ref().is_some_and(|f| f.stage == FollowThroughStage::Pending) {
+                pending.push(q);
+            }
+        }
+        pending
+    }
+}
+
+/// `closed`, one of `q`'s blockers, was closed (`status`: answered, done, rejected or withdrawn).
+/// `q` stays blocked while its other blocker is open; otherwise the agent owes the next update,
+/// on a new clock.
+pub(crate) fn blocker_closed(q: &mut Question, closed: Blocker, status: &str, now: &BlockerStatus) -> anyhow::Result<()> {
+    let at = now_ms().max(q.updated_at + 1);
+    let Some(f) = q.follow_through.as_mut().filter(|f| f.stage == FollowThroughStage::Blocked) else { return Ok(()) };
+    match closed {
+        Blocker::Question(_) => f.blocked_by = None,
+        Blocker::Card(_) => f.blocked_by_card = None,
+    }
+    if f.waits(now)? { return Ok(()) }
+    let mut note = format!("Muster: {closed} was {}, so this is no longer blocked.", if status == "done" { "marked done" } else { status });
+    if let Some(before) = &f.note {
+        note.push_str(&format!(" The agent’s last update: {before}"));
+    }
+    if note.chars().count() > NOTE_MAX {
+        note = note.chars().take(NOTE_MAX - 1).chain(['…']).collect();
+    }
+    *f = FollowThrough { note: Some(note), url: f.url.take(), ..FollowThrough::new(FollowThroughStage::Pending, at) };
+    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -816,13 +916,14 @@ pub fn withdraw(hub: &Hub, caller: SessionId, number: i64, reason: &str) -> anyh
     let me = who(hub, caller).context("calling session no longer exists")?;
     let reason = clean(reason);
     anyhow::ensure!((5..=500).contains(&reason.chars().count()), "reason: say in a few words why (5 to 500 characters)");
-    let (q, ()) = hub.store().update_question(number, |q| {
+    let (q, (), rearmed) = hub.store().close_question(number, |q| {
         anyhow::ensure!(same(&q.asker, &me), "Q{number} was asked by {}, not you: only the asker withdraws a question", q.asker.label);
         anyhow::ensure!(matches!(q.status, Status::Open | Status::Writing), "Q{number} is {} already", q.status.as_str());
         q.status = Status::Withdrawn;
         q.withdrawn = Some(Withdrawn { at: now_ms(), reason });
         Ok(())
     })?;
+    rearmed.publish(hub);
     crate::card_writer::take_back(hub,crate::card_writer::Kind::Question,q.id,1,&q.rewrite)?;
     publish(hub, &q);
     Ok(json!({"number": q.id, "question": format!("Q{}", q.id), "status": q.status}))
@@ -861,10 +962,8 @@ fn may_record(q: &Question, me: &Who) -> bool {
 
 fn set_answer(q: &mut Question, answer: Answer) {
     q.status = Status::Answered;
-    q.follow_through = (q.track_follow_through != Some(false)).then_some(FollowThrough {
-        stage: FollowThroughStage::Pending, updated_at: answer.at,
-        note: None, url: None, blocked_by: None, stalled_card_id: None, dismissed: false,
-    });
+    q.follow_through = (q.track_follow_through != Some(false))
+        .then(|| FollowThrough::new(FollowThroughStage::Pending, answer.at));
     q.answer = Some(answer);
 }
 
@@ -935,7 +1034,7 @@ pub async fn record(hub: &Arc<Hub>, caller: SessionId, args: Record) -> anyhow::
         from_label: Some(agents::sender_label(hub.agents().by_session(caller).as_ref(), caller)),
         delivery: Delivery::pending(None),
     };
-    let (stored, ()) = hub.store().update_question(args.number, |q| {
+    let (stored, (), rearmed) = hub.store().close_question(args.number, |q| {
         match q.status {
             Status::Writing => anyhow::bail!("card-writer is still writing this question"),
             Status::Rejected => anyhow::bail!("Q{} was rejected", q.id),
@@ -964,6 +1063,7 @@ pub async fn record(hub: &Arc<Hub>, caller: SessionId, args: Record) -> anyhow::
         Ok(())
     })?;
     publish(hub, &stored);
+    rearmed.publish(hub);
     // In its own task, so a caller that goes away doesn't leave it half delivered.
     let h = hub.clone();
     let id = args.number;
@@ -1015,7 +1115,7 @@ pub async fn answer_in_tab(hub: &Arc<Hub>, number: i64, pick: Vec<String>, words
         into: Conversation::Current,
         delivery: Delivery::pending(Some(format!("sent in {} s unless you undo it", hold.as_secs()))),
     };
-    let (q, ()) = hub.store().update_question(number, |q| {
+    let (q, (), rearmed) = hub.store().close_question(number, |q| {
         match q.status {
             Status::Writing => anyhow::bail!("card-writer is still writing this question"),
             Status::Rejected => anyhow::bail!("Q{} was rejected", q.id),
@@ -1028,6 +1128,7 @@ pub async fn answer_in_tab(hub: &Arc<Hub>, number: i64, pick: Vec<String>, words
         Ok(())
     })?;
     publish(hub, &q);
+    rearmed.publish(hub);
     let h = hub.clone();
     tokio::spawn(async move {
         tokio::time::sleep(hold).await;
@@ -1064,7 +1165,8 @@ pub fn can_undo(hub: &Hub, q: &Question) -> bool {
 
 /// `question.undo`: the human takes back the answer they gave in the tab, until the asker has
 /// read it (`can_undo`). The question is open again. A message already in the asker's input
-/// queue is taken out of it and its log entry marked as taken back.
+/// queue is taken out of it and its log entry marked as taken back. A question this answer
+/// unblocked stays pending: its agent owes an update and can report blocked by this one again.
 /// `answered_at`: the answer the human means (its `at`), when given: a newer one is never taken
 /// back in its place.
 pub fn undo(hub: &Arc<Hub>, number: i64, answered_at: Option<i64>) -> anyhow::Result<Value> {
@@ -1097,7 +1199,7 @@ pub fn undo(hub: &Arc<Hub>, number: i64, answered_at: Option<i64>) -> anyhow::Re
             _ => anyhow::bail!(read()),
         },
     };
-    let (q, card) = hub.store().update_follow_through(number, |q, old| {
+    let (q, card) = hub.store().update_follow_through(number, |q, old, _| {
         let unchanged = q.answer.as_ref().is_some_and(|a| {
             // Taking the prompt out above may already have recorded its refusal.
             let taken_back = status == DeliveryStatus::Delivered && a.delivery.status == DeliveryStatus::Refused;
@@ -1189,7 +1291,7 @@ pub fn withdraw_for_removed_agent(hub: &Hub, agent_id: i64, agent_name: &str) {
     let now = now_ms();
     let reason = format!("agent {agent_name} was removed");
     for q in rows {
-        let res = hub.store().update_question(q.id, |cur| {
+        let res = hub.store().close_question(q.id, |cur| {
             if !matches!(cur.status, Status::Open | Status::Writing) {
                 return Ok(false);
             }
@@ -1198,11 +1300,12 @@ pub fn withdraw_for_removed_agent(hub: &Hub, agent_id: i64, agent_name: &str) {
             Ok(true)
         });
         match res {
-            Ok((updated, true)) => {
+            Ok((updated, true, rearmed)) => {
+                rearmed.publish(hub);
                 let _ = crate::card_writer::take_back(hub, crate::card_writer::Kind::Question, updated.id, 1, &updated.rewrite);
                 publish(hub, &updated);
             }
-            Ok((_, false)) => {}
+            Ok((_, false, _)) => {}
             Err(e) => tracing::warn!(question = q.id, agent = agent_name, "withdrawing orphaned question: {e:#}"),
         }
     }
@@ -1373,7 +1476,12 @@ pub fn delivered_text(q: &Question, a: &Answer, note: Option<&str>) -> String {
         t.push_str(&format!("\nYour note to yourself when you asked:\n{}\n", q.note_to_self));
     }
     if q.follow_through.is_some() {
-        t.push_str(&format!("\nAs you act on this answer, call update_question_follow_through with number={} and stage merged, staging_verified, done, blocked or not_applicable.\n", q.id));
+        t.push_str(&format!("\nAs you act on this answer, call update_question_follow_through with number={} and stage merged, staging_verified, done, blocked or not_applicable. \
+            Use blocked only while the human still has something to do or decide: post an Action Card (post_card) or a Question (post_question) for it first, \
+            then pass its number in blocked_by_card or blocked_by. Muster refuses blocked without an open one.\n", q.id));
+        if q.options.iter().any(|o| a.picked.contains(&o.letter) && o.needs_you.is_some()) {
+            t.push_str("The option the human picked needs something from them. Unless that is done already, post it as an Action Card so it shows in Needs You.\n");
+        }
     }
     // Plain text only, wherever it is typed: no control character, such as the end of a
     // bracketed paste, reaches a terminal (the agent path cleans again; this keeps the stored
@@ -1779,29 +1887,46 @@ struct Progress {
     note: Option<String>,
     url: Option<String>,
     blocked_by: Option<i64>,
+    blocked_by_card: Option<i64>,
 }
+
+const POST_BLOCKER: &str = "Post what you need first: an Action Card (post_card) for something the human has to do, \
+    or a Question (post_question) for a decision. Then report blocked again with its number in blocked_by_card or blocked_by.";
 
 fn update_follow_through(hub: &Hub, caller: SessionId, args: Progress) -> anyhow::Result<Value> {
     let me = who(hub, caller).context("Calling session ended.")?;
-    let Progress { number, stage, note, url, blocked_by } = args;
+    let Progress { number, stage, note, url, blocked_by, blocked_by_card } = args;
     anyhow::ensure!(stage != FollowThroughStage::Pending, "Only an answer starts pending work.");
     let note = note.map(|s| clean(&s));
-    anyhow::ensure!(note.as_ref().is_none_or(|s| (1..=500).contains(&s.chars().count())),
+    anyhow::ensure!(note.as_ref().is_none_or(|s| (1..=NOTE_MAX).contains(&s.chars().count())),
         "Use 1 to 500 characters for the note.");
     anyhow::ensure!(url.as_ref().is_none_or(|u| web_address(u) || crate::links::is_link(u)),
         "Use a web address or a Muster link.");
+    let report = FollowThrough { note, url, blocked_by, blocked_by_card, ..FollowThrough::new(stage, 0) };
+    let blockers: Vec<Blocker> = report.blockers().collect();
+    if stage == FollowThroughStage::Blocked {
+        anyhow::ensure!(!blockers.is_empty(),
+            "Use blocked only while an open Question or Action Card shows the human what you need. {POST_BLOCKER}");
+    } else {
+        anyhow::ensure!(blockers.is_empty(), "Use blocked_by and blocked_by_card only with stage blocked.");
+    }
+    // Whether the caller may name them. Whether they are open is checked with the write below.
     if let Some(id) = blocked_by {
         anyhow::ensure!(id != number, "Choose a different question as the blocker.");
         get(hub, id, Some(caller))?;
     }
-    let (q, card) = hub.store().update_follow_through(number, |q, old| {
+    if let Some(id) = blocked_by_card {
+        crate::cards::check_blocker(hub, &me, id)?;
+    }
+    let (q, card) = hub.store().update_follow_through(number, |q, old, status| {
         anyhow::ensure!(me.kind != SessionKind::Shell && may_record(q, &me),
             "Only the asker, a named agent or the session that started the asker can update Q{number}.");
         anyhow::ensure!(q.status == Status::Answered, "Wait for an answer to Q{number}.");
-        let updated_at = now_ms().max(q.updated_at + 1);
-        q.follow_through = Some(FollowThrough {
-            stage, updated_at, note, url, blocked_by, stalled_card_id: None, dismissed: false,
-        });
+        for b in blockers {
+            let status = status(b)?.unwrap_or_else(|| "gone".into());
+            anyhow::ensure!(is_active(&status), "{b} is {status} already, so it can’t hold up this work. {POST_BLOCKER}");
+        }
+        q.follow_through = Some(FollowThrough { updated_at: now_ms().max(q.updated_at + 1), ..report });
         Ok(crate::cards::withdraw_stall(old))
     })?;
     if let Some(c) = card { c.publish(hub); }
@@ -1817,11 +1942,13 @@ fn threshold_ms(name: &str, hours: i64) -> i64 {
 pub fn check_stalled_follow_through(hub: &Hub, now: i64) -> anyhow::Result<()> {
     let pending = threshold_ms("MUSTER_FOLLOW_THROUGH_PENDING_SECS", 4);
     let merged = threshold_ms("MUSTER_FOLLOW_THROUGH_MERGED_SECS", 24);
+    let blocked = threshold_ms("MUSTER_FOLLOW_THROUGH_BLOCKED_SECS", 4);
     for q in hub.store().follow_through_candidates()? {
         let Some(f) = &q.follow_through else { continue };
         let threshold = match f.stage {
             FollowThroughStage::Pending => pending,
             FollowThroughStage::Merged => merged,
+            FollowThroughStage::Blocked => blocked,
             _ => continue,
         };
         let elapsed = now.saturating_sub(f.updated_at);
@@ -1836,8 +1963,13 @@ pub fn check_stalled_follow_through(hub: &Hub, now: i64) -> anyhow::Result<()> {
 fn post_stall(hub: &Hub, q: &Question, f: &FollowThrough, elapsed: i64, now: i64) -> anyhow::Result<()> {
     // Read the agent state outside the store lock. Recheck the scan snapshot under that lock.
     let reminder = crate::cards::stall_card(hub, q, f.stage, elapsed, now)?;
-    let (saved, card) = hub.store().update_follow_through(q.id, |current, old| {
+    let (saved, card) = hub.store().update_follow_through(q.id, |current, old, status| {
         if current.status != Status::Answered || current.follow_through.as_ref() != Some(f) {
+            return Ok(None);
+        }
+        // An open blocker is in front of the human already. This finds the rest: reports from
+        // before blocked needed one, and any whose blocker closed without starting them again.
+        if f.stage == FollowThroughStage::Blocked && f.waits(status)? {
             return Ok(None);
         }
         Ok(Some(old.filter(|c| c.status == "open").unwrap_or(reminder)))
@@ -2180,6 +2312,379 @@ mod tests {
         assert_eq!(card.status, "open");
         assert!(card.fields.extra.rejected.is_none());
         assert_eq!(reminders(&restarted).len(), 2);
+    }
+
+    // ----- blocked work -----
+
+    fn action_card(hub: &Hub, sid: SessionId, key: &str) -> i64 {
+        crate::cards::tool(hub, sid, "post_card", json!({"title":"Add the DNS record","project":"Shop","external_id":key,
+            "summary":"The mail check needs one more DNS record."})).unwrap()["id"].as_i64().unwrap()
+    }
+
+    /// Session `sid` reports question `n` blocked by `by`, e.g. `{"blocked_by":2}`.
+    async fn blocked(hub: &Arc<Hub>, sid: SessionId, n: i64, by: Value) -> anyhow::Result<Value> {
+        let mut args = json!({"number":n,"stage":"blocked","note":"Waiting for the record."});
+        args.as_object_mut().unwrap().extend(by.as_object().unwrap().clone());
+        tool(hub, sid, UPDATE, args).await
+    }
+
+    /// Close question or card `id` that session 3 posted.
+    async fn close(hub: &Arc<Hub>, how: &str, id: i64) {
+        use crate::cards::human;
+        match how {
+            "Q answered" => drop(tab_answer(hub, id).await),
+            "Q recorded" => drop(tool(hub, 3, "record_answer", json!({"number":id,"words":"a","pick":"a"})).await.unwrap()),
+            "Q withdrawn" => drop(tool(hub, 3, "withdraw_question", json!({"number":id,"reason":"Already settled"})).await.unwrap()),
+            "Q rejected" => drop(human(hub, "question.reject", json!({"id":id})).unwrap()),
+            "A done" => drop(human(hub, "card.complete", json!({"id":id})).unwrap()),
+            "A rejected" => drop(human(hub, "card.reject", json!({"id":id})).unwrap()),
+            "A withdrawn" => drop(crate::cards::tool(hub, 3, "withdraw_card", json!({"id":id,"reason":"Already settled"})).unwrap()),
+            _ => unreachable!("{how}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn blocked_is_refused_without_something_open_for_the_human() {
+        let hub = fixture();
+        agent(&hub, "manager", SessionKind::Codex, 4);
+        let n = ask_n(&hub, 3, 1);
+        tab_answer(&hub, n).await;
+        let refusal = |sid, by: Value| {
+            let hub = hub.clone();
+            async move {
+                let e = blocked(&hub, sid, n, by.clone()).await.expect_err(&by.to_string()).to_string();
+                assert_eq!(progress(&hub, n).stage, FollowThroughStage::Pending, "{by}");
+                e
+            }
+        };
+        let e = refusal(3, json!({})).await;
+        assert!(e.contains("post_card") && e.contains("post_question") && e.contains("blocked_by_card"), "{e}");
+        assert!(refusal(3, json!({"blocked_by":n})).await.contains("different question"));
+        assert!(refusal(3, json!({"blocked_by":99})).await.contains("no question Q99"));
+
+        let (open_q, open_a) = (ask_n(&hub, 3, 2), action_card(&hub, 3, "open"));
+        for (i, (how, status)) in [("Q answered","answered"), ("Q withdrawn","withdrawn"), ("Q rejected","rejected"),
+            ("A done","done"), ("A withdrawn","withdrawn"), ("A rejected","rejected")].into_iter().enumerate()
+        {
+            let question = how.starts_with('Q');
+            let id = if question { ask_n(&hub, 3, 10 + i) } else { action_card(&hub, 3, how) };
+            close(&hub, how, id).await;
+            let (closed, both) = if question {
+                (json!({"blocked_by":id}), json!({"blocked_by":id,"blocked_by_card":open_a}))
+            } else {
+                (json!({"blocked_by_card":id}), json!({"blocked_by_card":id,"blocked_by":open_q}))
+            };
+            // One open blocker doesn't excuse a closed one.
+            for by in [closed, both] {
+                let e = refusal(3, by).await;
+                assert!(e.contains(&format!("{}{id} is {status} already", &how[..1])) && e.contains("post_card"), "{e}");
+            }
+        }
+
+        // Another session's card, and one that doesn't exist, get the same refusal.
+        let theirs = action_card(&hub, 7, "theirs");
+        let hidden = refusal(3, json!({"blocked_by_card":theirs})).await;
+        let missing = refusal(3, json!({"blocked_by_card":999})).await;
+        assert_eq!(hidden.replace(&format!("A{theirs}"), "A999"), missing);
+        // Even a named agent can't see a card card-writer still has for somebody else.
+        let (_, _, rearmed) = hub.store().update_card(theirs, |c| { c.status = "writing".into(); Ok(true) }).unwrap();
+        assert!(rearmed.is_empty());
+        let writing = refusal(4, json!({"blocked_by_card":theirs})).await;
+        assert_eq!(writing.replace(&format!("A{theirs}"), "A999"), missing);
+
+        // Muster's own reminder that a question stalled is no reason for it to wait.
+        check_stalled_follow_through(&hub, progress(&hub, n).updated_at + 4 * HOUR).unwrap();
+        let reminder = progress(&hub, n).stalled_card_id.unwrap();
+        assert!(refusal(4, json!({"blocked_by_card":reminder})).await.contains("own reminder"));
+        assert!(refusal(3, json!({"blocked_by_card":reminder})).await.contains("no action card"));
+
+        for by in [json!({"blocked_by":open_q}), json!({"blocked_by_card":open_a})] {
+            let mut args = json!({"number":n,"stage":"done"});
+            args.as_object_mut().unwrap().extend(by.as_object().unwrap().clone());
+            let e = tool(&hub, 3, UPDATE, args).await.unwrap_err().to_string();
+            assert!(e.contains("only with stage blocked"), "{e}");
+        }
+    }
+
+    #[tokio::test]
+    async fn blocked_takes_an_open_or_unwritten_question_or_card() {
+        let hub = fixture();
+        agent(&hub, "manager", SessionKind::Codex, 4);
+        let n = ask_n(&hub, 3, 1);
+        tab_answer(&hub, n).await;
+        let (q, a, other) = (ask_n(&hub, 3, 2), action_card(&hub, 3, "own"), action_card(&hub, 7, "other"));
+        for status in ["open", "writing"] {
+            hub.store().update_question(q, |q| {
+                q.status = if status == "open" { Status::Open } else { Status::Writing };
+                Ok(())
+            }).unwrap();
+            assert!(hub.store().update_card(a, |c| { c.status = status.into(); Ok(true) }).unwrap().2.is_empty());
+            for by in [json!({"blocked_by":q}), json!({"blocked_by_card":a}), json!({"blocked_by":q,"blocked_by_card":a})] {
+                let f = blocked(&hub, 3, n, by.clone()).await.unwrap()["follow_through"].clone();
+                assert_eq!(f["stage"], "blocked");
+                for key in ["blocked_by", "blocked_by_card"] {
+                    assert_eq!(f.get(key), by.get(key), "{status} {by}");
+                }
+                check_stalled_follow_through(&hub, now_ms() + 1000 * HOUR).unwrap();
+                assert!(reminders(&hub).is_empty(), "{status} {by}");
+            }
+        }
+        // A named agent reads every open card, as in list_cards.
+        blocked(&hub, 4, n, json!({"blocked_by_card":other})).await.unwrap();
+        let list = tool(&hub, 3, "list_questions", json!({"status":"answered"})).await.unwrap();
+        assert_eq!(list["questions"][0]["follow_through"]["blocked_by_card"], other);
+    }
+
+    #[tokio::test]
+    async fn closing_the_blocker_starts_the_question_again_on_a_new_clock() {
+        for (how, says) in [("Q answered","was answered"), ("Q recorded","was answered"), ("Q withdrawn","was withdrawn"),
+            ("Q rejected","was rejected"), ("A done","was marked done"), ("A rejected","was rejected"), ("A withdrawn","was withdrawn")]
+        {
+            let hub = fixture();
+            let n = ask_n(&hub, 3, 1);
+            tab_answer(&hub, n).await;
+            let untouched = ask_n(&hub, 3, 2);
+            tab_answer(&hub, untouched).await;
+            let elsewhere = ask_n(&hub, 3, 3);
+            blocked(&hub, 3, untouched, json!({"blocked_by":elsewhere})).await.unwrap();
+            // Question and card numbers overlap: only the right kind counts.
+            let (id, by) = if how.starts_with('Q') {
+                let id = ask_n(&hub, 3, 4);
+                (id, json!({"blocked_by":id,"url":"https://example.test/pr/1"}))
+            } else {
+                for key in ["1", "2"] { action_card(&hub, 3, key); }
+                let id = action_card(&hub, 3, "3");
+                assert_eq!(id, elsewhere);
+                (id, json!({"blocked_by_card":id,"url":"https://example.test/pr/1"}))
+            };
+            blocked(&hub, 3, n, by).await.unwrap();
+            let before = progress(&hub, n);
+            let mut events = hub.subscribe();
+            close(&hub, how, id).await;
+
+            let f = progress(&hub, n);
+            assert_eq!(f.stage, FollowThroughStage::Pending, "{how}");
+            assert!(f.updated_at > before.updated_at && !f.dismissed, "{how}: {f:?}");
+            assert!(f.blocked_by.is_none() && f.blocked_by_card.is_none() && f.stalled_card_id.is_none(), "{how}: {f:?}");
+            let note = f.note.as_deref().unwrap();
+            assert!(note.contains(&format!("{}{id} {says}", &how[..1])) && note.contains("Waiting for the record."), "{how}: {note}");
+            assert_eq!(f.url.as_deref(), Some("https://example.test/pr/1"));
+            assert!(std::iter::from_fn(|| events.try_recv().ok()).any(|e| matches!(e, crate::hub::ServerEvent::QuestionUpserted(q)
+                if q["id"] == n && q["follow_through"] == json!(f))), "{how}");
+            assert_eq!(progress(&hub, untouched).stage, FollowThroughStage::Blocked, "{how}");
+
+            check_stalled_follow_through(&hub, f.updated_at + 4 * HOUR - 1).unwrap();
+            assert!(progress(&hub, n).stalled_card_id.is_none(), "{how}");
+            check_stalled_follow_through(&hub, f.updated_at + 4 * HOUR).unwrap();
+            assert!(progress(&hub, n).stalled_card_id.is_some(), "{how}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_app_or_a_removed_agent_closing_the_blocker_starts_the_question_again() {
+        let hub = fixture();
+        agent(&hub, "manager", SessionKind::Codex, 4);
+        let n = ask_n(&hub, 3, 1);
+        tab_answer(&hub, n).await;
+        for status in ["done", "withdrawn"] {
+            let key = json!({"source":"app:dns","external_id":status,"title":"Add the DNS record","project":"Shop",
+                "summary":"The mail check needs one more DNS record."});
+            let id = crate::cards::app(&hub, "upsert", key).unwrap()["id"].as_i64().unwrap();
+            blocked(&hub, 4, n, json!({"blocked_by_card":id})).await.unwrap();
+            crate::cards::app(&hub, "resolve", json!({"id":id,"status":status})).unwrap();
+            assert_eq!(progress(&hub, n).stage, FollowThroughStage::Pending, "{status}");
+        }
+        agent(&hub, "alpha", SessionKind::Claude, 2);
+        let q = ask_n(&hub, 2, 2);
+        blocked(&hub, 4, n, json!({"blocked_by":q})).await.unwrap();
+        agents::remove(&hub, "alpha").unwrap();
+        assert_eq!(progress(&hub, n).stage, FollowThroughStage::Pending);
+    }
+
+    #[tokio::test]
+    async fn with_two_blockers_the_question_waits_for_the_last_one() {
+        for question_first in [true, false] {
+            let hub = fixture();
+            let n = ask_n(&hub, 3, 1);
+            tab_answer(&hub, n).await;
+            let (q, a) = (ask_n(&hub, 3, 2), action_card(&hub, 3, "dns"));
+            blocked(&hub, 3, n, json!({"blocked_by":q,"blocked_by_card":a})).await.unwrap();
+            let reported = progress(&hub, n);
+            let order = if question_first { [("Q answered", q), ("A done", a)] } else { [("A done", a), ("Q answered", q)] };
+
+            let mut events = hub.subscribe();
+            close(&hub, order[0].0, order[0].1).await;
+            let f = progress(&hub, n);
+            assert_eq!(f, FollowThrough {
+                blocked_by: (!question_first).then_some(q), blocked_by_card: question_first.then_some(a), ..reported
+            });
+            assert!(std::iter::from_fn(|| events.try_recv().ok()).any(|e| matches!(e, crate::hub::ServerEvent::QuestionUpserted(v)
+                if v["id"] == n && v["follow_through"] == json!(f))));
+            check_stalled_follow_through(&hub, now_ms() + 1000 * HOUR).unwrap();
+            assert!(progress(&hub, n).stalled_card_id.is_none());
+
+            close(&hub, order[1].0, order[1].1).await;
+            let f = progress(&hub, n);
+            assert_eq!(f.stage, FollowThroughStage::Pending);
+            assert!(f.blocked_by.is_none() && f.blocked_by_card.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn undoing_an_answer_never_leaves_a_question_silently_blocked() {
+        let hub = fixture();
+        let n = ask_n(&hub, 3, 1);
+        tab_answer(&hub, n).await;
+        let q = ask_n(&hub, 3, 2);
+        blocked(&hub, 3, n, json!({"blocked_by":q})).await.unwrap();
+        tab_answer(&hub, q).await;
+        let pending = progress(&hub, n);
+        // The blocker opens again. The question it unblocked keeps its clock until its agent reports.
+        undo(&hub, q, None).unwrap();
+        assert_eq!(progress(&hub, n), pending);
+        blocked(&hub, 3, n, json!({"blocked_by":q})).await.unwrap();
+        tab_answer(&hub, q).await;
+        assert_eq!(progress(&hub, n).stage, FollowThroughStage::Pending);
+
+        // An undone answer has no work to block, whatever happens to its blocker.
+        let a = action_card(&hub, 3, "dns");
+        blocked(&hub, 3, n, json!({"blocked_by_card":a})).await.unwrap();
+        undo(&hub, n, None).unwrap();
+        close(&hub, "A done", a).await;
+        let after = hub.store().question(n).unwrap().unwrap();
+        assert!(after.status == Status::Open && after.follow_through.is_none());
+        tab_answer(&hub, n).await;
+        assert!(progress(&hub, n).note.is_none());
+    }
+
+    #[tokio::test]
+    async fn the_watchdog_finds_blocked_questions_with_nothing_open() {
+        let hub = fixture();
+        let q = ask_n(&hub, 3, 9);
+        close(&hub, "Q withdrawn", q).await;
+        let a = action_card(&hub, 3, "dns");
+        close(&hub, "A done", a).await;
+        // As older versions stored them: no blocker, or one that closed without starting them again.
+        for (i, (by, card)) in [(None, None), (Some(q), None), (None, Some(a)), (Some(q), Some(a)), (Some(404), Some(404))].into_iter().enumerate() {
+            let n = ask_n(&hub, 3, 10 + i);
+            tab_answer(&hub, n).await;
+            hub.store().update_question(n, |q| {
+                let f = q.follow_through.as_mut().unwrap();
+                (f.stage, f.note) = (FollowThroughStage::Blocked, Some("Waiting for the human.".into()));
+                (f.blocked_by, f.blocked_by_card) = (by, card);
+                Ok(())
+            }).unwrap();
+            let due = progress(&hub, n).updated_at + 4 * HOUR;
+            check_stalled_follow_through(&hub, due - 1).unwrap();
+            assert!(progress(&hub, n).stalled_card_id.is_none());
+            check_stalled_follow_through(&hub, due).unwrap();
+            let id = progress(&hub, n).stalled_card_id.unwrap();
+            let card = json!(hub.store().card(id).unwrap());
+            assert_eq!((&card["status"], &card["external_id"]), (&json!("open"), &json!(format!("stalled-q-{n}"))));
+            for words in ["blocked 4 hours ago", "no open question or action card"] {
+                assert!(card["summary"].as_str().unwrap().contains(words), "{card}");
+            }
+
+            // Closing the reminder silences this report only.
+            let action = if i % 2 == 0 { "card.complete" } else { "card.reject" };
+            crate::cards::human(&hub, action, json!({"id":id})).unwrap();
+            let f = progress(&hub, n);
+            assert!(f.dismissed && f.stalled_card_id.is_none() && f.stage == FollowThroughStage::Blocked);
+            check_stalled_follow_through(&hub, due + 1000 * HOUR).unwrap();
+            assert!(progress(&hub, n).stalled_card_id.is_none());
+            tool(&hub, 3, UPDATE, json!({"number":n,"stage":"merged"})).await.unwrap();
+            let f = progress(&hub, n);
+            assert!(!f.dismissed);
+            check_stalled_follow_through(&hub, f.updated_at + 24 * HOUR).unwrap();
+            assert_eq!(progress(&hub, n).stalled_card_id, Some(id));
+            tool(&hub, 3, UPDATE, json!({"number":n,"stage":"done"})).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_blocker_that_opens_and_closes_again_retires_the_reminder() {
+        let hub = fixture();
+        let n = ask_n(&hub, 3, 1);
+        tab_answer(&hub, n).await;
+        let a = action_card(&hub, 3, "dns");
+        close(&hub, "A done", a).await;
+        hub.store().update_question(n, |q| {
+            let f = q.follow_through.as_mut().unwrap();
+            (f.stage, f.blocked_by_card) = (FollowThroughStage::Blocked, Some(a));
+            Ok(())
+        }).unwrap();
+        let old = hub.store().question(n).unwrap().unwrap();
+        let reopen = || crate::cards::tool(&hub, 3, "post_card", json!({"title":"Add the DNS record","project":"Shop","external_id":"dns",
+            "summary":"The mail check needs one more DNS record.","reopen":true})).unwrap();
+        // The card opens between the watchdog's scan and its reminder.
+        reopen();
+        post_stall(&hub, &old, old.follow_through.as_ref().unwrap(), 4 * HOUR, now_ms()).unwrap();
+        assert!(reminders(&hub).is_empty());
+        close(&hub, "A done", a).await;
+        assert_eq!(progress(&hub, n).stage, FollowThroughStage::Pending);
+
+        hub.store().update_question(n, |q| { q.follow_through = old.follow_through.clone(); Ok(()) }).unwrap();
+        check_stalled_follow_through(&hub, now_ms() + 5 * HOUR).unwrap();
+        let reminder = progress(&hub, n).stalled_card_id.unwrap();
+        reopen();
+        let mut events = hub.subscribe();
+        close(&hub, "A withdrawn", a).await;
+        assert!(progress(&hub, n).stalled_card_id.is_none());
+        assert_eq!(hub.store().card(reminder).unwrap().status, "withdrawn");
+        assert!(std::iter::from_fn(|| events.try_recv().ok()).any(|e| matches!(e, crate::hub::ServerEvent::CardUpserted(c)
+            if c["id"] == reminder && c["status"] == "withdrawn")));
+    }
+
+    #[test]
+    fn a_report_racing_the_close_never_stays_blocked() {
+        let hub = fixture();
+        let n = ask_n(&hub, 3, 1);
+        hub.store().update_question(n, |q| {
+            set_answer(q, Answer { option_notes: Default::default(), picked: vec!["a".into()], words: String::new(), how: How::Tab,
+                recorded_by: None, at: now_ms(), prov: None, from_label: None, into: Conversation::Current, delivery: Delivery::pending(None) });
+            Ok(())
+        }).unwrap();
+        for i in 0..40 {
+            let (q, a) = (ask_n(&hub, 3, 10 + i), action_card(&hub, 3, &i.to_string()));
+            let start = std::sync::Barrier::new(2);
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    start.wait();
+                    let by = if i % 2 == 0 { json!({"blocked_by":q}) } else { json!({"blocked_by_card":a}) };
+                    let mut args = json!({"number":n,"stage":"blocked"});
+                    args.as_object_mut().unwrap().extend(by.as_object().unwrap().clone());
+                    let _ = update_follow_through(&hub, 3, serde_json::from_value(args).unwrap());
+                });
+                start.wait();
+                withdraw(&hub, 3, q, "Already settled").unwrap();
+                crate::cards::tool(&hub, 3, "withdraw_card", json!({"id":a,"reason":"Already settled"})).unwrap();
+            });
+            assert_eq!(progress(&hub, n).stage, FollowThroughStage::Pending, "round {i}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_long_note_keeps_its_limit_and_the_answer_says_what_blocked_needs() {
+        let hub = fixture();
+        let n = ask_n(&hub, 3, 1);
+        tab_answer(&hub, n).await;
+        let a = action_card(&hub, 3, "dns");
+        blocked(&hub, 3, n, json!({"blocked_by_card":a,"note":"é".repeat(500)})).await.unwrap();
+        close(&hub, "A done", a).await;
+        let note = progress(&hub, n).note.unwrap();
+        assert!(note.chars().count() == 500 && note.contains(&format!("A{a} was marked done")) && note.ends_with("é…"), "{note}");
+
+        let mut q = hub.store().question(n).unwrap().unwrap();
+        let text = |q: &Question| delivered_text(q, q.answer.as_ref().unwrap(), None);
+        for words in ["blocked_by_card", "blocked_by", "post_card", "post_question", "Muster refuses blocked without an open one"] {
+            assert!(text(&q).contains(words), "{words}");
+        }
+        let reminder = "needs something from them";
+        assert!(!text(&q).contains(reminder));
+        q.options[1].needs_you = Some("Add a DNS record".into());
+        assert!(!text(&q).contains(reminder), "an option the human skipped");
+        q.options[0].needs_you = Some("Add a DNS record".into());
+        assert!(text(&q).contains(reminder));
     }
 
     #[tokio::test]

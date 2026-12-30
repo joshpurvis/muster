@@ -85,6 +85,10 @@ pub enum Status {
 /// The statuses of an open card: one per pull request (`prs_open`), posting again replaces it.
 pub const OPEN_STATUSES: [Status; 5] = [Status::Writing, Status::Waiting, Status::Merging, Status::Stale, Status::ChangesAsked];
 
+/// The statuses in which the human or Muster has the card. A pull request in one of these is taken
+/// care of, so it isn't unlisted (src/unlisted.rs).
+pub const LISTED_STATUSES: [Status; 4] = [Status::Waiting, Status::Writing, Status::Stale, Status::Merging];
+
 impl Status {
     pub fn as_str(self) -> &'static str {
         match self {
@@ -582,7 +586,7 @@ pub fn verdict(r: &Read, posted: &str) -> Verdict {
     Verdict { ok: reason.is_none(), state, commit, base, checks, reason }
 }
 
-fn gh_words(e: &GhError) -> String {
+pub(crate) fn gh_words(e: &GhError) -> String {
     match e {
         GhError::Missing => "gh (the GitHub CLI) isn't installed or not on Muster's PATH".to_string(),
         GhError::NotSignedIn(d) => format!("gh isn't signed in to GitHub: run `gh auth login` ({})", clip(d, 300)),
@@ -660,7 +664,7 @@ pub struct CheckedPicture {
 
 /// Plain text from an agent or GitHub: control characters cleaned (`clean_text`), and Unicode's
 /// direction controls dropped, so text can't be shown reordered.
-fn plain(t: &str) -> String {
+pub(crate) fn plain(t: &str) -> String {
     crate::mcp::tools::clean_text(t).chars()
         .filter(|c| !matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{200e}' | '\u{200f}' | '\u{061c}'))
         .collect()
@@ -873,6 +877,7 @@ pub fn post(hub: &Hub, caller: SessionId, args: Value) -> anyhow::Result<Value> 
         Err(PostRefusal::Full(n)) => anyhow::bail!("{n} cards are waiting in Muster (at most {MAX_OPEN}); try again once some are merged"),
         Err(PostRefusal::Changed) => anyhow::bail!("{} #{}'s card changed while you posted; post it again", c.repo, c.number),
     };
+    crate::unlisted::posted(hub);
     if let Some((id,post,_,_,r)) = allowed { crate::card_writer::take_back(hub,crate::card_writer::Kind::Pr,id,post,&r)?; }
     forget_old_pictures(hub, &pr);
     if pr.status == Status::Writing {
@@ -1253,6 +1258,9 @@ async fn apply_read(hub: &Arc<Hub>, id: i64, post: u32, r: Result<Read, ReadErro
         Ok(p.outbox.len() > before)
     })?;
     publish(hub, &pr);
+    if matches!(pr.status, Status::Merged | Status::Closed) {
+        crate::unlisted::ended(hub, &pr.repo, pr.number);
+    }
     if notes {
         send_notes(hub, id).await;
     }
@@ -1581,6 +1589,9 @@ async fn run_merge(hub: &Arc<Hub>, gh: &Arc<Gh>, id: i64) -> anyhow::Result<Pr> 
         Ok(())
     })?;
     publish(hub, &pr);
+    if pr.status == Status::Merged {
+        crate::unlisted::ended(hub, &pr.repo, pr.number);
+    }
     send_notes(hub, id).await;
     Ok(hub.store().pr(id)?.unwrap_or(pr))
 }

@@ -14,6 +14,7 @@ use crate::model::*;
 use crate::usage_history::{Change, Point, Sample};
 
 mod blocked;
+mod unlisted;
 
 /// A persisted window row.
 #[derive(Debug, Clone, PartialEq)]
@@ -909,6 +910,18 @@ const MIGRATIONS: &[&str] = &[
         at INTEGER NOT NULL,
         seen INTEGER NOT NULL,
         matched INTEGER NOT NULL
+    );
+    "#,
+    // v48: open pull requests without a card that the human put aside, each at one commit
+    // (src/unlisted.rs). `repo` is in lower case, as in `prs`. An older backend never reads it.
+    r#"
+    CREATE TABLE unlisted_dismissals (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        repo TEXT NOT NULL,
+        number INTEGER NOT NULL,
+        head_sha TEXT NOT NULL,
+        dismissed_at INTEGER NOT NULL,
+        UNIQUE (repo, number, head_sha)
     );
     "#,
 ];
@@ -1839,10 +1852,10 @@ impl Store {
     fn read_blocker(conn: &Connection, blocker: crate::questions::Blocker) -> anyhow::Result<Option<crate::questions::BlockerRow>> {
         use crate::questions::{Blocker, BlockerRow};
         let sql = match blocker {
-            Blocker::Question(_) => "SELECT status, NULL FROM questions WHERE id=?1",
-            Blocker::Card(_) => "SELECT status, source FROM cards WHERE id=?1",
+            Blocker::Question(_) => "SELECT status, NULL, NULL FROM questions WHERE id=?1",
+            Blocker::Card(_) => "SELECT status, source, external_id FROM cards WHERE id=?1",
         };
-        Ok(conn.query_row(sql, [blocker.id()], |r| Ok(BlockerRow { status: r.get(0)?, source: r.get(1)? })).optional()?)
+        Ok(conn.query_row(sql, [blocker.id()], |r| Ok(BlockerRow { status: r.get(0)?, source: r.get(1)?, key: r.get::<_, Record>(2)?.0 })).optional()?)
     }
 
     /// `closed` closes in `tx`: update every answered question blocked by it

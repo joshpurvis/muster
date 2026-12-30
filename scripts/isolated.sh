@@ -28,6 +28,9 @@ unset MUSTER_URL MUSTER_TOKEN MUSTER_BIN MUSTER_SESSION_ID MUSTER_CHANNEL_ID MUS
 # A test daemon never reads the owner's guard log (src/blocked.rs), nor keeps their waiting time.
 export MUSTER_CARD_GUARD_LOG=off
 unset MUSTER_WATCHDOG_BOUNCE_SECS
+# Nor does it ask GitHub about their repositories (src/unlisted.rs).
+export MUSTER_PR_SWEEP_SECS=off
+unset MUSTER_PR_UNLISTED_SECS
 # Phone alerts never leave a test daemon for the owner's ntfy or extra push hosts.
 unset MUSTER_NTFY_URL MUSTER_PUSH_HOSTS MUSTER_PUSH_SUBJECT
 # Keep failed test artifacts for diagnosis. This wrapper deliberately never kills

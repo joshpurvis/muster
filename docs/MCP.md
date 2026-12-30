@@ -1623,6 +1623,35 @@ Guard refusals come from three places: Muster's checks on `post_question`, `post
 without Muster. Muster reads `~/.local/state/card-guard/refused.jsonl`. Set `MUSTER_CARD_GUARD_LOG` to
 another path, or to `off`.
 
+**Unlisted pull requests.** A pull request can be open on GitHub without a card in **PRs to merge**,
+because no agent posted it. Muster compares the two a minute after startup and every 30 minutes,
+without a model. It asks `gh` for the open pull requests of each GitHub repository that is a workspace
+(the workspace's `origin` on github.com), and one card in **Needs you** lists those that:
+
+- were opened at least an hour ago and aren't drafts;
+- have no card that is `waiting`, `writing`, `stale` or `merging`. After Ask changes, Reject or
+  `withdraw_pr` a pull request counts as unlisted again;
+- the human hasn't put aside at their current commit.
+
+The card has one step for each repository, with a link to each pull request and a message to copy for
+an agent that works there. It holds at most 100 pull requests, those open the longest, and says how
+many more there are.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `MUSTER_PR_SWEEP_SECS` | `1800` | Seconds between two checks, at least 60. `0`, `off`, `false` or `no` turns the check off. |
+| `MUSTER_PR_UNLISTED_SECS` | `3600` | How long a pull request has to be open before it counts, in seconds. |
+
+- The card changes in place, and keeps its snooze and ticks. `post_pr`, `merge_pr` and a merge in the
+  window take a pull request off it at once. One that is merged, closed or made a draft on GitHub
+  leaves at the next check. The card is withdrawn after the last one.
+- Done and Reject put aside what is on the card at that moment, each pull request at the commit it has
+  there. A new commit on one of them, or another unlisted pull request, opens the card again.
+- When GitHub doesn't answer for a repository (`gh` is missing or signed out, a rate limit, no
+  network, more than 20 seconds), its pull requests stay on the card as they are. The backend's log
+  says why.
+- Like the card about blocked work, it can't block a question, and `list_cards` leaves it out.
+
 Muster reads the log at the five-minute check, at most 8 MiB at a time. From a log it hasn’t read before
 it takes the last 24 hours. If the log is cut or replaced, or Muster’s place in it is lost, lines it has
 read already don’t count again. A success keeps where the log ended at that moment, so a refusal from

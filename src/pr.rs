@@ -531,13 +531,16 @@ impl Tools {
 /// The fields `Gh::view` asks for.
 pub const VIEW_FIELDS: &str =
     "state,isDraft,headRefOid,baseRefName,mergeable,mergeStateStatus,statusCheckRollup,title,url,author,additions,deletions,changedFiles,mergeCommit,number,autoMergeRequest";
+/// The fields `Gh::open_prs` asks for.
+pub const OPEN_FIELDS: &str = "number,title,url,isDraft,createdAt,updatedAt,headRefOid,headRefName,baseRefName,author";
 /// Under the window's 30 s RPC timeout, so Check again answers before the window gives up.
 const VIEW_TIMEOUT: Duration = Duration::from_secs(20);
 /// `gh pr merge` gets this long (it also waits for GitHub to finish the merge).
 pub const MERGE_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_VIEW_OUTPUT: usize = 4 << 20;
 
-/// `gh` for the PRs tab: `view` reads one pull request, `merge` merges it. Blocking: run it on a
+/// `gh` for the PRs tab: `view` reads one pull request, `merge` merges it. `open_prs` lists a
+/// repository's for the check for unlisted ones (src/unlisted.rs). Blocking: run it on a
 /// blocking thread. `cwd` is a directory of Muster's own, so `gh` never picks up a repository
 /// from wherever the daemon was started; `--repo` names the one it acts on.
 #[derive(Debug, Clone)]
@@ -609,6 +612,16 @@ impl Gh {
         let v: Value = serde_json::from_slice(&out).map_err(|e| GhError::Other(format!("{what}: gh's reply is not JSON: {e}")))?;
         if !v.is_object() { return Err(GhError::Other(format!("{what}: gh's reply is not a pull request"))) }
         Ok(v)
+    }
+
+    /// `gh pr list` of `repo`'s open pull requests, drafts included: the newest `limit`, as GitHub's
+    /// own JSON (`OPEN_FIELDS`).
+    pub fn open_prs(&self, repo: &str, limit: usize) -> Result<Value, GhError> {
+        if split_repo(repo).is_none() { return Err(GhError::Other(format!("not OWNER/NAME: {repo:?}"))) }
+        let what = format!("listing the open pull requests of {repo}");
+        let out = self.run(&what, vec!["pr".into(), "list".into(), format!("--repo={repo}"), "--state=open".into(),
+            format!("--limit={limit}"), format!("--json={OPEN_FIELDS}")], self.view_timeout)?;
+        serde_json::from_slice(&out).map_err(|e| GhError::Other(format!("{what}: gh's reply is not JSON: {e}")))
     }
 
     /// Whether pull request `repo` #`number` merges through a merge queue (`isMergeQueueEnabled`,

@@ -1855,3 +1855,48 @@ async fn lead_merge_sanitizes_refusals_without_repairing_invalid_input() {
     assert!(!v.to_string().contains("--admin") && !v.to_string().contains("--auto"));
     assert!(v["detail"].as_str().unwrap().contains("policy"));
 }
+
+// ----- pull requests without a card (src/unlisted.rs) -----
+
+#[tokio::test]
+async fn a_lead_merge_takes_the_pull_request_off_the_card_about_unlisted_ones() {
+    use crate::unlisted::tests::{open_title, swept};
+    let hub = fixture();
+    install_lead(&hub);
+    hub.agents().set_prov(2, Some(agents::Prov { origin: Origin::Human, hop: 1, msg_id: None })).unwrap();
+    let gh = FakeGh::new(CHECKS_PASSED);
+    gh.set("merged.json", &merged_view());
+    assert!(swept(&hub, "acme/notes-app", 15068).await.is_some());
+    // A refused merge leaves it there.
+    let v = lead_merge(&hub, gh.gh.clone(), 2, json!({"repo":"acme/notes-app", "number":15068, "head_sha":OTHER, "base":"trunk", "reason":"Refresh the test runner."})).await.unwrap();
+    assert_eq!(v["status"], "refused", "{v}");
+    assert!(open_title(&hub).is_some());
+    let v = lead_merge(&hub, gh.gh.clone(), 2, lead_args()).await.unwrap();
+    assert_eq!(v["status"], "merged", "{v}");
+    assert_eq!(open_title(&hub), None);
+    assert_eq!(swept(&hub, "acme/notes-app", 15068).await, None, "GitHub's list can lag behind");
+}
+
+#[tokio::test]
+async fn a_click_or_a_read_that_ends_a_pull_request_keeps_it_off_the_card_about_unlisted_ones() {
+    use crate::unlisted::tests::{open_title, swept};
+    // Merged by the human's click while a sweep still has it as open.
+    let hub = fixture();
+    let gh = FakeGh::new(CHECKS_PASSED);
+    gh.set("merged.json", &merged_view());
+    post(&hub, 3, good()).unwrap();
+    first_read(&hub, &gh, 1).await;
+    assert_eq!(click(&hub, &gh, 1, HEAD).await.unwrap()["status"], "merged");
+    assert_eq!(swept(&hub, "acme/notes-app", 15068).await, None);
+
+    // Sent back for changes, so no longer in the human's list, and then closed on GitHub.
+    let hub = fixture();
+    let gh = FakeGh::new(CHECKS_PASSED);
+    post(&hub, 3, good()).unwrap();
+    ask_changes(&hub, 1, 1, "Keep the old heading.").await.unwrap();
+    assert!(swept(&hub, "acme/notes-app", 15068).await.is_some());
+    gh.set("view.json", &view_with(|v| v["state"] = json!("CLOSED")));
+    refresh(&hub, gh.gh.clone(), Some(1), true).await.unwrap();
+    assert_eq!(hub.store().pr(1).unwrap().unwrap().status, Status::Closed);
+    assert_eq!(open_title(&hub), None);
+}

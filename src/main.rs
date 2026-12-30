@@ -61,6 +61,7 @@ mod server;
 mod store;
 mod terminal;
 mod terminal_links;
+mod unlisted;
 mod updates;
 mod usage;
 mod usage_history;
@@ -2166,6 +2167,9 @@ async fn daemon_main(openrouter_key: Option<openrouter::ApiKey>, launch: Option<
             }
         });
     }
+
+    // Open pull requests on GitHub that have no card (src/unlisted.rs).
+    unlisted::spawn(hub.clone());
 
     // Event log retention (also applied at startup).
     {

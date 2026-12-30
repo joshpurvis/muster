@@ -230,6 +230,10 @@ pub struct Card {
     /// (src/blocked.rs) it is about. Closing it puts these aside and no others.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) covered_events: Vec<i64>,
+    /// Only on Muster's card about open pull requests that have no card (`unlisted_card`): those it
+    /// is about. Closing it puts these aside and no others.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) unlisted: Option<crate::unlisted::OnCard>,
     #[serde(flatten)]
     pub fields: Fields,
 }
@@ -505,7 +509,7 @@ fn post(hub: &Hub, source: &str, poster: Option<Who>, args: Value, patch: bool) 
             !matches!(
                 k.as_str(),
                 "rejected" | "snoozed_until" | "channel_id" | "status" | "poster" | "media_version"
-                    | "last_nagged_at" | "pending_alert" | "opened_at" | "covers" | "covered_events"
+                    | "last_nagged_at" | "pending_alert" | "opened_at" | "covers" | "covered_events" | "unlisted"
                     | "post" | "prov" | "writing" | "asked_as" | "rewritten"
             ) && !(patch && k == "external_id")
                 && !(poster.is_none() && matches!(k.as_str(), "alert" | "nag_every_min")),
@@ -652,6 +656,7 @@ fn post(hub: &Hub, source: &str, poster: Option<Who>, args: Value, patch: bool) 
         media_version: old.as_ref().map_or(0, |c| c.media_version),
         covers: vec![],
         covered_events: vec![],
+        unlisted: None,
     };
     let rearmed = hub.store()
         .save_card(&mut c, old.as_ref().map(|c| c.updated_at), |c| {
@@ -750,6 +755,10 @@ pub(crate) const FOLLOW_THROUGH: &str = "muster:follow_through";
 pub(crate) const WATCHDOG: &str = "muster:watchdog";
 /// The external id of the one card about blocked work.
 pub(crate) const WATCHDOG_KEY: &str = "blocked-work-rollup";
+/// The external id of the one card about open pull requests that have no card.
+pub(crate) const UNLISTED_KEY: &str = "unlisted-open-prs";
+/// How many cards from `WATCHDOG` there can be.
+const WATCHDOG_CARDS: usize = 2;
 
 /// Is a card from `source` one of Muster's own reminders? Those report on other work, so no work
 /// can wait for one.
@@ -800,7 +809,7 @@ fn reminder(fields: Fields, now: i64) -> Card {
     Card {
         id: 0, source: FOLLOW_THROUGH.into(), status: "open".into(), created_at: now,
         opened_at: Some(now), updated_at: now, poster: None, withdraw_reason: None,
-        last_nagged_at: None, pending_alert: false, media_version: 0, covers: vec![], covered_events: vec![], fields,
+        last_nagged_at: None, pending_alert: false, media_version: 0, covers: vec![], covered_events: vec![], unlisted: None, fields,
         post: first_post(), rewrite: Default::default(), prov: None,
     }
 }
@@ -931,32 +940,69 @@ pub(crate) fn watchdog_card(open: Option<Card>, rollup: crate::blocked::Rollup, 
         let label = if one { "Message for the agent".into() } else { format!("Message for {who}") };
         json!({"label": label, "hint": format!("For {who}"), "text": text})
     }).collect();
-    let mut fields: Fields = serde_json::from_value(json!({
+    let fields: Fields = serde_json::from_value(json!({
         "external_id": WATCHDOG_KEY, "project": "Muster", "title": title, "summary": summary, "details": details,
         "copy_blocks": blocks,
     }))?;
+    own_card(open, fields, now, |c| c.covered_events = covered_events)
+}
+
+/// The card about open pull requests that have no card (src/unlisted.rs). As `watchdog_card`. A
+/// step stays ticked until it has a pull request that no ticked step had.
+pub(crate) fn unlisted_card(open: Option<Card>, on: crate::unlisted::OnCard, now: i64) -> Result<Option<Card>> {
+    let mut fields = crate::unlisted::words(&on);
+    fields["external_id"] = json!(UNLISTED_KEY);
+    fields["project"] = json!("Muster");
+    let mut fields: Fields = serde_json::from_value(fields)?;
+    let ticked: Vec<&str> = open.iter().flat_map(|c| &c.fields.steps).filter(|s| s.done)
+        .flat_map(|s| s.links.iter().map(|l| l.url.as_str())).collect();
+    for step in &mut fields.steps {
+        step.done = step.links.iter().all(|l| ticked.contains(&l.url.as_str()));
+    }
+    own_card(open, fields, now, |c| c.unlisted = Some(on))
+}
+
+/// `fields` on `open`, a card from `WATCHDOG`, or on a new one. `about` sets what it is about.
+/// None: it says all this already.
+fn own_card(open: Option<Card>, mut fields: Fields, now: i64, about: impl FnOnce(&mut Card)) -> Result<Option<Card>> {
     let found = problems(&fields, true);
     ensure!(found.is_empty(), "{}", found.join("\n"));
     let Some(open) = open else {
-        return Ok(Some(Card { source: WATCHDOG.into(), covered_events, ..reminder(fields, now) }));
+        let mut card = Card { source: WATCHDOG.into(), ..reminder(fields, now) };
+        about(&mut card);
+        return Ok(Some(card));
     };
     fields.extra.snoozed_until = open.fields.extra.snoozed_until;
-    let same = open.fields == fields && open.covered_events == covered_events;
-    Ok((!same).then_some(Card { fields, covered_events, ..open }))
+    let mut card = Card { fields, ..open.clone() };
+    about(&mut card);
+    let same = open.fields == card.fields && open.covered_events == card.covered_events && open.unlisted == card.unlisted;
+    Ok((!same).then_some(card))
 }
 
 /// The card about blocked work once nothing on it is open. `open`: None when its record doesn't
 /// read, and then a readable one takes its place.
 pub(crate) fn withdraw_watchdog(open: Option<Card>, now: i64) -> Result<Card> {
+    withdraw_own(open, now, "Nothing on this card is blocked any more.", json!({
+        "external_id": WATCHDOG_KEY, "project": "Muster", "title": "Blocked work",
+        "summary": "Muster couldn’t read what was saved for this card. Nothing is blocked now.",
+    }))
+}
+
+/// The card about open pull requests that have no card, once none is left. As `withdraw_watchdog`.
+pub(crate) fn withdraw_unlisted(open: Option<Card>, now: i64) -> Result<Card> {
+    withdraw_own(open, now, "No pull request on this card still needs one of its own.", json!({
+        "external_id": UNLISTED_KEY, "project": "Muster", "title": "Unlisted open PRs",
+        "summary": "Muster couldn’t read what was saved for this card. No open pull request is left without a card.",
+    }))
+}
+
+fn withdraw_own(open: Option<Card>, now: i64, why: &str, unread: Value) -> Result<Card> {
     let card = match open {
         Some(card) => card,
-        None => Card { source: WATCHDOG.into(), ..reminder(serde_json::from_value(json!({
-            "external_id": WATCHDOG_KEY, "project": "Muster", "title": "Blocked work",
-            "summary": "Muster couldn’t read what was saved for this card. Nothing is blocked now.",
-        }))?, now) },
+        None => Card { source: WATCHDOG.into(), ..reminder(serde_json::from_value(unread)?, now) },
     };
     let mut card = withdraw_stall(Some(card)).context("the card is closed already")?;
-    card.withdraw_reason = Some("Nothing on this card is blocked any more.".into());
+    card.withdraw_reason = Some(why.into());
     Ok(card)
 }
 
@@ -1067,7 +1113,11 @@ pub(crate) fn check_blocker(me: &Who, id: i64, row: Option<&questions::BlockerRo
         .with_context(|| format!("no action card A{id} that you can read (see list_cards)"))?;
     ensure!(!own_reminder(source),
         "A{id} is Muster’s own reminder about {}, so it can’t hold up work. Post what you need with post_card and pass that card’s id.",
-        if source == WATCHDOG { "blocked work" } else { "answered questions" });
+        match row.and_then(|r| r.key.as_deref()) {
+            _ if source != WATCHDOG => "answered questions",
+            Some(UNLISTED_KEY) => "pull requests without a card",
+            _ => "blocked work",
+        });
     Ok(())
 }
 
@@ -1158,9 +1208,9 @@ pub fn tool(hub: &Hub, caller: SessionId, name: &str, args: Value) -> Result<Val
             let mine = args["mine"] == true || me.agent_id.is_none();
             let mut opts = args;
             let limit = opts["limit"].as_u64().unwrap_or(50).min(200) as usize;
-            // The card about blocked work is the human's: it puts agents of every workspace side by
-            // side. There is one, so one row more makes up for it.
-            opts["limit"] = json!(limit + 1);
+            // The cards about blocked work and unlisted pull requests are the human's: they put every
+            // workspace side by side. As many rows more make up for them.
+            opts["limit"] = json!(limit + WATCHDOG_CARDS);
             let statuses = match opts["status"].as_str() {
                 None if mine => vec!["open", "writing"],
                 None => vec!["open"],
@@ -1424,7 +1474,12 @@ pub fn human(hub: &Arc<Hub>, method: &str, args: Value) -> Result<Value> {
                 return Ok(c.publish(hub));
             }
             if c.source == WATCHDOG && c.status != "open" {
-                return Ok(hub.store().dismiss_watchdog_card(c)?.publish(hub));
+                match c.fields.external_id.as_deref() {
+                    Some(WATCHDOG_KEY) => return Ok(hub.store().dismiss_watchdog_card(c)?.publish(hub)),
+                    Some(UNLISTED_KEY) => return Ok(hub.store().dismiss_unlisted_card(c)?.publish(hub)),
+                    // One that only a newer backend knows just closes.
+                    _ => {}
+                }
             }
             if c.source == FOLLOW_THROUGH && c.status != "open" {
                 let number = c.fields.external_id.as_deref().and_then(|s| s.strip_prefix("stalled-q-"))

@@ -159,6 +159,7 @@ pub async fn lead_merge(hub: &Arc<Hub>, gh: Arc<Gh>, caller: SessionId, args: Va
         // Here and not where the tool answers: that may be gone by now.
         if status == "merged" && let Some(number) = a.number {
             crate::blocked::merged(&hub, caller, &a.repo, number).await;
+            crate::unlisted::ended(&hub, &a.repo, number as u64);
         }
         let detail = detail.as_deref().map(audit_line);
         tracing::info!(audit_id=id, session_id=caller, agent_id=?a.agent_id, agent_name=?a.agent_name,

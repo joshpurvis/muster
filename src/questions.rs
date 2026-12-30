@@ -393,6 +393,8 @@ pub struct BlockerRow {
     pub status: String,
     /// Who posted it, for a card (`cards::Card::source`).
     pub source: Option<String>,
+    /// Its external id, for a card that has one.
+    pub key: Option<String>,
 }
 
 /// None: there is no such question or card.

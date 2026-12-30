@@ -330,3 +330,50 @@ async fn two_codex_model_flags_name_no_model() {
     let list = call("session.ended_list", json!({})).await;
     assert_eq!((&list[0]["kind"], &list[0]["model"], &list[0]["effort"]), (&json!("codex"), &Value::Null, &json!("low")));
 }
+
+/// A named agent's guards refused Bash in its last session. Its next one has a folder of its own, and
+/// the first call that passes there still says so (src/guards/report.rs), over HTTP.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_named_agents_next_session_reports_the_first_pass_after_a_refusal() {
+    use crate::guards::report::{Decided, tell_to};
+    // What the guard process in session `sid` does after its decision.
+    let decided = async |hub: &Arc<Hub>, sid: SessionId, tool: &'static str, said: Option<&'static str>| {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let app = crate::server::router(hub.clone()).unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>()).await.unwrap()
+        });
+        let token = format!("run-{sid}");
+        hub.register_hook_for_test(&token, sid);
+        tokio::task::spawn_blocking(move || {
+            let said = said.map(|s| vec![s.to_string()]);
+            tell_to(&url, &token, &Decided { agent: "codex", dir: &paths::session_dir(sid), tool, input: &json!({}), cwd: "/tmp", refused: said.as_deref() });
+        }).await.unwrap();
+        server.abort();
+        hub.store.blocked_events(None, true, 9).unwrap().into_iter().map(|e| (e.tool, e.agent_id)).collect::<Vec<_>>()
+    };
+    let tab = Tab::new();
+    tab.edit(Codex, None, None);
+    tab.restart(Answer::Start).await.unwrap();
+    let agent = tab.hub.agents.by_session(tab.id).unwrap().id;
+    let refused = [("Bash".to_string(), Some(agent))];
+    assert_eq!(decided(&tab.hub, tab.id, "Bash", Some("Name the tests.")).await, refused);
+
+    // The agent gets a new session, with an id no other test uses.
+    tab.exit();
+    let store = &tab.hub.store;
+    store.next_session_id_for_test(tab.id + 10_000);
+    let mut info = crate::mcp::guard::test_session(0, None);
+    (info.kind, info.window_id) = (Codex, Some(1));
+    let next = store.insert_session(&StoredSession { info, extra_args: vec![] }).unwrap();
+    let tab = tab.reload();
+    tab.hub.agents.link_session(&tab.hub.store, agent, Some(next)).unwrap();
+    tab.hub.restart_session(next).await.unwrap();
+    // A tool nobody refused has nothing to say.
+    assert_eq!(decided(&tab.hub, next, "Edit", None).await, refused);
+    assert_eq!(decided(&tab.hub, next, "Bash", None).await, []);
+    let left = std::fs::read_dir(paths::session_dir(next).join("guard-denied")).unwrap().count();
+    assert_eq!(left, 0, "said once");
+    let _ = std::fs::remove_dir_all(paths::session_dir(next));
+}

@@ -224,13 +224,16 @@ impl Shown {
     }
 }
 
+/// What that refusal says and no other error does (`mcp::guard::messaging_refusal`).
+pub const LEAD_CANT_WAIT: &str = "scheduled work a lead agent passed on (origin=lead), which can't wait for a later turn";
+
 /// A message on a lead agent's passed-on scheduled work (`Origin::Lead`) can't wait for a later
 /// turn: only a turn of its own kind could take it, and a plain session never has one. Sent now
 /// (wake=true), it starts that turn itself.
 pub fn check_quiet_origin(origin: Origin) -> Result<(), String> {
     if origin == Origin::Lead {
-        return Err("this message is scheduled work a lead agent passed on (origin=lead), which can't wait for a later turn: \
-             no turn the receiver takes otherwise could show it. Send it with wake=true".into());
+        return Err(format!("this message is {LEAD_CANT_WAIT}: \
+             no turn the receiver takes otherwise could show it. Send it with wake=true"));
     }
     Ok(())
 }

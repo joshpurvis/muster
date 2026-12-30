@@ -3988,6 +3988,9 @@ impl Hub {
             spec.env.insert(crate::guards::codex::REQUIRED.into(), u8::from(required).to_string());
         }
         if let Some(agent) = self.agents.by_session(id) {
+            if matches!(info.kind, SessionKind::Codex | SessionKind::Antigravity) {
+                crate::blocked::carry_over(self, agent.id, &session_dir);
+            }
             let handoff = crate::agents::handoff_for(self, &agent)?;
             crate::agents::configure_project_command(&agent, &info.cwd, permissions, handoff.as_ref(), &mut spec)?;
         }

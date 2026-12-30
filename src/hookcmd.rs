@@ -122,11 +122,16 @@ fn guarded_codex(event: &str, payload_arg: Option<String>, out: &mut impl Write)
     let start = Instant::now();
     let raw = std::sync::Arc::new(payload_arg.map(String::into_bytes).unwrap_or_else(read_stdin));
     let decision = codex::evaluate(event, &raw, start + codex::BUDGET);
-    if let Some(answer) = &decision {
-        let _ = writeln!(out, "{answer}").and_then(|()| out.flush());
+    if let Some(refused) = &decision {
+        let _ = writeln!(out, "{}", refused.answer).and_then(|()| out.flush());
     }
-    let until = (start + Duration::from_millis(9250)).min(Instant::now() + OVERALL);
+    let answered = Instant::now();
+    let until = (start + Duration::from_millis(9250)).min(answered + OVERALL);
     let event = event.to_owned();
+    let report = {
+        let (event, raw, decision) = (event.clone(), raw.clone(), decision.clone());
+        crate::guards::report::beside(move || { codex::report(&event, &raw, decision.as_ref()); })
+    };
     let (tx, rx) = std::sync::mpsc::channel();
     let _ = std::thread::Builder::new().spawn(move || {
         let (Ok(url), Some(token)) = (std::env::var("MUSTER_URL"), session_token()) else { return };
@@ -147,6 +152,7 @@ fn guarded_codex(event: &str, payload_arg: Option<String>, out: &mut impl Write)
         let _ = tx.send(());
     });
     let _ = rx.recv_timeout(until.saturating_duration_since(Instant::now()));
+    let _ = report.recv_timeout((answered + crate::guards::report::WAIT).min(until).saturating_duration_since(Instant::now()));
     0
 }
 

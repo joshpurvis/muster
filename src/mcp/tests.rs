@@ -448,6 +448,16 @@ async fn mcp_card_guards() {
     hub.register_hook_for_test("tok", 1);
     let st = McpState::new(super::backend::HubBackend(hub.clone()));
     let changes = || hub.store().hold_connection_for_test().total_changes();
+    // SQLite counts all inserts, updates and deletes, including quota and audit writes. A refusal
+    // is one row of the ledger of blocked work, with what the guard said and nothing of the card.
+    let kept = |before: u64, tool: &str, text: &str| {
+        assert_eq!(changes(), before + 1, "{tool} wrote more than its refusal");
+        let row = hub.store().blocked_events(None, true, 1).unwrap().remove(0);
+        assert_eq!((row.tool.as_str(), row.source.as_str(), row.session_id), (tool, "mcp-card-guard", Some(1)));
+        assert_eq!(row.details.cwd.as_deref(), cwd.to_str());
+        assert!(row.reason.lines().all(|said| text.contains(said)), "{row:?}");
+        assert!(row.details.card.is_none() && !json!(row).to_string().contains("receipt"), "{row:?}");
+    };
     let configure = |command: &str| {
         let settings = json!({"hooks":{"PreToolUse":[
             {"matcher":"mcp__muster__.*", "hooks":[{"type":"command","command":command}]},
@@ -481,35 +491,38 @@ async fn mcp_card_guards() {
         json!({"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":hooks}]}}).to_string()
     };
     if let Some(path) = std::env::var_os("MUSTER_CODEX_GUARDS").filter(|v| v != "off") {
-        let before = changes();
         configure("echo global >&2; exit 2");
         let settings = json!({"hooks":{"PreToolUse":[{"matcher":"mcp__muster__post_card",
             "hooks":[{"command":"echo codex-only >&2; exit 2"}]}]}});
         fs::write(&path, settings.to_string()).unwrap();
+        let before = changes();
         let (text, error) = call_as(&st, "tok", "post_card", calls[2].1.clone()).await;
         assert!(error && text.contains("codex-only"), "{text}");
         assert_eq!(text.contains("global"), !off, "{text}");
+        kept(before, "post_card", &text);
         fs::write(&path, over_limit()).unwrap();
+        let before = changes();
         let (text, error) = call_as(&st, "tok", "post_card", calls[2].1.clone()).await;
         assert!(error && text.contains("32"), "{text}");
-        assert_eq!(changes(), before);
+        kept(before, "post_card", &text);
         return;
     }
     if !off {
-        let before = changes();
         for invalid in [None, Some("{"), Some(r#"{"hooks":{"PreToolUse":"invalid"}}"#)] {
             if let Some(data) = invalid {
                 fs::write(root.join("settings.json"), data).unwrap();
             }
+            let before = changes();
             let (text, error) = call_as(&st, "tok", "post_card", calls[2].1.clone()).await;
             assert!(error && text.contains("guard settings"), "{text}");
-            assert_eq!(changes(), before);
+            kept(before, "post_card", &text);
         }
 
         fs::write(root.join("settings.json"), over_limit()).unwrap();
+        let before = changes();
         let (text, error) = call_as(&st, "tok", "post_card", calls[2].1.clone()).await;
         assert!(error && text.contains("32"), "{text}");
-        assert_eq!(changes(), before);
+        kept(before, "post_card", &text);
 
         // Check allowlisted values, the channel folder and removal of arbitrary daemon variables.
         configure(r#"
@@ -531,9 +544,10 @@ async fn mcp_card_guards() {
             fs::remove_file(&seen).unwrap();
         }
         configure(r#"echo '{"hookSpecificOutput":{"updatedInput":{"title":"changed"}}}'"#);
+        let before = changes();
         let (text, error) = call_as(&st, "tok", "post_card", calls[2].1.clone()).await;
         assert!(error && text.contains("a guard changed this call, which Muster can't apply here"), "{text}");
-        assert_eq!(changes(), before);
+        kept(before, "post_card", &text);
     }
     for (name, args) in calls {
         configure(deny);
@@ -542,8 +556,7 @@ async fn mcp_card_guards() {
             let mut events = hub.subscribe();
             let (text, error) = call_as(&st, "tok", name, args.clone()).await;
             assert!(error && text.contains("Check the wording"), "{name}: {text}");
-            // SQLite counts all inserts, updates and deletes, including quota and audit writes.
-            assert_eq!(changes(), before, "{name} wrote to the store");
+            kept(before, name, &text);
             assert!(matches!(events.try_recv(), Err(broadcast::error::TryRecvError::Empty)));
             let hook: Value = serde_json::from_slice(&fs::read(&seen).unwrap()).unwrap();
             assert_eq!(hook["tool_name"], format!("mcp__muster__{name}"));
@@ -558,6 +571,8 @@ async fn mcp_card_guards() {
         }
         let (text, error) = call_as(&st, "tok", name, args).await;
         assert!(!error, "{name}: {text}");
+        let left = hub.store().blocked_events(None, true, 500).unwrap();
+        assert!(left.iter().all(|e| e.tool != name), "{name} got through: {left:?}");
         assert_eq!(seen.exists(), !off);
         if !off {
             fs::remove_file(&seen).unwrap();
@@ -571,7 +586,99 @@ async fn mcp_card_guards() {
         let before = changes();
         let (text, error) = call_as(&st, "tok", "update_card", json!({"id":1,"title":"New title"})).await;
         assert!(error && text.contains("Confirm first"), "{text}");
-        assert_eq!(changes(), before);
+        kept(before, "update_card", &text);
+    }
+}
+
+/// The owner's guard script keeps a log of its own. Muster runs it for this call, so the same
+/// refusal reaches the ledger twice: from the call and from that log.
+#[tokio::test]
+async fn a_refusal_its_guard_also_logs_is_counted_once() {
+    use crate::blocked::check_blocked_watchdogs;
+    use crate::hub::{Hub, HubConfig};
+    use crate::store::{Store, StoredSession};
+
+    // A process of its own, for the environment.
+    let Some(root) = std::env::var_os("MUSTER_TEST_GUARD_LOG_ROOT") else {
+        let dir = tempfile::tempdir().unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", std::thread::current().name().unwrap()])
+            .env("MUSTER_TEST_GUARD_LOG_ROOT", dir.path())
+            .env("MUSTER_ANTIGRAVITY_GUARDS", dir.path().join("settings.json"))
+            .env("MUSTER_CARD_GUARD_LOG", dir.path().join("refused.jsonl"))
+            .env_remove("MUSTER_CODEX_GUARDS")
+            .output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        return;
+    };
+    let root = std::path::PathBuf::from(root);
+    let configure = |command: &str| std::fs::write(root.join("settings.json"), json!({"hooks":{"PreToolUse":[
+        {"matcher":"mcp__muster__post_question", "hooks":[{"type":"command","command":command}]}]}}).to_string()).unwrap();
+    let store = Store::open_memory().unwrap();
+    let mut ch = super::guard::test_channel(0);
+    ch.cwd = root.to_str().unwrap().into();
+    ch.workspace_id = store.insert_workspace("Shop", "/demo", false, 0).unwrap();
+    store.insert_channel(&ch).unwrap();
+    let info = session(0, 1, SessionKind::Codex, None);
+    store.insert_session(&StoredSession { info, extra_args: vec![] }).unwrap();
+    let hub = Hub::new(HubConfig {
+        port: 0, client_token: "test".into(), muster_bin: "/bin/true".into(),
+        terminal_host: None, openrouter_key: None,
+    }, store).unwrap();
+    hub.register_hook_for_test("tok", 1);
+    let st = McpState::new(super::backend::HubBackend(hub.clone()));
+    let question = json!({"question":"What should the receipt say?", "kind":"own_words", "context":"The receipt needs a closing line.",
+        "example":"A shopper sees the line below the total.", "if_no_answer":"Keep the current receipt.",
+        "note_to_self":"Update the last line in the receipt template."});
+    let ask = || call_as(&st, "tok", "post_question", question.clone());
+    let check = || check_blocked_watchdogs(&hub, now_ms()).unwrap();
+    let card = || hub.store().cards(Some(crate::cards::WATCHDOG), None, None, None, 1).unwrap().pop().map(|c| c.status);
+
+    // The line names the minute, the folder and the start of the reason, as the real script does.
+    configure(r#"printf '{"at":"%s","tool":"post_question","cwd":"%s","card":"What should","why":"Say who reads it."}\n' "$(date '+%Y-%m-%d %H:%M')" "$PWD" >> refused.jsonl
+        echo 'Say who reads it. Then post it again.' >&2; exit 2"#);
+    for (refusals, status) in [(1, None), (2, Some("open"))] {
+        let (text, error) = ask().await;
+        assert!(error && text.contains("Say who reads it"), "{text}");
+        check();
+        let rows = hub.store().blocked_events(None, false, 9).unwrap();
+        assert_eq!(rows.iter().map(|e| (e.source.as_str(), e.details.said.iter().filter(|s| s.logged).count())).collect::<Vec<_>>(), vec![("mcp-card-guard", 1); refusals]);
+        assert_eq!(card().as_deref(), status, "{refusals} refusals");
+    }
+    // Refused once more, then allowed before the next check has read the log.
+    ask().await;
+    configure("exit 0");
+    let (text, error) = ask().await;
+    assert!(!error, "{text}");
+    assert_eq!(card().as_deref(), Some("withdrawn"));
+    check();
+    let rows = hub.store().blocked_events(None, false, 9).unwrap();
+    assert_eq!((rows.len(), rows.iter().filter(|e| e.open()).count()), (3, 0));
+    assert_eq!(std::fs::read_to_string(root.join("refused.jsonl")).unwrap().lines().count(), 3);
+}
+
+/// Every messaging limit an agent can meet lands in the ledger, and an ordinary mistake doesn't.
+#[test]
+fn messaging_refusals_are_told_from_mistakes() {
+    use super::guard::{check_agent_delivery, check_claude_origin, check_hop, messaging_refusal, unattended_cap_refusal};
+    use crate::agents::Origin;
+    let usage = |count| crate::store::DailyUsage { count, oldest: 0 };
+    let refusals = [
+        check_hop(9, None).unwrap_err(),
+        check_claude_origin(SessionKind::Claude, Origin::Webhook).unwrap_err(),
+        check_agent_delivery("baker", &[Origin::Human], Origin::Schedule, 0, usage(0), None).unwrap_err(),
+        check_agent_delivery("baker", &[], Origin::Webhook, 0, usage(0), None).unwrap_err(),
+        check_agent_delivery("baker", &[Origin::Human], Origin::Human, 0, usage(200), None).unwrap_err(),
+        unattended_cap_refusal("baker", 24, 24),
+        crate::agy_switch::REFUSAL.into(),
+        crate::quiet::check_quiet_origin(Origin::Lead).unwrap_err(),
+    ];
+    for why in refusals {
+        assert!(messaging_refusal(&why) && messaging_refusal(&format!("not sent: {why}")), "{why}");
+    }
+    for mistake in ["no agent named baker", "text must not be empty", "rate limit: at most 20 messages per minute; try again in 9s",
+        "you already have 32 live child sessions (max 32)."] {
+        assert!(!messaging_refusal(mistake), "{mistake}");
     }
 }
 

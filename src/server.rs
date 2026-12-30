@@ -35,6 +35,11 @@ pub fn router(hub: Arc<Hub>) -> anyhow::Result<Router> {
         .route("/api/device/logout", post(device_logout))
         .route("/ws", get(ws_upgrade))
         .route("/hook/{event}", post(hook))
+        // From Muster's own guard processes, not the agent's hooks (src/guards/report.rs).
+        .route("/hook/guard_denied", post(|hub, headers, body| guard_report(hub, false, headers, body))
+            .layer(axum::extract::DefaultBodyLimit::max(crate::blocked::REPORT_MAX)))
+        .route("/hook/guard_passed", post(|hub, headers, body| guard_report(hub, true, headers, body))
+            .layer(axum::extract::DefaultBodyLimit::max(crate::blocked::REPORT_MAX)))
         // Quiet messages for the turn a session's UserPromptSubmit hook is starting (src/quiet.rs).
         .route("/quiet/take", post(quiet_take))
         // Status-line usage reports (src/statusline.rs): a few numbers, never a whole payload.
@@ -602,6 +607,23 @@ async fn hook(State(hub): State<Arc<Hub>>, Path(event): Path<String>, headers: H
     }
 }
 
+/// `POST /hook/guard_denied` and `/hook/guard_passed` with the run's session token: what Muster's
+/// guard process in that session decided, for the ledger of blocked work (src/blocked.rs).
+async fn guard_report(State(hub): State<Arc<Hub>>, passed: bool, headers: HeaderMap, body: Bytes) -> Response {
+    let Some(caller) = bearer(&headers).and_then(|token| hub.session_by_token(token)) else {
+        return unauthorized();
+    };
+    // The ledger is on disk.
+    let kept = tokio::task::spawn_blocking(move || {
+        let body = serde_json::from_slice(&body).map_err(|_| anyhow::anyhow!("send JSON"))?;
+        crate::blocked::reported(&hub, caller, passed, &body)
+    }).await.map_err(anyhow::Error::from).flatten();
+    match kept {
+        Ok(()) => axum::Json(json!({})).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, axum::Json(json!({ "error": { "message": format!("{e:#}") } }))).into_response(),
+    }
+}
+
 /// `POST /quiet/take` with the run's session token, body `{"msg": <id> | null,
 /// "permission_mode": <mode> | null}` (the message id of the prompt's envelope, and the mode
 /// Claude Code says the process runs in): the quiet messages waiting for the turn its
@@ -1110,6 +1132,46 @@ pub(crate) mod tests {
             assert_eq!(http(port,"POST","/api/cards/resolve",&auth,&resolve.to_string()).0,200);
             assert_eq!(upsert(&args).0,200);
             assert_eq!(hub.store().card(1).unwrap().status,"done");
+        }).await.unwrap();
+    }
+
+    /// A guard process's report needs its session's token and never reaches the agent's own hooks.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn guard_reports_reach_the_ledger_under_their_own_session() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let store = crate::store::Store::open_memory().unwrap();
+        let mut ch = crate::mcp::guard::test_channel(0);
+        ch.workspace_id = store.insert_workspace("Shop", "/demo", false, 0).unwrap();
+        store.insert_channel(&ch).unwrap();
+        let mut info = crate::mcp::guard::test_session(0, None);
+        info.kind = crate::model::SessionKind::Codex;
+        store.insert_session(&crate::store::StoredSession { info, extra_args: vec![] }).unwrap();
+        let hub = Hub::new(crate::hub::HubConfig {
+            port, client_token: "tok".into(), muster_bin: "/bin/true".into(), terminal_host: None, openrouter_key: None,
+        }, store).unwrap();
+        hub.register_hook_for_test("run", 1);
+        let app = router(hub.clone()).unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).await.unwrap()
+        });
+        tokio::task::spawn_blocking(move || {
+            let send = |event: &str, token: &str, body: &str|
+                http(port, "POST", &format!("/hook/{event}"), &[&format!("Authorization: Bearer {token}")], body).0;
+            let denied = r#"{"tool":"Bash","cwd":"/work/shop","said":["Name the tests."]}"#;
+            assert_eq!(send("guard_denied", "tok", denied), 401);
+            for bad in ["{}", "not JSON", ""] { assert_eq!(send("guard_denied", "run", bad), 400, "{bad}"); }
+            // Far less than an agent's own hooks can send.
+            let sized = |n: usize| json!({"tool": "Bash", "said": ["x".repeat(n)]}).to_string();
+            for event in ["guard_denied", "guard_passed"] { assert_eq!(send(event, "run", &sized(crate::blocked::REPORT_MAX)), 413); }
+            assert_eq!(send("PreToolUse", "run", &sized(crate::blocked::REPORT_MAX)), 200);
+            assert!(hub.store().blocked_events(None, false, 9).unwrap().is_empty());
+            assert_eq!(send("guard_denied", "run", denied), 200);
+            let open = || hub.store().blocked_events(None, true, 9).unwrap();
+            let row = open().remove(0);
+            assert_eq!((row.session_id, row.tool.as_str(), row.reason.as_str(), row.source.as_str()), (Some(1), "Bash", "Name the tests.", "codex-guard"));
+            assert_eq!(send("guard_passed", "run", r#"{"tool":"Bash"}"#), 200);
+            assert!(open().is_empty());
         }).await.unwrap();
     }
 

@@ -1459,3 +1459,121 @@ async fn guards_read_the_steps_of_a_question_card_writer_gives_up_on() {
         assert_eq!(seen["tool_input"]["note_to_self"], post["note_to_self"]);
     }
 }
+
+// ----- the ledger of blocked work (src/blocked.rs) -----
+
+const BOUNCE: i64 = 2 * 3_600_000;
+
+impl Fx {
+    /// (target, reason, is it open) of every returned card, oldest first.
+    fn returned(&self) -> Vec<(String, String, bool)> {
+        let mut all = self.hub.store.blocked_events(Some(crate::blocked::Kind::CardBounced), false, 99).unwrap();
+        all.reverse();
+        assert!(all.iter().all(|e| e.agent_id == Some(self.asker) && e.session_id == Some(2) && e.agent_name.as_deref() == Some("planner")
+            && e.source == "card-writer"), "{all:?}");
+        all.into_iter().map(|e| (e.target.clone().unwrap(), e.reason.clone(), e.open())).collect()
+    }
+    fn blocked_card(&self) -> Option<Value> {
+        self.hub.store.cards(Some(cards::WATCHDOG), None, None, None, 1).unwrap().pop().map(|c| json!(c))
+    }
+    fn check_blocked(&self, later: i64) {
+        crate::blocked::check_blocked_watchdogs(&self.hub, now_ms() + later).unwrap();
+    }
+    /// Card-writer's answer to the newest question.
+    async fn write_question(&self, id: i64, text: &str) {
+        let tick = || writer::step(&self.hub, writer::Kind::Question, id, now_ms(), false, Default::default());
+        tick().await;
+        let msg = self.rows(self.writer).iter().map(|m| m.id).max().unwrap();
+        self.reply(msg, text).await;
+        tick().await;
+    }
+}
+
+#[tokio::test]
+async fn a_returned_question_opens_the_blocked_work_card_after_two_hours_and_a_new_one_settles_it() {
+    let f = Fx::new();
+    f.post();
+    f.write_question(1, "MISSING: How many orders?").await;
+    assert_eq!(f.returned(), [("Q1".into(), "MISSING: How many orders?".into(), true)]);
+    f.check_blocked(BOUNCE - 60_000);
+    assert_eq!(f.blocked_card(), None, "the asker may still be at it");
+    f.check_blocked(BOUNCE + 60_000);
+    let card = f.blocked_card().unwrap();
+    assert_eq!((&card["status"], &card["covered_events"]), (&json!("open"), &json!([1])));
+    let summary = card["summary"].as_str().unwrap();
+    assert!(summary.contains("planner: card-writer sent Q1 back") && summary.contains("How many orders?"), "{summary}");
+
+    // Posted again: nothing is settled until it gets through.
+    let mut again = facts();
+    again["question"] = json!("Which jam goes into the Friday box?");
+    questions::post(&f.hub, 2, again).unwrap();
+    assert!(f.returned()[0].2);
+    f.write_question(2, "SPLIT: Jam and bread are two questions.").await;
+    assert_eq!(f.returned().iter().map(|r| r.2).collect::<Vec<_>>(), [true, true]);
+    let mut again = facts();
+    again["question"] = json!("Which rye goes into the Friday box?");
+    questions::post(&f.hub, 2, again).unwrap();
+    f.write_question(3, CARD).await;
+    assert_eq!(f.returned().iter().map(|r| r.2).collect::<Vec<_>>(), [false, false]);
+    assert_eq!(f.blocked_card().unwrap()["status"], "withdrawn");
+}
+
+#[tokio::test]
+async fn every_kind_of_returned_card_is_kept_until_its_poster_gets_through_or_gives_it_up() {
+    let f = Fx::new();
+    let pr = json!({"repo":"Bakery/notebook","number":12,"head_sha":"a".repeat(40),"summary":"The bakery adds rye to the order form.",
+        "who_notices":"Households placing a bread order.","tests":"Placed a rye order in the mock.","undo":"Revert the commit.","after_merge":"Reload the order form."});
+    let write_pr = async |id: i64, text: &str| {
+        let tick = || writer::step(&f.hub, writer::Kind::Pr, id, now_ms(), false, Default::default());
+        tick().await;
+        let msg = f.rows(f.writer).iter().map(|m| m.id).max().unwrap();
+        f.reply(msg, text).await;
+        tick().await;
+    };
+    prs::post(&f.hub, 2, pr.clone()).unwrap();
+    write_pr(1, "NOT A CARD: Merge it yourself.").await;
+    f.act("post_card", chore());
+    f.a_write("SPLIT: Key and staff list.").await;
+    f.post();
+    f.write_question(1, "MISSING: How many orders?").await;
+    let open = || f.returned().into_iter().filter(|r| r.2).map(|r| r.0).collect::<Vec<_>>();
+    assert_eq!(open(), ["Bakery/notebook#12", "A1", "Q1"]);
+    f.check_blocked(BOUNCE + 60_000);
+    let card = f.blocked_card().unwrap();
+    assert_eq!(card["title"], "Blocked work · 3 items stopped");
+    assert!(card["summary"].as_str().unwrap().contains("sent P1 (Bakery/notebook#12) back"), "{card}");
+    assert_eq!(card["copy_blocks"].as_array().unwrap().len(), 1, "one agent, one message");
+
+    // Its poster withdraws what it no longer wants, though the card is closed already.
+    questions::withdraw(&f.hub, 2, 1, "Answered elsewhere").unwrap();
+    assert_eq!(open(), ["Bakery/notebook#12", "A1"]);
+    assert!(questions::withdraw(&f.hub, 2, 1, "Answered elsewhere").unwrap_err().to_string().contains("already"));
+    assert!(cards::tool(&f.hub, 1, "withdraw_card", json!({"id":1,"reason":"Not mine"})).is_err());
+    assert_eq!(f.act("withdraw_card", json!({"id":1,"reason":"Done another way"}))["status"], "withdrawn");
+    assert_eq!(open(), ["Bakery/notebook#12"]);
+    // Shown in the poster's own words after a failed rewrite is getting through too.
+    prs::post(&f.hub, 2, pr).unwrap();
+    write_pr(2, "nonsense").await;
+    assert_eq!(open(), ["Bakery/notebook#12"], "card-writer gets another try");
+    write_pr(2, "nonsense").await;
+    assert!(prs::get(&f.hub, 2).unwrap()["rewritten"]["fallback"].is_string());
+    assert_eq!(open(), Vec::<String>::new());
+    assert_eq!(f.blocked_card().unwrap()["status"], "withdrawn");
+}
+
+#[tokio::test]
+async fn a_returned_pull_request_can_be_given_up() {
+    let f = Fx::new();
+    prs::post(&f.hub, 2, json!({"repo":"bakery/notebook","number":12,"head_sha":"a".repeat(40),"summary":"The bakery adds rye to the order form.",
+        "who_notices":"Households placing a bread order.","tests":"Placed a rye order in the mock.","undo":"Revert the commit.","after_merge":"Reload the order form."})).unwrap();
+    let tick = || writer::step(&f.hub, writer::Kind::Pr, 1, now_ms(), false, Default::default());
+    tick().await;
+    f.reply(f.rows(f.writer)[0].id, "NOT A CARD: Merge it yourself.").await;
+    tick().await;
+    let give_up = |sid| prs::withdraw(&f.hub, sid, "Bakery/Notebook", 12, "Merged another way");
+    assert!(give_up(1).unwrap_err().to_string().contains("no card for"), "not the poster");
+    assert!(f.returned()[0].2);
+    assert_eq!(give_up(2).unwrap()["status"], "withdrawn");
+    assert!(!f.returned()[0].2);
+    assert!(give_up(2).is_err());
+}

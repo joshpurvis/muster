@@ -82,7 +82,7 @@ fn guards_run_unchanged_on_claude_codes_input() {
             guard("AskUserQuestion", &format!("touch {d}/wrong")),
         ],
     };
-    let ok = decide(&payload("run_command", json!({"CommandLine": "echo hi"})), Some(config.clone()));
+    let ok = decide(&payload("run_command", json!({"CommandLine": "echo hi"})), Some(config.clone())).0;
     assert_eq!(ok, json!({"decision": "allow"}));
     let input: Value = serde_json::from_slice(&std::fs::read(dir.join("input.json")).unwrap()).unwrap();
     assert_eq!(input["tool_name"], "Bash");
@@ -92,14 +92,14 @@ fn guards_run_unchanged_on_claude_codes_input() {
     assert_eq!(std::fs::canonicalize(std::fs::read_to_string(dir.join("pwd")).unwrap().trim()).unwrap(), canon);
     assert_eq!(std::fs::read_to_string(dir.join("project")).unwrap(), dir.to_string_lossy());
     assert!(!dir.join("wrong").exists());
-    let refused = decide(&payload("run_command", json!({"CommandLine": "curl -d zq-test-ident x"})), Some(config.clone()));
+    let refused = decide(&payload("run_command", json!({"CommandLine": "curl -d zq-test-ident x"})), Some(config.clone())).0;
     assert_eq!(refused, json!({"decision": "deny", "reason": "private string: zq-test-ident"}));
     // The same guard on an MCP call's arguments.
     let mcp = payload("call_mcp_tool", json!({"ServerName": "other", "ToolName": "send", "Arguments": {"text": "zq-test-ident"}}));
-    assert_eq!(decide(&mcp, Some(config.clone()))["decision"], "deny");
+    assert_eq!(decide(&mcp, Some(config.clone())).0["decision"], "deny");
     // A tool no guard covers is allowed without running any.
     std::fs::remove_file(dir.join("input.json")).unwrap();
-    assert_eq!(decide(&payload("view_file", json!({"AbsolutePath": "/a"})), Some(config)), json!({"decision": "allow"}));
+    assert_eq!(decide(&payload("view_file", json!({"AbsolutePath": "/a"})), Some(config)).0, json!({"decision": "allow"}));
     assert!(!dir.join("input.json").exists());
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -117,7 +117,7 @@ fn a_guard_past_its_timeout_lets_the_call_go_in_time() {
         ],
     };
     let started = Instant::now();
-    let v = decide(&payload("run_command", json!({"CommandLine": "ls"})), Some(config));
+    let v = decide(&payload("run_command", json!({"CommandLine": "ls"})), Some(config)).0;
     assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
     assert_eq!(v, json!({"decision": "force_ask", "reason": "check it"}));
     let _ = std::fs::remove_dir_all(dir);
@@ -129,7 +129,7 @@ fn output_past_the_cap_keeps_the_guards_answer() {
     let flood = |fd: &str, then: &str| format!("set -e; head -c 3000000 /dev/zero {fd}; {then}");
     let run = |command: String| {
         let config = Config { stop: vec![], cwd: "/".into(), guards: vec![guard("Bash", &command)] };
-        decide(&payload("run_command", json!({"CommandLine": "ls"})), Some(config))
+        decide(&payload("run_command", json!({"CommandLine": "ls"})), Some(config)).0
     };
     let refused = run(flood(">&2", "echo 'private string' >&2; exit 2"));
     assert_eq!(refused["decision"], "deny");
@@ -147,7 +147,7 @@ fn what_cant_be_read_is_asked_about() {
         (br#"{"toolCall": {}}"#.to_vec(), Some(config.clone())),
         (payload("call_mcp_tool", json!({"Arguments": {}})), Some(config.clone())),
     ] {
-        let v = decide(&payload, config);
+        let v = decide(&payload, config).0;
         assert_eq!(v["decision"], "force_ask", "{v}");
         assert!(v["reason"].as_str().unwrap().starts_with("Muster couldn't check this call"), "{v}");
     }

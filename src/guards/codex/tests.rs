@@ -26,7 +26,7 @@ fn call(root: &Path, p: Value) -> Option<Value> {
         p["hook_event_name"].as_str().unwrap(),
         p.to_string().as_bytes(),
         Instant::now() + BUDGET,
-    )
+    ).map(|r| r.answer)
 }
 
 fn denied(reason: &str) -> Value {
@@ -113,7 +113,7 @@ fn ask_denies_on_codex_and_still_asks_on_antigravity() {
     assert_eq!(call(root, capture(0)), Some(denied("review")));
     let config = read_config(root.join("session").join(CONFIG));
     assert_eq!(
-        crate::agy_guard::decide(br#"{"toolCall":{"name":"run_command","args":{"CommandLine":"echo hello"}}}"#, config),
+        crate::agy_guard::decide(br#"{"toolCall":{"name":"run_command","args":{"CommandLine":"echo hello"}}}"#, config).0,
         json!({"decision":"force_ask","reason":"review"})
     );
     setup(root, "Bash", r#"echo '{"decision":"block","reason":"old"}'"#, "exit 0");
@@ -143,7 +143,7 @@ fn cards_fail_closed_on_guard_errors_and_share_an_absolute_deadline() {
         capture(1).to_string().as_bytes(),
         start + Duration::from_millis(120),
     );
-    assert_eq!(answer, Some(denied("a card guard timed out")));
+    assert_eq!(answer.map(|r| r.answer), Some(denied("a card guard timed out")));
     assert!(start.elapsed() < Duration::from_secs(2));
 }
 

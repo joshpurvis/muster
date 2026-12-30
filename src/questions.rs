@@ -410,11 +410,11 @@ impl FollowThrough {
         self.blocked_by.map(Blocker::Question).into_iter().chain(self.blocked_by_card.map(Blocker::Card))
     }
 
-    /// Does the human still have one of its blockers in front of them? Muster's own stall
-    /// reminder is none.
+    /// Does the human still have one of its blockers in front of them? Muster's own reminders
+    /// are none.
     fn waits(&self, read: &ReadBlocker) -> anyhow::Result<bool> {
         for b in self.blockers() {
-            if read(b)?.is_some_and(|r| is_active(&r.status) && r.source.as_deref() != Some(crate::cards::FOLLOW_THROUGH)) {
+            if read(b)?.is_some_and(|r| is_active(&r.status) && !r.source.as_deref().is_some_and(crate::cards::own_reminder)) {
                 return Ok(true);
             }
         }
@@ -937,6 +937,7 @@ pub fn post(hub: &Hub, caller: SessionId, args: Value) -> anyhow::Result<Value> 
     }
     if let Ok(Some(stored)) = hub.store().question(id) {
         publish(hub, &stored);
+        crate::blocked::card_landed(hub, crate::blocked::Posted::question(&stored));
     }
     let to = match (q.asker.agent_id, hub.agents().by_session(caller)) {
         (Some(_), Some(a)) => format!("you, the agent {}, by name: also after a restart or a fresh start", a.name),
@@ -962,6 +963,9 @@ pub fn withdraw(hub: &Hub, caller: SessionId, number: i64, reason: &str) -> anyh
     let me = who(hub, caller).context("calling session no longer exists")?;
     let reason = clean(reason);
     anyhow::ensure!((5..=500).contains(&reason.chars().count()), "reason: say in a few words why (5 to 500 characters)");
+    if crate::blocked::gives_up(hub, &me, "post_question", &format!("Q{number}"))? {
+        return Ok(json!({"number": number, "question": format!("Q{number}"), "status": Status::Withdrawn}));
+    }
     let (q, (), rearmed) = hub.store().close_question(number, |q| {
         anyhow::ensure!(same(&q.asker, &me), "Q{number} was asked by {}, not you: only the asker withdraws a question", q.asker.label);
         anyhow::ensure!(matches!(q.status, Status::Open | Status::Writing), "Q{number} is {} already", q.status.as_str());
@@ -2160,7 +2164,7 @@ fn update_follow_through(hub: &Hub, caller: SessionId, args: Progress) -> anyhow
     Ok(json!({"number": number, "follow_through": q.follow_through}))
 }
 
-fn threshold_ms(name: &str, hours: i64) -> i64 {
+pub(crate) fn threshold_ms(name: &str, hours: i64) -> i64 {
     std::env::var(name).ok().and_then(|s| s.parse::<i64>().ok())
         .filter(|secs| *secs >= 0).unwrap_or(hours * 3600).saturating_mul(1000)
 }

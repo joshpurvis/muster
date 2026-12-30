@@ -32,7 +32,7 @@
 
 mod stop;
 
-use crate::guards::{Config, Decision, Guard, GuardMode, MAX_STDIN, pre_tool_answer, read_config, run_guards, strictest};
+use crate::guards::{Config, Decision, Guard, GuardMode, MAX_STDIN, pre_tool_answer, read_config, run_guards, strictest, one_reason};
 use serde_json::{Value, json};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -117,32 +117,42 @@ pub fn answer(code: Option<i32>, stdout: &[u8], stderr: &[u8]) -> (Decision, Opt
 
 /// The answer agy reads: the strictest decision, with the reasons for it.
 pub fn combine(answers: &[(Decision, Option<String>)]) -> Value {
-    let (worst, reason) = strictest(answers);
-    match worst {
+    judge(answers).0
+}
+
+/// That answer, and what each guard behind it said.
+fn judge(answers: &[(Decision, Option<String>)]) -> (Value, Vec<String>) {
+    let (worst, said) = strictest(answers);
+    let reason = one_reason(&said);
+    let answer = match worst {
         Decision::Allow => json!({"decision": "allow"}),
         Decision::Ask => json!({"decision": "force_ask", "reason": reason}),
         Decision::Deny => json!({"decision": "deny", "reason": if reason.is_empty() { "refused by a guard".into() } else { reason }}),
-    }
+    };
+    (answer, said)
 }
 
 fn ask(why: &str) -> Value {
     json!({"decision": "force_ask", "reason": format!("Muster couldn't check this call against your guards ({why}); look before approving.")})
 }
 
-/// The answer for agy's `payload`, with the session's `config` (None: it couldn't be read).
-pub fn decide(payload: &[u8], config: Option<Config>) -> Value {
+/// The answer for agy's `payload`, with the session's `config` (None: it couldn't be read), and what
+/// each guard behind it said.
+pub fn decide(payload: &[u8], config: Option<Config>) -> (Value, Vec<String>) {
+    let ask = |why: &str| (ask(why), vec![]);
+    let allow = || (json!({"decision": "allow"}), vec![]);
     let Some(config) = config else { return ask("its guard list is missing or unreadable") };
     let Ok(p) = serde_json::from_slice::<Value>(payload) else { return ask("agy's hook input isn't JSON") };
     let Some(name) = p.pointer("/toolCall/name").and_then(Value::as_str) else { return ask("agy's hook input names no tool") };
     let args = p.pointer("/toolCall/args").cloned().unwrap_or(json!({}));
     let (tool, tool_input) = match claude_call(name, &args) {
         Ok(Some(call)) => call,
-        Ok(None) => return json!({"decision": "allow"}),
+        Ok(None) => return allow(),
         Err(why) => return ask(&why),
     };
     let guards = config.matching(&tool);
     if guards.is_empty() {
-        return json!({"decision": "allow"});
+        return allow();
     }
     let cwd = PathBuf::from(if config.cwd.is_empty() { p.get("cwd").and_then(Value::as_str).unwrap_or("/") } else { &config.cwd });
     let input = json!({
@@ -156,7 +166,7 @@ pub fn decide(payload: &[u8], config: Option<Config>) -> Value {
         "tool_use_id": p.pointer("/toolCall/id").cloned().unwrap_or(Value::Null),
     });
     let input = serde_json::to_vec(&input).unwrap_or_default();
-    combine(&run_guards(guards, &input, &cwd, GuardMode::Hook(answer), None))
+    judge(&run_guards(guards, &input, &cwd, GuardMode::Hook(answer), None))
 }
 
 /// Hook payload on stdin, decision on stdout. Leave time inside agy's timeout to
@@ -177,16 +187,42 @@ fn stdin_payload() -> Vec<u8> {
 pub fn run(config_file: Option<&str>, is_stop: bool) -> i32 {
     let payload = stdin_payload();
     let config = config_file.and_then(read_config);
-    let answer = if is_stop {
-        config_file.and_then(|p| Path::new(p).parent()).and_then(|dir| {
-            stop::decide(&payload, config?, dir).ok()
-        }).unwrap_or_else(|| json!({"decision": "allow"}))
+    let dir = config_file.and_then(|p| Path::new(p).parent());
+    let cwd = config.as_ref().map(|c| c.cwd.clone()).unwrap_or_default();
+    let (answer, said) = if is_stop {
+        (dir.and_then(|dir| stop::decide(&payload, config?, dir).ok()).unwrap_or_else(|| json!({"decision": "allow"})), vec![])
     } else {
         decide(&payload, config)
     };
     let mut out = std::io::stdout();
     let _ = writeln!(out, "{answer}").and_then(|()| out.flush());
+    if let Some(dir) = dir.map(Path::to_path_buf) {
+        let sent = crate::guards::report::beside(move || { report(&dir, &payload, &cwd, &answer, said, is_stop); });
+        let _ = sent.recv_timeout(crate::guards::report::WAIT);
+    }
     0
+}
+
+/// Tell the backend about a refusal, or about the first call of that tool to pass after one.
+/// Asking the human is neither.
+fn report(dir: &Path, payload: &[u8], cwd: &str, answer: &Value, mut said: Vec<String>, is_stop: bool) -> Option<()> {
+    let refused = match answer["decision"].as_str()? {
+        "deny" | "continue" => true,
+        "allow" => false,
+        _ => return None,
+    };
+    if said.is_empty() { said.extend(answer["reason"].as_str().map(Into::into)); }
+    let p: Value = serde_json::from_slice(payload).ok()?;
+    let (tool, input) = if is_stop {
+        ("Stop".into(), Value::Null)
+    } else {
+        claude_call(p.pointer("/toolCall/name")?.as_str()?, p.pointer("/toolCall/args").unwrap_or(&Value::Null)).ok()??
+    };
+    // A Stop guard runs in the payload's folder.
+    let cwd = if cwd.is_empty() || is_stop { p["cwd"].as_str().unwrap_or("/") } else { cwd };
+    crate::guards::report::tell(&crate::guards::report::Decided { agent: "antigravity", dir, tool: &tool, input: &input, cwd,
+        refused: refused.then_some(said.as_slice()) });
+    Some(())
 }
 
 #[cfg(test)]

@@ -25,6 +25,9 @@ unset OPENROUTER_API_KEY MUSTER_PROVIDER ANTHROPIC_AUTH_TOKEN ANTHROPIC_API_KEY 
 unset MUSTER_PANEL_PORT
 unset MUSTER_CODEX_GUARDS MUSTER_ANTIGRAVITY_GUARDS MUSTER_CODEX_GUARDS_REQUIRED
 unset MUSTER_URL MUSTER_TOKEN MUSTER_BIN MUSTER_SESSION_ID MUSTER_CHANNEL_ID MUSTER_RUN MUSTER_HOOK_DB MUSTER_WEB_DIR
+# A test daemon never reads the owner's guard log (src/blocked.rs), nor keeps their waiting time.
+export MUSTER_CARD_GUARD_LOG=off
+unset MUSTER_WATCHDOG_BOUNCE_SECS
 # Phone alerts never leave a test daemon for the owner's ntfy or extra push hosts.
 unset MUSTER_NTFY_URL MUSTER_PUSH_HOSTS MUSTER_PUSH_SUBJECT
 # Keep failed test artifacts for diagnosis. This wrapper deliberately never kills

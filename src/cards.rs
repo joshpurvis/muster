@@ -226,6 +226,10 @@ pub struct Card {
     /// about. Closing it silences these and no others.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) covers: Vec<Covered>,
+    /// Only on Muster's card about blocked work (`watchdog_card`): the rows of the ledger
+    /// (src/blocked.rs) it is about. Closing it puts these aside and no others.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) covered_events: Vec<i64>,
     #[serde(flatten)]
     pub fields: Fields,
 }
@@ -501,7 +505,7 @@ fn post(hub: &Hub, source: &str, poster: Option<Who>, args: Value, patch: bool) 
             !matches!(
                 k.as_str(),
                 "rejected" | "snoozed_until" | "channel_id" | "status" | "poster" | "media_version"
-                    | "last_nagged_at" | "pending_alert" | "opened_at" | "covers"
+                    | "last_nagged_at" | "pending_alert" | "opened_at" | "covers" | "covered_events"
                     | "post" | "prov" | "writing" | "asked_as" | "rewritten"
             ) && !(patch && k == "external_id")
                 && !(poster.is_none() && matches!(k.as_str(), "alert" | "nag_every_min")),
@@ -647,6 +651,7 @@ fn post(hub: &Hub, source: &str, poster: Option<Who>, args: Value, patch: bool) 
         fields,
         media_version: old.as_ref().map_or(0, |c| c.media_version),
         covers: vec![],
+        covered_events: vec![],
     };
     let rearmed = hub.store()
         .save_card(&mut c, old.as_ref().map(|c| c.updated_at), |c| {
@@ -671,6 +676,9 @@ fn post(hub: &Hub, source: &str, poster: Option<Who>, args: Value, patch: bool) 
     }
     if writing {
         hub.card_work.notify_one();
+    } else if let Some(card) = crate::blocked::Posted::card(&c).filter(|_| opening) {
+        // A tick or a new deadline on a card the human has already is no new card.
+        crate::blocked::card_landed(hub, card);
     }
     if shown || !writing {
         c.publish(hub);
@@ -739,6 +747,15 @@ pub(crate) fn nag_tick(hub: &Hub, now: i64) -> Result<()> {
 }
 
 pub(crate) const FOLLOW_THROUGH: &str = "muster:follow_through";
+pub(crate) const WATCHDOG: &str = "muster:watchdog";
+/// The external id of the one card about blocked work.
+pub(crate) const WATCHDOG_KEY: &str = "blocked-work-rollup";
+
+/// Is a card from `source` one of Muster's own reminders? Those report on other work, so no work
+/// can wait for one.
+pub(crate) fn own_reminder(source: &str) -> bool {
+    matches!(source, FOLLOW_THROUGH | WATCHDOG)
+}
 
 pub(crate) fn stall_key(number: i64) -> String {
     format!("stalled-q-{number}")
@@ -763,7 +780,7 @@ pub(crate) fn project_of(q: &questions::Question) -> String {
 }
 
 /// "4 hours". Whole units, days from two days on.
-fn age(ms: i64) -> String {
+pub(crate) fn age(ms: i64) -> String {
     let (amount, unit) = match ms / 1000 {
         s if s >= 2 * 86400 => (s / 86400, "day"),
         s if s >= 3600 => (s / 3600, "hour"),
@@ -783,7 +800,7 @@ fn reminder(fields: Fields, now: i64) -> Card {
     Card {
         id: 0, source: FOLLOW_THROUGH.into(), status: "open".into(), created_at: now,
         opened_at: Some(now), updated_at: now, poster: None, withdraw_reason: None,
-        last_nagged_at: None, pending_alert: false, media_version: 0, covers: vec![], fields,
+        last_nagged_at: None, pending_alert: false, media_version: 0, covers: vec![], covered_events: vec![], fields,
         post: first_post(), rewrite: Default::default(), prov: None,
     }
 }
@@ -905,6 +922,44 @@ pub(crate) fn staging_card(open: Option<Card>, project: &str, waiting: &[questio
     Ok((!same).then_some(Card { fields, covers, ..open }))
 }
 
+/// The card about blocked work (src/blocked.rs). `open`: the one the human has now. It changes in
+/// place and keeps its snooze. None: it says all this already.
+pub(crate) fn watchdog_card(open: Option<Card>, rollup: crate::blocked::Rollup, now: i64) -> Result<Option<Card>> {
+    let crate::blocked::Rollup { title, summary, details, messages, covers: covered_events } = rollup;
+    let one = messages.len() == 1;
+    let blocks: Vec<_> = messages.into_iter().map(|(who, text)| {
+        let label = if one { "Message for the agent".into() } else { format!("Message for {who}") };
+        json!({"label": label, "hint": format!("For {who}"), "text": text})
+    }).collect();
+    let mut fields: Fields = serde_json::from_value(json!({
+        "external_id": WATCHDOG_KEY, "project": "Muster", "title": title, "summary": summary, "details": details,
+        "copy_blocks": blocks,
+    }))?;
+    let found = problems(&fields, true);
+    ensure!(found.is_empty(), "{}", found.join("\n"));
+    let Some(open) = open else {
+        return Ok(Some(Card { source: WATCHDOG.into(), covered_events, ..reminder(fields, now) }));
+    };
+    fields.extra.snoozed_until = open.fields.extra.snoozed_until;
+    let same = open.fields == fields && open.covered_events == covered_events;
+    Ok((!same).then_some(Card { fields, covered_events, ..open }))
+}
+
+/// The card about blocked work once nothing on it is open. `open`: None when its record doesn't
+/// read, and then a readable one takes its place.
+pub(crate) fn withdraw_watchdog(open: Option<Card>, now: i64) -> Result<Card> {
+    let card = match open {
+        Some(card) => card,
+        None => Card { source: WATCHDOG.into(), ..reminder(serde_json::from_value(json!({
+            "external_id": WATCHDOG_KEY, "project": "Muster", "title": "Blocked work",
+            "summary": "Muster couldn’t read what was saved for this card. Nothing is blocked now.",
+        }))?, now) },
+    };
+    let mut card = withdraw_stall(Some(card)).context("the card is closed already")?;
+    card.withdraw_reason = Some("Nothing on this card is blocked any more.".into());
+    Ok(card)
+}
+
 /// How the external ids of the action cards that answers open start. Only Muster gives these out.
 const ANSWER_KEY: &str = "question-action-";
 /// How they start for question `number`.
@@ -1010,8 +1065,9 @@ pub(crate) fn readable(me: &Who, source: &str, status: &str) -> bool {
 pub(crate) fn check_blocker(me: &Who, id: i64, row: Option<&questions::BlockerRow>) -> Result<()> {
     let source = row.and_then(|r| r.source.as_deref().filter(|s| readable(me, s, &r.status)))
         .with_context(|| format!("no action card A{id} that you can read (see list_cards)"))?;
-    ensure!(source != FOLLOW_THROUGH,
-        "A{id} is Muster’s own reminder about answered questions, so it can’t hold up work. Post what you need with post_card and pass that card’s id.");
+    ensure!(!own_reminder(source),
+        "A{id} is Muster’s own reminder about {}, so it can’t hold up work. Post what you need with post_card and pass that card’s id.",
+        if source == WATCHDOG { "blocked work" } else { "answered questions" });
     Ok(())
 }
 
@@ -1078,26 +1134,33 @@ pub fn tool(hub: &Hub, caller: SessionId, name: &str, args: Value) -> Result<Val
         "post_card" | "update_card" => post(hub, &source, Some(me), args, name == "update_card"),
         "withdraw_card" => {
             let mut c = hub.store().card(id(&args)?)?;
-            ensure!(
-                c.source == source && matches!(c.status.as_str(), "open" | "writing"),
-                "only your open cards can be withdrawn"
-            );
             let why = args["reason"]
                 .as_str()
                 .filter(|s| length(s, 1, 500))
                 .context("give a short reason")?;
+            if c.source == source && c.status == "withdrawn" && crate::blocked::gives_up(hub, &me, "post_card", &format!("A{}", c.id))? {
+                return Ok(c.view());
+            }
+            ensure!(
+                c.source == source && matches!(c.status.as_str(), "open" | "writing"),
+                "only your open cards can be withdrawn"
+            );
             c.withdraw_reason = Some(why.into());
             c.status = "withdrawn".into();
             let rewrite = c.rewrite.clone();
             c.rewrite.writing = None;
             let (v, _) = c.save(hub)?;
             crate::card_writer::take_back(hub, Kind::Action, c.id, c.post, &rewrite)?;
+            if let Some(card) = crate::blocked::Posted::card(&c) { crate::blocked::card_withdrawn(hub, card); }
             Ok(v)
         }
         "list_cards" => {
             let mine = args["mine"] == true || me.agent_id.is_none();
             let mut opts = args;
-            opts["limit"] = json!(opts["limit"].as_u64().unwrap_or(50).min(200));
+            let limit = opts["limit"].as_u64().unwrap_or(50).min(200) as usize;
+            // The card about blocked work is the human's: it puts agents of every workspace side by
+            // side. There is one, so one row more makes up for it.
+            opts["limit"] = json!(limit + 1);
             let statuses = match opts["status"].as_str() {
                 None if mine => vec!["open", "writing"],
                 None => vec!["open"],
@@ -1105,7 +1168,12 @@ pub fn tool(hub: &Hub, caller: SessionId, name: &str, args: Value) -> Result<Val
                 Some("all") if mine => [&SHOWN[..], &["writing"]].concat(),
                 Some(_) => shown(&opts),
             };
-            list(hub, &opts, mine.then_some(source.as_str()), &statuses)
+            let mut found = list(hub, &opts, mine.then_some(source.as_str()), &statuses)?;
+            if let Some(cards) = found["cards"].as_array_mut() {
+                cards.retain(|c| c["source"] != WATCHDOG);
+                cards.truncate(limit);
+            }
+            Ok(found)
         }
         _ => bail!("unknown card tool"),
     }
@@ -1354,6 +1422,9 @@ pub fn human(hub: &Arc<Hub>, method: &str, args: Value) -> Result<Value> {
                 let (c, silenced) = hub.store().dismiss_staging_card(c)?;
                 for q in &silenced { questions::publish(hub, q); }
                 return Ok(c.publish(hub));
+            }
+            if c.source == WATCHDOG && c.status != "open" {
+                return Ok(hub.store().dismiss_watchdog_card(c)?.publish(hub));
             }
             if c.source == FOLLOW_THROUGH && c.status != "open" {
                 let number = c.fields.external_id.as_deref().and_then(|s| s.strip_prefix("stalled-q-"))

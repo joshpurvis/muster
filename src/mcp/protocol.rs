@@ -489,7 +489,9 @@ async fn handle_legacy<B: Backend>(
     Reply::json(200, result_obj(id, result))
 }
 
-/// Log completed and cancelled calls once. Owner guard refusals stay out of the store.
+/// Log completed and cancelled calls once. An owner guard's refusal is no event: the ledger of
+/// blocked work keeps its reason (src/blocked.rs), and what was in the refused card stays out of
+/// the store.
 struct Audit<'a, B: Backend> {
     st: &'a McpState<B>,
     caller: SessionId,
@@ -502,7 +504,7 @@ impl<B: Backend> Audit<'_, B> {
     fn finish(&mut self, out: &Result<tools::ToolOutput, ()>) {
         if let Ok(o) = out {
             match o.audit {
-                tools::AuditMode::GuardRefused => {
+                tools::AuditMode::GuardRefused { .. } => {
                     self.done = true;
                     return;
                 }

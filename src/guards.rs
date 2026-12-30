@@ -1,5 +1,6 @@
 //! Claude Code command guards shared by Antigravity, Codex, MCP and the card writer.
 pub mod codex;
+pub mod report;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -10,7 +11,7 @@ use std::time::{Duration, Instant};
 /// Claude Code's default hook timeout.
 const DEFAULT_TIMEOUT_S: u64 = 60;
 const MAX_TIMEOUT_S: u64 = 120;
-const MAX_GUARDS: usize = 32;
+pub const MAX_GUARDS: usize = 32;
 pub const MAX_STDIN: usize = 16 << 20;
 const MAX_OUTPUT: usize = 1 << 20;
 pub const MAX_REASON: usize = 4000;
@@ -177,15 +178,19 @@ pub fn stop_answer(code: Option<i32>, stdout: &[u8], stderr: &[u8]) -> (Decision
 }
 
 /// Join only reasons for the strictest decision, in configuration order.
-pub fn strictest(answers: &[GuardAnswer]) -> (Decision, String) {
+pub fn strictest(answers: &[GuardAnswer]) -> (Decision, Vec<String>) {
     let worst = answers.iter().map(|a| a.0).max().unwrap_or(Decision::Allow);
-    let reasons: Vec<&str> = answers.iter().filter(|a| a.0 == worst).filter_map(|a| a.1.as_deref()).collect();
-    let mut reason = reasons.join(" ");
+    (worst, answers.iter().filter(|a| a.0 == worst).filter_map(|a| a.1.clone()).collect())
+}
+
+/// What the guards said, as the one reason an agent gets.
+pub fn one_reason(said: &[String]) -> String {
+    let mut reason = said.join(" ");
     if let Some((i, _)) = reason.char_indices().nth(MAX_REASON) {
         reason.truncate(i);
         reason.push('…');
     }
-    (worst, reason)
+    reason
 }
 
 type GuardAnswer = (Decision, Option<String>);

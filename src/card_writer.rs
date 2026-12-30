@@ -83,6 +83,8 @@ pub fn prepare(hub: &Hub, mut fields: Value) -> Result<Rewrite> {
             .as_object_mut()
             .context("card fields must be an object")?
             .remove("note_to_self");
+        // The steps an option opens a card with are the poster's own. The writer never sees them.
+        questions::drop_actions(&mut fields);
         rewrite.writing = Some(Job {
             writer,
             facts: fields,
@@ -684,7 +686,9 @@ fn checked(card: &Card, mut patch: Value, config: &guards::Config) -> Result<Wor
                         continue;
                     };
                     for (k, v) in obj {
-                        if key == "options" && matches!(k.as_str(), "pictures" | "video") {
+                        if key == "options" && questions::ACTION_FIELDS.contains(&k.as_str()) {
+                            errors.push(format!("option {i}: {k} is fixed by the post"));
+                        } else if key == "options" && matches!(k.as_str(), "pictures" | "video") {
                             if v != &fields[key][i][k] {
                                 errors.push(format!("option {i}: media is fixed by the post"));
                             }
@@ -764,7 +768,7 @@ fn checked(card: &Card, mut patch: Value, config: &guards::Config) -> Result<Wor
             return Err(errors);
         }
     };
-    // The guards read an action card as its poster would post it, private settings included.
+    // The guards read a post as its poster would send it, with what the writer doesn't get.
     let mut guarded = None;
     // Use exactly the cleaned fields the card will display, mapped back to the MCP input shape.
     let canonical = match (card, &words) {
@@ -800,6 +804,10 @@ fn checked(card: &Card, mut patch: Value, config: &guards::Config) -> Result<Wor
     };
     for (key, value) in fields.as_object_mut().unwrap() {
         *value = canonical[key].clone();
+    }
+    if matches!(card, Card::Question(_)) {
+        guarded = Some(fields.clone());
+        questions::drop_actions(&mut fields);
     }
     let pack = card.pack();
     let mut supplied = BTreeSet::new();

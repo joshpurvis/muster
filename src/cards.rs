@@ -139,7 +139,7 @@ pub fn enrichment(hub: &Hub, caller: SessionId, mut args: Value) -> Result<(Extr
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub(crate) struct Step {
+pub struct Step {
     text: String,
     #[serde(default)]
     done: bool,
@@ -304,6 +304,60 @@ fn local(hub: &Hub, url: &str) -> Result<crate::web_preview::Target> {
     ensure!(!target.https, "use a local http URL");
     Ok(target)
 }
+/// The most steps on a card, and the most its fields take up as JSON.
+const MAX_STEPS: usize = 100;
+const MAX_JSON: usize = 256 * 1024;
+/// How much of `MAX_JSON` the `action_steps` that can end up on one card may take. The rest is for
+/// the words `answer_card` puts around them, so an answer can always open the card.
+const MAX_ACTION_JSON: usize = 200 * 1024;
+
+/// Every problem with the steps of a card, or of the card an option opens.
+fn step_problems(steps: &[Step]) -> Vec<String> {
+    let mut found = Vec::new();
+    if steps.len() > MAX_STEPS || !steps.iter().all(|s| length(&s.text, 1, 500)) {
+        found.push(format!("check the steps: at most {MAX_STEPS}, each with 1 to 500 characters of text"));
+    }
+    for (i, step) in steps.iter().enumerate() {
+        let n = i + 1;
+        if !valid_copy(&step.copy) {
+            found.push(format!("check the labels and text of step {n}'s copy"));
+        }
+        if !valid_links(&step.links) {
+            found.push(format!("invalid link in step {n}"));
+        }
+    }
+    found
+}
+
+/// Every problem with the `action_steps` of a question's options. `together`: the human can pick
+/// several options, and one card then has the steps of them all.
+pub(crate) fn action_problems(options: &[questions::Choice], together: bool) -> Vec<String> {
+    let mut found = Vec::new();
+    let too_big = |steps: &[&Step]| serde_json::to_vec(steps).map_or(true, |v| v.len() > MAX_ACTION_JSON);
+    let limit = MAX_ACTION_JSON / 1024;
+    for o in options {
+        let name = format!("option {}", o.letter);
+        if o.action_blocking_prod && o.action_steps.is_empty() {
+            found.push(format!("{name}: action_blocking_prod needs action_steps, because it pins the card they open"));
+        }
+        found.extend(step_problems(&o.action_steps).into_iter().map(|p| format!("{name}'s action_steps: {p}")));
+        if o.action_steps.iter().any(|s| s.done) {
+            found.push(format!("{name}'s action_steps: leave out done, because every step starts unticked"));
+        }
+        if !together && too_big(&o.action_steps.iter().collect::<Vec<_>>()) {
+            found.push(format!("{name}'s action_steps take more than {limit} KiB"));
+        }
+    }
+    let all: Vec<&Step> = options.iter().flat_map(|o| &o.action_steps).collect();
+    if together && all.len() > MAX_STEPS {
+        found.push(format!("the options have {} action_steps in all: at most {MAX_STEPS}, because the human can pick every option", all.len()));
+    }
+    if together && too_big(&all) {
+        found.push(format!("the action_steps of all options take more than {limit} KiB, and the human can pick every option"));
+    }
+    found
+}
+
 /// Every problem with the words on a card, whoever wrote them. `new_links`: false for links an
 /// older card already had, from before their number and labels were checked.
 fn problems(f: &Fields, new_links: bool) -> Vec<String> {
@@ -319,14 +373,8 @@ fn problems(f: &Fields, new_links: bool) -> Vec<String> {
         "title needs 4 to 200 characters on one line",
     );
     need(length(&f.summary, 10, 1200), "summary needs 10 to 1200 characters");
-    need(
-        f.steps.len() <= 100 && f.steps.iter().all(|s| length(&s.text, 1, 500)),
-        "check the steps",
-    );
-    for (i, step) in f.steps.iter().enumerate() {
-        let n = i + 1;
-        need(valid_copy(&step.copy), &format!("check the labels and text of step {n}'s copy"));
-        need(valid_links(&step.links), &format!("invalid link in step {n}"));
+    for problem in step_problems(&f.steps) {
+        need(false, &problem);
     }
     need(
         f.pictures.len() <= 6
@@ -341,7 +389,7 @@ fn problems(f: &Fields, new_links: bool) -> Vec<String> {
         "invalid button label",
     );
     need(
-        serde_json::to_vec(f).is_ok_and(|v| v.len() <= 256 * 1024),
+        serde_json::to_vec(f).is_ok_and(|v| v.len() <= MAX_JSON),
         "card text exceeds 256 KiB",
     );
     found
@@ -724,7 +772,7 @@ fn clip(text: &str, max: usize) -> String {
     text.chars().take(max - 1).chain(['…']).collect()
 }
 
-/// A new open card from Muster itself.
+/// A new open card, from Muster itself unless the caller names a poster.
 fn reminder(fields: Fields, now: i64) -> Card {
     Card {
         id: 0, source: FOLLOW_THROUGH.into(), status: "open".into(), created_at: now,
@@ -851,8 +899,86 @@ pub(crate) fn staging_card(open: Option<Card>, project: &str, waiting: &[questio
     Ok((!same).then_some(Card { fields, covers, ..open }))
 }
 
+/// The external id of the action card an answer to question `number` opens.
+pub(crate) fn answer_key(number: i64) -> String {
+    format!("question-action-{number}")
+}
+
+/// `text` on a line that shows no links: each `[label](url)` becomes its label.
+fn link_labels(text: &str) -> String {
+    let (mut out, mut rest) = (String::new(), text);
+    while let Some(open) = rest.find('[') {
+        let link = rest[open..].split_once("](")
+            .filter(|(label, _)| !label[1..].trim().is_empty() && !label[1..].contains(['[', ']']))
+            .and_then(|(label, after)| Some((&label[1..], after.split_once(')')?)))
+            .filter(|(_, (url, _))| questions::web_address(url) || crate::links::is_link(url));
+        match link {
+            Some((label, (_, after))) => {
+                out.push_str(&rest[..open]);
+                out.push_str(label);
+                rest = after;
+            }
+            None => {
+                out.push_str(&rest[..=open]);
+                rest = &rest[open + 1..];
+            }
+        }
+    }
+    out + rest
+}
+
+/// The asker's action card with the `action_steps` of the options the human picked on `q`. None:
+/// they have none. `old`: the card an earlier answer to `q` opened. This one takes its place.
+///
+/// `questions::check` bounds everything it is made of, so what a question passed fits on it.
+pub(crate) fn answer_card(q: &questions::Question, old: Option<&Card>, now: i64) -> Result<Option<Card>> {
+    let picked = q.picked_actions();
+    let (title, needs) = match picked[..] {
+        [] => return Ok(None),
+        [o] => (format!("Q{}: {}", q.id, link_labels(&o.text)), o.needs_you.as_deref()),
+        _ => (format!("Follow up on Q{}: {}", q.id, link_labels(&q.question)), None),
+    };
+    let summary = [needs, Some(q.context.as_str())].into_iter().flatten().find(|s| length(s, 10, usize::MAX))
+        .map_or_else(|| format!("Follow-up steps from your answer to Q{}.", q.id), |s| clip(s, 1200));
+    let mut details = format!("Muster opened this card when you answered Q{}: {}\n\nYou picked:\n", q.id, q.question);
+    for o in &picked {
+        details.push_str(&format!("{}) {}\n", o.letter, o.text));
+    }
+    if let Some(more) = &q.details {
+        details.push_str(&format!("\n{more}"));
+    }
+    let steps: Vec<Step> = picked.iter().flat_map(|o| &o.action_steps).take(MAX_STEPS)
+        .map(|s| Step { done: false, ..s.clone() }).collect();
+    let fields: Fields = serde_json::from_value(json!({
+        "external_id": answer_key(q.id), "project": project_of(q), "channel_id": q.extra.channel_id,
+        "title": clip(&title, 200), "summary": summary, "details": clip(details.trim_end(), 4000),
+        "note_to_self": clip(&q.note_to_self, 4000), "steps": steps,
+        "blocking_prod": picked.iter().any(|o| o.action_blocking_prod),
+    }))?;
+    let found = problems(&fields, true);
+    ensure!(found.is_empty(), "{}", found.join("\n"));
+    Ok(Some(Card {
+        source: source_of(&q.asker),
+        poster: Some(q.asker.clone()),
+        post: old.map_or_else(first_post, |c| c.post.saturating_add(1)),
+        created_at: old.map_or(now, |c| c.created_at),
+        media_version: old.map_or(0, |c| c.media_version),
+        ..reminder(fields, now)
+    }))
+}
+
+/// `card`, opened by the answer to question `number`, once the human takes that answer back.
+pub(crate) fn withdraw_answer_card(mut card: Card, number: i64) -> Card {
+    card.status = "withdrawn".into();
+    card.withdraw_reason = Some(format!("The answer to Q{number} was undone."));
+    card.fields.extra.snoozed_until = None;
+    card.pending_alert = false;
+    card.rewrite.writing = None;
+    card
+}
+
 /// The source of the cards `who` posts.
-fn source_of(who: &Who) -> String {
+pub(crate) fn source_of(who: &Who) -> String {
     who.agent_id.map_or_else(|| format!("session:{}", who.session_id), |n| format!("agent:{n}"))
 }
 

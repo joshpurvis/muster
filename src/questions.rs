@@ -14,6 +14,9 @@
 //!   that asked: a restart, a fresh start, sleep), else to the session that asked, else to the
 //!   lead that started that session. The message repeats the whole question and the asker's own
 //!   note to itself, so an agent with a new conversation can act on it.
+//! - An option can carry `action_steps`: what the human has to do once they pick it. The answer
+//!   then opens the asker's Action Card with those steps and marks the question blocked by it, in
+//!   the transaction that stores the answer (`Store::answer_question`). Undo withdraws the card.
 //! - A restart between storing and delivering is finished at the next start (`resume`).
 //! - The Questions tab (`answer_in_tab`, `question.answer`): the human answers with a click in
 //!   Muster's window. The answer waits `TAB_HOLD` before it goes (the human can take it back,
@@ -47,6 +50,11 @@ pub const MAX_OPEN: usize = 200;
 pub const LIST_MAX: usize = 200;
 /// Longest note on a progress report, in characters.
 const NOTE_MAX: usize = 500;
+/// The note on a question whose answer opened an action card. It names no card: everyone who reads
+/// the question reads its note, but not all of them may read the card.
+const OPENED_NOTE: &str = "Muster: waiting for the action card opened from the answer.";
+/// The fields of an option that open an action card. Card-writer neither gets nor writes them.
+pub(crate) const ACTION_FIELDS: [&str; 2] = ["action_steps", "action_blocking_prod"];
 /// How long an answer given in the Questions tab waits before it is sent: the human can take it
 /// back meanwhile (`undo`), whatever the asker is doing.
 pub const TAB_HOLD: std::time::Duration = std::time::Duration::from_secs(8);
@@ -222,6 +230,13 @@ pub struct Choice {
     pub costs: Option<Costs>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub needs_you: Option<String>,
+    /// What the human has to do once they pick this option. Their answer opens an action card
+    /// with these steps (`cards::answer_card`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub action_steps: Vec<crate::cards::Step>,
+    /// That card is `blocking_prod`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub action_blocking_prod: bool,
     pub letter: String,
     pub text: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -302,6 +317,10 @@ pub struct Answer {
     pub from_label: Option<String>,
     #[serde(default)]
     pub into: Conversation,
+    /// The action card this answer opened, if a picked option has `action_steps`. It stays when the
+    /// card closes: the message to the asker says the same whenever it is sent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_card_id: Option<i64>,
     pub delivery: Delivery,
 }
 
@@ -437,7 +456,7 @@ pub(crate) fn blocker_closed(q: &mut Question, closed: Blocker, read: &ReadBlock
     if f.waits(read)? { return Ok(()) }
     // Everyone who reads `q` reads its note, but not all of them may read what closed.
     let mut note = String::from("Muster: what this was waiting for has closed, so it’s no longer blocked.");
-    if let Some(before) = &f.note {
+    if let Some(before) = f.note.as_deref().filter(|n| *n != OPENED_NOTE) {
         note.push_str(&format!(" The agent’s last update: {before}"));
     }
     if note.chars().count() > NOTE_MAX {
@@ -556,6 +575,10 @@ pub struct OptionIn {
     pub video: Option<crate::cards::Video>,
     pub costs: Option<Costs>,
     pub needs_you: Option<String>,
+    #[serde(default)]
+    pub action_steps: Vec<crate::cards::Step>,
+    #[serde(default)]
+    pub action_blocking_prod: bool,
     pub text: String,
     #[serde(default)]
     pub why: Option<String>,
@@ -757,8 +780,10 @@ pub(crate) fn check_fields(mut q: NewQuestion, copied: bool) -> Result<Checked, 
         if o.video.as_ref().is_some_and(|v| !v.valid_caption()) {
             p.push(format!("option {letter}: video captions need 1 to 200 characters"));
         }
-        options.push(Choice { pictures, video: o.video.take(), costs: o.costs.take(), needs_you: o.needs_you.take(), letter: letter.to_string(), text, why });
+        options.push(Choice { pictures, video: o.video.take(), costs: o.costs.take(), needs_you: o.needs_you.take(),
+            action_steps: std::mem::take(&mut o.action_steps), action_blocking_prod: o.action_blocking_prod, letter: letter.to_string(), text, why });
     }
+    p.extend(crate::cards::action_problems(&options, q.kind == Kind::PickSeveral));
     let mut pick: Vec<String> = q.pick.map(Letters::into_vec).unwrap_or_default()
         .into_iter().map(|l| l.trim().to_ascii_lowercase()).collect();
     pick.sort();
@@ -988,6 +1013,14 @@ fn set_answer(q: &mut Question, answer: Answer) {
     q.answer = Some(answer);
 }
 
+/// Show what a stored answer changed: the card it opened, the question that waits for it, and the
+/// questions that waited for this one.
+fn publish_answer(hub: &Hub, q: &Question, card: Option<&crate::cards::Card>, rearmed: Rearmed) {
+    if let Some(c) = card { c.publish(hub); }
+    publish(hub, q);
+    rearmed.publish(hub);
+}
+
 /// Letters `pick` checked against `q`'s options and kind.
 fn answer_letters(q: &Question, pick: Option<Letters>) -> anyhow::Result<Vec<String>> {
     let mut picked: Vec<String> = pick.map(Letters::into_vec).unwrap_or_default()
@@ -1051,11 +1084,11 @@ pub async fn record(hub: &Arc<Hub>, caller: SessionId, args: Record) -> anyhow::
         agents::route(a, prov, None, Default::default(), hub.store().hop_sender(route).as_deref()).map_err(|e| anyhow::anyhow!("not recorded: {e}"))?;
     }
     let answer = Answer {
-        option_notes, picked, words, how: How::Chat, recorded_by: Some(me.clone()), at: now_ms(), prov, into: Conversation::Current,
+        action_card_id: None, option_notes, picked, words, how: How::Chat, recorded_by: Some(me.clone()), at: now_ms(), prov, into: Conversation::Current,
         from_label: Some(agents::sender_label(hub.agents().by_session(caller).as_ref(), caller)),
         delivery: Delivery::pending(None),
     };
-    let (stored, (), rearmed) = hub.store().close_question(args.number, |q| {
+    let (stored, card, rearmed) = hub.store().answer_question(args.number, |q| {
         match q.status {
             Status::Writing => anyhow::bail!("card-writer is still writing this question"),
             Status::Rejected => anyhow::bail!("Q{} was rejected", q.id),
@@ -1072,7 +1105,8 @@ pub async fn record(hub: &Arc<Hub>, caller: SessionId, args: Record) -> anyhow::
                 if failed && mine && a.words == answer.words && a.picked == answer.picked && a.option_notes == answer.option_notes {
                     a.prov = answer.prov;
                     a.delivery = answer.delivery.clone();
-                    return Ok(());
+                    // The answer is as old as it was, and so is any card it opened.
+                    return Ok(false);
                 }
                 anyhow::bail!("Q{} was answered already (\"{}\"{by}){}", q.id, a.words, if failed {
                     "; its delivery failed: the one who recorded it can send it again by recording the same words, pick and option notes"
@@ -1081,23 +1115,28 @@ pub async fn record(hub: &Arc<Hub>, caller: SessionId, args: Record) -> anyhow::
             Status::Withdrawn => anyhow::bail!("Q{} was withdrawn by its asker", q.id),
         }
         set_answer(q, answer);
-        Ok(())
+        Ok(true)
     })?;
-    publish(hub, &stored);
-    rearmed.publish(hub);
+    publish_answer(hub, &stored, card.as_ref(), rearmed);
     // In its own task, so a caller that goes away doesn't leave it half delivered.
     let h = hub.clone();
     let id = args.number;
     let q = tokio::spawn(async move { finish(&h, id).await }).await??;
     let a = q.answer.as_ref().context("the answer is gone")?;
-    Ok(json!({
+    let mut v = json!({
         "number": q.id,
         "question": format!("Q{}", q.id),
         "status": q.status,
         "picked": a.picked, "option_notes": a.option_notes,
         "delivery": a.delivery,
         "delivered": matches!(a.delivery.status, DeliveryStatus::Delivered | DeliveryStatus::NotNeeded),
-    }))
+    });
+    // An asker that records its own answer gets no message, so this tells it about the card.
+    if let Some(id) = a.action_card_id.filter(|id| reads_blocker(hub, &me, Blocker::Card(*id))) {
+        v["action_card_id"] = json!(id);
+        v["note"] = json!(opened_card(&q, a, same(&q.asker, &me)));
+    }
+    Ok(v)
 }
 
 // ----- the Questions tab -----
@@ -1132,11 +1171,11 @@ pub async fn answer_in_tab(hub: &Arc<Hub>, number: i64, pick: Vec<String>, words
     }
     let at = now_ms().max(current.updated_at + 1);
     let answer = Answer {
-        option_notes, picked, words, how: How::Tab, recorded_by: None, at, prov: None, from_label: Some(HUMAN.into()),
+        action_card_id: None, option_notes, picked, words, how: How::Tab, recorded_by: None, at, prov: None, from_label: Some(HUMAN.into()),
         into: Conversation::Current,
         delivery: Delivery::pending(Some(format!("sent in {} s unless you undo it", hold.as_secs()))),
     };
-    let (q, (), rearmed) = hub.store().close_question(number, |q| {
+    let (q, card, rearmed) = hub.store().answer_question(number, |q| {
         match q.status {
             Status::Writing => anyhow::bail!("card-writer is still writing this question"),
             Status::Rejected => anyhow::bail!("Q{} was rejected", q.id),
@@ -1146,10 +1185,9 @@ pub async fn answer_in_tab(hub: &Arc<Hub>, number: i64, pick: Vec<String>, words
                 q.withdrawn.as_ref().map(|w| format!(": {}", w.reason)).unwrap_or_default()),
         }
         set_answer(q, answer);
-        Ok(())
+        Ok(true)
     })?;
-    publish(hub, &q);
-    rearmed.publish(hub);
+    publish_answer(hub, &q, card.as_ref(), rearmed);
     let h = hub.clone();
     tokio::spawn(async move {
         tokio::time::sleep(hold).await;
@@ -1159,7 +1197,9 @@ pub async fn answer_in_tab(hub: &Arc<Hub>, number: i64, pick: Vec<String>, words
             tracing::warn!(question = number, "sending an answer from the Questions tab: {e:#}");
         }
     });
-    Ok(view(hub, &q, true))
+    let mut v = view(hub, &q, true);
+    if let Some(c) = card { v["action_card_id"] = json!(c.id); }
+    Ok(v)
 }
 
 /// The start of an answer typed into a session that isn't a named agent (`answer_envelope`).
@@ -1189,6 +1229,7 @@ pub fn can_undo(hub: &Hub, q: &Question) -> bool {
 /// queue is taken out of it and its log entry marked as taken back. A question this answer
 /// unblocked stays pending: its agent owes an update and can report blocked by this one again.
 /// One still stored as blocked by it (an older report) waits for it again, without a reminder.
+/// The action card the answer opened is withdrawn, unless the human closed it already.
 /// `answered_at`: the answer the human means (its `at`), when given: a newer one is never taken
 /// back in its place.
 pub fn undo(hub: &Arc<Hub>, number: i64, answered_at: Option<i64>) -> anyhow::Result<Value> {
@@ -1221,7 +1262,7 @@ pub fn undo(hub: &Arc<Hub>, number: i64, answered_at: Option<i64>) -> anyhow::Re
             _ => anyhow::bail!(read()),
         },
     };
-    let (q, card) = hub.store().update_follow_through(number, |q, old, _| {
+    let undone = hub.store().undo_answer(number, |q, old, _| {
         let unchanged = q.answer.as_ref().is_some_and(|a| {
             // Taking the prompt out above may already have recorded its refusal.
             let taken_back = status == DeliveryStatus::Delivered && a.delivery.status == DeliveryStatus::Refused;
@@ -1233,7 +1274,16 @@ pub fn undo(hub: &Arc<Hub>, number: i64, answered_at: Option<i64>) -> anyhow::Re
         q.follow_through = None;
         Ok(crate::cards::withdraw_stall(old))
     })?;
-    if let Some(c) = card { c.publish(hub); }
+    let q = undone.question;
+    if let Some(c) = undone.reminder { c.publish(hub); }
+    if let Some((c, rewrite)) = undone.opened {
+        c.publish(hub);
+        // The answer is taken back already: a job card-writer can't be spared changes nothing.
+        if let Err(e) = crate::card_writer::take_back(hub, crate::card_writer::Kind::Action, c.id, c.post, &rewrite) {
+            tracing::warn!(question = number, card = c.id, "taking back card-writer's job: {e:#}");
+        }
+    }
+    undone.rearmed.publish(hub);
     if let Some(m) = taken {
         match hub.store().set_agent_message_refused(m, "taken back: the human undid this answer in the Questions tab before it was read") {
             Ok(_) => agents::publish_message(hub, m),
@@ -1335,6 +1385,41 @@ pub fn withdraw_for_removed_agent(hub: &Hub, agent_id: i64, agent_name: &str) {
     }
 }
 
+impl Question {
+    /// The options the human picked that open an action card, in letter order.
+    pub(crate) fn picked_actions(&self) -> Vec<&Choice> {
+        let picked = self.answer.as_ref().map(|a| a.picked.as_slice()).unwrap_or_default();
+        self.options.iter().filter(|o| !o.action_steps.is_empty() && picked.contains(&o.letter)).collect()
+    }
+
+    /// The answer opened action card `id`: the work waits for it.
+    pub(crate) fn wait_for_opened(&mut self, id: i64) {
+        if let Some(a) = &mut self.answer { a.action_card_id = Some(id); }
+        if let Some(f) = &mut self.follow_through {
+            *f = FollowThrough { blocked_by_card: Some(id), note: Some(OPENED_NOTE.into()), ..FollowThrough::new(FollowThroughStage::Blocked, f.updated_at) };
+        }
+    }
+}
+
+/// What an answer's undo changed (`Store::undo_answer`).
+#[must_use = "publish what it changed"]
+pub struct Undone {
+    pub question: Question,
+    /// The stall reminder that closed with it.
+    pub reminder: Option<crate::cards::Card>,
+    /// The action card the answer had opened, withdrawn now, with card-writer's part in it before.
+    pub opened: Option<(crate::cards::Card, crate::card_writer::Rewrite)>,
+    /// The questions that waited for that card.
+    pub rearmed: Rearmed,
+}
+
+/// Remove what opens an action card from a question's options, as posted or as stored.
+pub(crate) fn drop_actions(question: &mut Value) {
+    for option in question.get_mut("options").and_then(Value::as_array_mut).into_iter().flatten() {
+        if let Some(o) = option.as_object_mut() { o.retain(|k, _| !ACTION_FIELDS.contains(&k.as_str())); }
+    }
+}
+
 // Each medium has one stable index space, top-level first, then options in letter order.
 impl Question {
     pub fn all_pictures(&self) -> impl Iterator<Item = &Picture> {
@@ -1411,6 +1496,28 @@ fn picked_comparison(q: &Question, o: &Choice, text: &mut String) {
     }
 }
 
+/// What an agent has to know about the action card answer `a` opened. It holds whenever it is read,
+/// also once that card is closed: a delivery can come late, and after a restart Muster looks for a
+/// message with exactly these words. `asker`: for the card's own poster, which alone can change it.
+fn opened_card(q: &Question, a: &Answer, asker: bool) -> Option<String> {
+    let id = a.action_card_id?;
+    let letters: Vec<&str> = q.options.iter().filter(|o| !o.action_steps.is_empty() && a.picked.contains(&o.letter))
+        .map(|o| o.letter.as_str()).collect();
+    let options = match &letters[..] {
+        [rest @ .., last] if !rest.is_empty() => format!("options {} and {last}", rest.join(", ")),
+        _ => format!("option {}", letters.concat()),
+    };
+    let (marked, then) = if q.follow_through.is_some() {
+        (format!(" and marked Q{} blocked by A{id}", q.id), format!(" Q{} is then pending again.", q.id))
+    } else {
+        Default::default()
+    };
+    let change = if asker { format!(" If plans change, use update_card or withdraw_card on A{id}.") } else { String::new() };
+    Some(format!("Muster opened action card A{id} in Needs you with the action_steps of {options}{marked}. \
+        Do not post a duplicate card for those steps. When the human marks A{id} done or rejects it, Muster sends a message, which can arrive before this one.{then} \
+        Until then, do only what doesn't depend on those steps.{change}"))
+}
+
 /// The message an answer is delivered with: the answer, who recorded it and how, then the whole
 /// question and the asker's note to itself. `note`: why it goes to someone other than the asker.
 pub fn delivered_text(q: &Question, a: &Answer, note: Option<&str>) -> String {
@@ -1443,6 +1550,9 @@ pub fn delivered_text(q: &Question, a: &Answer, note: Option<&str>) -> String {
         for (letter, text) in &a.option_notes {
             t.push_str(&format!("- {letter}: {text}\n"));
         }
+    }
+    if let Some(opened) = opened_card(q, a, note.is_none()) {
+        t.push_str(&format!("{opened}\n"));
     }
     if let Some(n) = note {
         t.push_str(&format!("{n}. The question below was asked by {}, not you.\n", q.asker.label));
@@ -1503,8 +1613,12 @@ pub fn delivered_text(q: &Question, a: &Answer, note: Option<&str>) -> String {
         t.push_str(&format!("\nAs you act on this answer, call update_question_follow_through with number={} and stage merged, staging_verified, done, blocked or not_applicable. \
             Use blocked only while the human still has something to do or decide: post an Action Card (post_card) or a Question (post_question) for it first, \
             then pass its number in blocked_by_card or blocked_by. Muster refuses blocked without an open one.\n", q.id));
-        if q.options.iter().any(|o| a.picked.contains(&o.letter) && o.needs_you.is_some()) {
-            t.push_str("The option the human picked needs something from them. Unless that is done already, post it as an Action Card so it shows in Needs You.\n");
+        // Something the human has to do that no card asks them for yet.
+        let uncovered = |o: &Choice| if o.action_steps.is_empty() { o.needs_you.is_some() } else { a.action_card_id.is_none() };
+        if q.options.iter().any(|o| a.picked.contains(&o.letter) && uncovered(o)) {
+            let what = a.action_card_id.map_or_else(|| "The option the human picked needs something from them.".into(),
+                |id| format!("The human also picked an option that needs something from them and has no steps on A{id}."));
+            t.push_str(&format!("{what} Unless that is done already, post it as an Action Card so it shows in Needs You.\n"));
         }
     }
     // Plain text only, wherever it is typed: no control character, such as the end of a
@@ -1811,6 +1925,16 @@ fn question_view(hub: &Hub, q: &Question, full: bool, viewer: Option<SessionId>,
             if !who(hub, viewer).is_some_and(|me| reads_blocker(hub, &me, b)) {
                 v["follow_through"].as_object_mut().unwrap().remove(b.field());
             }
+        }
+    }
+    // The same goes for the card the answer opened.
+    if let Some(id) = q.answer.as_ref().and_then(|a| a.action_card_id)
+        && let Some(answer) = v["answer"].as_object_mut()
+    {
+        if viewer.is_none_or(|sid| who(hub, sid).is_some_and(|me| reads_blocker(hub, &me, Blocker::Card(id)))) {
+            answer.insert("action_card_id".into(), json!(id));
+        } else {
+            answer.remove("action_card_id");
         }
     }
     v["number"] = json!(format!("Q{}", q.id));
@@ -3241,7 +3365,7 @@ mod tests {
         let hub = fixture();
         let n = ask_n(&hub, 3, 1);
         hub.store().update_question(n, |q| {
-            set_answer(q, Answer { option_notes: Default::default(), picked: vec!["a".into()], words: String::new(), how: How::Tab,
+            set_answer(q, Answer { action_card_id: None, option_notes: Default::default(), picked: vec!["a".into()], words: String::new(), how: How::Tab,
                 recorded_by: None, at: now_ms(), prov: None, from_label: None, into: Conversation::Current, delivery: Delivery::pending(None) });
             Ok(())
         }).unwrap();
@@ -3286,6 +3410,459 @@ mod tests {
         assert!(!text(&q).contains(reminder), "an option the human skipped");
         q.options[0].needs_you = Some("Add a DNS record".into());
         assert!(text(&q).contains(reminder));
+    }
+
+    // ----- the action card an answer opens -----
+
+    /// The good question, with something for the human to do on options a (production waits) and c.
+    fn with_actions() -> Value {
+        let mut v = good();
+        v["options"][0]["action_steps"] = json!([
+            {"text":"Open the DNS page","links":[{"label":"DNS settings","url":"https://dns.example/zones"}]},
+            {"text":"Paste the record","copy":[{"label":"Name","text":"_dmarc.shop.example","hint":"No quotes","mono":true}]}]);
+        v["options"][0]["action_blocking_prod"] = json!(true);
+        v["options"][2]["action_steps"] = json!([{"text":"Choose the six headings"}]);
+        v
+    }
+
+    fn post_as(hub: &Hub, sid: SessionId, v: Value) -> i64 {
+        post(hub, sid, v).unwrap()["number"].as_i64().unwrap()
+    }
+
+    async fn pick(hub: &Arc<Hub>, n: i64, letters: &[&str]) -> Value {
+        answer_in_tab(hub, n, letters.iter().map(|l| l.to_string()).collect(), "", Default::default(), std::time::Duration::from_secs(600)).await.unwrap()
+    }
+
+    /// Every action card agents and answers posted, oldest first, as stored.
+    fn action_cards(hub: &Hub) -> Vec<Value> {
+        let mut all = hub.store().cards(None, None, None, None, 1000).unwrap();
+        all.retain(|c| c.source != crate::cards::FOLLOW_THROUGH);
+        all.reverse();
+        all.iter().map(|c| c.view()).collect()
+    }
+
+    fn message(hub: &Hub, n: i64) -> String {
+        let q = hub.store().question(n).unwrap().unwrap();
+        delivered_text(&q, q.answer.as_ref().unwrap(), None)
+    }
+
+    fn step_texts(card: &Value) -> Vec<&str> {
+        card["steps"].as_array().unwrap().iter().map(|s| s["text"].as_str().unwrap()).collect()
+    }
+
+    #[test]
+    fn option_steps_pass_the_cards_own_checks_when_the_question_is_posted() {
+        let hub = fixture();
+        // No `changes` needed, unlike costs and needs_you.
+        let mut v = with_actions();
+        let n = post_as(&hub, 3, v.clone());
+        let saved = json!(hub.store().question(n).unwrap().unwrap());
+        for step in v["options"].as_array_mut().unwrap().iter_mut().filter_map(|o| o["action_steps"].as_array_mut()).flatten() {
+            step["done"] = json!(false);
+        }
+        assert_eq!(saved["options"][0]["action_steps"], v["options"][0]["action_steps"]);
+        assert_eq!(saved["options"][2]["action_steps"], v["options"][2]["action_steps"]);
+        assert_eq!(saved["options"][0]["action_blocking_prod"], true);
+        for (i, field) in [(1, "action_steps"), (1, "action_blocking_prod"), (2, "action_blocking_prod")] {
+            assert!(saved["options"][i].get(field).is_none(), "{i} {field}");
+        }
+
+        let step = |field: &str, bad: Value| json!([{"text":"Open the page"}, {"text":"Do it", field:bad}]);
+        let link = |url: &str| json!([{"label":"DNS","url":url}]);
+        for (steps, needle) in [
+            (json!([{"text":" "}]), "option a's action_steps: check the steps"),
+            (json!([{"text":"é".repeat(501)}]), "check the steps"),
+            (json!(vec![json!({"text":"Do it"}); 101]), "at most 100"),
+            (step("done", json!(true)), "leave out done"),
+            (step("links", link("dns.example/zones")), "invalid link in step 2"),
+            (step("links", link("https://dns.example@other.example/")), "invalid link in step 2"),
+            (step("links", json!(vec![json!({"label":"DNS","url":"https://dns.example"}); 21])), "invalid link in step 2"),
+            (step("copy", json!([{"label":"","text":"x"}])), "step 2's copy"),
+            (step("copy", json!([{"label":"Name","text":" "}])), "step 2's copy"),
+            (step("copy", json!(vec![json!({"label":"Key","text":"é".repeat(60_000)}); 2])), "more than 200 KiB"),
+        ] {
+            let mut v = good();
+            v["options"][0]["action_steps"] = steps.clone();
+            let e = checked(v.clone()).unwrap_err();
+            assert!(e.iter().any(|p| p.contains(needle)), "{needle}: {e:?}");
+            assert!(post(&hub, 4, v).is_err());
+        }
+        // Each problem is listed, so one retry can fix them all.
+        let mut v = good();
+        v["options"][1]["action_blocking_prod"] = json!(true);
+        v["options"][2]["action_steps"] = json!([{"text":""}]);
+        let e = checked(v).unwrap_err();
+        assert!(e.len() == 2 && e[0].contains("option b: action_blocking_prod needs action_steps") && e[1].contains("option c's"), "{e:?}");
+
+        // Only a question that takes several picks can put every option's steps on one card.
+        for (steps, needle) in [
+            (json!(vec![json!({"text":"Do it"}); 60]), "120 action_steps in all"),
+            (step("copy", json!([{"label":"Key","text":"x".repeat(60_000)}, {"label":"More","text":"x".repeat(60_000)}])), "of all options take more than 200 KiB"),
+        ] {
+            let mut v = good();
+            for i in [0, 2] { v["options"][i]["action_steps"] = steps.clone(); }
+            assert!(checked(v.clone()).is_ok());
+            v["kind"] = json!("pick_several");
+            let e = checked(v).unwrap_err();
+            assert!(e.len() == 1 && e[0].contains(needle), "{e:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn picking_an_option_with_steps_opens_its_card_and_closing_it_unblocks_the_question() {
+        for (action, status) in [("card.complete", "done"), ("card.reject", "rejected")] {
+            let hub = fixture();
+            at_work(&hub, &[3]);
+            let waiting = ask_n(&hub, 3, 1);
+            tab_answer(&hub, waiting).await;
+            let mut v = with_actions();
+            v["details"] = json!("The zone file is in ops/dns.md.");
+            let n = post_as(&hub, 3, v.clone());
+            // This question held up another one, which its answer releases as before.
+            blocked(&hub, 3, waiting, json!({"blocked_by":n})).await.unwrap();
+            let mut events = hub.subscribe();
+            let answered = answer_in_tab(&hub, n, vec!["a".into()], "", Default::default(), std::time::Duration::ZERO).await.unwrap();
+
+            let id = answered["action_card_id"].as_i64().unwrap();
+            let cards = action_cards(&hub);
+            assert_eq!(cards.len(), 1);
+            let card = &cards[0];
+            assert_eq!(card["id"], id);
+            for (key, want) in [
+                ("status", json!("open")), ("source", json!("session:3")), ("external_id", json!(format!("question-action-{n}"))),
+                ("project", json!("Shop")), ("channel_id", json!(1)), ("kind", json!("action")), ("blocking_prod", json!(true)),
+                ("title", json!(format!("Q{n}: See who sends email as your domain"))),
+                ("summary", v["context"].clone()), ("note_to_self", v["note_to_self"].clone()),
+            ] {
+                assert_eq!(card[key], want, "{key}");
+            }
+            assert_eq!(card["poster"], json!(who(&hub, 3).unwrap()));
+            assert_eq!(card["steps"], json!(hub.store().question(n).unwrap().unwrap())["options"][0]["action_steps"]);
+            for words in [&format!("Q{n}: {}", v["question"].as_str().unwrap()), "a) See who sends", "ops/dns.md"] {
+                assert!(card["details"].as_str().unwrap().contains(words), "{words}: {card}");
+            }
+
+            let f = progress(&hub, n);
+            assert_eq!(f, FollowThrough { blocked_by_card: Some(id), note: Some(OPENED_NOTE.into()),
+                ..FollowThrough::new(FollowThroughStage::Blocked, answered["answer"]["at"].as_i64().unwrap()) });
+            assert_eq!((&answered["follow_through"], &answered["answer"]["action_card_id"]), (&json!(f), &json!(id)));
+            assert_eq!(progress(&hub, waiting).stage, FollowThroughStage::Pending);
+            // The window has the card before the question that links it.
+            let seen: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).filter_map(|e| match e {
+                crate::hub::ServerEvent::CardUpserted(c) => Some(("card", c["id"].as_i64().unwrap(), c["status"].clone())),
+                crate::hub::ServerEvent::QuestionUpserted(q) => Some(("question", q["id"].as_i64().unwrap(), q["follow_through"]["stage"].clone())),
+                _ => None,
+            }).collect();
+            assert_eq!(seen[..3], [("card", id, json!("open")), ("question", n, json!("blocked")), ("question", waiting, json!("pending"))]);
+
+            let [asker] = queues(&hub, [3], 1).await;
+            for words in [&format!("Muster opened action card A{id} in Needs you with the action_steps of option a and marked Q{n} blocked by A{id}."),
+                "Do not post a duplicate card", &format!("update_card or withdraw_card on A{id}")] {
+                assert!(asker[0].contains(words), "{words}: {}", asker[0]);
+            }
+            assert!(!asker[0].contains("post it as an Action Card"), "{}", asker[0]);
+
+            // It waits for the human, however long that takes.
+            check_stalled_follow_through(&hub, now_ms() + 1000 * HOUR).unwrap();
+            assert!(progress(&hub, n).stalled_card_id.is_none());
+            let before = message(&hub, n);
+            crate::cards::human(&hub, action, json!({"id":id})).unwrap();
+            let f = progress(&hub, n);
+            assert!(f.stage == FollowThroughStage::Pending && f.blocked_by_card.is_none(), "{f:?}");
+            let note = f.note.unwrap();
+            assert!(note.contains("has closed") && !note.contains("last update"), "the agent said nothing yet: {note}");
+            let [asker] = queues(&hub, [3], 2).await;
+            let outcome = asker.last().unwrap();
+            assert!(outcome.contains(&format!("The human marked A{id} (Q{n}: See who sends email as your domain) {status}")), "{outcome}");
+            assert!(outcome.contains(&format!("Q{n} was waiting for A{id} and is pending again")) && outcome.contains("reopen night-104.md"), "{outcome}");
+            // A restart looks for the answer's message by its exact words, whatever happened since.
+            assert_eq!(message(&hub, n), before);
+        }
+    }
+
+    #[tokio::test]
+    async fn only_picked_options_with_steps_open_a_card() {
+        let hub = fixture();
+        for (letters, words) in [(vec!["b"], ""), (vec![], "Neither, ask me on Friday")] {
+            let n = post_as(&hub, 3, with_actions());
+            let mut events = hub.subscribe();
+            let v = answer_in_tab(&hub, n, letters.iter().map(|l: &&str| l.to_string()).collect(), words, Default::default(),
+                std::time::Duration::from_secs(600)).await.unwrap();
+            assert!(v.get("action_card_id").is_none() && v["answer"].get("action_card_id").is_none(), "{v}");
+            assert_eq!(progress(&hub, n), FollowThrough::new(FollowThroughStage::Pending, v["answer"]["at"].as_i64().unwrap()));
+            assert!(!message(&hub, n).contains("opened action card"));
+            assert!(!std::iter::from_fn(|| events.try_recv().ok()).any(|e| matches!(e, crate::hub::ServerEvent::CardUpserted(_))));
+        }
+        assert!(action_cards(&hub).is_empty());
+    }
+
+    #[tokio::test]
+    async fn several_picks_share_one_card() {
+        let hub = fixture();
+        let mut v = with_actions();
+        v["kind"] = json!("pick_several");
+        v["changes"] = json!([{"what":"Heading","today":{"number":"6","text":"headings"},"after":{}}]);
+        v["options"][0]["needs_you"] = json!("Add a DNS record");
+        v["options"][1]["needs_you"] = json!("Tell support about it");
+        let n = post_as(&hub, 3, v.clone());
+        pick(&hub, n, &["c", "a"]).await;
+        let card = action_cards(&hub).pop().unwrap();
+        assert_eq!(step_texts(&card), ["Open the DNS page", "Paste the record", "Choose the six headings"]);
+        assert_eq!((&card["blocking_prod"], &card["summary"]), (&json!(true), &v["context"]));
+        assert_eq!(card["title"], format!("Follow up on Q{n}: {}", v["question"].as_str().unwrap()));
+        let text = message(&hub, n);
+        assert!(text.contains("the action_steps of options a and c") && !text.contains("post it as an Action Card"), "{text}");
+
+        // Only c: production doesn't wait for it. Option b needs something no card has.
+        undo(&hub, n, None).unwrap();
+        pick(&hub, n, &["b", "c"]).await;
+        let cards = action_cards(&hub);
+        assert_eq!((cards.len(), step_texts(&cards[0])), (1, vec!["Choose the six headings"]));
+        assert!(cards[0].get("blocking_prod").is_none(), "{}", cards[0]);
+        assert_eq!(cards[0]["title"], format!("Q{n}: A heading per page"));
+        let text = message(&hub, n);
+        assert!(text.contains("the action_steps of option c") && text.contains(&format!("has no steps on A{}", cards[0]["id"])), "{text}");
+
+        // With one option, its own words on what it needs say more than the question's context.
+        undo(&hub, n, None).unwrap();
+        pick(&hub, n, &["a"]).await;
+        assert_eq!(action_cards(&hub)[0]["summary"], "Add a DNS record");
+    }
+
+    #[tokio::test]
+    async fn a_recorded_answer_opens_the_card_once_and_a_retry_leaves_it_alone() {
+        let hub = fixture();
+        agent(&hub, "manager", SessionKind::Codex, 4);
+        let n = post_as(&hub, 3, with_actions());
+        let args = json!({"number":n,"words":"a please","pick":"a"});
+        // This fixture has no terminal host, so the delivery fails and can be tried again.
+        let first = tool(&hub, 4, "record_answer", args.clone()).await.unwrap();
+        assert_eq!(first["delivered"], false, "{first}");
+        let id = first["action_card_id"].as_i64().unwrap();
+        assert!(first["note"].as_str().unwrap().contains(&format!("opened action card A{id}")), "{first}");
+        let (card, f) = (action_cards(&hub), progress(&hub, n));
+        assert_eq!((card.len(), f.stage, f.blocked_by_card), (1, FollowThroughStage::Blocked, Some(id)));
+
+        hub.store().update_question(n, |q| { q.answer.as_mut().unwrap().delivery.retry_at = None; Ok(()) }).unwrap();
+        let again = tool(&hub, 4, "record_answer", args.clone()).await.unwrap();
+        assert_eq!(again["action_card_id"], id);
+        assert_eq!((action_cards(&hub), progress(&hub, n)), (card, f));
+
+        // Nor does it come back once the human closed it.
+        crate::cards::human(&hub, "card.complete", json!({"id":id})).unwrap();
+        let (card, f) = (action_cards(&hub), progress(&hub, n));
+        hub.store().update_question(n, |q| { q.answer.as_mut().unwrap().delivery.retry_at = None; Ok(()) }).unwrap();
+        tool(&hub, 4, "record_answer", args).await.unwrap();
+        assert_eq!((action_cards(&hub), progress(&hub, n)), (card, f));
+
+        // The asker gets no message about an answer it records, so the result tells it.
+        let own = post_as(&hub, 3, with_actions());
+        let v = tool(&hub, 3, "record_answer", json!({"number":own,"words":"c","pick":"c"})).await.unwrap();
+        assert_eq!(v["delivery"]["status"], "not_needed");
+        assert!(v["note"].as_str().unwrap().contains("Do not post a duplicate card"), "{v}");
+        // One that can't read the card isn't told its number: 2 started 5, but isn't a named agent.
+        let theirs = post_as(&hub, 5, with_actions());
+        let v = tool(&hub, 2, "record_answer", json!({"number":theirs,"words":"c","pick":"c"})).await.unwrap();
+        assert!(v.get("action_card_id").is_none() && v.get("note").is_none(), "{v}");
+        assert_eq!(action_cards(&hub).last().unwrap()["source"], "session:5");
+    }
+
+    #[tokio::test]
+    async fn an_answer_nobody_tracks_still_opens_its_card() {
+        let hub = fixture();
+        let mut v = with_actions();
+        v["track_follow_through"] = json!(false);
+        let n = post_as(&hub, 3, v);
+        let answered = pick(&hub, n, &["a"]).await;
+        assert!(answered.get("follow_through").is_none());
+        let id = answered["action_card_id"].as_i64().unwrap();
+        assert_eq!(action_cards(&hub)[0]["status"], "open");
+        let text = message(&hub, n);
+        assert!(text.contains(&format!("opened action card A{id}")) && !text.contains("blocked") && !text.contains("pending"), "{text}");
+        undo(&hub, n, None).unwrap();
+        assert_eq!(action_cards(&hub)[0]["status"], "withdrawn");
+    }
+
+    #[tokio::test]
+    async fn undo_withdraws_the_open_card_and_the_next_answer_opens_it_again() {
+        let hub = fixture();
+        let n = post_as(&hub, 3, with_actions());
+        let id = pick(&hub, n, &["a"]).await["action_card_id"].as_i64().unwrap();
+        crate::cards::human(&hub, "card.toggle_step", json!({"id":id,"index":0})).unwrap();
+        crate::cards::human(&hub, "card.snooze", json!({"id":id,"snoozed_until":now_ms() + HOUR})).unwrap();
+        // Another question the agent linked to the same card.
+        let other = ask_n(&hub, 3, 1);
+        tab_answer(&hub, other).await;
+        blocked(&hub, 3, other, json!({"blocked_by_card":id})).await.unwrap();
+
+        let mut events = hub.subscribe();
+        let open = undo(&hub, n, None).unwrap();
+        assert!(open["status"] == "open" && open.get("follow_through").is_none() && open.get("answer").is_none(), "{open}");
+        let card = action_cards(&hub).pop().unwrap();
+        assert_eq!((&card["status"], &card["withdraw_reason"]), (&json!("withdrawn"), &json!(format!("The answer to Q{n} was undone."))));
+        assert!(card["snoozed_until"].is_null());
+        assert_eq!(progress(&hub, other).stage, FollowThroughStage::Pending);
+        let seen: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+        assert!(seen.iter().any(|e| matches!(e, crate::hub::ServerEvent::CardUpserted(c) if *c == card)));
+        // The question that was answered shows up open, and never as one the card released.
+        let shown = |id: i64| seen.iter().filter_map(|e| match e {
+            crate::hub::ServerEvent::QuestionUpserted(q) if q["id"] == id => Some(q["status"].as_str().unwrap()),
+            _ => None,
+        }).collect::<Vec<_>>();
+        assert_eq!((shown(n), shown(other)), (vec!["open"], vec!["answered"]));
+
+        // Another option this time: the same card, with its steps.
+        assert_eq!(pick(&hub, n, &["c"]).await["action_card_id"], id);
+        let cards = action_cards(&hub);
+        assert_eq!((cards.len(), &cards[0]["status"], step_texts(&cards[0])), (1, &json!("open"), vec!["Choose the six headings"]));
+        assert!(cards[0]["withdraw_reason"].is_null() && cards[0].get("blocking_prod").is_none(), "{}", cards[0]);
+        assert_eq!((&cards[0]["created_at"], cards[0]["post"].as_i64()), (&card["created_at"], Some(2)));
+        undo(&hub, n, None).unwrap();
+        pick(&hub, n, &["a"]).await;
+        assert!(action_cards(&hub)[0]["steps"].as_array().unwrap().iter().all(|s| s["done"] == false), "no tick comes back");
+        assert_eq!(progress(&hub, n).blocked_by_card, Some(id));
+    }
+
+    #[tokio::test]
+    async fn undo_leaves_a_card_the_human_closed_alone() {
+        for (action, status) in [("card.complete", "done"), ("card.reject", "rejected")] {
+            let hub = fixture();
+            let n = post_as(&hub, 3, with_actions());
+            let id = pick(&hub, n, &["a"]).await["action_card_id"].as_i64().unwrap();
+            crate::cards::human(&hub, action, json!({"id":id,"reason":"Handled"})).unwrap();
+            let closed = action_cards(&hub);
+            assert_eq!(undo(&hub, n, None).unwrap()["status"], "open");
+            assert_eq!(action_cards(&hub), closed);
+            // Without steps there is nothing to open.
+            pick(&hub, n, &["b"]).await;
+            assert_eq!(action_cards(&hub), closed);
+            undo(&hub, n, None).unwrap();
+            assert_eq!(action_cards(&hub), closed);
+            // Picking the steps again asks for them again.
+            pick(&hub, n, &["a"]).await;
+            let card = &action_cards(&hub)[0];
+            assert_eq!((&card["id"], &card["status"]), (&json!(id), &json!("open")), "{status}");
+            assert!(card.get("rejected").is_none(), "{card}");
+        }
+    }
+
+    #[tokio::test]
+    async fn undo_takes_back_only_the_card_its_own_answer_opened() {
+        let hub = fixture();
+        let n = post_as(&hub, 3, with_actions());
+        // The asker used the same key for a card of its own.
+        let own = action_card(&hub, 3, &crate::cards::answer_key(n));
+        pick(&hub, n, &["b"]).await;
+        undo(&hub, n, None).unwrap();
+        assert_eq!(hub.store().card(own).unwrap().status, "open");
+        // Card-writer has the opened card again, for new words from its poster: undo still closes it.
+        let id = pick(&hub, n, &["a"]).await["action_card_id"].as_i64().unwrap();
+        assert_eq!(id, own);
+        assert!(hub.store().update_card(id, |c| { c.status = "writing".into(); Ok(true) }).unwrap().2.is_empty());
+        undo(&hub, n, None).unwrap();
+        assert_eq!(hub.store().card(id).unwrap().status, "withdrawn");
+    }
+
+    #[tokio::test]
+    async fn a_damaged_card_never_stops_an_answer_or_its_undo() {
+        for record in ["not JSON", "{}", "[1]"] {
+            let hub = fixture();
+            let n = post_as(&hub, 3, with_actions());
+            let id = pick(&hub, n, &["a"]).await["action_card_id"].as_i64().unwrap();
+            let other = ask_n(&hub, 3, 1);
+            tab_answer(&hub, other).await;
+            blocked(&hub, 3, other, json!({"blocked_by_card":id})).await.unwrap();
+            hub.store().damage_card_for_test(id, record);
+            assert_eq!(undo(&hub, n, None).unwrap()["status"], "open", "{record}");
+            // The row is closed, so lists of open cards read again and nothing waits for it.
+            assert!(hub.store().cards(None, None, Some(&["open"]), None, 50).unwrap().is_empty(), "{record}");
+            assert_eq!(progress(&hub, other).stage, FollowThroughStage::Pending);
+            // The next answer repairs it.
+            assert_eq!(pick(&hub, n, &["c"]).await["action_card_id"], id);
+            let card = &action_cards(&hub)[0];
+            assert_eq!((&card["status"], step_texts(card)), (&json!("open"), vec!["Choose the six headings"]), "{record}");
+            // One the human closed stays closed.
+            crate::cards::human(&hub, "card.complete", json!({"id":id})).unwrap();
+            hub.store().damage_card_for_test(id, record);
+            undo(&hub, n, None).unwrap();
+            assert!(hub.store().cards(None, None, Some(&["withdrawn", "open"]), None, 50).unwrap().is_empty(), "{record}");
+        }
+        // Steps no check would have passed: the answer is stored, and the agent posts the card.
+        let hub = fixture();
+        let n = post_as(&hub, 3, with_actions());
+        hub.store().update_question(n, |q| { q.options[0].action_steps = serde_json::from_value(json!([{"text":""}]))?; Ok(()) }).unwrap();
+        let v = pick(&hub, n, &["a"]).await;
+        assert!(v["status"] == "answered" && v.get("action_card_id").is_none() && v["follow_through"]["stage"] == "pending", "{v}");
+        assert!(message(&hub, n).contains("post it as an Action Card"));
+    }
+
+    #[tokio::test]
+    async fn whatever_a_question_passed_fits_on_the_card_it_opens() {
+        let emoji = |n: usize| "👩".repeat(n);
+        let big = json!({"label":"Key","text":"\"".repeat(48_000)});
+        for (i, (text, needs)) in [("x".to_string(), "Go"), (emoji(200), "Add a DNS record"), ("é \"q\" \\ ".repeat(22), "x"),
+            ("Read [the plan](https://plans.example/a) first".into(), "[Open](https://a.example)"), ("[ ](https://a.example)".into(), "Add it now")].into_iter().enumerate()
+        {
+            for several in [false, true] {
+                let hub = fixture();
+                let mut v = good();
+                v["question"] = json!(emoji(300));
+                v["context"] = json!(emoji(1000));
+                v["example"] = json!("é".repeat(800));
+                v["details"] = json!(emoji(2000));
+                v["note_to_self"] = json!(emoji(4000));
+                v["project"] = json!(format!("  {}  {}", emoji(39), emoji(39)));
+                v["changes"] = json!([{"what":"Heading","today":{"number":"6","text":"headings"},"after":{}}]);
+                v["options"][0]["text"] = json!(text);
+                v["options"][0]["needs_you"] = json!(needs);
+                // As large as the check allows: two bytes for each quote.
+                v["options"][0]["action_steps"] = json!([{"text":"é".repeat(500),"copy":[big, big]}]);
+                v["options"][1]["action_steps"] = json!([{"text":"Tell support"}]);
+                if several { v["kind"] = json!("pick_several"); }
+                let n = post_as(&hub, 3, v);
+                let answered = pick(&hub, n, if several { &["a", "b"] } else { &["a"] }).await;
+                assert!(answered["action_card_id"].is_i64(), "{i} {several}");
+                let title = action_cards(&hub)[0]["title"].as_str().unwrap().to_owned();
+                assert!(title.starts_with(if several { "Follow up on Q1: 👩" } else { "Q1: " }) && !title.contains("https://plans"), "{title}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_agents_other_open_cards_never_hold_back_the_one_an_answer_opens() {
+        let hub = fixture();
+        for i in 0..MAX_OPEN_PER_ASKER + 5 { action_card(&hub, 3, &i.to_string()); }
+        for i in 0..MAX_OPEN_PER_ASKER {
+            let mut v = with_actions();
+            v["question"] = json!(format!("Which heading goes on sign-up card number {i}?"));
+            post_as(&hub, 3, v);
+        }
+        for n in 1..=MAX_OPEN_PER_ASKER as i64 { pick(&hub, n, &["a"]).await; }
+        assert_eq!(action_cards(&hub).iter().filter(|c| c["status"] == "open").count(), 2 * MAX_OPEN_PER_ASKER + 5);
+    }
+
+    #[tokio::test]
+    async fn the_opened_card_is_named_only_to_those_who_can_read_it() {
+        let hub = fixture();
+        agent(&hub, "manager", SessionKind::Codex, 4);
+        // Session 2 started 5, so it reads the question. Without a name it can't read 5's cards.
+        let n = post_as(&hub, 5, with_actions());
+        let id = pick(&hub, n, &["a"]).await["action_card_id"].as_i64().unwrap();
+        for (sid, sees) in [(None, true), (Some(5), true), (Some(4), true), (Some(2), false)] {
+            let whole = get(&hub, n, sid).unwrap();
+            let row = list(&hub, Filter::Answered, None, None, sid, false).unwrap()["questions"][0].clone();
+            for v in [whole, row] {
+                assert_eq!((&v["follow_through"]["stage"], &v["follow_through"]["note"]), (&json!("blocked"), &json!(OPENED_NOTE)));
+                let want = if sees { json!(id) } else { Value::Null };
+                assert_eq!((&v["follow_through"]["blocked_by_card"], &v["answer"]["action_card_id"]), (&want, &want), "{sid:?}");
+                assert!(sees || !v.to_string().contains(&format!("A{id}")), "{v}");
+            }
+        }
+        assert!(!OPENED_NOTE.contains(char::is_numeric));
+        // Its lead gets the message once the asker has ended, but can't change the asker's card.
+        let q = hub.store().question(n).unwrap().unwrap();
+        let text = delivered_text(&q, q.answer.as_ref().unwrap(), Some("The session that asked has ended"));
+        assert!(text.contains(&format!("opened action card A{id}")) && !text.contains("withdraw_card"), "{text}");
     }
 
     #[tokio::test]
@@ -3596,7 +4173,7 @@ mod tests {
         }
         // The message repeats the whole question and the note, so a new conversation can act on it.
         let a = Answer {
-            option_notes: BTreeMap::new(), picked: vec!["a".into()], words: "Q1 a".into(), how: How::Chat, recorded_by: Some(me), at: 0, prov: None, from_label: None,
+            action_card_id: None, option_notes: BTreeMap::new(), picked: vec!["a".into()], words: "Q1 a".into(), how: How::Chat, recorded_by: Some(me), at: 0, prov: None, from_label: None,
             into: Conversation::Current, delivery: interrupted(),
         };
         let text = delivered_text(&q, &a, None);
@@ -3714,7 +4291,7 @@ mod tests {
         post(&hub, 3, good()).unwrap();
         let mut q = hub.store().question(1).unwrap().unwrap();
         q.pictures = vec![Picture { side: None, focus: None, path: evil.to_str().unwrap().into(), caption: "x".into() }];
-        let a = Answer { option_notes: BTreeMap::new(), picked: vec![], words: "ok\u{1b}[201~".into(), how: How::Chat, recorded_by: who(&hub, 2), at: 0,
+        let a = Answer { action_card_id: None, option_notes: BTreeMap::new(), picked: vec![], words: "ok\u{1b}[201~".into(), how: How::Chat, recorded_by: who(&hub, 2), at: 0,
             prov: None, from_label: None, into: Conversation::Current, delivery: interrupted() };
         let text = delivered_text(&q, &a, None);
         assert!(!text.chars().any(|c| c.is_control() && c != '\n' && c != '\t'), "{text:?}");
@@ -3826,7 +4403,7 @@ mod tests {
         // A recorder Muster can't find any more: refused, not sent unchecked.
         let gone = Who { label: "ghost".into(), session_id: 99, kind: SessionKind::Codex, agent_id: None,
             agent_created_at: None, parent_id: None, parent_agent_id: None, parent_agent_created_at: None };
-        let a = Answer { option_notes: BTreeMap::new(), picked: vec!["a".into()], words: "Q1 a".into(), how: How::Chat, recorded_by: Some(gone), at: now_ms(),
+        let a = Answer { action_card_id: None, option_notes: BTreeMap::new(), picked: vec!["a".into()], words: "Q1 a".into(), how: How::Chat, recorded_by: Some(gone), at: now_ms(),
             prov: None, from_label: Some("session:99".into()), into: Conversation::Current,
             delivery: Delivery::pending(None) };
         hub.store().update_question(1, |q| { q.status = Status::Answered; q.answer = Some(a.clone()); Ok(()) }).unwrap();
@@ -3853,7 +4430,7 @@ mod tests {
         post(&hub, 3, good()).unwrap();
         // Stored, never delivered (the backend stopped right after).
         let a = Answer {
-            option_notes: BTreeMap::new(), picked: vec!["a".into()], words: "Q1 a".into(), how: How::Chat, recorded_by: who(&hub, 2), at: now_ms(),
+            action_card_id: None, option_notes: BTreeMap::new(), picked: vec!["a".into()], words: "Q1 a".into(), how: How::Chat, recorded_by: who(&hub, 2), at: now_ms(),
             prov: None, from_label: None, into: Conversation::Current,
             delivery: Delivery::pending(None),
         };
@@ -3877,7 +4454,7 @@ mod tests {
         agent(&hub, "manager", SessionKind::Claude, 2);
         post(&hub, 3, good()).unwrap();
         let a = Answer {
-            option_notes: BTreeMap::new(), picked: vec!["a".into()], words: "Q1 a".into(), how: How::Chat, recorded_by: who(&hub, 2), at: now_ms(),
+            action_card_id: None, option_notes: BTreeMap::new(), picked: vec!["a".into()], words: "Q1 a".into(), how: How::Chat, recorded_by: who(&hub, 2), at: now_ms(),
             prov: None, from_label: Some("manager".into()), into: Conversation::Current,
             delivery: Delivery { status: DeliveryStatus::Delivering, ..Delivery::pending(None) },
         };
@@ -4022,7 +4599,7 @@ mod tests {
         for (n, at) in [(2, 100), (3, 200), (1, 300)] {
             hub.store().update_question(n, |q| {
                 q.status = Status::Answered;
-                q.answer = Some(Answer { option_notes: BTreeMap::new(), picked: vec!["a".into()], words: String::new(), how: How::Tab, recorded_by: None, at,
+                q.answer = Some(Answer { action_card_id: None, option_notes: BTreeMap::new(), picked: vec!["a".into()], words: String::new(), how: How::Tab, recorded_by: None, at,
                     prov: None, from_label: Some("human".into()), into: Conversation::Current, delivery: interrupted() });
                 Ok(())
             }).unwrap();
@@ -4491,7 +5068,7 @@ mod tests {
         temporary.retry_at = Some(end);
         hub.store().update_question(old, |q| {
             q.status = Status::Answered;
-            q.answer = Some(Answer { option_notes: BTreeMap::new(), picked: vec!["a".into()], words: String::new(), how: How::Tab, at: end - RETRY_WINDOW,
+            q.answer = Some(Answer { action_card_id: None, option_notes: BTreeMap::new(), picked: vec!["a".into()], words: String::new(), how: How::Tab, at: end - RETRY_WINDOW,
                 prov: None, recorded_by: None, from_label: Some("human".into()), into: Conversation::Current, delivery: temporary });
             Ok(())
         }).unwrap();
@@ -4519,7 +5096,7 @@ mod tests {
         let a = resting_claude(&hub, "builder-2", 2, Some(216_003), 3 * 60 * MIN);
         let (one, two) = (ask_n(&hub, 2, 1), ask_n(&hub, 2, 2));
         // Q1 waits; Q2 had decided on a new conversation when the backend stopped.
-        let pending = Answer { option_notes: BTreeMap::new(), picked: vec!["a".into()], words: String::new(), how: How::Tab, recorded_by: None, at: now_ms(),
+        let pending = Answer { action_card_id: None, option_notes: BTreeMap::new(), picked: vec!["a".into()], words: String::new(), how: How::Tab, recorded_by: None, at: now_ms(),
             prov: None, from_label: Some(HUMAN.into()), into: Conversation::Current, delivery: Delivery::pending(None) };
         hub.store().update_question(one, |q| { q.status = Status::Answered; q.answer = Some(pending.clone()); Ok(()) }).unwrap();
         stopped_after_deciding(&hub, two, &decided());
@@ -4630,7 +5207,7 @@ mod tests {
         let hub = fixture();
         let a = resting_claude(&hub, "builder-2", 2, Some(5_000), 10 * MIN);
         let n = ask_n(&hub, 2, 1);
-        let ans = Answer { option_notes: BTreeMap::new(), picked: vec!["a".into()], words: String::new(), how: How::Tab, recorded_by: None, at: now_ms(),
+        let ans = Answer { action_card_id: None, option_notes: BTreeMap::new(), picked: vec!["a".into()], words: String::new(), how: How::Tab, recorded_by: None, at: now_ms(),
             prov: None, from_label: Some(HUMAN.into()), into: Conversation::Fresh, delivery: Delivery::pending(None) };
         hub.store().update_question(n, |q| { q.status = Status::Answered; q.answer = Some(ans.clone()); Ok(()) }).unwrap();
         let d = finish(&hub, n).await.unwrap().answer.unwrap().delivery;
@@ -4640,7 +5217,7 @@ mod tests {
 
     /// The answer `n` as a backend left it when it stopped mid-delivery, with the decision saved.
     fn stopped_after_deciding(hub: &Hub, n: i64, f: &crate::relay::Fresh) -> Answer {
-        let a = Answer { option_notes: BTreeMap::new(), picked: vec!["a".into()], words: String::new(), how: How::Tab, recorded_by: None, at: now_ms(),
+        let a = Answer { action_card_id: None, option_notes: BTreeMap::new(), picked: vec!["a".into()], words: String::new(), how: How::Tab, recorded_by: None, at: now_ms(),
             prov: None, from_label: Some(HUMAN.into()), into: Conversation::Current,
             delivery: Delivery { status: DeliveryStatus::Delivering, fresh: Some(f.clone()), ..Delivery::pending(None) } };
         hub.store().update_question(n, |q| { q.status = Status::Answered; q.answer = Some(a.clone()); Ok(()) }).unwrap();
@@ -4737,7 +5314,7 @@ mod tests {
                 let mut d = crate::relay::outcome(status, "not delivered: agent was removed".into());
                 d.retry_at = retry_at;
                 q.answer = Some(Answer {
-                    option_notes: BTreeMap::new(), picked: vec!["a".into()], words: String::new(), how: How::Tab, recorded_by: None, at,
+                    action_card_id: None, option_notes: BTreeMap::new(), picked: vec!["a".into()], words: String::new(), how: How::Tab, recorded_by: None, at,
                     prov: None, from_label: Some(HUMAN.into()), into: Conversation::Current, delivery: d,
                 });
                 Ok(())

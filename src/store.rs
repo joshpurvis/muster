@@ -1672,6 +1672,93 @@ impl Store {
         Ok(out)
     }
 
+    /// `close_question`, for the human's answer: `edit` stores it. When they picked options with
+    /// `action_steps`, their action card opens and the question waits for it, all in the same
+    /// transaction. `edit` returns false when the answer isn't new (its delivery is tried again):
+    /// that opens nothing. Returns the card as well.
+    pub fn answer_question(&self, id: i64, edit: impl FnOnce(&mut crate::questions::Question) -> anyhow::Result<bool>)
+        -> anyhow::Result<(crate::questions::Question, Option<crate::cards::Card>, crate::questions::Rearmed)> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        let out = Self::edit_question(&tx, id, |q| if edit(q)? { Self::open_answer_card(&tx, q) } else { Ok(None) })?;
+        tx.commit()?;
+        Ok(out)
+    }
+
+    /// The row of the action card that answers to `q` open: its id, revision and status, and the
+    /// card. One that doesn't read counts as none, and the next card takes its row: it must not
+    /// stop the human from answering or from taking an answer back.
+    #[allow(clippy::type_complexity)]
+    fn answer_card_row(tx: &rusqlite::Transaction, q: &crate::questions::Question)
+        -> anyhow::Result<Option<(i64, i64, String, Option<crate::cards::Card>)>> {
+        let row: Option<(i64, i64, String, String)> = tx.query_row("SELECT id, updated_at, status, record FROM cards WHERE source=?1 AND external_id=?2",
+            params![crate::cards::source_of(&q.asker), crate::cards::answer_key(q.id)],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).optional()?;
+        Ok(row.map(|(id, at, status, raw)| (id, at, status, serde_json::from_str(&raw)
+            .inspect_err(|e| tracing::warn!(question = q.id, card = id, "skipping an answer's action card that doesn't read: {e:#}")).ok())))
+    }
+
+    fn open_answer_card(tx: &rusqlite::Transaction, q: &mut crate::questions::Question) -> anyhow::Result<Option<crate::cards::Card>> {
+        if q.picked_actions().is_empty() { return Ok(None) }
+        let row = Self::answer_card_row(tx, q)?;
+        let previous = row.as_ref().map(|(id, at, ..)| (*id, *at));
+        let old = row.and_then(|(.., card)| card);
+        let mut card = match crate::cards::answer_card(q, old.as_ref(), now_ms()) {
+            Ok(Some(card)) => card,
+            Ok(None) => return Ok(None),
+            // The check at post time rules this out. A damaged question still takes its answer,
+            // and the message to the asker then says to post the card itself.
+            Err(e) => {
+                tracing::warn!(question = q.id, "opening an answer's action card: {e:#}");
+                return Ok(None);
+            }
+        };
+        if let Some((id, _)) = previous { card.id = id; }
+        let rearmed = Self::write_card(tx, &mut card, previous.map(|(_, at)| at), |_| Ok(()))?;
+        debug_assert!(rearmed.is_empty(), "opening a card closes nothing");
+        q.wait_for_opened(card.id);
+        Ok(Some(card))
+    }
+
+    /// Take back the answer to question `id`. `edit` checks and clears it, and closes its stall
+    /// reminder as in `update_follow_through`. The action card the answer opened is withdrawn in
+    /// the same transaction, unless the human closed it already.
+    pub fn undo_answer(&self, id: i64, edit: impl FnOnce(&mut crate::questions::Question,
+        Option<crate::cards::Card>, &crate::questions::ReadBlocker) -> anyhow::Result<Option<crate::cards::Card>>)
+        -> anyhow::Result<crate::questions::Undone> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        let mut card = None;
+        let (question, reminder) = Self::edit_follow_through(&tx, id, |q, old, read| {
+            card = q.answer.as_ref().and_then(|a| a.action_card_id);
+            edit(q, old, read)
+        })?;
+        // After the question, which no longer waits for the card that closes here.
+        let (opened, rearmed) = match card {
+            Some(card) => Self::withdraw_answer_card(&tx, &question, card)?,
+            None => Default::default(),
+        };
+        tx.commit()?;
+        Ok(crate::questions::Undone { question, reminder, opened, rearmed })
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn withdraw_answer_card(tx: &rusqlite::Transaction, q: &crate::questions::Question, card: i64)
+        -> anyhow::Result<(Option<(crate::cards::Card, crate::card_writer::Rewrite)>, crate::questions::Rearmed)> {
+        use crate::questions::{Blocker, is_active};
+        let row = Self::answer_card_row(tx, q)?.filter(|(id, _, status, _)| *id == card && is_active(status));
+        let Some((id, at, _, card)) = row else { return Ok(Default::default()) };
+        let Some(card) = card else {
+            tx.execute("UPDATE cards SET status='withdrawn', snoozed_until=NULL, updated_at=?1 WHERE id=?2",
+                params![now_ms().max(at + 1), id])?;
+            return Ok((None, Self::rearm(tx, Blocker::Card(id))?));
+        };
+        let rewrite = card.rewrite.clone();
+        let mut card = crate::cards::withdraw_answer_card(card, q.id);
+        let rearmed = Self::write_card(tx, &mut card, Some(at), |_| Ok(()))?;
+        Ok((Some((card, rewrite)), rearmed))
+    }
+
     fn edit_question<T>(tx: &rusqlite::Transaction, id: i64, edit: impl FnOnce(&mut crate::questions::Question) -> anyhow::Result<T>)
         -> anyhow::Result<(crate::questions::Question, T, crate::questions::Rearmed)> {
         use crate::questions::{Blocker, is_active};
@@ -4776,6 +4863,44 @@ mod tests {
         drop(store);
         let reopened = Store::open(&path).unwrap();
         assert_eq!(count(&reopened, "SELECT lead FROM agents WHERE name = 'worker'"), 1);
+    }
+
+    #[test]
+    fn an_answer_and_its_card_are_saved_together_or_not_at_all() {
+        use crate::questions::{Question, Status};
+        use serde_json::json;
+        let s = Store::open_memory().unwrap();
+        let q: Question = serde_json::from_value(json!({"status":"open","created_at":1,"updated_at":1,
+            "asker":{"label":"planner","session_id":3,"kind":"codex"},"origin":"human","hop":0,"question":"Add the record?",
+            "context":"The mail check needs a record.","example":"e","if_no_answer":"w","note_to_self":"n",
+            "options":[{"letter":"a","text":"Yes","action_steps":[{"text":"Add it"}]}]})).unwrap();
+        let id = s.insert_question(&q, 20, 200).unwrap().unwrap();
+        let answer = json!({"picked":["a"],"words":"","how":"tab","at":2,"delivery":{"status":"pending"}});
+        let give = |new: bool| s.answer_question(id, |q| {
+            q.status = Status::Answered;
+            q.answer = Some(serde_json::from_value(answer.clone())?);
+            Ok(new)
+        });
+        let undo = || s.undo_answer(id, |q, _, _| { q.status = Status::Open; q.answer = None; Ok(None) });
+        let state = || (s.question(id).unwrap().unwrap().status, s.cards(None, None, None, None, 9).unwrap().into_iter().map(|c| c.status).collect::<Vec<_>>());
+        let fail = |on: &str| s.conn.lock().execute_batch(&format!("CREATE TRIGGER full BEFORE {on} ON cards BEGIN SELECT RAISE(ABORT, 'disk full'); END")).unwrap();
+        let heal = || s.conn.lock().execute_batch("DROP TRIGGER full").unwrap();
+
+        fail("INSERT");
+        assert!(give(true).is_err());
+        assert_eq!(state(), (Status::Open, vec![]));
+        heal();
+        let (q, card, _) = give(true).unwrap();
+        assert_eq!(q.answer.unwrap().action_card_id, Some(card.unwrap().id));
+        fail("UPDATE");
+        assert!(undo().is_err());
+        assert_eq!(state(), (Status::Answered, vec!["open".to_string()]));
+        heal();
+        assert!(undo().unwrap().opened.is_some());
+        assert_eq!(state(), (Status::Open, vec!["withdrawn".to_string()]));
+        // An answer that isn't new opens nothing.
+        assert!(give(false).unwrap().1.is_none());
+        assert_eq!(state(), (Status::Answered, vec!["withdrawn".to_string()]));
     }
 
     #[test]

@@ -238,6 +238,8 @@ fn run_guard(g: &Guard, input: &[u8], cwd: &Path, mode: GuardMode, until: Option
         for key in [
             "PATH", "HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "LC_CTYPE", "TERM", "TMPDIR",
             "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME", "XDG_DATA_HOME", "DENO_DIR",
+            // Set in a spawned session's own hooks (Codex cards), never in the backend.
+            "MUSTER_PARENT_SESSION_ID",
         ] {
             if let Some(value) = std::env::var_os(key) {
                 cmd.env(key, value);
@@ -433,11 +435,37 @@ pub fn transcript_tail(path: &Path) -> anyhow::Result<Vec<u8>> {
     Ok(tail)
 }
 
-pub fn message(out: &mut impl Write, role: &str, blocks: Vec<Value>) -> anyhow::Result<()> {
+/// The time each row of a Stop guard's transcript carries. Guards use it to find when the turn
+/// began, so every row has one: its own, else the last one seen, else the turn's first, else now.
+pub struct RowTime(String);
+
+impl RowTime {
+    /// `times`: what the turn's rows say, in order.
+    pub fn new<'a>(times: impl IntoIterator<Item = &'a Value>) -> Self {
+        // Milliseconds, as in Claude Code's own transcripts.
+        Self(times.into_iter().find_map(utc).unwrap_or_else(|| format!("{:.3}", jiff::Timestamp::now())))
+    }
+
+    /// Move on to the next row, which says it is from `time`.
+    pub fn see(&mut self, time: &Value) {
+        if let Some(time) = utc(time) {
+            self.0 = time;
+        }
+    }
+}
+
+/// An RFC 3339 time in UTC, as written when it already is. None for anything that isn't a time.
+fn utc(time: &Value) -> Option<String> {
+    let text = time.as_str()?;
+    let at: jiff::Timestamp = text.parse().ok()?;
+    Some(if text.ends_with('Z') { text.into() } else { at.to_string() })
+}
+
+pub fn message(out: &mut impl Write, role: &str, at: &RowTime, blocks: Vec<Value>) -> anyhow::Result<()> {
     if !blocks.is_empty() {
         serde_json::to_writer(
             &mut *out,
-            &json!({"type": role, "message": {"role": role, "content": blocks}}),
+            &json!({"type": role, "timestamp": at.0, "message": {"role": role, "content": blocks}}),
         )?;
         out.write_all(b"\n")?;
     }

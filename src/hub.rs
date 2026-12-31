@@ -282,7 +282,11 @@ const INHERITED_SESSION_MARKERS: &[&str] = &[
     "CODEX_SANDBOX",
     "CODEX_SANDBOX_NETWORK_DISABLED",
     "MUSTER_JOB_SCOPE",
+    PARENT_SESSION_VAR,
 ];
+
+/// The session that started this one. Unset for a session no other session started.
+const PARENT_SESSION_VAR: &str = "MUSTER_PARENT_SESSION_ID";
 
 /// A session has its own full-color PTY, independent of the terminal (or automation)
 /// that started/reloaded the daemon. In particular, an agent tool's NO_COLOR=1 is
@@ -4041,6 +4045,9 @@ impl Hub {
         let mut env: BTreeMap<String, String> = BTreeMap::new();
         env.insert("MUSTER".into(), "1".into());
         env.insert("MUSTER_SESSION_ID".into(), id.to_string());
+        if let Some(parent) = info.parent_id {
+            env.insert(PARENT_SESSION_VAR.into(), parent.to_string());
+        }
         env.insert("MUSTER_CHANNEL_ID".into(), info.channel_id.to_string());
         env.insert("MUSTER_URL".into(), self.daemon_url());
         env.insert("MUSTER_TOKEN".into(), token.clone());
@@ -6132,7 +6139,8 @@ mod tests {
         let mut env: BTreeMap<String, String> = [
             ("TERM", "dumb"), ("COLORTERM", ""), ("NO_COLOR", "1"),
             ("FORCE_COLOR", "0"), ("CLICOLOR", "0"), ("CLICOLOR_FORCE", "0"),
-            ("CLAUDECODE", "1"), ("PATH", "/usr/bin"), ("CLAUDE_CONFIG_DIR", "/tmp/profile"),
+            ("CLAUDECODE", "1"), ("MUSTER_PARENT_SESSION_ID", "99"),
+            ("PATH", "/usr/bin"), ("CLAUDE_CONFIG_DIR", "/tmp/profile"),
         ].into_iter().map(|(k, v)| (k.into(), v.into())).collect();
         prepare_terminal_env(&mut env);
         assert_eq!(env, [
@@ -8985,6 +8993,44 @@ mod tests {
         assert_eq!(retry.channel_id, 1);
         assert_eq!(received.spawns.lock().len(), 1);
         check_panel();
+    }
+
+    #[tokio::test]
+    async fn only_a_spawned_session_is_told_its_parent() {
+        use serde_json::json;
+        const VAR: &str = "MUSTER_PARENT_SESSION_ID";
+        // A backend that inherited the variable itself, with a private home and settings.
+        if std::env::var_os("MUSTER_TEST_PARENT").is_none() {
+            let home = tempfile::tempdir().unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap()])
+                .env_clear().env("HOME", home.path()).env("MUSTER_TEST_PARENT", "1").env(VAR, "99")
+                .env("MUSTER_RUNTIME_DIR", home.path().join("run"))
+                .env("MUSTER_DATA_DIR", home.path().join("data")).env("MUSTER_PORT", "0")
+                .env("MUSTER_ANTIGRAVITY_MCP", "0")
+                .output().unwrap();
+            assert!(output.status.success(), "{output:?}");
+            return;
+        }
+        let (host, cwd, received) = crate::terminal::testing::serving_host("parent-session");
+        received.launches.store(true, std::sync::atomic::Ordering::SeqCst);
+        let hub = fixture(Some(host));
+        hub.update_channel(1, false, |c| c.cwd = cwd.to_string_lossy().into_owned()).unwrap();
+        let launched = || received.spawns.lock().last().unwrap().clone();
+        for kind in ["claude", "codex", "antigravity", "shell"] {
+            for parent in [None, Some(1)] {
+                let req = serde_json::from_value(json!({"channel_id": 1, "kind": kind, "parent_id": parent})).unwrap();
+                let session = hub.spawn_session(req).await.unwrap();
+                let run = launched();
+                assert_eq!((run.run.id, session.parent_id), (session.id, parent));
+                assert_eq!(run.env["MUSTER_SESSION_ID"], session.id.to_string());
+                assert_eq!(run.env.get(VAR).cloned(), parent.map(|id| id.to_string()), "{kind}");
+            }
+        }
+        // A restart is told again, from the session's own record.
+        hub.edit_session_for_test(2, |s| { s.parent_id = Some(1); s.cwd = cwd.to_string_lossy().into_owned(); });
+        hub.start_process(2, None, None).unwrap();
+        assert_eq!((launched().run.id, launched().env[VAR].as_str()), (2, "1"));
     }
 
     #[test]

@@ -134,3 +134,37 @@ fn strict_guard_reads_reject_overflow_and_errors_after_complete_json() {
     let failing = (&b"{}"[..]).chain(std::fs::File::open(dir.path()).unwrap());
     assert!(crate::paths::read_capped(failing, 10).is_none());
 }
+
+#[test]
+fn every_transcript_row_has_a_utc_time() {
+    let row = |at: &RowTime| {
+        let mut out = Vec::new();
+        message(&mut out, "user", at, vec![json!({"type": "text", "text": "hello"})]).unwrap();
+        let row: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!((&row["type"], &row["message"]["role"]), (&json!("user"), &json!("user")));
+        row["timestamp"].as_str().unwrap().to_owned()
+    };
+    // Its own time, as written. A row without one, or with something else there, has the last one's.
+    let mut at = RowTime::new([]);
+    for (says, has) in [
+        (json!("2026-12-30T17:56:50Z"), "2026-12-30T17:56:50Z"),
+        (Value::Null, "2026-12-30T17:56:50Z"),
+        (json!("2026-12-30T17:56:51.120Z"), "2026-12-30T17:56:51.120Z"),
+        (json!(""), "2026-12-30T17:56:51.120Z"),
+        (json!("yesterday"), "2026-12-30T17:56:51.120Z"),
+        (json!("2026-12-30T17:56:52"), "2026-12-30T17:56:51.120Z"),
+        (json!(1_798_653_410), "2026-12-30T17:56:51.120Z"),
+        (json!("2026-12-30T19:56:53+02:00"), "2026-12-30T17:56:53Z"),
+    ] {
+        at.see(&says);
+        assert_eq!(row(&at), has, "{says}");
+    }
+    // Before the first time a turn gives, that one: never later than the rows after it.
+    let times = [Value::Null, json!("2026-12-30T17:56:50Z"), json!("2026-12-30T17:56:59Z")];
+    assert_eq!(row(&RowTime::new(&times)), "2026-12-30T17:56:50Z");
+    let before = jiff::Timestamp::now().as_millisecond();
+    let now = row(&RowTime::new(&[Value::Null]));
+    assert!(now.len() == "2026-12-30T17:56:50.123Z".len() && now.ends_with('Z'), "{now}");
+    let now = now.parse::<jiff::Timestamp>().unwrap().as_millisecond();
+    assert!((before..=jiff::Timestamp::now().as_millisecond()).contains(&now));
+}

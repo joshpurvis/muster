@@ -1662,9 +1662,12 @@ never lowers provenance on its own.
 For Stop hooks, the same hook file registers one `muster hook antigravity stop <list>`
 handler. It gives each command Claude Code's Stop input, including the conversation ID,
 working directory, and the `stop_hook_active` flag from agy's `continuationActive`.
-The guard inherits `MUSTER_SESSION_ID`. Its `transcript_path` names a
+The guard inherits `MUSTER_SESSION_ID` and, in a spawned session,
+`MUSTER_PARENT_SESSION_ID`. Its `transcript_path` names a
 private temporary JSONL file in the session directory. It contains the last explicit user
 request, assistant text, tool calls with their arguments, and tool results from that turn.
+Each row has a `timestamp` (ISO 8601, UTC): the step's `created_at`. A step without one has the
+last time before it in the turn, else the turn's first, else the current time.
 Muster reads up to 16 MiB from the end of the CLI transcript and uses the matching full
 transcript when agy marks fields as truncated. The temporary copy is removed after the hooks run.
 
@@ -1730,7 +1733,10 @@ and exit 0.
   temporary private Claude-format transcript from completed items in the last 16 MiB
   of this turn's rollout. It includes messages, shell commands, MCP calls with text
   results or errors, and file changes with one tool and outcome per path (including
-  failed attempts and both sides of moves). When the rollout is unavailable, the
+  failed attempts and both sides of moves). Each row has the `timestamp` of its rollout
+  event (ISO 8601, UTC). An event without one, and a final message the rollout doesn't
+  have, get the last time before them in the turn, else the turn's first, else the
+  current time. When the rollout is unavailable, the
   guard still sees the final message. The file is
   removed after the checks. Exit 2 or `decision: "block"` produces
   `{"decision":"block","reason":"…"}` and Codex continues. The scripts run again
@@ -2075,6 +2081,14 @@ Every session gets: `MUSTER=1`, `MUSTER_SESSION_ID`, `MUSTER_CHANNEL_ID`, `MUSTE
 the run's processes for reaping, and unlike `MUSTER_TOKEN` it survives agent CLIs that strip
 `*TOKEN*`/`*KEY*`/`*SECRET*` variables from the commands they run), `MUSTER_BIN`, `PORT` and `MUSTER_PORT_BASE` (channel port block
 of 10), `TERM=xterm-256color`, `COLORTERM=truecolor`.
+
+A session with a `parent_id` (an agent started it with the MCP `spawn_session`) also gets
+`MUSTER_PARENT_SESSION_ID`, that agent's session id. No other session has the variable, even when
+the backend inherited one. `muster new` records no parent, so what it starts doesn't have it either.
+Hooks can use it to tell a spawned session from a top-level one: Claude Code, Codex and Antigravity
+run theirs with it, and Muster passes it on to the guards it runs in those hooks. The checks the
+backend itself runs on a card ("MCP card guards") have neither this variable nor
+`MUSTER_SESSION_ID`.
 
 They are set when the process starts. After `session.move` the channel values (`MUSTER_CHANNEL_ID`,
 `PORT`, `MUSTER_PORT_BASE`) are stale until the session restarts; `MUSTER_SESSION_ID` stays

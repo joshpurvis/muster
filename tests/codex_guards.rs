@@ -80,6 +80,36 @@ fn forward_even_when_denied_and_guard_even_without_transport() {
     assert_eq!(rows[2].0, "PostToolUse");
 }
 
+/// A guard that looks for the start of the turn, as one checking for new files does.
+#[test]
+fn a_stop_guard_reads_when_the_turn_ran() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let session = root.join("data/sessions/42");
+    fs::create_dir_all(&session).unwrap();
+    fs::write(
+        root.join("check.py"),
+        r#"import json, sys
+from datetime import datetime, timezone
+rows = [json.loads(line) for line in open(json.load(sys.stdin)["transcript_path"])]
+times = [datetime.fromisoformat(r["timestamp"].replace("Z", "+00:00")) for r in rows]
+age = (datetime.now(timezone.utc) - times[0]).total_seconds()
+print(json.dumps({"decision": "block", "reason": f"{len(rows)} {rows[0]['timestamp'] if age > 60 else 'now'}"}))
+"#,
+    )
+    .unwrap();
+    let config = json!({"cwd":root,"guards":[],"stop":[{"matcher":"","command":"python3 -I check.py","timeout_s":30}]});
+    fs::write(session.join("codex-guards.json"), config.to_string()).unwrap();
+    let mut stop: Value =
+        serde_json::from_str(include_str!("../src/fixtures/codex_0.180.0/hooks.jsonl").lines().nth(3).unwrap()).unwrap();
+    let rollout = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/fixtures/codex_0.180.0/turn.jsonl");
+    for (path, reason) in [(json!(rollout), "6 2026-12-29T18:10:50.738Z"), (Value::Null, "1 now")] {
+        stop["transcript_path"] = path;
+        let answer: Value = serde_json::from_slice(&hook(root, "Stop", &stop, false)).unwrap();
+        assert_eq!(answer, json!({"decision":"block","reason":reason}));
+    }
+}
+
 fn install(root: &Path, commands: &[&str]) {
     let session = root.join("data/sessions/42");
     fs::create_dir_all(&session).unwrap();

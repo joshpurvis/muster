@@ -1,6 +1,6 @@
 //! Adapt agy 1.5.13's current turn and the replies of Claude Code Stop hooks.
 use super::claude_call;
-use crate::guards::{Config, Decision, GuardMode, message, run_guards, stop_answer, transcript_tail};
+use crate::guards::{Config, Decision, GuardMode, RowTime, message, run_guards, stop_answer, transcript_tail};
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -15,10 +15,21 @@ struct Step {
     #[serde(rename = "type")]
     kind: String,
     content: Option<String>,
+    /// When agy wrote the step. Any type: a time this can't read must not hide the turn.
+    #[serde(default)]
+    created_at: Value,
+    #[serde(default)]
+    timestamp: Value,
     #[serde(default)]
     tool_calls: Vec<Call>,
     #[serde(default)]
     truncated_fields: Vec<String>,
+}
+
+impl Step {
+    fn time(&self) -> &Value {
+        if self.created_at.is_string() { &self.created_at } else { &self.timestamp }
+    }
 }
 
 #[derive(Deserialize)]
@@ -45,7 +56,9 @@ fn current_turn(path: &Path) -> Result<Vec<Step>> {
 
 fn convert(turn: Vec<Step>, compact: bool, out: &mut impl Write) -> Result<()> {
     let mut pending = VecDeque::new();
+    let mut at = RowTime::new(turn.iter().map(Step::time));
     for row in turn {
+        at.see(row.time());
         let text = row.content.as_deref();
         match (row.kind.as_str(), row.source.as_str()) {
             ("USER_INPUT", "USER_EXPLICIT") => {
@@ -57,7 +70,7 @@ fn convert(turn: Vec<Step>, compact: bool, out: &mut impl Write) -> Result<()> {
                             .map(|(request, _)| request.trim())
                     })
                     .unwrap_or(content);
-                message(out, "user", vec![json!({"type": "text", "text": request})])?;
+                message(out, "user", &at, vec![json!({"type": "text", "text": request})])?;
             }
             ("PLANNER_RESPONSE", "MODEL") => {
                 let mut blocks = Vec::new();
@@ -83,13 +96,14 @@ fn convert(turn: Vec<Step>, compact: bool, out: &mut impl Write) -> Result<()> {
                     blocks.push(json!({"type":"tool_use", "id":id, "name":name, "input":input}));
                     pending.push_back(id);
                 }
-                message(out, "assistant", blocks)?;
+                message(out, "assistant", &at, blocks)?;
             }
             ("GENERIC", "MODEL") => {
                 if let Some(id) = pending.pop_front() {
                     message(
                         out,
                         "user",
+                        &at,
                         vec![json!({"type":"tool_result", "tool_use_id":id,
                         "content":text.context("missing tool result")?})],
                     )?;

@@ -178,8 +178,8 @@ pub fn apply_default(env: &mut BTreeMap<String, String>) {
 /// `start_process`). A backend started from inside a session (`muster reload` or `muster` typed
 /// in a tab) would otherwise keep them and hand them to every later session and command.
 const SESSION_VARS: &[&str] = &[
-    "MUSTER", "MUSTER_SESSION_ID", "MUSTER_CHANNEL_ID", "MUSTER_URL", "MUSTER_TOKEN", "MUSTER_HOOK_DB",
-    "MUSTER_RUN", "MUSTER_BIN", "MUSTER_PORT_BASE",
+    "MUSTER", "MUSTER_SESSION_ID", "MUSTER_PARENT_SESSION_ID", "MUSTER_CHANNEL_ID", "MUSTER_URL", "MUSTER_TOKEN",
+    "MUSTER_HOOK_DB", "MUSTER_RUN", "MUSTER_BIN", "MUSTER_PORT_BASE",
 ];
 
 /// The variables the backend drops from the environment it was started with: always
@@ -445,13 +445,15 @@ mod tests {
         };
         let from_session = [
             ("CLAUDE_CONFIG_DIR", "/home/u/.claude-second"), ("MUSTER", "1"), ("MUSTER_SESSION_ID", "719"),
-            ("MUSTER_CHANNEL_ID", "4"), ("MUSTER_URL", "http://127.0.0.1:7433"), ("MUSTER_TOKEN", "fixture-token"),
+            ("MUSTER_PARENT_SESSION_ID", "718"), ("MUSTER_CHANNEL_ID", "4"),
+            ("MUSTER_URL", "http://127.0.0.1:7433"), ("MUSTER_TOKEN", "fixture-token"),
             ("MUSTER_HOOK_DB", "/run/x/hooks.db"), ("MUSTER_RUN", "abc"), ("MUSTER_BIN", "/x/muster"),
             ("MUSTER_PORT_BASE", "20040"), ("PORT", "20040"), ("CODEX_HOME", "/home/u/.codex-2"),
             ("MUSTER_DATA_DIR", "/d"), ("MUSTER_PORT", "7433"), ("HOME", "/home/u"), ("PATH", "/usr/bin"),
         ];
         assert_eq!(removed(&from_session), ["CLAUDE_CONFIG_DIR", "MUSTER", "MUSTER_BIN", "MUSTER_CHANNEL_ID",
-            "MUSTER_HOOK_DB", "MUSTER_PORT_BASE", "MUSTER_RUN", "MUSTER_SESSION_ID", "MUSTER_TOKEN", "MUSTER_URL", "PORT"]);
+            "MUSTER_HOOK_DB", "MUSTER_PARENT_SESSION_ID", "MUSTER_PORT_BASE", "MUSTER_RUN", "MUSTER_SESSION_ID",
+            "MUSTER_TOKEN", "MUSTER_URL", "PORT"]);
         // From a plain terminal: only CLAUDE_CONFIG_DIR; a PORT of the human's own stays.
         assert_eq!(removed(&[("CLAUDE_CONFIG_DIR", "/p"), ("PORT", "3000"), ("MUSTER", "1"), ("HOME", "/h")]),
             ["CLAUDE_CONFIG_DIR"]);

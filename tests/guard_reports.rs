@@ -17,6 +17,10 @@ fn hook(root: &Path, args: &[&str], url: Option<&str>, payload: &Value) -> Vec<u
 }
 
 fn start(root: &Path, args: &[&str], url: Option<&str>, payload: &Value) -> Child {
+    send(command(root, args, url), payload)
+}
+
+fn command(root: &Path, args: &[&str], url: Option<&str>) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_muster"));
     command.env_clear()
         .env("PATH", "/usr/bin:/bin")
@@ -30,6 +34,10 @@ fn start(root: &Path, args: &[&str], url: Option<&str>, payload: &Value) -> Chil
         .args(["hook"]).args(args)
         .stdin(Stdio::piped()).stdout(Stdio::piped());
     if let Some(url) = url { command.env("MUSTER_URL", url).env("MUSTER_TOKEN", "fixture"); }
+    command
+}
+
+fn send(mut command: Command, payload: &Value) -> Child {
     let mut child = command.spawn().unwrap();
     child.stdin.take().unwrap().write_all(payload.to_string().as_bytes()).unwrap();
     child
@@ -249,5 +257,39 @@ fn a_backend_that_never_answers_holds_nobody_up() {
             if best < LIMIT + SLACK { break }
         }
         assert!(best < LIMIT + SLACK, "{args:?} stayed {best:?}");
+    }
+}
+
+/// Guards tell a session another one started by `MUSTER_PARENT_SESSION_ID`, on every road to them.
+#[test]
+fn guards_inherit_the_parent_session() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    install(root, "cat > /dev/null; echo \"${MUSTER_PARENT_SESSION_ID-none}\" >> parents");
+    let transcript = root.join("transcript_full.jsonl");
+    std::fs::write(&transcript, include_bytes!("../src/fixtures/antigravity_1.5.13/transcript_full.jsonl")).unwrap();
+    let guards = root.join("data/sessions/42/antigravity-guards.json");
+    let guards = guards.to_str().unwrap();
+    let card = agy_call("call_mcp_tool", json!({"ServerName": "muster", "ToolName": "post_card", "Arguments": {"title": "Sample card"}}));
+    let stop = json!({"conversationId": "alpha", "cwd": root, "transcriptPath": transcript, "continuationActive": false});
+    for (args, payload) in [
+        (&["codex", "PreToolUse"][..], codex_call(CODEX_BASH)),
+        // A card's guards get a short list of variables.
+        (&["codex", "PreToolUse"][..], codex_call(1)),
+        (&["codex", "PreToolUse"][..], codex_call(2)),
+        (&["codex", "Stop"][..], codex_call(3)),
+        (&["antigravity", "guard", guards][..], agy_call("run_command", json!({"CommandLine": "ls"}))),
+        (&["antigravity", "guard", guards][..], card),
+        (&["antigravity", "stop", guards][..], stop),
+    ] {
+        for parent in [Some("7"), None] {
+            let mut child = command(root, args, None);
+            if let Some(parent) = parent { child.env("MUSTER_PARENT_SESSION_ID", parent); }
+            let output = send(child, &payload).wait_with_output().unwrap();
+            assert!(output.status.success());
+            let seen = std::fs::read_to_string(root.join("parents")).unwrap();
+            assert!(!seen.is_empty() && seen.lines().all(|line| line == parent.unwrap_or("none")), "{args:?} {payload}: {seen}");
+            std::fs::remove_file(root.join("parents")).unwrap();
+        }
     }
 }

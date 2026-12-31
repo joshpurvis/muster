@@ -220,7 +220,66 @@ fn compact_transcript_decodes_arguments_and_recovers_truncated_fields() {
     output.clear();
     stop::transcript(&path, &mut output).unwrap();
     assert_eq!(output, expected);
+    // A step the full log doesn't date has the compact one's time. The full log's own time wins.
+    let mut undated: Vec<Value> = serde_json::Deserializer::from_str(original)
+        .into_iter().collect::<Result<_, _>>().unwrap();
+    undated[2]["created_at"] = json!("");
+    undated[4].as_object_mut().unwrap().remove("created_at");
+    undated[7]["created_at"] = json!("bogus");
+    std::fs::write(&full, undated.iter().map(|s| format!("{s}\n")).collect::<String>()).unwrap();
+    rows[4]["timestamp"] = rows[4]["created_at"].take();
+    rows[5]["created_at"] = json!("2026-11-01T09:00:00Z");
+    write(&rows);
+    output.clear();
+    stop::transcript(&path, &mut output).unwrap();
+    assert_eq!(output, expected);
     rows.last_mut().unwrap()["step_index"] = json!(20);
     write(&rows);
     assert!(stop::transcript(&path, &mut Vec::new()).is_err());
+}
+
+#[test]
+fn stop_rows_keep_the_times_of_the_steps() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("transcript_full.jsonl");
+    let original: Vec<Value> = include_str!("../fixtures/antigravity_1.5.13/transcript_full.jsonl")
+        .lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+    // (Kind, time) of every row, after `change` edits the steps.
+    let times = |change: &dyn Fn(&mut Vec<Value>)| {
+        let mut steps = original.clone();
+        change(&mut steps);
+        std::fs::write(&path, steps.iter().map(|s| format!("{s}\n")).collect::<String>()).unwrap();
+        let mut out = Vec::new();
+        stop::transcript(&path, &mut out).unwrap();
+        let rows: Vec<Value> = serde_json::Deserializer::from_slice(&out).into_iter().collect::<Result<_, _>>().unwrap();
+        let kinds: Vec<_> = rows.iter().map(|r| (r["type"].as_str().unwrap(), r["message"]["content"][0]["type"].as_str().unwrap())).collect();
+        assert_eq!(kinds, [("user", "text"), ("assistant", "tool_use"), ("user", "tool_result"), ("user", "tool_result"), ("assistant", "text")]);
+        rows.iter().map(|r| r["timestamp"].as_str().unwrap().to_owned()).collect::<Vec<_>>()
+    };
+    let at = |seconds: [u8; 5]| seconds.map(|s| format!("2026-11-01T00:01:{s:02}Z"));
+    assert_eq!(times(&|_| {}), at([0, 1, 2, 3, 5]));
+    // `timestamp` counts where there is no `created_at`.
+    assert_eq!(times(&|steps| for s in steps.iter_mut() {
+        let created = s.as_object_mut().unwrap().remove("created_at").unwrap();
+        s["timestamp"] = created;
+    }), at([0, 1, 2, 3, 5]));
+    assert_eq!(times(&|steps| steps[3]["timestamp"] = json!("2026-11-01T09:00:00Z")), at([0, 1, 2, 3, 5]));
+    // A step without a time has the last one seen, a skipped system step's too. Whatever else is
+    // there never hides the turn from the guards.
+    for none in [Value::Null, json!(""), json!("bogus"), json!("0001-01-01T00:00:00Z"), json!(7), json!({"seconds": 7})] {
+        assert_eq!(times(&|steps| for i in [4, 7] { steps[i]["created_at"] = none.clone(); }), at([0, 1, 1, 3, 4]), "{none}");
+        // Its own `timestamp` comes before any other step's time, on the first step and later ones.
+        assert_eq!(times(&|steps| for i in [2, 4, 7] {
+            steps[i]["timestamp"] = steps[i]["created_at"].take();
+            steps[i]["created_at"] = none.clone();
+        }), at([0, 1, 2, 3, 5]), "{none}");
+        // The turn's own first time, never the turn before's.
+        assert_eq!(times(&|steps| steps[2]["created_at"] = none.clone()), at([1, 1, 2, 3, 5]), "{none}");
+    }
+    let before = jiff::Timestamp::now().as_millisecond();
+    let now = times(&|steps| for s in steps.iter_mut() { s.as_object_mut().unwrap().remove("created_at"); });
+    let after = jiff::Timestamp::now().as_millisecond();
+    for time in now {
+        assert!((before..=after).contains(&time.parse::<jiff::Timestamp>().unwrap().as_millisecond()), "{time}");
+    }
 }

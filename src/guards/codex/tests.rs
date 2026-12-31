@@ -312,3 +312,131 @@ fn captured_file_attempts_and_mcp_results_have_paired_text_outcomes() {
     paths.sort();
     assert_eq!(paths, ["deleted.txt", "demo.txt", "moved.txt", "old.txt"]);
 }
+
+/// Each row of the Stop transcript for `payload`: what it is and its time.
+fn times(payload: &mut Value) -> Vec<(String, String)> {
+    let dir = tempfile::tempdir().unwrap();
+    let file = stop::prepare(dir.path(), payload).unwrap();
+    fs::read_to_string(file.path())
+        .unwrap()
+        .lines()
+        .map(|line| {
+            let row: Value = serde_json::from_str(line).unwrap();
+            let block = &row["message"]["content"][0];
+            let what = if block["type"] == "text" { &row["type"] } else { &block["type"] };
+            (what.as_str().unwrap().into(), row["timestamp"].as_str().unwrap().into())
+        })
+        .collect()
+}
+
+#[test]
+fn stop_rows_keep_the_times_of_the_rollout() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("rollout.jsonl");
+    let mut rows: Vec<Value> = include_str!("../../fixtures/codex_0.180.0/turn.jsonl")
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let mut p = capture(3);
+    p["last_assistant_message"] = json!("Another ending");
+    let mut check = |rows: &[Value], expected: [&str; 7]| {
+        fs::write(&path, rows.iter().map(|r| format!("{r}\n")).collect::<String>()).unwrap();
+        p["transcript_path"] = json!(path);
+        let kinds = ["user", "tool_use", "tool_result", "tool_use", "tool_result", "assistant", "assistant"];
+        let expected: Vec<_> = kinds.into_iter().zip(expected)
+            .map(|(kind, at)| (kind.to_owned(), format!("2026-12-29T18:10:50.{at}Z"))).collect();
+        assert_eq!(times(&mut p), expected);
+    };
+    // The last row is the final message, which the rollout doesn't have.
+    check(&rows, ["738", "828", "828", "859", "859", "911", "911"]);
+    // An earlier turn's times are not this one's.
+    let mut old = rows[0].clone();
+    old["timestamp"] = json!("2026-12-29T09:00:00.000Z");
+    old["payload"]["turn_id"] = json!("previous");
+    rows.insert(0, old);
+    // A tool call without a time has the last one seen, and so does a time that can't be read.
+    rows[2].as_object_mut().unwrap().remove("timestamp");
+    rows[4]["timestamp"] = json!("soon");
+    check(&rows, ["738", "738", "738", "859", "859", "859", "859"]);
+    // The turn's first row has the first time there is.
+    rows[1]["timestamp"] = json!("");
+    check(&rows, ["859"; 7]);
+}
+
+#[test]
+fn a_file_change_gives_its_time_to_every_path() {
+    let mut p = action(1);
+    let rollout = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/fixtures/codex_0.180.0/actions.jsonl");
+    p["transcript_path"] = json!(rollout);
+    let source: Vec<Value> =
+        fs::read_to_string(rollout).unwrap().lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+    let mut expected = Vec::new();
+    for row in &source {
+        let item = &row["payload"]["item"];
+        let changes = item["changes"].as_object().into_iter().flat_map(|c| c.values());
+        let rows = match item["type"].as_str().unwrap() {
+            "FileChange" => 2 * changes.map(|c| if c["move_path"].is_string() { 2 } else { 1 }).sum::<usize>(),
+            "McpToolCall" => 2,
+            _ => 1,
+        };
+        expected.extend(std::iter::repeat_n(row["timestamp"].as_str().unwrap().to_owned(), rows));
+    }
+    assert_eq!(expected.len(), 14);
+    assert_eq!(times(&mut p).into_iter().map(|(_, at)| at).collect::<Vec<_>>(), expected);
+}
+
+#[test]
+fn an_ephemeral_turn_is_dated_now() {
+    for path in [Value::Null, json!("/nonexistent/rollout.jsonl")] {
+        let mut p = capture(3);
+        p["transcript_path"] = path;
+        let before = jiff::Timestamp::now().as_millisecond();
+        let rows = times(&mut p);
+        assert_eq!((rows.len(), rows[0].0.as_str()), (1, "assistant"));
+        let at = rows[0].1.parse::<jiff::Timestamp>().unwrap().as_millisecond();
+        assert!((before..=jiff::Timestamp::now().as_millisecond()).contains(&at), "{rows:?}");
+    }
+}
+
+/// The rollout dates a turn before its first completed item, and after its last.
+#[test]
+fn rows_without_a_time_go_by_any_event_of_the_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("rollout.jsonl");
+    let mut p = capture(3);
+    let turn = p["turn_id"].as_str().unwrap().to_owned();
+    p["transcript_path"] = json!(path);
+    p["last_assistant_message"] = json!("Another ending");
+    let row = |minute: u8, kind: &str, payload: Value| json!({"timestamp": format!("2026-12-29T18:{minute:02}:00.000Z"), "type": kind, "payload": payload});
+    let started = |minute, turn: &str| row(minute, "event_msg", json!({"type": "task_started", "turn_id": turn}));
+    let mut check = |rows: &[Value], expected: &[(&str, u8)]| {
+        fs::write(&path, rows.iter().map(|r| format!("{r}\n")).collect::<String>()).unwrap();
+        let expected: Vec<_> = expected.iter().map(|(kind, minute)| (kind.to_string(), format!("2026-12-29T18:{minute:02}:00.000Z"))).collect();
+        assert_eq!(times(&mut p), expected);
+        p["transcript_path"] = json!(path);
+    };
+    // No completed item: the final message has the turn's last time, not another turn's or one
+    // that names no turn.
+    let untied = row(50, "event_msg", json!({"type": "token_count"}));
+    let quoted = row(51, "event_msg", json!({"type": "agent_message", "message": format!("See {turn}")}));
+    let mut rows = vec![started(1, "previous"), started(10, &turn), started(40, "other"), untied, quoted];
+    check(&rows, &[("assistant", 10)]);
+    // A completed item without a time.
+    let mut item: Value = serde_json::from_str(include_str!("../../fixtures/codex_0.180.0/turn.jsonl").lines().nth(1).unwrap()).unwrap();
+    item.as_object_mut().unwrap().remove("timestamp");
+    rows.push(item.clone());
+    check(&rows, &[("tool_use", 10), ("tool_result", 10), ("assistant", 10)]);
+    // Usage records and response items name their turn too, each in its own place. None of them adds a row.
+    rows.push(row(20, "token_usage_record", json!({"turn_id": turn})));
+    rows.push(row(41, "token_usage_record", json!({"turn_id": "other"})));
+    rows.push(item.clone());
+    rows.push(row(30, "response_item", json!({"type": "message", "internal_chat_message_metadata_passthrough": {"turn_id": turn}})));
+    rows.push(row(42, "response_item", json!({"type": "message", "internal_chat_message_metadata_passthrough": {"turn_id": "other"}})));
+    check(&rows, &[("tool_use", 10), ("tool_result", 10), ("tool_use", 20), ("tool_result", 20), ("assistant", 30)]);
+    // Before the turn's first time, that one.
+    rows.insert(0, item);
+    check(&rows[..3], &[("tool_use", 10), ("tool_result", 10), ("assistant", 10)]);
+    // A turn without a name matches nothing.
+    p["turn_id"] = json!("");
+    assert_eq!(times(&mut p).len(), 1);
+}

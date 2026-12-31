@@ -183,14 +183,16 @@ const SESSION_VARS: &[&str] = &[
 ];
 
 /// The variables the backend drops from the environment it was started with: always
-/// `CLAUDE_CONFIG_DIR` (Default never follows whoever started the backend), and when it was
-/// started from inside a Muster session, that session's own variables ([`SESSION_VARS`], and
-/// `PORT` when it is the session's port). `CODEX_HOME` and the other tools' variables stay:
-/// Muster never sets them per session, so they are the human's own setup.
+/// `CLAUDE_CONFIG_DIR` (Default never follows whoever started the backend) and
+/// `MUSTER_PARENT_SESSION_ID` (the backend has no parent, and its card guards inherit the variable:
+/// src/guards.rs), and when it was started from inside a Muster session, that session's own
+/// variables ([`SESSION_VARS`], and `PORT` when it is the session's port). `CODEX_HOME` and the
+/// other tools' variables stay: Muster never sets them per session, so they are the human's own
+/// setup.
 pub fn inherited_removals<'a>(vars: impl Iterator<Item = (&'a str, &'a str)> + Clone) -> Vec<String> {
     let in_session = vars.clone().any(|(k, v)| matches!(k, "MUSTER_SESSION_ID" | "MUSTER_TOKEN") && !v.is_empty());
     let port_base = vars.clone().find(|(k, _)| *k == "MUSTER_PORT_BASE").map(|(_, v)| v);
-    vars.filter(|(k, v)| *k == "CLAUDE_CONFIG_DIR"
+    vars.filter(|(k, v)| matches!(*k, "CLAUDE_CONFIG_DIR" | "MUSTER_PARENT_SESSION_ID")
             || in_session && (SESSION_VARS.contains(k) || *k == "PORT" && port_base == Some(*v)))
         .map(|(k, _)| k.to_string())
         .collect()
@@ -445,13 +447,15 @@ mod tests {
         };
         let from_session = [
             ("CLAUDE_CONFIG_DIR", "/home/u/.claude-second"), ("MUSTER", "1"), ("MUSTER_SESSION_ID", "719"),
-            ("MUSTER_CHANNEL_ID", "4"), ("MUSTER_URL", "http://127.0.0.1:7433"), ("MUSTER_TOKEN", "fixture-token"),
+            ("MUSTER_PARENT_SESSION_ID", "718"), ("MUSTER_CHANNEL_ID", "4"),
+            ("MUSTER_URL", "http://127.0.0.1:7433"), ("MUSTER_TOKEN", "fixture-token"),
             ("MUSTER_HOOK_DB", "/run/x/hooks.db"), ("MUSTER_RUN", "abc"), ("MUSTER_BIN", "/x/muster"),
             ("MUSTER_PORT_BASE", "20040"), ("PORT", "20040"), ("CODEX_HOME", "/home/u/.codex-2"),
             ("MUSTER_DATA_DIR", "/d"), ("MUSTER_PORT", "7433"), ("HOME", "/home/u"), ("PATH", "/usr/bin"),
         ];
         assert_eq!(removed(&from_session), ["CLAUDE_CONFIG_DIR", "MUSTER", "MUSTER_BIN", "MUSTER_CHANNEL_ID",
-            "MUSTER_HOOK_DB", "MUSTER_PORT_BASE", "MUSTER_RUN", "MUSTER_SESSION_ID", "MUSTER_TOKEN", "MUSTER_URL", "PORT"]);
+            "MUSTER_HOOK_DB", "MUSTER_PARENT_SESSION_ID", "MUSTER_PORT_BASE", "MUSTER_RUN", "MUSTER_SESSION_ID",
+            "MUSTER_TOKEN", "MUSTER_URL", "PORT"]);
         // From a plain terminal: only CLAUDE_CONFIG_DIR; a PORT of the human's own stays.
         assert_eq!(removed(&[("CLAUDE_CONFIG_DIR", "/p"), ("PORT", "3000"), ("MUSTER", "1"), ("HOME", "/h")]),
             ["CLAUDE_CONFIG_DIR"]);
@@ -459,6 +463,11 @@ mod tests {
         assert_eq!(removed(&[("MUSTER_SESSION_ID", "3"), ("PORT", "8080"), ("MUSTER_PORT_BASE", "20000")]),
             ["MUSTER_PORT_BASE", "MUSTER_SESSION_ID"]);
         assert!(removed(&[("HOME", "/h"), ("PATH", "/bin")]).is_empty());
+        // A parent's id goes even when nothing else says a session started this backend.
+        assert_eq!(removed(&[("MUSTER_PARENT_SESSION_ID", "718"), ("MUSTER_PORT", "7433"), ("PORT", "3000"), ("HOME", "/h")]),
+            ["MUSTER_PARENT_SESSION_ID"]);
+        assert_eq!(removed(&[("MUSTER_PARENT_SESSION_ID", "718"), ("MUSTER_SESSION_ID", ""), ("MUSTER_TOKEN", "")]),
+            ["MUSTER_PARENT_SESSION_ID"]);
         // A Default launch never keeps one either.
         let mut env = BTreeMap::from([("CLAUDE_CONFIG_DIR".into(), "/p".into()), ("HOME".into(), "/h".into())]);
         apply_default(&mut env);

@@ -238,6 +238,8 @@ fn run_guard(g: &Guard, input: &[u8], cwd: &Path, mode: GuardMode, until: Option
         for key in [
             "PATH", "HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "LC_CTYPE", "TERM", "TMPDIR",
             "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME", "XDG_DATA_HOME", "DENO_DIR",
+            // Set in a spawned session's own hooks (Codex cards), never in the backend.
+            "MUSTER_PARENT_SESSION_ID",
         ] {
             if let Some(value) = std::env::var_os(key) {
                 cmd.env(key, value);
@@ -433,11 +435,40 @@ pub fn transcript_tail(path: &Path) -> anyhow::Result<Vec<u8>> {
     Ok(tail)
 }
 
-pub fn message(out: &mut impl Write, role: &str, blocks: Vec<Value>) -> anyhow::Result<()> {
+/// The time each row of a Stop guard's transcript carries. Guards use it to find when the turn
+/// began, so every row has one: its own, else the last one seen, else the turn's first, else now.
+pub struct RowTime(String);
+
+impl RowTime {
+    /// `times`: each row's own ([`utc`]), in order.
+    pub fn new(times: impl IntoIterator<Item = Option<String>>) -> Self {
+        // Milliseconds, as in Claude Code's own transcripts.
+        Self(times.into_iter().flatten().next().unwrap_or_else(|| format!("{:.3}", jiff::Timestamp::now())))
+    }
+
+    /// Move on to the next row, with its own time.
+    pub fn see(&mut self, time: Option<String>) {
+        if let Some(time) = time {
+            self.0 = time;
+        }
+    }
+}
+
+/// The time a CLI wrote, as RFC 3339 in UTC with as many decimals. Printed again, never copied:
+/// jiff reads more forms than guards do (a leap second's `:60`, which it takes as `:59`). None for
+/// anything that isn't a time, or is only a zero date.
+pub fn utc(time: &Value) -> Option<String> {
+    let text = time.as_str()?;
+    let at = text.parse::<jiff::Timestamp>().ok().filter(|at| *at > jiff::Timestamp::UNIX_EPOCH)?;
+    let decimals = text.split_once(['.', ',']).map_or(0, |(_, rest)| rest.bytes().take_while(u8::is_ascii_digit).count());
+    Some(format!("{at:.decimals$}"))
+}
+
+pub fn message(out: &mut impl Write, role: &str, at: &RowTime, blocks: Vec<Value>) -> anyhow::Result<()> {
     if !blocks.is_empty() {
         serde_json::to_writer(
             &mut *out,
-            &json!({"type": role, "message": {"role": role, "content": blocks}}),
+            &json!({"type": role, "timestamp": at.0, "message": {"role": role, "content": blocks}}),
         )?;
         out.write_all(b"\n")?;
     }

@@ -41,6 +41,8 @@ assert Path(event["cwd"]) == Path.cwd() and os.environ["MUSTER_SESSION_ID"] == "
 path = Path(event["transcript_path"])
 assert path.parent == Path.cwd() and stat.S_IMODE(path.stat().st_mode) == 0o600
 Path("seen.json").write_text(json.dumps(event))
+rows = [json.loads(line) for line in path.read_text().splitlines()]
+assert [r["timestamp"] for r in rows] == [f"2026-11-01T00:01:0{s}Z" for s in (0, 1, 2, 3, 5)]
 for line in path.read_text().splitlines():
     for block in json.loads(line)["message"]["content"]:
         if block.get("name") == "mcp__muster__whoami":

@@ -1657,7 +1657,8 @@ for one agent, tool and target, and counts the rest on them. Hop limit refusals 
 others never push them out. The card changes in place and
 keeps its snooze. An item leaves it as soon as it is settled, and the card is withdrawn after the last
 one. Done and Reject put aside what is on the card at that moment and nothing else, so a later stop
-opens it again. The card can't block a question, and `list_cards` leaves it out, because it can name
+opens it again. The window's **Blocked log** ([UI](UI.md#blocked-log)) lists all of it, also what never
+reaches the card, and can dismiss single items. An agent can't. The card can't block a question, and `list_cards` leaves it out, because it can name
 agents of several workspaces.
 
 To give up a card that came back, withdraw it with `withdraw_question`, `withdraw_pr` or

@@ -617,6 +617,9 @@ Deno.test("Lead disclosure separates direct PR merges from scheduled messaging",
     assertEquals(text.includes("merge_pr"), false);
     assertEquals(text.includes("other agents treat as yours"), true);
     assertEquals(text.includes("accepts from other agents"), schedule);
+    // src/mcp/guard.rs `max_agent_hops`.
+    assertEquals(text.includes("you started or a lead agent forwarded stops after 24 messages."), true);
+    assertEquals(text.includes("started by a schedule, trigger or add-on stops after 8."), true);
   }
 });
 

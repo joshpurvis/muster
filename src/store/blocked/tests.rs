@@ -64,17 +64,20 @@ fn listing_filters_and_dismissing_touches_only_the_named_rows() {
     assert_eq!(list(Some(Kind::GuardDenied), false, 2), [ids[3], ids[2]]);
     assert_eq!(list(Some(Kind::McpRefused), false, 10), Vec::<i64>::new());
 
+    assert_eq!(s.open_blocked().unwrap(), 5);
     assert_eq!(s.dismiss_blocked(&[ids[1], ids[3], 999], 50).unwrap(), 2);
     assert_eq!(s.dismiss_blocked(&[ids[1]], 60).unwrap(), 0, "already put aside");
     let who = Actor { agent_id: Some(0), ..Default::default() };
     assert_eq!(s.resolve_blocked(&who, "post_pr", None, &[Kind::GuardDenied], 70, None).unwrap(), 1);
     assert_eq!(list(None, true, 10), [bounced, ids[2]]);
+    assert_eq!(s.open_blocked().unwrap(), 2);
     let all = s.blocked_events(None, false, usize::MAX).unwrap();
     let at = |id| all.iter().find(|e| e.id == id).map(|e| (e.resolved_at, e.dismissed_at)).unwrap();
     assert_eq!((at(ids[0]), at(ids[1]), at(ids[2])), ((Some(70), None), (None, Some(50)), (None, None)));
 
     for i in 0..LIST_MAX as i64 + 20 { s.record_blocked(&denied(100 + i, "Bash", i)).unwrap(); }
     assert_eq!(list(None, false, usize::MAX).len(), LIST_MAX);
+    assert_eq!(s.open_blocked().unwrap(), LIST_MAX + 22, "the count has no such limit");
 }
 
 #[test]

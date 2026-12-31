@@ -21,6 +21,7 @@ import { servePanelHtml } from "./build_panels.ts";
 import { scheduleMock } from "./mock_schedules.ts";
 import { questionMock, sampleQuestions } from "./mock_questions.ts";
 import { prMock } from "./mock_prs.ts";
+import { blockedMock } from "./mock_blocked.ts";
 
 const PORT = Number(Deno.env.get("MOCK_PORT") ?? 17744);
 const TOKEN = "dev";
@@ -980,6 +981,10 @@ const questionsMock = questionMock({
 // ---------- pull requests to merge (dev/mock_prs.ts; `mock.pr_seed` puts in the sample cards) ----------
 
 const prsMock = prMock({ now, broadcast });
+
+// ---------- blocked work (dev/mock_blocked.ts; its samples are there from the start) ----------
+
+const blockedLog = blockedMock({ now, broadcast });
 
 /** The same morning's notebook, with the packing list fourth or pinned first. */
 function packingList(pinned: boolean) {
@@ -1989,6 +1994,10 @@ async function handle(method: string, p: any, ws?: WebSocket): Promise<unknown> 
     return {};
   }
   if (method.startsWith("schedule.") || method.startsWith("trigger.")) return sched.handle(method, p);
+  if (method === "blocked.dismiss" && (!ws || !holding.has(ws) || Object.hasOwn(p, "from_session"))) {
+    throw new Error("only a click in Muster's window dismisses blocked work");
+  }
+  if (method.startsWith("blocked.") || method.startsWith("mock.blocked_")) return blockedLog.handle(method, p);
   if (method === "mock.rail_seed") return seedRail(p.resume_schedule_id);
   if (method === "mock.action_card") return putAction(p);
   if (method === "card.list") {
@@ -2172,6 +2181,7 @@ async function handle(method: string, p: any, ws?: WebSocket): Promise<unknown> 
         panel_origin: panelOrigin,
         addons: ws && deviceClients.has(ws) ? undefined : addons,
         addon_revision: ws && deviceClients.has(ws) ? undefined : addonRevision,
+        blocked_open_count: ws && deviceClients.has(ws) ? undefined : blockedLog.openCount(),
         notes: [...notes.keys()].map(getNote).map(noteSummary),
         ended_sessions: ended.length,
         windows,

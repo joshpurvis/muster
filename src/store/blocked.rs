@@ -1,15 +1,13 @@
 //! The ledger of stopped work (`blocked_events`) and the one card about it. src/blocked.rs says
 //! what goes in and when the card opens.
 use super::*;
-use crate::blocked::{Actor, Alert, Details, Event, GUARD_LOG, Kind, LogMark, NOTICE_MS, New, PAIR_MS, Pass, Place, Success, WINDOW_MS};
+use crate::blocked::{Actor, Alert, Details, Event, GUARD_LOG, Kind, LIST_MAX, LogMark, NOTICE_MS, New, PAIR_MS, Pass, Place, Success, WINDOW_MS};
 use crate::cards::{self, Card};
 use std::collections::{HashMap, hash_map::Entry};
 
 /// The most open rows of one kind for one agent, tool and target (`make_room`). What the hop limit
 /// stopped counts as a kind of its own.
 const GROUP_MAX: usize = 50;
-/// The most rows one listing returns.
-const LIST_MAX: usize = 500;
 const COLUMNS: &str = "id, created_at, kind, agent_id, agent_name, session_id, tool, target, reason, source,
     resolved_at, dismissed_at, details";
 /// `details.<field>`, or NULL when the details don't read.
@@ -265,14 +263,33 @@ impl Store {
 
     /// The ledger, newest first, at most `limit` (never more than `LIST_MAX`). `open`: only what is
     /// neither settled nor put aside.
-    #[cfg_attr(not(test), allow(dead_code))] // The window's list of blocked work will read it.
     pub fn blocked_events(&self, kind: Option<Kind>, open: bool, limit: usize) -> anyhow::Result<Vec<Event>> {
         read(&self.conn.lock(), "(?1 IS NULL OR kind=?1) AND (?2=0 OR (resolved_at IS NULL AND dismissed_at IS NULL))
             ORDER BY id DESC LIMIT ?3", params![kind.map(Kind::as_str), open, limit.min(LIST_MAX)])
     }
 
+    /// How many rows are open.
+    pub fn open_blocked(&self) -> anyhow::Result<usize> {
+        Self::open_blocked_on(&self.conn.lock())
+    }
+
+    /// `open_blocked`, given to `tell` before anyone can change the ledger again. So of two changes at
+    /// once, the count told last is the newest one. `tell` must not use the store.
+    pub fn tell_open_blocked(&self, tell: impl FnOnce(usize)) -> anyhow::Result<()> {
+        let conn = self.conn.lock();
+        tell(Self::open_blocked_on(&conn)?);
+        Ok(())
+    }
+
+    /// A row that no listing shows, damaged or of a newer backend's kind, doesn't count: nobody could
+    /// dismiss it.
+    fn open_blocked_on(conn: &Connection) -> anyhow::Result<usize> {
+        let kinds = serde_json::to_string(&Kind::ALL)?;
+        Ok(conn.query_row("SELECT count(*) FROM blocked_events WHERE resolved_at IS NULL AND dismissed_at IS NULL
+            AND kind IN (SELECT value FROM json_each(?1)) AND typeof(created_at)='integer'", [kinds], |r| r.get(0))?)
+    }
+
     /// The human puts exactly these aside. Returns how many were still open.
-    #[cfg_attr(not(test), allow(dead_code))] // As above.
     pub fn dismiss_blocked(&self, ids: &[i64], now: i64) -> anyhow::Result<usize> {
         Self::dismiss_blocked_on(&self.conn.lock(), ids, now)
     }

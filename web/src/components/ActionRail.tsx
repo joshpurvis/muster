@@ -5,6 +5,7 @@ import { railSettings } from "../layout/channels.ts";
 import { allPanes } from "../layout/tree.ts";
 import { moveRail, setRail, startCard, toggleRail } from "../actions.ts";
 import { IconClock, IconPanel, IconX, IconZap } from "../icons.tsx";
+import { BlockedButton } from "./BlockedLog.tsx";
 import {
   actionItems,
   changeItem,
@@ -373,6 +374,7 @@ export function ActionRail() {
           <h3>
             Needs you <em>{actionItems.value.length}</em>
           </h3>
+          <BlockedButton />
           <button type="button" class="rh-btn" aria-label={move} data-tip={move} onClick={moveRail}>
             <SymbolIcon name="Move" />
           </button>

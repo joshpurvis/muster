@@ -1,0 +1,8 @@
+[
+  {"until": "globalThis.__muster?.windowId?.value != null && document.querySelector('.action-rail .bl-btn .bl-count')", "settle": 0.8, "shot": "rail"},
+  {"js": "document.querySelector('.action-rail .bl-btn').click()", "until": "document.querySelector('.bl-list')?.ariaBusy === 'false' && document.querySelector('.bl-row')", "shot": "open"},
+  {"js": "document.querySelector('.bl-dialog [data-show=all]').click()", "until": "document.querySelector('.bl-list').ariaBusy === 'false' && document.querySelector('.bl-row.done')", "settle": 0.2},
+  {"js": "const l = document.querySelector('.bl-list'); l.scrollTop = l.scrollHeight", "shot": "all"},
+  {"js": "document.querySelector('.bl-dialog [data-kind=card_bounced]').click(); document.querySelector('.bl-dialog [data-show=open]').click()", "until": "document.querySelector('.bl-list').ariaBusy === 'false' && document.querySelectorAll('.bl-row').length === 2", "shot": "kind"},
+  {"js": "document.querySelector('.bl-dismiss-all').click()", "until": "document.querySelector('.bl-empty b')", "shot": "empty"}
+]

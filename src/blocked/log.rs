@@ -318,7 +318,9 @@ pub(super) fn ingest(hub: &Hub, path: &Path, now: i64) -> Result<usize> {
         }
         let pass = Pass { mark: chunk.mark, start: chunk.start, restart: chunk.restart, lines, now };
         // None: another pass read the same lines first. Go on from where it stopped.
-        count += hub.store().take_guard_log(before.as_ref(), &pass)?.unwrap_or(0);
+        let new = hub.store().take_guard_log(before.as_ref(), &pass)?.unwrap_or(0);
+        if new > 0 { changed(hub) }
+        count += new;
     }
     Ok(count)
 }

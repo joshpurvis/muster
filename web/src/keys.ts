@@ -31,6 +31,7 @@ import {
 import { hasTerminalFocus, setShortcutMatcher } from "./terms.ts";
 import { noteId } from "./layout/tree.ts";
 import { notesSupported } from "./notes.ts";
+import { blocked } from "./blocked.ts";
 import { endedSupported } from "./ended.ts";
 import { questionsSupported } from "./questions.ts";
 import { prsSupported } from "./prs.ts";
@@ -177,6 +178,13 @@ export const commands: Command[] = [
   },
   {
     id:"move-rail", title:"Move Needs you rail to left/right", group:"Navigate", run:A.moveRail,
+  },
+  {
+    id: "blocked-log",
+    title: "Blocked log (refused calls, returned cards)",
+    group: "Navigate",
+    enabled: () => blocked.supported.value,
+    run: () => A.openBlockedLog(),
   },
   {
     id: "questions",

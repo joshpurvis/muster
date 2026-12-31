@@ -115,6 +115,11 @@ pub enum ServerEvent {
     /// to its poster moved on (`prs::view`). The desktop window's PRs to merge tab.
     PrUpserted(serde_json::Value),
     CardUpserted(serde_json::Value),
+    /// The ledger of blocked work changed (src/blocked.rs): something was stopped, got through or was
+    /// dismissed. `open_count`: how many rows are open now. The desktop window's Blocked log.
+    BlockedChanged {
+        open_count: usize,
+    },
     /// A paired device's phone-alert subscription or its delivery status changed (src/push.rs).
     /// Sent only to that device's own connections, which ask `push.status` again.
     PushChanged {

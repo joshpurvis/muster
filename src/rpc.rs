@@ -122,6 +122,8 @@ pub fn hello(hub: &Hub) -> Value {
         "notes": crate::notes::list(hub).unwrap_or_default(),
         // How many closed tabs "Archived sessions" lists; absent from older backends.
         "ended_sessions": hub.ended_session_count().unwrap_or(0),
+        // Open rows in the ledger of blocked work (`blocked.list`); absent from older backends.
+        "blocked_open_count": hub.store().open_blocked().unwrap_or(0),
         "windows": hub.windows(),
         "channel_folders": crate::channel_folders::get(hub),
         "home": crate::paths::home_dir().to_string_lossy(),
@@ -264,6 +266,7 @@ async fn dispatch_inner(hub: &Arc<Hub>, who: &Principal, method: &str, params: V
                     fields.remove("panel_origin");
                     fields.remove("notes");
                     fields.remove("ended_sessions");
+                    fields.remove("blocked_open_count");
                     fields.remove("channel_folders");
                     if let Some(prefs) = fields.get_mut("prefs").and_then(Value::as_object_mut) {
                         prefs.remove("viewer");
@@ -308,6 +311,20 @@ async fn dispatch_inner(hub: &Arc<Hub>, who: &Principal, method: &str, params: V
             let p: P = parse(params)?;
             Ok(crate::questions::picture(hub, p.id, p.index)?)
         }
+        // Blocked work (docs/PROTOCOL.md "Blocked work"): read here by the human's client. Dismissing
+        // takes a click in Muster's window (`blocked_from_window`), so no agent hides what stopped it.
+        "blocked.list" => {
+            require_local(who, method)?;
+            #[derive(Deserialize)] #[serde(deny_unknown_fields)]
+            struct P {
+                #[serde(default)] kind: Option<crate::blocked::Kind>,
+                #[serde(default)] open_only: bool,
+                #[serde(default)] limit: Option<usize>,
+            }
+            let p: P = parse(params)?;
+            Ok(crate::blocked::list(hub, p.kind, p.open_only, p.limit)?)
+        }
+        "blocked.dismiss" => Err(RpcError(crate::blocked::DISMISS_BY_CLICK.into())),
         // Pull requests for the human to merge (docs/PROTOCOL.md "Pull requests to merge"): reads
         // here (the human's client reads every card; devices have no `pr.*`), plus `pr.refresh`,
         // which reads GitHub again. Posting and withdrawing are MCP tools only.
@@ -2062,6 +2079,30 @@ pub async fn pr_from_window(hub: &Arc<Hub>, who: &Principal, conn: u64, link: &W
     })
 }
 
+/// `blocked.dismiss` (`{id}` or `{ids}`): the human puts blocked work aside, only with a click in
+/// their own window (`from_window`).
+pub async fn blocked_from_window(hub: &Arc<Hub>, who: &Principal, conn: u64, link: &WsLink, params: Value) -> RpcResult {
+    require_local(who, "blocked.dismiss")?;
+    // Any `from_session` at all (whatever its type) is a call made on a session's behalf.
+    from_window(hub, who, conn, link, params.get("from_session").map(|_| 0)).await
+        .map_err(|why| RpcError(format!("{} ({why})", crate::blocked::DISMISS_BY_CLICK)))?;
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct P {
+        #[serde(default)]
+        id: Option<i64>,
+        #[serde(default)]
+        ids: Option<Vec<i64>>,
+    }
+    let p: P = parse(params)?;
+    let ids = match (p.id, p.ids) {
+        (Some(id), None) => vec![id],
+        (None, Some(ids)) => ids,
+        _ => return Err(RpcError("blocked.dismiss takes either id or ids".into())),
+    };
+    Ok(crate::blocked::dismiss(hub, ids).await?)
+}
+
 /// `schedule.approve`, the owner approving an agent's proposal or a schedule made or changed
 /// outside the window: only a click in the owner's window (`from_window`), never the CLI or
 /// `/api/rpc` (`dispatch` refuses it). `seen`: the schedule's `updated_at` the owner looked at;
@@ -2105,6 +2146,7 @@ fn forwarded(conn: u64, own_device: Option<i64>, ev: &ServerEvent) -> bool {
             | ServerEvent::AddonsChanged { .. }
             | ServerEvent::NoteUpserted(_) | ServerEvent::NoteRemoved { .. }
             | ServerEvent::QuestionUpserted(_) | ServerEvent::PrUpserted(_) | ServerEvent::CardUpserted(_)
+            | ServerEvent::BlockedChanged { .. }
             | ServerEvent::ChannelFoldersChanged(_)
         )
 }
@@ -3013,6 +3055,14 @@ async fn handle_request(
                 let _ = resp.send(Message::Text(response(&req.id, r).to_string().into())).await;
             });
         }
+        // Dismissing blocked work: only a click in a UI window (see `blocked_from_window`).
+        "blocked.dismiss" => {
+            let (hub, who, resp, link) = (hub.clone(), who.clone(), resp.clone(), link.clone());
+            tokio::spawn(async move {
+                let r = blocked_from_window(&hub, &who, conn, &link, req.params).await;
+                let _ = resp.send(Message::Text(response(&req.id, r).to_string().into())).await;
+            });
+        }
         // Merging a pull request: only a click in a UI window (see `pr_from_window`).
         "pr.merge" | "pr.ask_changes" | "pr.later" => {
             let (hub, who, resp, link) = (hub.clone(), who.clone(), resp.clone(), link.clone());
@@ -3250,6 +3300,9 @@ mod tests {
         assert_eq!(serde_json::to_value(&taken).unwrap(), json!({"event": "window_taken", "data": {"id": 1}}));
         let folders = ServerEvent::ChannelFoldersChanged(Default::default());
         assert!(forwarded(1, None, &folders) && !forwarded(1, Some(4), &folders));
+        let blocked = ServerEvent::BlockedChanged { open_count: 3 };
+        assert!(forwarded(1, None, &blocked) && !forwarded(1, Some(4), &blocked));
+        assert_eq!(serde_json::to_value(&blocked).unwrap(), json!({"event": "blocked_changed", "data": {"open_count": 3}}));
         assert!(forwarded(1, Some(4), &ServerEvent::SessionRemoved { id: 1 }));
     }
 
@@ -3598,6 +3651,129 @@ mod tests {
             assert!(call(&hub, method, params).await.unwrap_err().contains("too deep"));
         }
         assert!(hub.store().blocked_events(None, false, 9).unwrap().is_empty());
+    }
+
+    /// `n` guard refusals of session 3, a returned pull request and a message past the hop limit.
+    async fn stopped(hub: &Arc<Hub>, n: usize) {
+        use crate::blocked::{Posted, called, card_bounced};
+        for i in 0..n {
+            called(hub, 3, "Bash", &Value::Null, None, End::Guarded { cwd: "/w/repo".into(), said: vec![format!("Not here ({i}).")] }).await;
+        }
+        crate::prs::tool(hub, 2, "post_pr", json!({"repo": "acme/demo", "number": 12, "head_sha": "a".repeat(40),
+            "summary": "The demo form gets a second field.", "who_notices": "Everyone who fills in the form.", "tests": "Filled it in on the mock.",
+            "undo": "Revert the commit.", "after_merge": "Reload the form."})).unwrap();
+        let pr = hub.store().pr(1).unwrap().unwrap();
+        card_bounced(hub, Posted::pr(&pr), "MISSING: Who notices?", now_ms());
+        let past = crate::mcp::guard::check_hop(Origin::Human, 25, None).unwrap_err();
+        called(hub, 2, "send_message", &Value::Null, Some(Receiver::Session(3)), End::refused(&past)).await;
+    }
+
+    #[tokio::test]
+    async fn the_blocked_log_lists_what_was_stopped_newest_first() {
+        let (hub, _st) = fixture();
+        let empty = call(&hub, "blocked.list", json!({})).await.unwrap();
+        assert_eq!(empty, json!({"events": [], "open_count": 0}));
+        stopped(&hub, 3).await;
+        hub.store().dismiss_blocked(&[1], 77).unwrap();
+        let list = |p: Value| { let hub = hub.clone(); async move {
+            let v = call(&hub, "blocked.list", p).await.unwrap();
+            (v["events"].as_array().unwrap().iter().map(|e| e["id"].as_i64().unwrap()).collect::<Vec<_>>(), v["open_count"].as_u64().unwrap())
+        }};
+        // Whatever the filter, `open_count` is all that is open.
+        assert_eq!(list(json!({})).await, (vec![5, 4, 3, 2, 1], 4));
+        assert_eq!(list(json!({"kind": null, "open_only": true})).await, (vec![5, 4, 3, 2], 4));
+        assert_eq!(list(json!({"kind": "guard_denied"})).await, (vec![3, 2, 1], 4));
+        assert_eq!(list(json!({"kind": "guard_denied", "open_only": true, "limit": 1})).await, (vec![3], 4));
+        assert_eq!(list(json!({"kind": "card_bounced"})).await, (vec![4], 4));
+        assert_eq!(list(json!({"kind": "mcp_refused"})).await, (vec![5], 4));
+        assert_eq!(list(json!({"limit": 0})).await.0, [5], "at least one");
+
+        // What a row says, and nothing Muster only keeps to tell rows apart.
+        let v = call(&hub, "blocked.list", json!({})).await.unwrap();
+        let (hop, pr, old) = (&v["events"][0], &v["events"][1], &v["events"][4]);
+        assert!(hop["created_at"].as_i64() > Some(0) && hop["reason"].as_str().unwrap().contains("too deep"), "{hop}");
+        assert_eq!((&hop["kind"], &hop["tool"], &hop["target"], &hop["session_id"]), (&json!("mcp_refused"), &json!("send_message"), &json!("session 3"), &json!(2)));
+        assert_eq!(hop["details"], json!({"dir": null, "card": null, "label": null, "hop": {"origin": "human", "hop": 25}}));
+        assert_eq!((&pr["kind"], &pr["source"], &pr["reason"]), (&json!("card_bounced"), &json!("card-writer"), &json!("MISSING: Who notices?")));
+        assert_eq!((&pr["target"], &pr["details"]["label"]), (&json!("acme/demo#12"), &json!("P1")));
+        assert_eq!((&old["dismissed_at"], &old["resolved_at"], &old["repeats"]), (&json!(77), &Value::Null, &json!(0)));
+        let mut keys: Vec<_> = old.as_object().unwrap().keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["agent_id", "agent_name", "created_at", "details", "dismissed_at", "id", "kind", "reason", "repeats", "resolved_at",
+            "session_id", "source", "target", "tool"]);
+
+        for bad in [json!({"kind": "other"}), json!({"limit": -1}), json!({"from_session": 3}), json!({"open": true})] {
+            assert!(call(&hub, "blocked.list", bad.clone()).await.unwrap_err().contains("invalid params"), "{bad}");
+        }
+        assert!(dispatch(&hub, &Principal::Device { id: 1 }, "blocked.list", json!({})).await.is_err());
+        assert_eq!(call(&hub, "hello", json!({})).await.unwrap()["blocked_open_count"], 4);
+        let phone = dispatch(&hub, &Principal::Device { id: 1 }, "hello", json!({})).await.map_err(|e| e.0).unwrap();
+        assert!(phone.get("blocked_open_count").is_none());
+    }
+
+    #[tokio::test]
+    async fn a_blocked_list_never_holds_more_than_500() {
+        let (hub, _st) = fixture();
+        let rows = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 520)
+            INSERT INTO blocked_events(created_at, kind, tool, reason, source) SELECT i, 'guard_denied', 'Bash', 'x', 'y' FROM n";
+        hub.store().blocked_sql_for_test(rows);
+        for (limit, want) in [(json!(null), 200), (json!(7), 7), (json!(100_000), 500)] {
+            let v = call(&hub, "blocked.list", json!({"limit": limit})).await.unwrap();
+            let events = v["events"].as_array().unwrap();
+            assert_eq!((events.len(), &events[0]["id"], &v["open_count"]), (want, &json!(520), &json!(520)));
+        }
+    }
+
+    #[tokio::test]
+    async fn dismissing_blocked_work_takes_a_click_in_a_window_never_an_agent() {
+        let (hub, _st) = fixture();
+        stopped(&hub, 1).await;
+        let card = || hub.store().cards(Some(crate::cards::WATCHDOG), None, None, None, 9).unwrap().pop().map(|c| json!(c)["status"].clone());
+        assert_eq!((hub.store().open_blocked().unwrap(), card()), (3, Some(json!("open"))));
+        let (ok, _conn) = window_link();
+        let refused = |r: RpcResult| {
+            let e = r.unwrap_err().0;
+            assert!(e.contains(crate::blocked::DISMISS_BY_CLICK), "{e}");
+        };
+        let click = |link: &WsLink, p: Value| { let (hub, link) = (hub.clone(), link.clone()); async move {
+            blocked_from_window(&hub, &Principal::Local, 21, &link, p).await
+        }};
+        // The command line, `/api/rpc` and an agent's session, whatever they claim.
+        for p in [json!({"id": 3}), json!({"ids": [1, 2, 3]}), json!({"id": 3, "from_session": 3}), json!({"id": 3, "from_session": null})] {
+            assert!(call(&hub, "blocked.dismiss", p.clone()).await.unwrap_err().contains(crate::blocked::DISMISS_BY_CLICK));
+            refused(dispatch_via(&hub, &Principal::Local, "blocked.dismiss", p.clone(), Via::Window).await);
+            let body = serde_json::to_vec(&json!({"id": 1, "method": "blocked.dismiss", "params": p})).unwrap();
+            assert!(http_call(&hub, &Principal::Local, &body, None).await["error"].to_string().contains("only a click"));
+        }
+        // A WebSocket that holds no window, one that isn't the UI's, and a phone.
+        refused(click(&ok, json!({"id": 3})).await);
+        hub.claim_window(21, None).unwrap();
+        refused(click(&WsLink { ui_origin: false, ..ok.clone() }, json!({"id": 3})).await);
+        refused(click(&WsLink { ui_origin: true, peer: None, server: None }, json!({"id": 3})).await);
+        assert!(blocked_from_window(&hub, &Principal::Device { id: 1 }, 21, &ok, json!({"id": 3})).await.is_err());
+        // The window's own connection, on a session's behalf or from a program in a session.
+        for from in [json!(3), json!(1), json!("3"), Value::Null] { refused(click(&ok, json!({"id": 3, "from_session": from})).await); }
+        #[cfg(target_os = "linux")]
+        {
+            hub.set_pid_for_test(3, Some(std::process::id()));
+            refused(click(&ok, json!({"id": 3})).await);
+            hub.set_pid_for_test(3, None);
+        }
+        assert_eq!((hub.store().open_blocked().unwrap(), card()), (3, Some(json!("open"))));
+
+        // The human's click. Malformed ones change nothing.
+        for bad in [json!({}), json!({"id": 1, "ids": [2]}), json!({"ids": []}), json!({"ids": vec![1; 501]}), json!({"id": "1"}), json!({"id": 1, "all": true})] {
+            assert!(click(&ok, bad.clone()).await.is_err(), "{bad}");
+        }
+        assert_eq!(hub.store().open_blocked().unwrap(), 3);
+        let mut rx = hub.subscribe();
+        let r = click(&ok, json!({"id": 3})).await.map_err(|e| e.0).unwrap();
+        assert_eq!((r, card()), (json!({"dismissed": 1, "open_count": 2}), Some(json!("withdrawn"))));
+        let seen: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).map(|e| json!(e)).collect();
+        assert!(seen.contains(&json!({"event": "blocked_changed", "data": {"open_count": 2}})), "{seen:?}");
+        assert!(seen.iter().any(|e| e["event"] == "card_upserted" && e["data"]["status"] == "withdrawn"), "{seen:?}");
+        let r = click(&ok, json!({"ids": [1, 2, 3]})).await.map_err(|e| e.0).unwrap();
+        assert_eq!(r, json!({"dismissed": 2, "open_count": 0}));
     }
 
     #[tokio::test]

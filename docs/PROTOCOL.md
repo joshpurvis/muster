@@ -143,7 +143,7 @@ All ids are numbers. Types (`Workspace`, `Channel`, `SessionInfo`, `Event`) are 
 
 | Method | Params | Result |
 |---|---|---|
-| `hello` | `{}` | `{version, workspaces[], channels[], sessions[], agent_sessions[], agent_names, panels[], panel_origin, notes[] (summaries, see "Notes"), ended_sessions, windows[], account_profiles[], account_usage, home, default_shell, login_shell, updates, prefs, channel_folders, capabilities, pid, build, openrouter: {key_present}}` (`agent_sessions`: the ids of named agents' sessions, and `agent_names`: `{"<session id>": "<agent name>"}` for the same sessions, which `session.remove` hides instead of stopping, so a paired phone, which has no `agent.list`, can say so before closing one; `updates`, `prefs`: see "Updates and window preferences"; `build`: the running backend build's content id, the first 12 hex digits of its SHA-256 as `updates.backend` names a waiting one, so a restart can tell which build answers; `ended_sessions`: how many closed tabs `session.ended_list` has (absent from older backends and from paired devices' hello); `pid`: the backend's own, so a CLI that can't see its process (a sandboxed command in its own PID namespace) can still tell that the discovery file names this backend; `openrouter`: see "OpenRouter", never the key itself) |
+| `hello` | `{}` | `{version, workspaces[], channels[], sessions[], agent_sessions[], agent_names, panels[], panel_origin, notes[] (summaries, see "Notes"), ended_sessions, blocked_open_count, windows[], account_profiles[], account_usage, home, default_shell, login_shell, updates, prefs, channel_folders, capabilities, pid, build, openrouter: {key_present}}` (`agent_sessions`: the ids of named agents' sessions, and `agent_names`: `{"<session id>": "<agent name>"}` for the same sessions, which `session.remove` hides instead of stopping, so a paired phone, which has no `agent.list`, can say so before closing one; `updates`, `prefs`: see "Updates and window preferences"; `build`: the running backend build's content id, the first 12 hex digits of its SHA-256 as `updates.backend` names a waiting one, so a restart can tell which build answers; `ended_sessions`: how many closed tabs `session.ended_list` has (absent from older backends and from paired devices' hello); `blocked_open_count`: how much blocked work is open, absent in the same cases (see "Blocked work"); `pid`: the backend's own, so a CLI that can't see its process (a sandboxed command in its own PID namespace) can still tell that the discovery file names this backend; `openrouter`: see "OpenRouter", never the key itself) |
 | `workspace.add` | `{path, name?}` | `Workspace` (path may start with `~`). Idempotent: an existing, non-removed workspace with the same canonical path is returned as is. |
 | `workspace.remove` | `{id}` | `{}` (archives its channels, kills their sessions, keeps worktrees) |
 | `channel.create` | `CreateChannel` (src/hub.rs): `{workspace_id, name? , worktree? = false, base?, agent?, prompt?, extra_args?: string[], permissions?: Permissions, window_id?, cols? = 120, rows? = 32, from_session?, account_profile?}` | `Channel` (plus sessions arrive via `session_upserted`). No `name` (or blank) = auto-named (see Windows, tabs and naming). `extra_args` (alias `args`) go to the first agent's CLI after the permission flags, as `session.spawn`'s `extra_args` do, and are kept for that session's restarts; they need `agent` (else an error). `window_id` must name an existing window (else an error); without it, see "Where new channels go". `cols`/`rows` size the first agent's terminal. `from_session` (`muster new` passes `$MUSTER_SESSION_ID`): the first session starts with that session's provenance one hop on (docs/MCP.md "Agents"), and a Claude agent is refused while it is on a non-human chain. `permissions` uses [Muster's channel permission defaults](#channel-permissions) when omitted. The first session is shown in the channel's window. |
@@ -755,6 +755,31 @@ phone doesn't show the tab).
 
 Every change (posted, read, merged, refused, stale, withdrawn, a message to the poster moving on)
 emits `pr_upserted` with the card as `pr.get` returns it. Posting and withdrawing are MCP tools only.
+
+## Blocked work
+
+What guards, card-writer and Muster's own limits stopped (`src/blocked.rs`; what is kept, what settles
+it and what opens the card in Needs you is in docs/MCP.md, "Blocked work"; the window's side is
+docs/UI.md, "Blocked log"). An item is open until its agent gets through (`resolved_at`) or the human
+puts it aside (`dismissed_at`). Times are Unix milliseconds. Desktop client token only: devices have no
+`blocked.*` methods, no `blocked_open_count` in their `hello` and get no `blocked_changed` events.
+
+| Method | Params | Result |
+|---|---|---|
+| `blocked.list` | `{kind?, open_only?, limit?}` | `{events, open_count}`: the items, newest first. `kind` is `guard_denied`, `card_bounced` or `mcp_refused`, `open_only` defaults to false, and `limit` to 200 (1 to 500; other numbers count as the nearest). `open_count` is every open item of every kind, whatever the filter. |
+| `blocked.dismiss` | `{id}` or `{ids}` (1 to 500) | `{dismissed, open_count}`: puts these items aside. One that isn't open or doesn't exist is left alone and not counted in `dismissed`. The card about blocked work drops them in the same step, and is withdrawn when it has none left. **Only a click in Muster's window** (the WebSocket checks of `question.answer`: the UI's origin, a claimed window, no `from_session`, a program outside every session); refused from `/api/rpc`, the CLI, an agent's session, a device and any other WebSocket. |
+
+An event has `id`, `created_at`, `kind`, `agent_id`, `agent_name` (the named agent, else the session's
+label), `session_id`, `tool`, `target` (`Q7`, `acme/demo#12`, an agent or a session), `reason`, `source`,
+`repeats` (earlier equal refusals it stands for as well), `resolved_at`, `dismissed_at` and `details`:
+`dir` (the folder, for a line of a guard's log), `card` (how the refused card starts), `label` (the
+returned card's number where `target` names a pull request) and `hop` (`{origin, hop}` when the hop limit
+stopped it). Unknown values are null. `agent_id`, `agent_name` and `session_id` are all null when only the
+folder is known.
+
+`blocked_changed` with `{open_count}` follows every change: something was stopped, got through or was
+dismissed, also by closing the card. Counts arrive in the order they were true. The event has no rows, so
+an open list loads again.
 
 ## Schedules
 

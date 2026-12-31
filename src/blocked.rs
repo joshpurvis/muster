@@ -53,6 +53,9 @@ pub const GUARD_LOG: &str = "card-guard-jsonl";
 pub const PAIR_MS: i64 = 10 * 60_000;
 /// Two refusals within this time open the card.
 pub const WINDOW_MS: i64 = 24 * 3_600_000;
+/// The most rows one listing returns, and one dismissal names.
+pub const LIST_MAX: usize = 500;
+const LIST_DEFAULT: usize = 200;
 const DENIED_MIN: usize = 2;
 /// A caller that keeps trying at the hop limit is in the timelines again after this long without a
 /// try. The card counts every one.
@@ -75,6 +78,8 @@ pub enum Kind {
 }
 
 impl Kind {
+    pub const ALL: [Kind; 3] = [Kind::GuardDenied, Kind::CardBounced, Kind::McpRefused];
+
     pub fn as_str(self) -> &'static str {
         match self {
             Kind::GuardDenied => "guard_denied",
@@ -83,7 +88,7 @@ impl Kind {
         }
     }
     pub fn parse(s: &str) -> Option<Self> {
-        [Kind::GuardDenied, Kind::CardBounced, Kind::McpRefused].into_iter().find(|k| k.as_str() == s)
+        Self::ALL.into_iter().find(|k| k.as_str() == s)
     }
 }
 
@@ -141,7 +146,8 @@ impl Said {
     }
 }
 
-/// What a row keeps besides its columns. It never leaves this machine's database.
+/// What a row keeps besides its columns. It never leaves this machine, and the window gets only
+/// what it shows ([`Event::view`]).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Details {
@@ -240,6 +246,19 @@ impl Event {
         self.resolved_at.is_none() && self.dismissed_at.is_none()
     }
 
+    /// The row for the window (`blocked.list`). What only tells rows apart stays here: where the
+    /// guards ran, what each one said and the message a reply was for.
+    fn view(&self) -> Value {
+        let d = &self.details;
+        json!({
+            "id": self.id, "created_at": self.created_at, "kind": self.kind,
+            "agent_id": self.agent_id, "agent_name": self.agent_name, "session_id": self.session_id,
+            "tool": self.tool, "target": self.target, "reason": self.reason, "source": self.source,
+            "repeats": d.repeats, "resolved_at": self.resolved_at, "dismissed_at": self.dismissed_at,
+            "details": {"dir": d.dir, "card": d.card, "label": d.label, "hop": d.hop},
+        })
+    }
+
     /// Did the hop limit stop a message?
     pub(crate) fn hop_limit(&self) -> bool {
         self.kind == Kind::McpRefused && self.details.hop.is_some()
@@ -325,6 +344,13 @@ fn pr_target(repo: &str, number: impl std::fmt::Display) -> String {
 /// The ledger is a side record: a failure to keep it never fails the work it is about.
 fn keep<T>(what: &str, result: Result<T>) -> Option<T> {
     result.inspect_err(|e| tracing::warn!("{what}: {e:#}")).ok()
+}
+
+/// The ledger changed. The windows count its open rows on a badge, and an open Blocked log reads it
+/// again.
+pub(crate) fn changed(hub: &Hub) {
+    let tell = |open_count| hub.emit(crate::hub::ServerEvent::BlockedChanged { open_count });
+    keep("telling the windows about blocked work", hub.store().tell_open_blocked(tell));
 }
 
 /// Who a call was for, as the dispatch that checked it found them. A call's own arguments can name
@@ -443,13 +469,17 @@ fn ended(hub: &Hub, caller: SessionId, call: &Call, end: End) {
     }
 }
 
+fn record(hub: &Hub, what: &str, e: &New) {
+    if keep(what, hub.store().record_blocked(e)).is_some() { changed(hub) }
+}
+
 /// Guards refused a call of `tool` by session `caller`. `cwd`: where they ran. `said`: what each
 /// said.
 fn guard_denied(hub: &Hub, caller: SessionId, tool: &str, target: Option<&str>, cwd: Option<&str>, said: &[String], source: &'static str) {
     let mut e = New::at(now_ms(), Kind::GuardDenied, Actor::session(hub, caller), tool, target, &said.join("\n"), source);
     e.details.cwd = cwd.map(Into::into);
     e.details.said = Said::all(said);
-    keep("keeping a guard's refusal", hub.store().record_blocked(&e));
+    record(hub, "keeping a guard's refusal", &e);
 }
 
 /// The delivery of `done`, the reply to `m`, ended. `limit`: what stopped it. This stores that, and what
@@ -537,6 +567,7 @@ fn show(hub: &Hub, alert: &Alert, told: Vec<crate::model::Event>) {
     if alert.row.as_ref().is_some_and(|r| r.details.hop.is_some()) {
         keep("updating the blocked work card", refresh(hub, now_ms(), None));
     }
+    if alert.row.is_some() { changed(hub) }
 }
 
 /// What the timelines say when the hop limit stops `caller`'s `call`: in the caller's channel, in its
@@ -581,11 +612,13 @@ fn succeeded(hub: &Hub, caller: SessionId, tool: &str, target: Option<&str>, kin
     Ok(())
 }
 
-/// Something on the card may be settled: change the card now instead of at the next check. Only
-/// the check and the hop limit add to it, so an agent on its next try isn't on the card in between.
+/// `settled` rows are no longer open. Something on the card may be among them: change the card now
+/// instead of at the next check. Only the check and the hop limit add to it, so an agent on its next
+/// try isn't on the card in between.
 fn settle(hub: &Hub, settled: usize, now: i64) {
     if settled > 0 {
         keep("updating the blocked work card", refresh(hub, now, None));
+        changed(hub);
     }
 }
 
@@ -616,7 +649,7 @@ impl<'a> Posted<'a> {
 pub fn card_bounced(hub: &Hub, card: Posted, reason: &str, now: i64) {
     let mut e = New::at(now, Kind::CardBounced, Actor::of(hub, card.who), card.tool, Some(&card.target), reason, "card-writer");
     e.details.label = card.label;
-    keep("keeping a returned card", hub.store().record_blocked(&e));
+    record(hub, "keeping a returned card", &e);
 }
 
 /// `card` reached the human. That settles every card of its kind that came back to its poster.
@@ -675,6 +708,31 @@ pub fn carry_over(hub: &Hub, agent_id: i64, dir: &std::path::Path) {
     for tool in keep("reading what an agent was refused", hub.store().denied_tools(agent_id)).into_iter().flatten() {
         crate::guards::report::mark(dir, &tool);
     }
+}
+
+// ----- the window's Blocked log -----
+
+/// Why `blocked.dismiss` was refused from anything but a click in Muster's window.
+pub const DISMISS_BY_CLICK: &str = "only a click in Muster's window dismisses blocked work: open the Blocked log at the top of Needs you there. \
+    An agent's own item closes once it gets through";
+
+/// `blocked.list`: the ledger, newest first. `open_count` counts every open row, whatever the filter.
+pub fn list(hub: &Hub, kind: Option<Kind>, open_only: bool, limit: Option<usize>) -> Result<Value> {
+    let events = hub.store().blocked_events(kind, open_only, limit.unwrap_or(LIST_DEFAULT).clamp(1, LIST_MAX))?;
+    Ok(json!({"events": events.iter().map(Event::view).collect::<Vec<_>>(), "open_count": hub.store().open_blocked()?}))
+}
+
+/// `blocked.dismiss`, once its caller is known to be the human: put exactly these rows aside. One
+/// that isn't open stays as it is.
+pub async fn dismiss(hub: &Arc<Hub>, ids: Vec<i64>) -> Result<Value> {
+    anyhow::ensure!((1..=LIST_MAX).contains(&ids.len()), "name 1 to {LIST_MAX} items to dismiss");
+    let hub = hub.clone();
+    beside(move || {
+        let now = now_ms();
+        let dismissed = hub.store().dismiss_blocked(&ids, now)?;
+        settle(&hub, dismissed, now);
+        Ok(json!({"dismissed": dismissed, "open_count": hub.store().open_blocked()?}))
+    }).await.context("dismissing blocked work")?
 }
 
 // ----- the watchdog -----

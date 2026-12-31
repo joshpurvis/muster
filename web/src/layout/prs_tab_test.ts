@@ -77,6 +77,8 @@ Deno.test("Discuss uses the question channel and includes the reminder without a
     copy_blocks: [{ label: "Message for the agent", text: "Please check Q538." }], created_at: 1, updated_at: 1,
   });
   equal(reminder.who, "Muster");
+  const by = (source: string) => item({ ...reminder.action!, source }).who;
+  equal(["muster:watchdog", "app:beacon"].map(by), ["Muster", "app:beacon"]);
   equal(channelFor(reminder, [{ id: 7 } as Channel], new Map(), 2), 7);
   equal(channelFor(reminder, [], new Map(), 2), 2);
   equal(discussion(reminder).includes("Please check Q538."), true);

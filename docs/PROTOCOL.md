@@ -1666,8 +1666,9 @@ The guard inherits `MUSTER_SESSION_ID` and, in a spawned session,
 `MUSTER_PARENT_SESSION_ID`. Its `transcript_path` names a
 private temporary JSONL file in the session directory. It contains the last explicit user
 request, assistant text, tool calls with their arguments, and tool results from that turn.
-Each row has a `timestamp` (ISO 8601, UTC): the step's `created_at`. A step without one has the
-last time before it in the turn, else the turn's first, else the current time.
+Each row has a `timestamp` (RFC 3339, UTC): the step's `created_at`, else its `timestamp`, else
+(for a full transcript) the compact step's. A step without a valid one has the last time before
+it in the turn, else the turn's first, else the current time.
 Muster reads up to 16 MiB from the end of the CLI transcript and uses the matching full
 transcript when agy marks fields as truncated. The temporary copy is removed after the hooks run.
 
@@ -1734,9 +1735,9 @@ and exit 0.
   of this turn's rollout. It includes messages, shell commands, MCP calls with text
   results or errors, and file changes with one tool and outcome per path (including
   failed attempts and both sides of moves). Each row has the `timestamp` of its rollout
-  event (ISO 8601, UTC). An event without one, and a final message the rollout doesn't
-  have, get the last time before them in the turn, else the turn's first, else the
-  current time. When the rollout is unavailable, the
+  event (RFC 3339, UTC). An event without a valid one, and a final message the rollout
+  doesn't have, get the last time before them on any rollout row that names this turn,
+  else the turn's first, else the current time. When the rollout is unavailable, the
   guard still sees the final message. The file is
   removed after the checks. Exit 2 or `decision: "block"` produces
   `{"decision":"block","reason":"…"}` and Codex continues. The scripts run again

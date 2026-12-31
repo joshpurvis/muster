@@ -220,6 +220,19 @@ fn compact_transcript_decodes_arguments_and_recovers_truncated_fields() {
     output.clear();
     stop::transcript(&path, &mut output).unwrap();
     assert_eq!(output, expected);
+    // A step the full log doesn't date has the compact one's time. The full log's own time wins.
+    let mut undated: Vec<Value> = serde_json::Deserializer::from_str(original)
+        .into_iter().collect::<Result<_, _>>().unwrap();
+    undated[2]["created_at"] = json!("");
+    undated[4].as_object_mut().unwrap().remove("created_at");
+    undated[7]["created_at"] = json!("bogus");
+    std::fs::write(&full, undated.iter().map(|s| format!("{s}\n")).collect::<String>()).unwrap();
+    rows[4]["timestamp"] = rows[4]["created_at"].take();
+    rows[5]["created_at"] = json!("2026-11-01T09:00:00Z");
+    write(&rows);
+    output.clear();
+    stop::transcript(&path, &mut output).unwrap();
+    assert_eq!(output, expected);
     rows.last_mut().unwrap()["step_index"] = json!(20);
     write(&rows);
     assert!(stop::transcript(&path, &mut Vec::new()).is_err());
@@ -253,8 +266,13 @@ fn stop_rows_keep_the_times_of_the_steps() {
     assert_eq!(times(&|steps| steps[3]["timestamp"] = json!("2026-11-01T09:00:00Z")), at([0, 1, 2, 3, 5]));
     // A step without a time has the last one seen, a skipped system step's too. Whatever else is
     // there never hides the turn from the guards.
-    for none in [Value::Null, json!(""), json!("soon"), json!(7), json!({"seconds": 7})] {
+    for none in [Value::Null, json!(""), json!("bogus"), json!("0001-01-01T00:00:00Z"), json!(7), json!({"seconds": 7})] {
         assert_eq!(times(&|steps| for i in [4, 7] { steps[i]["created_at"] = none.clone(); }), at([0, 1, 1, 3, 4]), "{none}");
+        // Its own `timestamp` comes before any other step's time, on the first step and later ones.
+        assert_eq!(times(&|steps| for i in [2, 4, 7] {
+            steps[i]["timestamp"] = steps[i]["created_at"].take();
+            steps[i]["created_at"] = none.clone();
+        }), at([0, 1, 2, 3, 5]), "{none}");
         // The turn's own first time, never the turn before's.
         assert_eq!(times(&|steps| steps[2]["created_at"] = none.clone()), at([1, 1, 2, 3, 5]), "{none}");
     }

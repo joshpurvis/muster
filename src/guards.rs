@@ -440,25 +440,28 @@ pub fn transcript_tail(path: &Path) -> anyhow::Result<Vec<u8>> {
 pub struct RowTime(String);
 
 impl RowTime {
-    /// `times`: what the turn's rows say, in order.
-    pub fn new<'a>(times: impl IntoIterator<Item = &'a Value>) -> Self {
+    /// `times`: each row's own ([`utc`]), in order.
+    pub fn new(times: impl IntoIterator<Item = Option<String>>) -> Self {
         // Milliseconds, as in Claude Code's own transcripts.
-        Self(times.into_iter().find_map(utc).unwrap_or_else(|| format!("{:.3}", jiff::Timestamp::now())))
+        Self(times.into_iter().flatten().next().unwrap_or_else(|| format!("{:.3}", jiff::Timestamp::now())))
     }
 
-    /// Move on to the next row, which says it is from `time`.
-    pub fn see(&mut self, time: &Value) {
-        if let Some(time) = utc(time) {
+    /// Move on to the next row, with its own time.
+    pub fn see(&mut self, time: Option<String>) {
+        if let Some(time) = time {
             self.0 = time;
         }
     }
 }
 
-/// An RFC 3339 time in UTC, as written when it already is. None for anything that isn't a time.
-fn utc(time: &Value) -> Option<String> {
+/// The time a CLI wrote, as RFC 3339 in UTC with as many decimals. Printed again, never copied:
+/// jiff reads more forms than guards do (a leap second's `:60`, which it takes as `:59`). None for
+/// anything that isn't a time, or is only a zero date.
+pub fn utc(time: &Value) -> Option<String> {
     let text = time.as_str()?;
-    let at: jiff::Timestamp = text.parse().ok()?;
-    Some(if text.ends_with('Z') { text.into() } else { at.to_string() })
+    let at = text.parse::<jiff::Timestamp>().ok().filter(|at| *at > jiff::Timestamp::UNIX_EPOCH)?;
+    let decimals = text.split_once(['.', ',']).map_or(0, |(_, rest)| rest.bytes().take_while(u8::is_ascii_digit).count());
+    Some(format!("{at:.decimals$}"))
 }
 
 pub fn message(out: &mut impl Write, role: &str, at: &RowTime, blocks: Vec<Value>) -> anyhow::Result<()> {

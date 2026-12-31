@@ -1,6 +1,6 @@
 //! Adapt agy 1.5.13's current turn and the replies of Claude Code Stop hooks.
 use super::claude_call;
-use crate::guards::{Config, Decision, GuardMode, RowTime, message, run_guards, stop_answer, transcript_tail};
+use crate::guards::{Config, Decision, GuardMode, RowTime, message, run_guards, stop_answer, transcript_tail, utc};
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -27,8 +27,8 @@ struct Step {
 }
 
 impl Step {
-    fn time(&self) -> &Value {
-        if self.created_at.is_string() { &self.created_at } else { &self.timestamp }
+    fn time(&self) -> Option<String> {
+        utc(&self.created_at).or_else(|| utc(&self.timestamp))
     }
 }
 
@@ -119,13 +119,18 @@ pub(super) fn transcript(path: &Path, out: &mut impl Write) -> Result<bool> {
     let mut turn = current_turn(path)?;
     let mut compact = !path.ends_with("transcript_full.jsonl");
     if compact && turn.iter().any(|s| !s.truncated_fields.is_empty()) {
-        let full = current_turn(&path.with_file_name("transcript_full.jsonl"))?;
+        let mut full = current_turn(&path.with_file_name("transcript_full.jsonl"))?;
         ensure!(
             turn.iter()
                 .map(|s| s.step_index)
                 .eq(full.iter().map(|s| s.step_index)),
             "full transcript has a different turn"
         );
+        for (step, short) in full.iter_mut().zip(&turn) {
+            if step.time().is_none() {
+                step.created_at = json!(short.time());
+            }
+        }
         turn = full;
         compact = false;
     }

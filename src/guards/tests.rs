@@ -156,15 +156,64 @@ fn every_transcript_row_has_a_utc_time() {
         (json!(1_798_653_410), "2026-12-30T17:56:51.120Z"),
         (json!("2026-12-30T19:56:53+02:00"), "2026-12-30T17:56:53Z"),
     ] {
-        at.see(&says);
+        at.see(utc(&says));
         assert_eq!(row(&at), has, "{says}");
     }
     // Before the first time a turn gives, that one: never later than the rows after it.
     let times = [Value::Null, json!("2026-12-30T17:56:50Z"), json!("2026-12-30T17:56:59Z")];
-    assert_eq!(row(&RowTime::new(&times)), "2026-12-30T17:56:50Z");
+    assert_eq!(row(&RowTime::new(times.iter().map(utc))), "2026-12-30T17:56:50Z");
     let before = jiff::Timestamp::now().as_millisecond();
-    let now = row(&RowTime::new(&[Value::Null]));
+    let now = row(&RowTime::new([None]));
     assert!(now.len() == "2026-12-30T17:56:50.123Z".len() && now.ends_with('Z'), "{now}");
     let now = now.parse::<jiff::Timestamp>().unwrap().as_millisecond();
     assert!((before..=jiff::Timestamp::now().as_millisecond()).contains(&now));
+}
+
+#[test]
+fn row_times_are_ones_every_guard_can_read() {
+    let read = |text: &str| utc(&json!(text));
+    for same in ["2026-12-30T17:56:50Z", "2026-12-30T17:56:59.000Z", "2026-12-30T17:56:50.120Z", "2026-12-30T17:56:50.123456789Z"] {
+        assert_eq!(read(same).as_deref(), Some(same));
+    }
+    // Python's datetime takes no second 60, in UTC or with an offset.
+    for (leap, as_read) in [
+        ("2026-12-31T23:59:60Z", "2026-12-31T23:59:59Z"),
+        ("2026-12-31T23:59:60+00:00", "2026-12-31T23:59:59Z"),
+        ("2026-12-31T23:59:60.250Z", "2026-12-31T23:59:59.250Z"),
+        ("2026-12-31T23:59:60.250+00:00", "2026-12-31T23:59:59.250Z"),
+        ("20261231T235960Z", "2026-12-31T23:59:59Z"),
+    ] {
+        assert_eq!(read(leap).as_deref(), Some(as_read), "{leap}");
+    }
+    assert_eq!(read("2026-12-30t17:56:50z").as_deref(), Some("2026-12-30T17:56:50Z"));
+    assert_eq!(read("2026-12-30T19:56:50.5+02:00").as_deref(), Some("2026-12-30T17:56:50.5Z"));
+    for none in ["2026-12-30T17:56:61Z", "2026-12-30T17:60:00Z", "2026-02-30T17:56:50Z", "2026-12-30", "0001-01-01T00:00:00Z", "1970-01-01T00:00:00Z"] {
+        assert_eq!(read(none), None, "{none}");
+    }
+}
+
+/// The backend's own card checks, in a backend that inherited nothing but a parent's id. The hooks
+/// of a spawned session do pass theirs on: tests/guard_reports.rs `guards_inherit_the_parent_session`.
+#[test]
+fn a_backends_card_guards_never_see_a_stale_parent() {
+    let Some(dir) = std::env::var_os("MUSTER_TEST_STALE_PARENT") else {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = dir.path().join("settings.json");
+        let command = "echo \"parent ${MUSTER_PARENT_SESSION_ID-none}\" >&2; exit 2";
+        std::fs::write(&settings, json!({"hooks": {"PreToolUse": [{"hooks": [{"command": command}]}]}}).to_string()).unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", std::thread::current().name().unwrap()])
+            .env_clear().env("PATH", "/usr/bin:/bin").env("HOME", dir.path())
+            .env("MUSTER_RUNTIME_DIR", dir.path().join("run")).env("MUSTER_DATA_DIR", dir.path().join("data"))
+            .env("MUSTER_TEST_STALE_PARENT", dir.path()).env("MUSTER_ANTIGRAVITY_GUARDS", settings)
+            .env("MUSTER_PARENT_SESSION_ID", "99")
+            .output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        return;
+    };
+    let said = || mcp_card_problems(crate::model::SessionKind::Codex, Path::new(&dir), "post_card", &json!({"title": "Sample card"}));
+    assert_eq!(said(), ["parent 99"], "the guard reads what this process has");
+    // What the backend does first at its start.
+    crate::account_profiles::take_inherited_env();
+    assert_eq!(said(), ["parent none"]);
 }

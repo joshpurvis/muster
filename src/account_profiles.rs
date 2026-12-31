@@ -178,19 +178,21 @@ pub fn apply_default(env: &mut BTreeMap<String, String>) {
 /// `start_process`). A backend started from inside a session (`muster reload` or `muster` typed
 /// in a tab) would otherwise keep them and hand them to every later session and command.
 const SESSION_VARS: &[&str] = &[
-    "MUSTER", "MUSTER_SESSION_ID", "MUSTER_PARENT_SESSION_ID", "MUSTER_CHANNEL_ID", "MUSTER_URL", "MUSTER_TOKEN",
-    "MUSTER_HOOK_DB", "MUSTER_RUN", "MUSTER_BIN", "MUSTER_PORT_BASE",
+    "MUSTER", "MUSTER_SESSION_ID", "MUSTER_CHANNEL_ID", "MUSTER_URL", "MUSTER_TOKEN", "MUSTER_HOOK_DB",
+    "MUSTER_RUN", "MUSTER_BIN", "MUSTER_PORT_BASE",
 ];
 
 /// The variables the backend drops from the environment it was started with: always
-/// `CLAUDE_CONFIG_DIR` (Default never follows whoever started the backend), and when it was
-/// started from inside a Muster session, that session's own variables ([`SESSION_VARS`], and
-/// `PORT` when it is the session's port). `CODEX_HOME` and the other tools' variables stay:
-/// Muster never sets them per session, so they are the human's own setup.
+/// `CLAUDE_CONFIG_DIR` (Default never follows whoever started the backend) and
+/// `MUSTER_PARENT_SESSION_ID` (the backend has no parent, and its card guards inherit the variable:
+/// src/guards.rs), and when it was started from inside a Muster session, that session's own
+/// variables ([`SESSION_VARS`], and `PORT` when it is the session's port). `CODEX_HOME` and the
+/// other tools' variables stay: Muster never sets them per session, so they are the human's own
+/// setup.
 pub fn inherited_removals<'a>(vars: impl Iterator<Item = (&'a str, &'a str)> + Clone) -> Vec<String> {
     let in_session = vars.clone().any(|(k, v)| matches!(k, "MUSTER_SESSION_ID" | "MUSTER_TOKEN") && !v.is_empty());
     let port_base = vars.clone().find(|(k, _)| *k == "MUSTER_PORT_BASE").map(|(_, v)| v);
-    vars.filter(|(k, v)| *k == "CLAUDE_CONFIG_DIR"
+    vars.filter(|(k, v)| matches!(*k, "CLAUDE_CONFIG_DIR" | "MUSTER_PARENT_SESSION_ID")
             || in_session && (SESSION_VARS.contains(k) || *k == "PORT" && port_base == Some(*v)))
         .map(|(k, _)| k.to_string())
         .collect()
@@ -461,6 +463,11 @@ mod tests {
         assert_eq!(removed(&[("MUSTER_SESSION_ID", "3"), ("PORT", "8080"), ("MUSTER_PORT_BASE", "20000")]),
             ["MUSTER_PORT_BASE", "MUSTER_SESSION_ID"]);
         assert!(removed(&[("HOME", "/h"), ("PATH", "/bin")]).is_empty());
+        // A parent's id goes even when nothing else says a session started this backend.
+        assert_eq!(removed(&[("MUSTER_PARENT_SESSION_ID", "718"), ("MUSTER_PORT", "7433"), ("PORT", "3000"), ("HOME", "/h")]),
+            ["MUSTER_PARENT_SESSION_ID"]);
+        assert_eq!(removed(&[("MUSTER_PARENT_SESSION_ID", "718"), ("MUSTER_SESSION_ID", ""), ("MUSTER_TOKEN", "")]),
+            ["MUSTER_PARENT_SESSION_ID"]);
         // A Default launch never keeps one either.
         let mut env = BTreeMap::from([("CLAUDE_CONFIG_DIR".into(), "/p".into()), ("HOME".into(), "/h".into())]);
         apply_default(&mut env);

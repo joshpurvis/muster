@@ -311,13 +311,12 @@ Default is Claude Code's default folder, `~/.claude` (`$HOME/.claude` with `CLAU
 unset), whoever started or reloaded Muster:
 
 - The backend drops `CLAUDE_CONFIG_DIR` from its own environment when it starts, whatever started
-  it (`muster`, `muster reload`, the window's restart, a command that autostarts it). A backend
-  started from inside a Muster tab (`muster reload` typed in an agent's session) also drops that
-  tab's own variables (`MUSTER_SESSION_ID`, `MUSTER_PARENT_SESSION_ID`, `MUSTER_TOKEN`,
-  `MUSTER_URL`, `MUSTER_CHANNEL_ID`, `MUSTER_HOOK_DB`, `MUSTER_RUN`, `MUSTER_BIN`,
+  it (`muster`, `muster reload`, the window's restart, a command that autostarts it). It always
+  drops `MUSTER_PARENT_SESSION_ID` too. A backend started from inside a Muster tab (`muster reload`
+  typed in an agent's session) also drops that tab's own variables (`MUSTER_SESSION_ID`,
+  `MUSTER_TOKEN`, `MUSTER_URL`, `MUSTER_CHANNEL_ID`, `MUSTER_HOOK_DB`, `MUSTER_RUN`, `MUSTER_BIN`,
   `MUSTER_PORT_BASE`, `MUSTER`, and `PORT` when it is the tab's port). `CODEX_HOME` and other
-  tools' variables stay: Muster never sets them per
-  session. The OpenRouter key keeps its own rule (see OPENROUTER.md). Default launches remove
+  tools' variables stay: Muster never sets them per session. The OpenRouter key keeps its own rule (see OPENROUTER.md). Default launches remove
   `CLAUDE_CONFIG_DIR` as well. Before 27 Nov 2026 Default inherited the variable, so a reload
   typed in a tab on another profile moved every later Default launch to that profile's folder,
   and the next restart from a plain terminal moved them back, losing their conversations.

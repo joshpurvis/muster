@@ -1,6 +1,6 @@
 //! Claude Stop guards inspect message.content, not Codex rollout rows. The
 //! item_completed events also cover tools invoked inside functions.exec.
-use super::super::{RowTime, message, transcript_tail};
+use super::super::{RowTime, message, transcript_tail, utc};
 use anyhow::Result;
 use serde_json::{Value, json};
 use std::io::{BufWriter, Write};
@@ -15,22 +15,23 @@ pub(super) fn prepare(dir: &Path, payload: &mut Value) -> Result<NamedTempFile> 
     let mut last = None;
     let mut at = RowTime::new([]);
     if let Some(path) = payload["transcript_path"].as_str()
-        && let Some(turn) = payload["turn_id"].as_str()
+        && let Some(turn) = payload["turn_id"].as_str().filter(|turn| !turn.is_empty())
         && let Ok(tail) = transcript_tail(Path::new(path))
     {
-        let rows: Vec<Value> = tail
+        // Every row of the turn has a time to go by. Only completed items have content (else null).
+        let rows: Vec<(Option<String>, Value)> = tail
             .split(|&b| b == b'\n')
-            .filter(|line| line.windows(b"item_completed".len()).any(|w| w == b"item_completed"))
+            .filter(|line| line.windows(turn.len()).any(|w| w == turn.as_bytes()))
             .filter_map(|line| serde_json::from_slice::<Value>(line).ok())
-            .filter(|row| {
-                let p = &row["payload"];
-                row["type"] == "event_msg" && p["type"] == "item_completed" && p["turn_id"] == turn
+            .filter(|row| in_turn(&row["payload"], turn))
+            .map(|mut row| {
+                let completed = row["type"] == "event_msg" && row["payload"]["type"] == "item_completed";
+                (utc(&row["timestamp"]), if completed { row["payload"]["item"].take() } else { Value::Null })
             })
             .collect();
-        at = RowTime::new(rows.iter().map(|row| &row["timestamp"]));
-        for row in &rows {
-            at.see(&row["timestamp"]);
-            let item = &row["payload"]["item"];
+        at = RowTime::new(rows.iter().map(|(time, _)| time.clone()));
+        for (time, item) in rows {
+            at.see(time);
             let id = item["id"].as_str().unwrap_or_default();
             let failed = matches!(item["status"].as_str(), Some("failed" | "declined" | "cancelled"));
             match item["type"].as_str() {
@@ -100,6 +101,11 @@ pub(super) fn prepare(dir: &Path, payload: &mut Value) -> Result<NamedTempFile> 
     drop(out);
     payload["transcript_path"] = json!(file.path());
     Ok(file)
+}
+
+/// Does a rollout row say it is `turn`'s? Response items say so in their metadata.
+fn in_turn(payload: &Value, turn: &str) -> bool {
+    payload["turn_id"] == turn || payload["internal_chat_message_metadata_passthrough"]["turn_id"] == turn
 }
 
 fn text(value: &Value) -> String {

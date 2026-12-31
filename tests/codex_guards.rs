@@ -103,7 +103,13 @@ print(json.dumps({"decision": "block", "reason": f"{len(rows)} {rows[0]['timesta
     let mut stop: Value =
         serde_json::from_str(include_str!("../src/fixtures/codex_0.180.0/hooks.jsonl").lines().nth(3).unwrap()).unwrap();
     let rollout = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/fixtures/codex_0.180.0/turn.jsonl");
-    for (path, reason) in [(json!(rollout), "6 2026-12-29T18:10:50.738Z"), (Value::Null, "1 now")] {
+    let leap = root.join("leap.jsonl");
+    fs::write(&leap, fs::read_to_string(&rollout).unwrap().replace(":50.", ":60.")).unwrap();
+    for (path, reason) in [
+        (json!(rollout), "6 2026-12-29T18:10:50.738Z"),
+        (json!(leap), "6 2026-12-29T18:10:59.738Z"),
+        (Value::Null, "1 now"),
+    ] {
         stop["transcript_path"] = path;
         let answer: Value = serde_json::from_slice(&hook(root, "Stop", &stop, false)).unwrap();
         assert_eq!(answer, json!({"decision":"block","reason":reason}));

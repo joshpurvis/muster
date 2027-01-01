@@ -20,6 +20,8 @@ export function completionLabel(label: string | undefined, resume: boolean) {
   return resume ? `${label ?? "Mark done"} & resume schedule` : label ?? "Mark as done";
 }
 
+/** Cards Muster posts itself (src/cards.rs `FOLLOW_THROUGH` and `WATCHDOG`). */
+const MUSTERS_OWN = new Set(["muster:follow_through", "muster:watchdog"]);
 export function item(data: Item["data"]): Item {
   if ("asker" in data) {
     return {
@@ -59,7 +61,7 @@ export function item(data: Item["data"]): Item {
     title: data.title,
     summary: data.summary,
     project: data.project,
-    who: data.source === "muster:follow_through" ? "Muster" : data.poster?.label || data.source,
+    who: MUSTERS_OWN.has(data.source) ? "Muster" : data.poster?.label || data.source,
   };
 }
 /** The cards by tab, without those card-writer still has: the human sees none of their words. */

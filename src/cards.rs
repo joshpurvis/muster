@@ -1475,7 +1475,11 @@ pub fn human(hub: &Arc<Hub>, method: &str, args: Value) -> Result<Value> {
             }
             if c.source == WATCHDOG && c.status != "open" {
                 match c.fields.external_id.as_deref() {
-                    Some(WATCHDOG_KEY) => return Ok(hub.store().dismiss_watchdog_card(c)?.publish(hub)),
+                    Some(WATCHDOG_KEY) => {
+                        let shown = hub.store().dismiss_watchdog_card(c)?.publish(hub);
+                        crate::blocked::changed(hub);
+                        return Ok(shown);
+                    }
                     Some(UNLISTED_KEY) => return Ok(hub.store().dismiss_unlisted_card(c)?.publish(hub)),
                     // One that only a newer backend knows just closes.
                     _ => {}

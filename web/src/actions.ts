@@ -98,6 +98,7 @@ import { refreshPrs, seenPr } from "./prs.ts";
 import { dropCardDrafts } from "./card_drafts.ts";
 import { railSettings, type Rail } from "./layout/channels.ts";
 import { allItems, railProject, railType, sleeping } from "./cards.ts";
+import { blocked } from "./blocked.ts";
 import { type Item, channelFor, discussion } from "./cards_model.ts";
 import { flushAllDrafts, flushDraft, knowNote, notes, persistAllDrafts, unsavedNotes } from "./notes.ts";
 import { approvalParams, type HelloResult, type Note } from "./types.ts";
@@ -565,6 +566,12 @@ export function openNotesList() {
 /** "Archived sessions": every closed tab, newest first. */
 export function openEndedSessions() {
   overlay.value = { kind: "ended_sessions" };
+}
+
+/** "Blocked log": what was stopped and is still open, newest first. */
+export function openBlockedLog() {
+  blocked.open();
+  overlay.value = { kind: "blocked" };
 }
 
 /** Delete note `id` for good, after the app's confirm. */

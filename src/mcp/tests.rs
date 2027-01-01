@@ -557,6 +557,8 @@ async fn mcp_card_guards() {
             let (text, error) = call_as(&st, "tok", name, args.clone()).await;
             assert!(error && text.contains("Check the wording"), "{name}: {text}");
             kept(before, name, &text);
+            // The windows hear that something was stopped, and of no card.
+            assert!(matches!(events.try_recv(), Ok(ServerEvent::BlockedChanged { .. })));
             assert!(matches!(events.try_recv(), Err(broadcast::error::TryRecvError::Empty)));
             let hook: Value = serde_json::from_slice(&fs::read(&seen).unwrap()).unwrap();
             assert_eq!(hook["tool_name"], format!("mcp__muster__{name}"));

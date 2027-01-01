@@ -66,9 +66,10 @@ fn done(hub: &Hub, sid: SessionId, tool: &str) {
 fn rows(hub: &Hub) -> Vec<(String, String, bool)> {
     events(hub).into_iter().map(|e| (e.tool.clone(), e.source.clone(), e.open())).collect()
 }
+/// The ledger in the order it was stored.
 fn events(hub: &Hub) -> Vec<Event> {
     let mut all = hub.store().blocked_events(None, false, 500).unwrap();
-    all.reverse();
+    all.sort_by_key(|e| e.id);
     all
 }
 fn check(hub: &Hub, now: i64) {
@@ -1419,4 +1420,156 @@ fn the_ledger_never_reads_the_owners_log_in_tests() {
     // Unless a test names one (src/mcp/tests.rs does, in a process of its own).
     assert!(std::env::var_os("MUSTER_CARD_GUARD_LOG").is_none_or(|v| v == "off") && log::path().is_none());
     assert!(!Path::new(LogMark::KEY).exists());
+}
+
+// ----- the window's Blocked log -----
+
+/// The open counts told to the windows since the last look.
+fn counts(rx: &mut tokio::sync::broadcast::Receiver<crate::hub::ServerEvent>) -> Vec<usize> {
+    std::iter::from_fn(|| rx.try_recv().ok())
+        .filter_map(|e| if let crate::hub::ServerEvent::BlockedChanged { open_count } = e { Some(open_count) } else { None }).collect()
+}
+
+#[tokio::test]
+async fn the_windows_hear_of_every_way_the_ledger_changes() {
+    let (hub, log) = (hub(), Log::new());
+    let mut rx = hub.subscribe();
+    // A guard, a messaging limit that opens no card, the hop limit and card-writer.
+    deny(&hub, 1, "post_pr", "Name the tests.");
+    assert_eq!(counts(&mut rx), [1]);
+    called(&hub, 2, "send_message", Some(Receiver::Session(1)), End::Refused { why: "The daily cap is reached.".into(), limit: None });
+    assert_eq!(counts(&mut rx), [2]);
+    called(&hub, 2, "spawn_session", CODEX, End::refused(&guard::check_hop(Origin::Human, 25, None).unwrap_err()));
+    assert_eq!(counts(&mut rx), [3]);
+    let who = relay::who(&hub, 2).unwrap();
+    let returned = || Posted { who: &who, tool: "post_question", target: "Q7".into(), label: None };
+    card_bounced(&hub, returned(), "MISSING: How many?", now_ms());
+    assert_eq!(counts(&mut rx), [4]);
+    // The guard log, once for what it adds. A check that finds nothing new says nothing.
+    log.add(line(now_ms(), "post_card", BAKERY, "Say who it is for.") + &line(now_ms(), "post_card", BAKERY, "Give a deadline."));
+    assert_eq!((log.read(&hub), counts(&mut rx)), (2, vec![6]));
+    assert_eq!((log.read(&hub), counts(&mut rx)), (0, vec![]));
+    // Getting through settles them. A success with nothing to settle says nothing.
+    done(&hub, 1, "post_pr");
+    assert_eq!(counts(&mut rx), [5]);
+    done(&hub, 1, "post_pr");
+    assert_eq!(counts(&mut rx), Vec::<usize>::new());
+    card_landed(&hub, returned());
+    assert_eq!(counts(&mut rx), [4]);
+    called(&hub, 2, "spawn_session", CODEX, End::Done);
+    assert_eq!(counts(&mut rx), [3]);
+    // A reply the hop limit stopped is stored with its message.
+    let baker = named(&hub, 2, "baker", SessionKind::Claude);
+    let m = asked(&hub, baker, ("session:1", 1), Origin::Human, 24);
+    hub.store().set_agent_answer(m.id, &past_the_limit(AnswerStatus::Delivering)).unwrap();
+    let no = Answer { note: Some("too deep".into()), ..past_the_limit(AnswerStatus::Refused) };
+    counts(&mut rx);
+    assert!(reply_ended(&hub, &m, &no, Some(Limit::Hop(Hop { origin: Origin::Human, hop: 25 }))).await.unwrap());
+    assert_eq!(counts(&mut rx), [4]);
+    // Closing the card puts aside what it covers: the reply.
+    assert_eq!(open_card(&hub).unwrap()["covered_events"].as_array().unwrap().len(), 1);
+    human(&hub, "card.complete", json!({}));
+    assert_eq!(counts(&mut rx), [3]);
+}
+
+#[tokio::test]
+async fn dismissing_from_the_log_keeps_the_card_in_step() {
+    let hub = hub();
+    for _ in 0..2 { deny(&hub, 1, "post_pr", "Name the tests."); }
+    deny(&hub, 2, "Bash", "Not in this folder.");
+    check(&hub, now_ms());
+    assert_eq!(open_card(&hub).unwrap()["covered_events"], json!([1, 2]));
+    let mut rx = hub.subscribe();
+    // One of the two: the card stays, about the other.
+    assert_eq!(dismiss(&hub, vec![1]).await.unwrap(), json!({"dismissed": 1, "open_count": 2}));
+    let left = open_card(&hub).unwrap();
+    assert_eq!((&left["covered_events"], &left["title"]), (&json!([2]), &json!("Blocked work · 1 item stopped")));
+    // Both changes reach the windows.
+    let seen: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).map(|e| json!(e)).collect();
+    assert_eq!(seen.iter().map(|e| e["event"].as_str().unwrap()).collect::<Vec<_>>(), ["card_upserted", "blocked_changed"]);
+    assert_eq!((&seen[0]["data"]["covered_events"], &seen[1]["data"]), (&json!([2]), &json!({"open_count": 2})));
+    // The last one on the card withdraws it. What isn't open, or was never there, doesn't count.
+    assert_eq!(dismiss(&hub, vec![1, 2, 999]).await.unwrap(), json!({"dismissed": 1, "open_count": 1}));
+    assert_eq!((card(&hub).unwrap()["status"].as_str(), counts(&mut rx)), (Some("withdrawn"), vec![1]));
+    assert_eq!(dismiss(&hub, vec![1, 2, 999]).await.unwrap(), json!({"dismissed": 0, "open_count": 1}));
+    assert_eq!(counts(&mut rx), Vec::<usize>::new());
+    // The next check doesn't bring them back.
+    check(&hub, now_ms());
+    assert_eq!(open_card(&hub), None);
+    // Nothing, and more than one listing shows, are refused whole.
+    for ids in [vec![], vec![3; LIST_MAX + 1]] {
+        assert!(dismiss(&hub, ids).await.unwrap_err().to_string().contains("1 to 500"));
+    }
+    assert!(events(&hub).iter().any(|e| e.id == 3 && e.open()));
+}
+
+/// Changes at the same moment: whoever's count is told last, it is the one that is true at the end.
+#[test]
+fn the_last_count_told_is_the_newest() {
+    let hub = hub();
+    let mut rx = hub.subscribe();
+    std::thread::scope(|s| {
+        for t in 0..4 {
+            let hub = &hub;
+            s.spawn(move || for i in 0..10 { deny(hub, 1, &format!("tool_{t}_{i}"), "Not now.") });
+        }
+    });
+    let all = counts(&mut rx);
+    assert_eq!((all.len(), all.last()), (40, Some(&40)));
+    assert!(all.is_sorted(), "{all:?}");
+}
+
+/// A full disk or a damaged table while the card is saved.
+#[tokio::test]
+async fn a_dismissal_whose_card_cant_be_saved_changes_nothing_and_can_be_tried_again() {
+    let hub = hub();
+    for _ in 0..2 { deny(&hub, 1, "post_pr", "Name the tests."); }
+    check(&hub, now_ms());
+    let before = open_card(&hub).unwrap();
+    let mut rx = hub.subscribe();
+    hub.store().blocked_sql_for_test("CREATE TRIGGER full BEFORE UPDATE ON cards BEGIN SELECT RAISE(ABORT, 'the disk is full'); END;");
+    let why = format!("{:#}", dismiss(&hub, vec![1, 2]).await.unwrap_err());
+    assert!(why.contains("the disk is full"), "{why}");
+    assert!(events(&hub).iter().all(Event::open), "the rows and the card change together");
+    assert_eq!((open_card(&hub).unwrap(), rx.try_recv().is_err()), (before, true), "nobody hears of it");
+    hub.store().blocked_sql_for_test("DROP TRIGGER full;");
+    assert_eq!(dismiss(&hub, vec![1, 2]).await.unwrap(), json!({"dismissed": 2, "open_count": 0}));
+    assert_eq!((card(&hub).unwrap()["status"].as_str(), counts(&mut rx)), (Some("withdrawn"), vec![0]));
+}
+
+/// An open log that also shows what is over must drop these, though the count stays.
+#[test]
+fn the_windows_hear_when_old_rows_are_dropped() {
+    let hub = hub();
+    deny(&hub, 1, "post_pr", "Name the tests.");
+    deny(&hub, 2, "Bash", "Not in this folder.");
+    let long_ago = now_ms() - crate::hub::EVENT_MAX_AGE_MS - HOUR;
+    hub.store().dismiss_blocked(&[1], long_ago).unwrap();
+    let mut rx = hub.subscribe();
+    hub.prune_events();
+    assert_eq!((events(&hub).iter().map(|e| e.id).collect::<Vec<_>>(), counts(&mut rx)), (vec![2], vec![1]));
+    // Nothing old is left: an hour later there is nothing to tell.
+    hub.prune_events();
+    assert_eq!(counts(&mut rx), Vec::<usize>::new());
+}
+
+/// Both are over, and the ledger doesn't say which of them the human got to see. So neither the
+/// listing nor the window may claim that a returned card got through.
+#[test]
+fn a_returned_card_that_was_withdrawn_reads_like_one_that_was_posted_again() {
+    let hub = hub();
+    let (posted, withdrawn) = (relay::who(&hub, 1).unwrap(), relay::who(&hub, 2).unwrap());
+    for (who, target) in [(&posted, "Q7"), (&withdrawn, "Q8")] {
+        card_bounced(&hub, Posted { who, tool: "post_question", target: target.into(), label: None }, "MISSING: How many?", now_ms());
+    }
+    card_landed(&hub, Posted { who: &posted, tool: "post_question", target: "Q9".into(), label: None });
+    assert!(gives_up(&hub, &withdrawn, "post_question", "Q8").unwrap());
+    let all = list(&hub, None, false, None).unwrap();
+    let outcome = |target: &str| {
+        let mut e = all["events"].as_array().unwrap().iter().find(|e| e["target"] == target).unwrap().clone();
+        assert!(e["resolved_at"].is_i64() && e["dismissed_at"].is_null(), "{e}");
+        for own in ["id", "created_at", "resolved_at", "target", "agent_name", "session_id"] { e.as_object_mut().unwrap().remove(own); }
+        e
+    };
+    assert_eq!(outcome("Q7"), outcome("Q8"));
 }

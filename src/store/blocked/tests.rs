@@ -64,17 +64,21 @@ fn listing_filters_and_dismissing_touches_only_the_named_rows() {
     assert_eq!(list(Some(Kind::GuardDenied), false, 2), [ids[3], ids[2]]);
     assert_eq!(list(Some(Kind::McpRefused), false, 10), Vec::<i64>::new());
 
-    assert_eq!(s.dismiss_blocked(&[ids[1], ids[3], 999], 50).unwrap(), 2);
-    assert_eq!(s.dismiss_blocked(&[ids[1]], 60).unwrap(), 0, "already put aside");
+    assert_eq!(s.open_blocked().unwrap(), 5);
+    let put_aside = |ids: &[i64], now| { let d = s.dismiss_blocked(ids, now).unwrap(); (d.rows, d.open) };
+    assert_eq!(put_aside(&[ids[1], ids[3], 999], 50), (2, 3));
+    assert_eq!(put_aside(&[ids[1]], 60), (0, 3), "already put aside");
     let who = Actor { agent_id: Some(0), ..Default::default() };
     assert_eq!(s.resolve_blocked(&who, "post_pr", None, &[Kind::GuardDenied], 70, None).unwrap(), 1);
     assert_eq!(list(None, true, 10), [bounced, ids[2]]);
+    assert_eq!(s.open_blocked().unwrap(), 2);
     let all = s.blocked_events(None, false, usize::MAX).unwrap();
     let at = |id| all.iter().find(|e| e.id == id).map(|e| (e.resolved_at, e.dismissed_at)).unwrap();
     assert_eq!((at(ids[0]), at(ids[1]), at(ids[2])), ((Some(70), None), (None, Some(50)), (None, None)));
 
     for i in 0..LIST_MAX as i64 + 20 { s.record_blocked(&denied(100 + i, "Bash", i)).unwrap(); }
     assert_eq!(list(None, false, usize::MAX).len(), LIST_MAX);
+    assert_eq!(s.open_blocked().unwrap(), LIST_MAX + 22, "the count has no such limit");
 }
 
 #[test]
@@ -86,9 +90,54 @@ fn retention_drops_only_what_was_settled_long_ago() {
     settle(1, 900);
     s.dismiss_blocked(&[ids[2]], 100).unwrap();
     s.dismiss_blocked(&[ids[3]], 900).unwrap();
-    assert_eq!(s.prune_events(500, 10).unwrap(), 2);
+    assert_eq!(s.prune_events(500, 10).unwrap(), (0, 2));
     // The last one is as old as the others and still open.
     assert_eq!(s.blocked_events(None, false, 10).unwrap().iter().map(|e| e.id).collect::<Vec<_>>(), [ids[4], ids[3], ids[1]]);
+}
+
+/// The guard log is read every five minutes, and a first read takes a day of it.
+#[test]
+fn what_was_stopped_last_comes_first_however_late_the_rest_arrived() {
+    let s = Store::open_memory().unwrap();
+    let keep = |at| s.record_blocked(&denied(at, "post_pr", at)).unwrap();
+    let (newest, late, same, older) = (keep(900), keep(100), keep(900), keep(500));
+    let list = |limit| s.blocked_events(None, true, limit).unwrap().iter().map(|e| e.id).collect::<Vec<_>>();
+    assert_eq!(list(9), [same, newest, older, late]);
+    // At the cutoff the old ones go, and of two from the same moment the one stored first.
+    assert_eq!((list(2), list(1)), (vec![same, newest], vec![same]));
+    // Rows that no listing shows take no place in it, wherever they would sort.
+    s.blocked_sql_for_test("INSERT INTO blocked_events(created_at, kind, tool, reason, source) VALUES ('soon', 'guard_denied', 'x', 'y', 'z');
+        INSERT INTO blocked_events(created_at, kind, tool, reason, source) VALUES (999, 'later_kind', 'x', 'y', 'z');");
+    assert_eq!(list(1), [same]);
+}
+
+/// The SQL can't name the kinds by itself: a new one must be added there too.
+#[test]
+fn every_kind_is_listed_and_counted() {
+    let s = Store::open_memory().unwrap();
+    for kind in [Kind::GuardDenied, Kind::CardBounced, Kind::McpRefused] {
+        s.record_blocked(&New { kind, ..denied(1, "post_pr", 1) }).unwrap();
+        assert!(LISTED.contains(&format!("'{}'", kind.as_str())));
+    }
+    let (events, open) = s.list_blocked(None, false, 9).unwrap();
+    assert_eq!((events.len(), open), (3, 3));
+}
+
+#[test]
+fn a_listing_and_its_count_are_from_the_same_moment() {
+    let s = Store::open_memory().unwrap();
+    let ids: Vec<i64> = (0..300).map(|i| s.record_blocked(&denied(i, "post_pr", i)).unwrap()).collect();
+    std::thread::scope(|t| {
+        for part in ids.chunks(100) {
+            let s = &s;
+            t.spawn(move || for id in part { s.dismiss_blocked(&[*id], 7).unwrap(); });
+        }
+        loop {
+            let (events, open) = s.list_blocked(None, true, LIST_MAX).unwrap();
+            assert_eq!(events.len(), open);
+            if open == 0 { break }
+        }
+    });
 }
 
 /// Past the cap an old row makes room, so no row ever stands for a later refusal.
@@ -97,7 +146,8 @@ fn a_loop_makes_room_without_mixing_agents_tools_or_targets() {
     let s = Store::open_memory().unwrap();
     let extra = 30;
     let ids: Vec<i64> = (0..GROUP_MAX + extra).map(|i| s.record_blocked(&denied(1, "Bash", i as i64)).unwrap()).collect();
-    let others = [denied(2, "Bash", 1), denied(1, "Edit", 1), New { target: Some("bakery/notebook#12".into()), ..denied(1, "Bash", 1) }];
+    // Stopped after all of those, so they come first in the listing.
+    let others = [denied(2, "Bash", 900), denied(1, "Edit", 900), New { target: Some("bakery/notebook#12".into()), ..denied(1, "Bash", 900) }];
     for other in &others { s.record_blocked(other).unwrap(); }
     let mut all = s.blocked_events(None, true, 500).unwrap();
     assert_eq!(all.len(), GROUP_MAX + others.len());

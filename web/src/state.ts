@@ -36,6 +36,7 @@ import { needsHuman } from "./types.ts";
 import { rpc, RpcError } from "./rpc.ts";
 import { sessionSizeChanged } from "./terms.ts";
 import { applyNoteRemoved, applyNotesHello, applyNoteUpsert, notes, notesSupported, restoreDrafts } from "./notes.ts";
+import { blocked } from "./blocked.ts";
 import { endedRevision, endedSupported } from "./ended.ts";
 import { applyQuestion, loadQuestions, refreshForMessage } from "./questions.ts";
 import { applyPr, loadPrs } from "./prs.ts";
@@ -556,6 +557,8 @@ export type Overlay =
   | { kind: "notes" }
   /** "Archived sessions": every closed tab, newest first (docs/UI.md "Archived sessions"). */
   | { kind: "ended_sessions" }
+  /** "Blocked log": what guards, card-writer and Muster's limits stopped (docs/UI.md "Blocked log"). */
+  | { kind: "blocked" }
   /** "Shell for new terminals…": the shell new shell tabs run. */
   | { kind: "shell" }
   /** "Codex model for new tabs…": the `--model` new Codex tabs start with. */
@@ -1126,6 +1129,7 @@ export function applyHello(h: HelloResult) {
     addons.value = h.addons ?? [];
     addonRevision.value = h.addon_revision ?? "";
     applyNotesHello(h.notes);
+    blocked.hello(h.blocked_open_count, rpc.connection);
     endedSupported.value = typeof h.ended_sessions === "number";
     // Tabs may have closed while disconnected: an open list reloads.
     endedRevision.value++;
@@ -1331,6 +1335,9 @@ export function applyEvent(ev: ServerEvent) {
       break;
     case "pr_upserted":
       applyPr(ev.data);
+      break;
+    case "blocked_changed":
+      blocked.changed(ev.data.open_count, rpc.connection);
       break;
     case "schedule_upserted": {
       // An upsert carries the schedule's own last run; one recorded since (by `schedule_run`) stays.

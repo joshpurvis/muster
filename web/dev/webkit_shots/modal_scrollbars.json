@@ -1,0 +1,6 @@
+[
+  {"until": "globalThis.__muster?.windowId?.value != null && document.querySelector('.bl-count')"},
+  {"js": "globalThis.behind = () => [...document.querySelectorAll('.app-body *')].filter(e => e.scrollHeight > e.clientHeight + 1 && /auto|scroll/.test(getComputedStyle(e).overflowY)); globalThis.widths = () => JSON.stringify(behind().map(e => e.clientWidth)); globalThis.before = widths(); if (!behind().some(e => getComputedStyle(e).scrollbarWidth !== 'none')) throw new Error('No scrollbar behind the dialog: this check needs a shorter window'); document.querySelector('.action-rail .bl-btn').click()", "until": "document.querySelector('.bl-row')"},
+  {"js": "const shown = behind().filter(e => getComputedStyle(e).scrollbarWidth !== 'none').map(e => e.className); if (shown.length) throw new Error('Scrollbars that show through the dialog: ' + shown); if (widths() !== before) throw new Error('The page behind the dialog moved'); if (getComputedStyle(document.querySelector('.bl-list')).scrollbarWidth === 'none') throw new Error('The dialog lost its own scrollbar'); return {hidden: behind().length}"},
+  {"js": "document.querySelector('.bl-close').click()", "until": "!document.querySelector('.bl-dialog') && behind().every(e => getComputedStyle(e).scrollbarWidth === 'thin' || e.matches('.rail-scroll'))"}
+]

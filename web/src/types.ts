@@ -1112,6 +1112,8 @@ export type ServerEvent =
   | { event: "question_upserted"; data: Question }
   | { event: "card_upserted"; data: ActionCard }
   | { event: "pr_upserted"; data: Pr }
+  /** Something was stopped, got through or was dismissed. */
+  | { event: "blocked_changed"; data: { open_count: number } }
   // Connection-scoped, only to a client that asked `session.attach` for a `replay` kind.
   | {
     event: "attach_info";
@@ -1208,8 +1210,48 @@ export interface EndedSession {
   ended_at: number;
 }
 
+export type BlockedKind = "guard_denied" | "card_bounced" | "mcp_refused";
+
+/** One stopped call, card or message (src/blocked.rs `Event::view`), for the Blocked log (docs/UI.md). */
+export interface BlockedEvent {
+  id: number;
+  created_at: number;
+  kind: BlockedKind;
+  agent_id: number | null;
+  /** The named agent, else the session's label. null: only a folder is known. */
+  agent_name: string | null;
+  session_id: SessionId | null;
+  tool: string;
+  target: string | null;
+  reason: string;
+  source: string;
+  /** Earlier equal refusals this row stands for as well. */
+  repeats: number;
+  resolved_at: number | null;
+  dismissed_at: number | null;
+  details: {
+    /** The folder a guard's log named. */
+    dir: string | null;
+    /** How the refused card starts. */
+    card: string | null;
+    /** The returned card's number, where `target` names a pull request. */
+    label: string | null;
+    /** The message chain the hop limit ended. */
+    hop: { origin: Origin; hop: number } | null;
+  };
+}
+
+/** `blocked.list`. */
+export interface BlockedList {
+  events: BlockedEvent[];
+  /** Open rows of every kind, also those the filter left out. */
+  open_count: number;
+}
+
 export interface HelloResult {
   cards?: boolean;
+  /** Open rows of the Blocked log. Missing from backends without one. */
+  blocked_open_count?: number;
   /** How many closed tabs "Archived sessions" lists; absent from older backends. */
   ended_sessions?: number;
   addons?: import("./addons.ts").Addon[];

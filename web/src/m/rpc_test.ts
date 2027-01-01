@@ -59,6 +59,8 @@ async function harness(path: string) {
       ? import("../rpc.ts?desktop-test")
       : path === "/m"
       ? import("../rpc.ts?close-test")
+      : path === "/connections"
+      ? import("../rpc.ts?connections-test")
       : import("../rpc.ts?cookie-test"));
   return {
     rpc,
@@ -149,5 +151,26 @@ Deno.test("incompatible backend rejects queued input before opening the UI", asy
     assert(h.sockets[0].sent.length === 1, "only hello may cross the socket");
     h.rpc.resume();
     assert(h.sockets.length === 1, "background resume cannot bypass compatibility failure");
+  } finally { h.restore(); }
+});
+
+Deno.test("each connection has its own number, also for what comes before its hello", async () => {
+  const h = await harness("/connections");
+  try {
+    const seen: [string, number][] = [];
+    h.rpc.onEvent = (e) => { seen.push([e.event, h.rpc.connection]); };
+    h.rpc.onHello = () => { seen.push(["hello", h.rpc.connection]); };
+    await h.rpc.start();
+    const event = (i: number) => h.sockets[i].onmessage({ data: '{"event":"blocked_changed","data":{"open_count":1}}' });
+    event(0);
+    await h.sockets[0].open();
+    h.sockets[0].close();
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    // What an old socket still says is nobody's.
+    event(0);
+    event(1);
+    await h.sockets[1].open();
+    const got = JSON.stringify(seen);
+    assert(got === '[["blocked_changed",1],["hello",1],["blocked_changed",2],["hello",2]]', got);
   } finally { h.restore(); }
 });

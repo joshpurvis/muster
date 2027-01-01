@@ -55,6 +55,7 @@ import { ScheduleDialog, ScheduleSettingsDialog } from "./Schedules.tsx";
 import { AccountProfilesDialog, ProfilePill, ProfileUsage } from "./AccountProfiles.tsx";
 import { UsageHistoryDialog } from "./UsageHistory.tsx";
 import { EndedSessionsDialog } from "./EndedSessions.tsx";
+import { BlockedLogDialog } from "./BlockedLog.tsx";
 import { UpdateBanner } from "./UpdateBanner.tsx";
 import { runningText } from "../updates.ts";
 import { agentStatus } from "../agents.ts";
@@ -69,12 +70,13 @@ const FOCUSABLE =
 /** The control that opened the dialog on screen now (see Modal). */
 let opener: HTMLElement | null = null;
 
-/** Close the dialog. One opened from an agent's card or the Needs you box gives focus back to the
- * button that opened it (the dialog does that as it goes); any other goes back to the terminal. */
+/** Close the dialog. One opened from an agent's card, the Needs you box or the Needs you rail's
+ * header gives focus back to the button that opened it (the dialog does that as it goes); any
+ * other goes back to the terminal. */
 function close() {
   const el = opener;
   overlay.value = null;
-  if (!el?.isConnected || !el.closest(".agent-card, .needs-you")) return A.focusActiveTerminalSoon();
+  if (!el?.isConnected || !el.closest(".agent-card, .needs-you, .a-head")) return A.focusActiveTerminalSoon();
   // After the dialog has left the page (focus fell out of it).
   requestAnimationFrame(() => {
     const at = document.activeElement;
@@ -195,6 +197,8 @@ export function Overlays() {
       return <NotesDialog />;
     case "ended_sessions":
       return <EndedSessionsDialog Modal={Modal} />;
+    case "blocked":
+      return <BlockedLogDialog Modal={Modal} close={close} />;
     case "shell":
       return <ShellDialog />;
     case "codex_model":

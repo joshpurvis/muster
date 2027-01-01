@@ -596,7 +596,9 @@ export function leadDisclosure(accepts: Origin[]): string {
     ? "This includes scheduled messages it accepts from other agents. "
     : "";
   return "On scheduled turns it can start sessions and send messages that other agents treat as yours. " +
-    scheduled + "Chains stop after 8 messages. Scheduled work can’t set schedules or reminders. " +
+    scheduled + "A chain that you started stops after 24 messages, and so does scheduled work that it passes on. " +
+    "Other scheduled work stops after 8. So does work from a trigger or an add-on, even when a lead agent passes it on. " +
+    "Scheduled work can’t set schedules or reminders. " +
     "Triggers keep their usual rules. Only you can grant this role.";
 }
 

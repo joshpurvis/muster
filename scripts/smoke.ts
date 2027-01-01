@@ -1150,6 +1150,10 @@ done
   await oldWin.open();
   const heldWin = (await oldWin.call("window.claim", { page: "smoke-old" })).id;
   ok((await clickIn(oldWin)).includes("no question"), "a click in a window that claimed one passes the window check");
+  // Dismissing blocked work takes the same click. No row has this id, so nothing changes.
+  const putAside = (w: Client) => w.call("blocked.dismiss", { ids: [999999] }).then((r) => r.dismissed, (e: Error) => String(e.message));
+  ok((await putAside(oldWin)) === 0, "blocked.dismiss works in a window that claimed one");
+  ok(String(await putAside(c)).includes("only a click in Muster's window"), "blocked.dismiss is refused outside a window");
   c.close();
   console.log("SIGTERM daemon, restart");
   const status = await stopDaemon(d, "SIGTERM");

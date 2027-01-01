@@ -766,8 +766,8 @@ puts it aside (`dismissed_at`). Times are Unix milliseconds. Desktop client toke
 
 | Method | Params | Result |
 |---|---|---|
-| `blocked.list` | `{kind?, open_only?, limit?}` | `{events, open_count}`: the items, newest first. `kind` is `guard_denied`, `card_bounced` or `mcp_refused`, `open_only` defaults to false, and `limit` to 200 (1 to 500; other numbers count as the nearest). `open_count` is every open item of every kind, whatever the filter. |
-| `blocked.dismiss` | `{id}` or `{ids}` (1 to 500) | `{dismissed, open_count}`: puts these items aside. One that isn't open or doesn't exist is left alone and not counted in `dismissed`. The card about blocked work drops them in the same step, and is withdrawn when it has none left. **Only a click in Muster's window** (the WebSocket checks of `question.answer`: the UI's origin, a claimed window, no `from_session`, a program outside every session); refused from `/api/rpc`, the CLI, an agent's session, a device and any other WebSocket. |
+| `blocked.list` | `{kind?, open_only?, limit?}` | `{events, open_count}`: the items, the one stopped last first (by `created_at`, then `id`), and the count from the same moment. `kind` is `guard_denied`, `card_bounced` or `mcp_refused`, `open_only` defaults to false, and `limit` to 200 (1 to 500; other numbers count as the nearest). `open_count` is every open item of every kind, whatever the filter. |
+| `blocked.dismiss` | `{id}` or `{ids}` (1 to 500) | `{dismissed, open_count}`: puts these items aside. One that isn't open or doesn't exist is left alone and not counted in `dismissed`. The card about blocked work drops them in the same transaction, and is withdrawn when it has none left. If it can't be saved, the call fails and the items stay open. **Only a click in Muster's window** (the WebSocket checks of `question.answer`: the UI's origin, a claimed window, no `from_session`, a program outside every session); refused from `/api/rpc`, the CLI, an agent's session, a device and any other WebSocket. |
 
 An event has `id`, `created_at`, `kind`, `agent_id`, `agent_name` (the named agent, else the session's
 label), `session_id`, `tool`, `target` (`Q7`, `acme/demo#12`, an agent or a session), `reason`, `source`,
@@ -778,8 +778,11 @@ stopped it). Unknown values are null. `agent_id`, `agent_name` and `session_id` 
 folder is known.
 
 `blocked_changed` with `{open_count}` follows every change: something was stopped, got through or was
-dismissed, also by closing the card. Counts arrive in the order they were true. The event has no rows, so
-an open list loads again.
+dismissed, also by closing the card, or retention dropped old items (then the count can be the same as
+before). Counts arrive in the order they were true. The event has no rows, so an open list loads again. An
+event can come before a reply whose `open_count` was read earlier, also before the connection's `hello`:
+the event's count is the newer one. A `resolved_at` on a `card_bounced` item doesn't say whether the card
+was posted again or withdrawn.
 
 ## Schedules
 

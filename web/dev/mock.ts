@@ -2181,7 +2181,7 @@ async function handle(method: string, p: any, ws?: WebSocket): Promise<unknown> 
         panel_origin: panelOrigin,
         addons: ws && deviceClients.has(ws) ? undefined : addons,
         addon_revision: ws && deviceClients.has(ws) ? undefined : addonRevision,
-        blocked_open_count: ws && deviceClients.has(ws) ? undefined : blockedLog.openCount(),
+        blocked_open_count: ws && deviceClients.has(ws) ? undefined : blockedLog.helloCount(),
         notes: [...notes.keys()].map(getNote).map(noteSummary),
         ended_sessions: ended.length,
         windows,

@@ -10,11 +10,24 @@ use std::collections::{HashMap, hash_map::Entry};
 const GROUP_MAX: usize = 50;
 const COLUMNS: &str = "id, created_at, kind, agent_id, agent_name, session_id, tool, target, reason, source,
     resolved_at, dismissed_at, details";
+/// A row that a listing can show. A damaged one and one of a newer backend's kind take no place in it,
+/// and don't count as open either: nobody could dismiss them.
+const LISTED: &str = "kind IN ('guard_denied', 'card_bounced', 'mcp_refused') AND typeof(created_at)='integer'";
 /// `details.<field>`, or NULL when the details don't read.
 macro_rules! detail {
     ($field:literal) => {
         concat!("CASE WHEN json_valid(details) THEN json_extract(details, '$.", $field, "') END")
     };
+}
+
+/// What a dismissal did (`Store::dismiss_blocked`).
+pub struct Dismissed {
+    /// How many of the named rows were still open.
+    pub rows: usize,
+    /// How many are open now.
+    pub open: usize,
+    /// The card about blocked work, if this changed it.
+    pub card: Option<Card>,
 }
 
 fn row_event(r: &Row<'_>) -> rusqlite::Result<Option<Event>> {
@@ -263,9 +276,19 @@ impl Store {
 
     /// The ledger, newest first, at most `limit` (never more than `LIST_MAX`). `open`: only what is
     /// neither settled nor put aside.
+    #[cfg(test)]
     pub fn blocked_events(&self, kind: Option<Kind>, open: bool, limit: usize) -> anyhow::Result<Vec<Event>> {
-        read(&self.conn.lock(), "(?1 IS NULL OR kind=?1) AND (?2=0 OR (resolved_at IS NULL AND dismissed_at IS NULL))
-            ORDER BY id DESC LIMIT ?3", params![kind.map(Kind::as_str), open, limit.min(LIST_MAX)])
+        Ok(self.list_blocked(kind, open, limit)?.0)
+    }
+
+    /// The ledger as `blocked_events` has it, and how many rows were open at that same moment. Newest is
+    /// what was stopped last, not what was stored last: a line of the guard log can be read hours after.
+    pub fn list_blocked(&self, kind: Option<Kind>, open: bool, limit: usize) -> anyhow::Result<(Vec<Event>, usize)> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        let events = read(&tx, &format!("(?1 IS NULL OR kind=?1) AND (?2=0 OR (resolved_at IS NULL AND dismissed_at IS NULL))
+            AND {LISTED} ORDER BY created_at DESC, id DESC LIMIT ?3"), params![kind.map(Kind::as_str), open, limit.min(LIST_MAX)])?;
+        Ok((events, Self::open_blocked_on(&tx)?))
     }
 
     /// How many rows are open.
@@ -281,17 +304,21 @@ impl Store {
         Ok(())
     }
 
-    /// A row that no listing shows, damaged or of a newer backend's kind, doesn't count: nobody could
-    /// dismiss it.
     fn open_blocked_on(conn: &Connection) -> anyhow::Result<usize> {
-        let kinds = serde_json::to_string(&Kind::ALL)?;
-        Ok(conn.query_row("SELECT count(*) FROM blocked_events WHERE resolved_at IS NULL AND dismissed_at IS NULL
-            AND kind IN (SELECT value FROM json_each(?1)) AND typeof(created_at)='integer'", [kinds], |r| r.get(0))?)
+        Ok(conn.query_row(&format!("SELECT count(*) FROM blocked_events WHERE resolved_at IS NULL AND dismissed_at IS NULL
+            AND {LISTED}"), [], |r| r.get(0))?)
     }
 
-    /// The human puts exactly these aside. Returns how many were still open.
-    pub fn dismiss_blocked(&self, ids: &[i64], now: i64) -> anyhow::Result<usize> {
-        Self::dismiss_blocked_on(&self.conn.lock(), ids, now)
+    /// The human puts exactly these aside, and the card lets go of them in the same transaction: if the
+    /// card can't be saved, they stay open and can be dismissed again.
+    pub fn dismiss_blocked(&self, ids: &[i64], now: i64) -> anyhow::Result<Dismissed> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        let rows = Self::dismiss_blocked_on(&tx, ids, now)?;
+        let card = if rows > 0 { Self::refresh_watchdog_card_on(&tx, now, None)? } else { None };
+        let open = Self::open_blocked_on(&tx)?;
+        tx.commit()?;
+        Ok(Dismissed { rows, open, card })
     }
 
     fn dismiss_blocked_on(conn: &Connection, ids: &[i64], now: i64) -> anyhow::Result<usize> {
@@ -391,9 +418,15 @@ impl Store {
     pub fn refresh_watchdog_card(&self, now: i64, bounce_ms: Option<i64>) -> anyhow::Result<Option<Card>> {
         let mut conn = self.conn.lock();
         let tx = conn.transaction()?;
-        let OwnCard { open, was_open, row } = OwnCard::read(&tx, cards::WATCHDOG_KEY)?;
+        let card = Self::refresh_watchdog_card_on(&tx, now, bounce_ms)?;
+        tx.commit()?;
+        Ok(card)
+    }
+
+    fn refresh_watchdog_card_on(tx: &rusqlite::Transaction, now: i64, bounce_ms: Option<i64>) -> anyhow::Result<Option<Card>> {
+        let OwnCard { open, was_open, row } = OwnCard::read(tx, cards::WATCHDOG_KEY)?;
         let covered = open.as_ref().map(|c| c.covered_events.clone()).unwrap_or_default();
-        let mut events = read(&tx, &format!("resolved_at IS NULL AND dismissed_at IS NULL AND (kind='card_bounced'
+        let mut events = read(tx, &format!("resolved_at IS NULL AND dismissed_at IS NULL AND (kind='card_bounced'
             OR ((kind='guard_denied' OR (kind='mcp_refused' AND {} IS NOT NULL))
                 AND (created_at >= ?1 OR id IN (SELECT value FROM json_each(?2))))) ORDER BY id", detail!("hop")),
             params![now.saturating_sub(WINDOW_MS), serde_json::to_string(&covered)?])?;
@@ -407,10 +440,7 @@ impl Store {
             None if open.is_some() || (was_open && bounce_ms.is_some()) => Some(cards::withdraw_watchdog(open, now)?),
             None => None,
         };
-        let Some(card) = next else { return Ok(None) };
-        let card = OwnCard::write(row, &tx, card)?;
-        tx.commit()?;
-        Ok(Some(card))
+        next.map(|card| OwnCard::write(row, tx, card)).transpose()
     }
 
     /// Save the blocked work card the human closed, and put aside what it was about and nothing else.

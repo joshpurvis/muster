@@ -1,7 +1,8 @@
 // Dev-only: the mock daemon's ledger of blocked work (docs/PROTOCOL.md "Blocked work"), in memory, with
 // samples of every kind and state the Blocked log shows. `mock.blocked_add` records one more
 // ({kind?, tool?, target?, reason?, ...}) and `mock.blocked_settle` marks row `id` as got through, both
-// as the daemon would. Every agent, folder, repo and reason is invented: this repo is public.
+// as the daemon would. `mock.blocked_before_hello` records one ({...} as above) during the next `hello`,
+// after the count for its reply was read: its event comes first, as the daemon sends events. Every agent, folder, repo and reason is invented: this repo is public.
 import type { BlockedEvent, BlockedKind } from "../src/types.ts";
 
 export interface BlockedDeps {
@@ -75,6 +76,17 @@ export function blockedMock({ now, broadcast }: BlockedDeps) {
     rows.push(e);
     return e;
   };
+  let beforeHello: Sample | null = null;
+  /** The count for a `hello`. */
+  const helloCount = () => {
+    const count = openCount(), late = beforeHello;
+    beforeHello = null;
+    if (late) {
+      add(now(), late);
+      changed();
+    }
+    return count;
+  };
   const start = now();
   for (const [ago, row] of SAMPLES) {
     const at = (before: number | null | undefined) => before == null ? null : start - before;
@@ -107,6 +119,9 @@ export function blockedMock({ now, broadcast }: BlockedDeps) {
         changed();
         return e;
       }
+      case "mock.blocked_before_hello":
+        beforeHello = p;
+        return {};
       case "mock.blocked_settle": {
         const e = rows.find((e) => e.id === p.id);
         if (!e || !open(e)) return { settled: 0 };
@@ -118,5 +133,5 @@ export function blockedMock({ now, broadcast }: BlockedDeps) {
         throw new Error(`unknown method ${method}`);
     }
   };
-  return { handle, openCount };
+  return { handle, helloCount };
 }

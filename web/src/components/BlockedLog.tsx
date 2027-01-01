@@ -108,7 +108,9 @@ export function BlockedLogDialog({ Modal, close }: { Modal: ModalT; close: () =>
         )}
       </div>
       {(error || refused) && <div class="form-error bl-error" role="alert">{error ?? refused}</div>}
-      <div class="dlg-body bl-list" ref={list} tabIndex={-1} aria-busy={blocked.loading.value}>
+      {/* A Tab stop of its own: without a Dismiss button in it, only this lets the keys scroll it. */}
+      <div class="dlg-body bl-list" ref={list} tabIndex={0} role="region" aria-label="Blocked entries"
+        aria-busy={blocked.loading.value && !error}>
         {rows.map((e) => <Row key={e.id} e={e} now={now} dismiss={dismiss} />)}
         {rows.length === 0 && !error && (blocked.loading.value
           ? <div class="bl-empty"><Spinner size={12} /></div>

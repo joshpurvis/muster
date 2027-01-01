@@ -78,8 +78,6 @@ pub enum Kind {
 }
 
 impl Kind {
-    pub const ALL: [Kind; 3] = [Kind::GuardDenied, Kind::CardBounced, Kind::McpRefused];
-
     pub fn as_str(self) -> &'static str {
         match self {
             Kind::GuardDenied => "guard_denied",
@@ -88,7 +86,7 @@ impl Kind {
         }
     }
     pub fn parse(s: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|k| k.as_str() == s)
+        [Kind::GuardDenied, Kind::CardBounced, Kind::McpRefused].into_iter().find(|k| k.as_str() == s)
     }
 }
 
@@ -718,20 +716,20 @@ pub const DISMISS_BY_CLICK: &str = "only a click in Muster's window dismisses bl
 
 /// `blocked.list`: the ledger, newest first. `open_count` counts every open row, whatever the filter.
 pub fn list(hub: &Hub, kind: Option<Kind>, open_only: bool, limit: Option<usize>) -> Result<Value> {
-    let events = hub.store().blocked_events(kind, open_only, limit.unwrap_or(LIST_DEFAULT).clamp(1, LIST_MAX))?;
-    Ok(json!({"events": events.iter().map(Event::view).collect::<Vec<_>>(), "open_count": hub.store().open_blocked()?}))
+    let (events, open) = hub.store().list_blocked(kind, open_only, limit.unwrap_or(LIST_DEFAULT).clamp(1, LIST_MAX))?;
+    Ok(json!({"events": events.iter().map(Event::view).collect::<Vec<_>>(), "open_count": open}))
 }
 
 /// `blocked.dismiss`, once its caller is known to be the human: put exactly these rows aside. One
-/// that isn't open stays as it is.
+/// that isn't open stays as it is. The card about blocked work changes with them, or nothing does.
 pub async fn dismiss(hub: &Arc<Hub>, ids: Vec<i64>) -> Result<Value> {
     anyhow::ensure!((1..=LIST_MAX).contains(&ids.len()), "name 1 to {LIST_MAX} items to dismiss");
     let hub = hub.clone();
     beside(move || {
-        let now = now_ms();
-        let dismissed = hub.store().dismiss_blocked(&ids, now)?;
-        settle(&hub, dismissed, now);
-        Ok(json!({"dismissed": dismissed, "open_count": hub.store().open_blocked()?}))
+        let done = hub.store().dismiss_blocked(&ids, now_ms())?;
+        if let Some(card) = &done.card { publish(&hub, card) }
+        if done.rows > 0 { changed(&hub) }
+        Ok(json!({"dismissed": done.rows, "open_count": done.open}))
     }).await.context("dismissing blocked work")?
 }
 
@@ -750,11 +748,13 @@ pub fn check_blocked_watchdogs(hub: &Hub, now: i64) -> Result<()> {
 }
 
 fn refresh(hub: &Hub, now: i64, bounce: Option<i64>) -> Result<()> {
-    if let Some(card) = hub.store().refresh_watchdog_card(now, bounce)? {
-        tracing::info!(card = card.id, status = card.status, "changed the blocked work card");
-        card.publish(hub);
-    }
+    if let Some(card) = hub.store().refresh_watchdog_card(now, bounce)? { publish(hub, &card) }
     Ok(())
+}
+
+fn publish(hub: &Hub, card: &crate::cards::Card) {
+    tracing::info!(card = card.id, status = card.status, "changed the blocked work card");
+    card.publish(hub);
 }
 
 /// What the card about blocked work says, and the events it is about.

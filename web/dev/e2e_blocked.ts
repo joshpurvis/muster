@@ -1,4 +1,5 @@
-// The Blocked log in the real UI: badge, open, filters, live changes, dismissing, focus and fit.
+// The Blocked log in the real UI: badge, open, filters, live changes, dismissing, focus, keys, fit, and a
+// change that comes before the page's hello.
 // Run against a fresh isolated dev mock with a separate Chromium profile:
 //   deno run --allow-net=127.0.0.1 --allow-run=chromium dev/e2e_blocked.ts http://127.0.0.1:17744/#token=dev <profile dir> <cdp port>
 import { launch } from "./cdp.ts";
@@ -82,6 +83,9 @@ try {
   await rows(2);
   await is("document.querySelector('.bl-row.done .bl-end').textContent", "Got through", "a settled row");
   await is("document.querySelectorAll('.bl-row.done .bl-dismiss').length", 0, "a settled row can't be dismissed");
+  await show("data-kind=card_bounced");
+  await rows(3);
+  await is("document.querySelector('.bl-row.done .bl-end').textContent", "Resolved", "a returned card that is over");
   await show("data-kind=all");
   await rows(9);
   await show("data-show=open");
@@ -130,8 +134,55 @@ try {
   await b.key("Escape");
   await b.wait(`!document.querySelector('${LOG}')`);
   await b.wait(`document.activeElement === document.querySelector('${OPEN}')`);
+  // With nothing left to dismiss, the keys alone still reach and scroll all of the history.
+  await b.size(1100, 520);
+  await b.key("Enter");
+  await b.wait(`document.querySelector('${LOG}')`);
+  await show("data-show=all");
+  await rows(10);
+  await is("document.querySelectorAll('.bl-list button').length", 0, "no button in the list");
+  for (let i = 0; i < 9 && !(await b.eval("document.activeElement.matches('.bl-list')")); i++) await b.key("Tab");
+  await is("[document.activeElement.ariaLabel, document.activeElement.matches('.bl-list:focus-visible'), getComputedStyle(document.activeElement).boxShadow !== 'none']",
+    ["Blocked entries", true, true], "Tab reaches the list and shows it");
+  await b.key("End");
+  await b.wait("(l => l.scrollTop > 0 && l.scrollTop + l.clientHeight >= l.scrollHeight - 1)(document.querySelector('.bl-list'))");
+  checks++;
+  await b.key("Escape");
+  await b.wait(`!document.querySelector('${LOG}') && document.activeElement === document.querySelector('${OPEN}')`);
+  checks++;
+  await b.size(1280, 820);
+
+  // Something new while the log was closed: until the backend answers, the log doesn't say "All clear".
+  await call("mock.blocked_add", { tool: "post_card", reason: "Say who it is for." });
+  await badgeIs("1");
+  await b.eval(`(() => { const r = globalThis.__muster.rpc; globalThis.realCall = r.call;
+    r.call = async (m, p) => { if (m === 'blocked.list') await new Promise(go => globalThis.answer = go); return realCall.call(r, m, p); }; })()`);
+  await b.click(OPEN);
+  await b.wait("globalThis.answer && document.querySelector('.bl-empty')");
+  await is("[document.querySelector('.bl-list').ariaBusy, document.querySelector('.bl-empty').textContent, !!document.querySelector('.bl-empty .spinner')]",
+    ["true", "", true], "an old empty list isn't called empty");
+  await b.eval("globalThis.__muster.rpc.call = realCall; answer()");
+  await rows(1);
+  await b.key("Escape");
+  await b.wait(`!document.querySelector('${LOG}')`);
+
+  // A refusal between the backend's count for hello and its reply: on a reconnect, then on a new page.
+  await call("mock.blocked_before_hello", { reason: "While reconnecting." });
+  await call("mock.drop_clients", {});
+  await badgeIs("2");
+  const epoch = "globalThis.__muster?.windowId.value != null && globalThis.__muster.rpc.isOpen";
+  await b.wait(epoch);
+  await is(badge, "2", "the older hello doesn't win on a reconnect");
+  await call("mock.blocked_before_hello", { reason: "While loading." });
+  await b.eval("globalThis.__muster = undefined; location.reload()");
+  await b.wait(epoch);
+  await badgeIs("3");
+  checks++;
+
   // An agent's session can't dismiss.
   await is(`globalThis.__muster.rpc.call('blocked.dismiss', { id: 1, from_session: 1 }).then(() => 'ok', e => e.message.includes('only a click'))`, true, "a session's call");
+  // Only WebKit needs (and gets) hidden scrollbars behind a dialog: here they can take room.
+  await is("CSS.supports('hanging-punctuation', 'first')", false, "the WebKit scrollbar rule is off here");
   const errors = b.console.filter((l) => l.startsWith("exception") || l.startsWith("error"));
   if (errors.length) throw new Error("console errors:\n" + errors.join("\n"));
   console.log(`PASS e2e_blocked: ${checks} checks`);

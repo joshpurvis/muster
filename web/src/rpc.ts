@@ -97,6 +97,9 @@ class Rpc {
   private suspended = false;
   private protocolMismatch = false;
   private cookie = /^\/m(?:\/|$)/.test(location.pathname);
+  /** Counts the connections. An event can come before its connection's `hello`, though it is newer:
+   * the backend sends the events it has before each reply. */
+  connection = 0;
 
   onEvent: EventHandler = () => {};
   onBinary: BinaryHandler = () => {};
@@ -148,6 +151,7 @@ class Rpc {
     }
     ws.binaryType = "arraybuffer";
     this.ws = ws;
+    this.connection++;
     this.ready = false;
     ws.onopen = () => {
       if (this.ws !== ws) {

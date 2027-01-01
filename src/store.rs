@@ -4802,8 +4802,8 @@ impl Store {
     /// the newest `per_channel` noise events of each channel. The channel's history (notes,
     /// prompts, agent posts, approvals, session start/exit, system notices) is never pruned.
     /// Blocked work (`blocked_events`) that was settled before `cutoff_ts` goes too.
-    /// Returns the number of rows deleted.
-    pub fn prune_events(&self, cutoff_ts: i64, per_channel: usize) -> anyhow::Result<usize> {
+    /// Returns how many events were deleted, and how many rows of blocked work.
+    pub fn prune_events(&self, cutoff_ts: i64, per_channel: usize) -> anyhow::Result<(usize, usize)> {
         let conn = self.conn.lock();
         let kinds = noise_kinds_sql();
         let old = conn.execute(
@@ -4821,7 +4821,7 @@ impl Store {
             ),
             [per_channel as i64],
         )?;
-        Ok(old + over + Self::prune_blocked(&conn, cutoff_ts)?)
+        Ok((old + over, Self::prune_blocked(&conn, cutoff_ts)?))
     }
 
     /// On session removal: drop its hook and state-change rows (the rest of the timeline,
@@ -6225,7 +6225,7 @@ mod tests {
             s.insert_event(None, None, EventKind::Hook, &v, 50 + i).unwrap();
         }
         let n = s.prune_events(5_000, 15).unwrap();
-        assert_eq!(n, 12 + 5);
+        assert_eq!(n, (12 + 5, 0));
         assert_eq!(count(&s, "SELECT COUNT(*) FROM events WHERE channel_id = 1"), 15);
         assert_eq!(count(&s, "SELECT COUNT(*) FROM events WHERE channel_id = 2"), 3);
         // The newest ones of channel 1 are kept.

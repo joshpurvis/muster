@@ -969,8 +969,8 @@ impl Hub {
         // restart with no new spawns must remember the host's older generations.
         let generation_floor = store.next_terminal_generation(generation_floor)?;
         match store.prune_events(now_ms() - EVENT_MAX_AGE_MS, EVENTS_PER_CHANNEL) {
-            Ok(n) if n > 0 => tracing::info!("pruned {n} old events"),
-            Ok(_) => {}
+            Ok((0, 0)) => {}
+            Ok((events, blocked)) => tracing::info!("pruned {events} old events and {blocked} rows of blocked work"),
             Err(e) => tracing::warn!("pruning events: {e}"),
         }
         let mut inner = Inner::default();
@@ -1251,8 +1251,12 @@ impl Hub {
     /// Apply event-log retention (see `EVENT_MAX_AGE_MS`, `EVENTS_PER_CHANNEL`).
     pub fn prune_events(&self) {
         match self.store.prune_events(now_ms() - EVENT_MAX_AGE_MS, EVENTS_PER_CHANNEL) {
-            Ok(n) if n > 0 => tracing::info!("pruned {n} old events"),
-            Ok(_) => {}
+            Ok((0, 0)) => {}
+            Ok((events, blocked)) => {
+                tracing::info!("pruned {events} old events and {blocked} rows of blocked work");
+                // None of them was open, but an open Blocked log can list them.
+                if blocked > 0 { crate::blocked::changed(self) }
+            }
             Err(e) => tracing::warn!("pruning events: {e}"),
         }
         let refused_before = now_ms() - crate::agents::REFUSED_MAX_AGE_MS;

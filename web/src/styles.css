@@ -2159,6 +2159,18 @@ legend {
   outline: none;
 }
 
+/* WebKitGTK without compositing paints overlay scrollbars after everything else, whatever the
+   z-index: those behind a dialog show through it. They take no room there, so hiding them moves
+   nothing. Other engines (none has hanging-punctuation) stack them right, and theirs can take room. */
+@supports (hanging-punctuation: first) {
+  .app:has(> .modal-backdrop) > .app-body * {
+    scrollbar-width: none;
+  }
+  .app:has(> .modal-backdrop) > .app-body ::-webkit-scrollbar {
+    display: none;
+  }
+}
+
 @keyframes pop {
   from {
     transform: translateY(-6px) scale(0.985);

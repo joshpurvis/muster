@@ -1129,7 +1129,7 @@ export function applyHello(h: HelloResult) {
     addons.value = h.addons ?? [];
     addonRevision.value = h.addon_revision ?? "";
     applyNotesHello(h.notes);
-    blocked.hello(h.blocked_open_count);
+    blocked.hello(h.blocked_open_count, rpc.connection);
     endedSupported.value = typeof h.ended_sessions === "number";
     // Tabs may have closed while disconnected: an open list reloads.
     endedRevision.value++;
@@ -1337,7 +1337,7 @@ export function applyEvent(ev: ServerEvent) {
       applyPr(ev.data);
       break;
     case "blocked_changed":
-      blocked.changed(ev.data.open_count);
+      blocked.changed(ev.data.open_count, rpc.connection);
       break;
     case "schedule_upserted": {
       // An upsert carries the schedule's own last run; one recorded since (by `schedule_run`) stays.

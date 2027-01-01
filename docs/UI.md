@@ -413,15 +413,19 @@ when the rail is hidden. The shield has a red count while something is open, in 
 one it is a plain icon.
 
 - The log opens on what is still open. Choose **Guard**, **Card bounced** or **MCP** to see one kind, and
-  **All** beside **Open** to add what got through later or was dismissed. It lists the newest 500 that match.
+  **All** beside **Open** to add what was resolved or dismissed. It lists the newest 500 that match, by when
+  they were stopped.
 - Each row has its kind, who was stopped (the agent, else the session, else the folder a guard's log
   named), the tool and what it was for (`Q7`, `P4 · acme/demo#12`, an agent), the time (the full date in
-  the tooltip) and the whole reason. **×4** means that the row stands for four equal refusals.
+  the tooltip) and the whole reason. **×4** means that the row stands for four equal refusals. A row that is
+  over says **Dismissed**, **Got through**, or for a returned card **Resolved**: it was posted again, another
+  card of its kind got through, its pull request was merged, or its poster withdrew it.
 - **Dismiss** puts a row aside at once, and **Dismiss all** the open rows on screen, so only the chosen
   kind. If Muster refuses, they come back with the reason. The card about blocked work in the rail
   drops the same items and leaves with its last one. Dismissed rows stay under **All**.
-- The count and an open log follow every change without a reload. Esc closes the log and returns focus
-  to the shield. The phone UI has none.
+- The count and an open log follow every change without a reload. The log says that it is empty only once
+  the backend has confirmed it. Tab reaches the list itself, so the arrow keys, Page Down and End scroll it
+  also when no row has a button. Esc closes the log and returns focus to the shield. The phone UI has none.
 
 ### Needs you
 

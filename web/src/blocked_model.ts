@@ -42,12 +42,17 @@ export function whenLabel(at: number, now: number): string {
   return past === "now" ? "just now" : `${past} ago`;
 }
 
-/** How a row that is no longer open ended. */
+/** How a row that is no longer open ended. A returned card is over once its poster withdrew it or got
+ * another one of its kind through, and the ledger doesn't say which. */
 export function endLabel(e: BlockedEvent): string | null {
-  return e.resolved_at !== null ? "Got through" : e.dismissed_at !== null ? "Dismissed" : null;
+  if (e.resolved_at !== null) return e.kind === "card_bounced" ? "Resolved" : "Got through";
+  return e.dismissed_at !== null ? "Dismissed" : null;
 }
 
-const STARTED_BY: Record<string, string> = { human: "you", lead: "a lead agent", schedule: "a schedule", webhook: "a trigger" };
+const CHAIN: Record<string, string> = {
+  human: "a chain you started", lead: "scheduled work a lead agent passed on", schedule: "a chain a schedule started",
+  webhook: "a chain a trigger started",
+};
 
 /** The facts under a reason: what the refused card said, its folder, the message chain it ended. */
 export function factsOf(e: BlockedEvent, tildify: (path: string) => string = (p) => p): string[] {
@@ -55,7 +60,7 @@ export function factsOf(e: BlockedEvent, tildify: (path: string) => string = (p)
   return [
     card ? `Card: ${card}` : null,
     dir ? tildify(dir) : null,
-    hop ? `Message ${hop.hop} of a chain ${STARTED_BY[hop.origin] ?? "an add-on"} started` : null,
+    hop ? `Message ${hop.hop} of ${CHAIN[hop.origin] ?? "a chain an add-on started"}` : null,
   ].filter((s): s is string => s !== null);
 }
 
@@ -64,7 +69,7 @@ export function emptyText(kind: KindFilter, all: boolean): { title: string; note
   if (all) return { title: `No ${ROWS[kind]} yet`, note: EXPLAIN[kind] };
   return {
     title: kind === "all" ? "All clear" : `No open ${ROWS[kind]}`,
-    note: "Switch from Open to All to see what got through later or was dismissed.",
+    note: "Switch from Open to All to see what was resolved or dismissed.",
   };
 }
 const ROWS: Record<KindFilter, string> = {
@@ -88,15 +93,18 @@ export class BlockedLog {
   /** Goes up whenever the ledger may have changed: an open log loads again. */
   readonly revision = signal(0);
   readonly kind = signal<KindFilter>("all");
-  /** Also what got through later or was dismissed. */
+  /** Also what was resolved or dismissed. */
   readonly all = signal(false);
   readonly loadError = signal<string | null>(null);
   readonly dismissError = signal<string | null>(null);
-  private readonly loaded = signal<{ kind: KindFilter; all: boolean; events: BlockedEvent[] } | null>(null);
+  /** The newest listing, and the revision it was asked for at. */
+  private readonly loaded = signal<{ kind: KindFilter; all: boolean; revision: number; events: BlockedEvent[] } | null>(null);
   /** Being dismissed now, and since when: shown as done until the backend says otherwise. */
   private readonly leaving = signal<ReadonlyMap<number, number>>(new Map());
   /** The newest listing asked for. An older one that answers later is dropped. */
   private asked = 0;
+  /** The connection that told the count last. */
+  private toldOn = 0;
 
   /** The rows on screen. After a filter change, those already here that match, until the reply. */
   readonly rows = computed<BlockedEvent[]>(() => {
@@ -105,21 +113,24 @@ export class BlockedLog {
       .map((e) => isOpen(e) && leaving.has(e.id) ? { ...e, dismissed_at: leaving.get(e.id)! } : e)
       .filter((e) => (kind === "all" || e.kind === kind) && (all || isOpen(e)));
   });
-  /** The listing on screen doesn't answer the chosen filter yet. */
+  /** The rows on screen may not be the whole truth: they are of another filter or from before the last
+   * change, or the backend hasn't confirmed a dismissal. Nobody may be told that the log is empty. */
   readonly loading = computed(() => {
     const loaded = this.loaded.value;
-    return !loaded || loaded.kind !== this.kind.value || loaded.all !== this.all.value;
+    return !loaded || loaded.kind !== this.kind.value || loaded.all !== this.all.value ||
+      loaded.revision !== this.revision.value || this.leaving.value.size > 0;
   });
   /** Older rows were left out. */
-  readonly cut = computed(() => !this.loading.value && this.loaded.value!.events.length >= BLOCKED_MAX);
+  readonly cut = computed(() => (this.loaded.value?.events.length ?? 0) >= BLOCKED_MAX);
 
   constructor(private call: Call, private now: () => number = Date.now) {}
 
-  /** `count` is missing from an older backend's hello. */
-  hello(count: number | undefined) {
+  /** `count` is missing from an older backend's hello. A change told on the same `connection` is newer:
+   * the backend read `count` first, or it tells what came after as well. */
+  hello(count: number | undefined, connection: number) {
     batch(() => {
       this.supported.value = typeof count === "number";
-      this.openCount.value = count ?? 0;
+      if (this.toldOn !== connection || count === undefined) this.openCount.value = count ?? 0;
       // The connection may have been lost after the backend dismissed them: the reload shows it.
       this.dismissError.value = null;
       this.revision.value++;
@@ -127,16 +138,18 @@ export class BlockedLog {
   }
 
   /** `blocked_changed`: something was stopped, got through or was dismissed. */
-  changed(count: number) {
+  changed(count: number, connection: number) {
+    this.toldOn = connection;
     batch(() => {
       this.openCount.value = count;
       this.revision.value++;
     });
   }
 
-  /** The log opens on every kind of open row. */
+  /** The log opens on every kind of open row. What it had when it was last open is old by now. */
   open() {
     batch(() => {
+      this.revision.value++;
       this.kind.value = "all";
       this.all.value = false;
       this.dismissError.value = null;
@@ -152,7 +165,7 @@ export class BlockedLog {
       }) as BlockedList;
       if (turn !== this.asked) return;
       batch(() => {
-        this.loaded.value = { kind, all, events: r.events };
+        this.loaded.value = { kind, all, revision, events: r.events };
         this.loadError.value = null;
         this.count(r.open_count, revision);
       });

@@ -593,6 +593,31 @@ async fn pr_repost_preserves_new_head_and_only_accepts_its_current_job() {
 }
 
 #[tokio::test]
+async fn a_pr_title_is_rewritten_and_an_invented_number_in_it_keeps_the_posters() {
+    let f = Fx::new();
+    let posted = json!({"repo":"bakery/notebook","number":12,"head_sha":"a".repeat(40),"title":"Add rye to the order form",
+        "summary":"The bakery adds rye to the order form.","who_notices":"Households placing a bread order.",
+        "tests":"Placed a rye order in the mock.","undo":"Revert the commit.","after_merge":"Reload the order form."});
+    let tick = || writer::step(&f.hub, writer::Kind::Pr, 1, now_ms(), false, Default::default());
+    let answer = async |title: &str| {
+        tick().await;
+        f.reply(f.rows(f.writer)[0].id, &format!("CARD\n{}", json!({"title":title}))).await;
+        tick().await;
+        json!(f.hub.store.pr(1).unwrap().unwrap())
+    };
+    prs::post(&f.hub, 2, posted.clone()).unwrap();
+    let card = answer("Order rye bread online").await;
+    assert_eq!((&card["status"], &card["title"]), (&json!("waiting"), &json!("Order rye bread online")));
+    assert_eq!(card["asked_as"]["title"], posted["title"]);
+    // Posted again: the poster's new words wait for the writer. Two refused replies keep them.
+    prs::post(&f.hub, 2, posted.clone()).unwrap();
+    assert_eq!(answer("Order rye in 45 seconds").await["status"], "writing");
+    let card = answer("Order rye in 45 seconds").await;
+    assert_eq!((&card["status"], &card["title"]), (&json!("waiting"), &posted["title"]));
+    assert!(card["rewritten"]["fallback"].as_str().unwrap().contains("number 45 is missing"), "{card}");
+}
+
+#[tokio::test]
 async fn added_markdown_target_in_pr_summary_falls_back_after_retry() {
     let f = Fx::new();
     let summary = "Households can add rye to the Friday box.";

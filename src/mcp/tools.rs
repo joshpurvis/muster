@@ -488,6 +488,7 @@ fn pr_definitions() -> Vec<Value> {
             json!({"type":"object","properties":{
                 "repo":repo,
                 "number":number,
+                "title":{"type":"string","minLength":1,"maxLength":160,"description":"The card's headline, one line of plain English: what changes for the people who notice it. Without it the card shows the pull request's title from GitHub; with it, that title is in the details."},
                 "changes":comparison_rows(false), "subject":card_text(40), "worked_example":worked_example(false),
                 "costs":card_costs(), "technical":card_text(1600),
                 "head_sha":{"type":"string","minLength":40,"maxLength":40,"description":"The full 40-character id of the commit you want merged, as pushed (git rev-parse HEAD). Merge merges only this commit."},

@@ -34,7 +34,7 @@ import {
   arrivedPrs, askChanges, banner, baseName, canArmMerge, canMerge, cardState, checksText, CLICK_GUARD_MS, COUNTDOWN_S, GROUPS, groupOf, leftOut, leftOutText, loadPrPicture, lostClickText,
   makesWay, mergeCommand, mergedPrs, nb, nextReady, offReason, otherSide, pairs, pairText, pictureKey, pillMark, prPictures,
   prs, prsFilter, prsInView, seenPr, stoppedText, checkPrAgain, refreshPrs, REFRESH_EVERY_MS, repoName, type Rule, rules, selectedPr, setLater, shortSha, sizeOf,
-  resultIssues, resultNotDelivered, sortWaiting, stepPicture, tagText, target, titleOf, toldText, waitingPrs,
+  resultIssues, resultNotDelivered, sortWaiting, stepPicture, tagText, target, titleOf, githubTitle, toldText, waitingPrs,
 } from "../prs.ts";
 import { cancelAutoMerge, lostClicks, setAutoMerge } from "../prs_auto.ts";
 import { cancelMerge, clearSettled, failedMerges, mergedHere, queuedMerges, startMerge } from "../prs_merges.ts";
@@ -460,6 +460,7 @@ function Stage({ p, now, narrow, onZoom }: { p: Pr; now: number; narrow: boolean
         <summary>Details</summary>
         <RewriteDetails card={p} />
         <p>Posted for commit {p.head_sha}{p.github?.head_sha && p.github.head_sha !== p.head_sha ? `\nGitHub's newest: ${p.github.head_sha}` : ""}</p>
+        {githubTitle(p) && <p class="pm-details-text"><b>GitHub title</b><br />{githubTitle(p)}</p>}
         {p.technical && <p class="pm-details-text"><b>Technical</b><br /><LinkedText text={p.technical} /></p>}
         {p.details && <p class="pm-details-text"><LinkedText text={p.details} /></p>}
         {p.refused?.github_said && <p>GitHub said: {p.refused.github_said}</p>}

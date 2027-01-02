@@ -87,8 +87,12 @@ export const shortSha = (sha: string | undefined) => (sha ?? "").slice(0, 7);
 export const target = (p: Pr) => `${p.repo} #${p.number}`;
 export const repoName = (p: Pr) => p.repo.split("/")[1] ?? p.repo;
 export const baseName = (p: Pr) => p.github?.base || "the base branch";
-/** The title as GitHub has it, else the repo and number until the first read. */
-export const titleOf = (p: Pr) => p.github?.title || target(p);
+/** The card's own title, else GitHub's, else the repo and number until the first read. */
+export const titleOf = (p: Pr) => p.title || p.github?.title || target(p);
+
+/** GitHub's title, for Details, when the card's own title stands in its place. */
+export const githubTitle = (p: Pr) =>
+  p.title && p.github?.title && p.github.title !== p.title ? p.github.title : undefined;
 
 export type Group = "ready" | "cant" | "later";
 export const GROUPS: [Group, string][] = [["ready", "Ready to merge"], ["cant", "Can't merge yet"], ["later", "Not now"]];

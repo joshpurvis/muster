@@ -1,0 +1,8 @@
+[
+  {"until":"globalThis.__muster?.windowId?.value != null"},
+  {"js":"const proto=HTMLCanvasElement.prototype,get=proto.getContext;proto.getContext=function(kind,...args){return kind.startsWith('webgl')?null:get.call(this,kind,...args)}; const m=globalThis.__muster; const w=await m.rpc.call('workspace.add',{path:'/tmp',name:'Bakery'}); await m.rpc.call('channel.create',{workspace_id:w.id,window_id:m.windowId.value,name:'Cake menu',agent:'codex',prompt:'Open the cake menu faster.'}); await m.rpc.call('mock.matrix_seed',{});","until":"[...document.querySelectorAll('.a-card[data-kind=pr]')].some(c=>c.textContent.includes('#53')) && document.querySelector('.pane .tab')","settle":1},
+  {"js":"document.querySelectorAll('.toast-x').forEach(b=>b.click());[...document.querySelectorAll('.a-card[data-kind=pr]')].find(c=>c.textContent.includes('#53')).querySelector('.a-start:last-of-type').click()","until":"document.querySelector('.card-panel-view .mx-table')","settle":1,"shot":"card"},
+  {"shot":"table","crop":".card-panel-view .comparison","pad":12},
+  {"js":"const d=document.querySelector('.card-panel-view details.a-sect');d.open=true;d.scrollIntoView({block:'start'})","shot":"details"},
+  {"js":"const t=document.querySelector('.card-panel-view .comparison');return {panel:document.querySelector('.card-panel-view').clientWidth,table:t.clientWidth,overflow:t.scrollWidth-t.clientWidth}"}
+]

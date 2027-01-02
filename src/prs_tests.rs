@@ -412,6 +412,39 @@ fn comparison_rows_survive_reposting_and_old_records_keep_their_shape() {
 }
 
 #[test]
+fn a_title_is_kept_with_its_post_and_cards_without_one_stay_as_they_were() {
+    let hub = fixture();
+    let saved = || serde_json::to_value(hub.store().pr(1).unwrap().unwrap()).unwrap();
+    let repost = |title: Value| { post(&hub, 3, with(|v| v["title"] = title)).unwrap(); saved() };
+    // A record stored before titles has no such key, reads as no title and is written back the same.
+    post(&hub, 3, good()).unwrap();
+    let old = saved();
+    assert!(old.get("title").is_none(), "{old}");
+    let read = serde_json::from_value::<Pr>(old.clone()).unwrap();
+    assert_eq!((&read.title, serde_json::to_value(&read).unwrap()), (&None, old));
+    // Each post brings its own: kept clean, replaced, and gone again without one.
+    assert_eq!(repost(json!("  Sign up from\u{202e} any error page\u{7} "))["title"], "Sign up from any error page");
+    assert_eq!(get(&hub, 1).unwrap()["title"], "Sign up from any error page");
+    assert_eq!(repost(json!("Every error page offers sign-up"))["title"], "Every error page offers sign-up");
+    assert!(repost(Value::Null).get("title").is_none());
+}
+
+#[test]
+fn a_title_is_one_line_of_1_to_160_characters() {
+    let title = |t: &str| checked(with(|v| v["title"] = json!(t)));
+    for good in ["x".to_string(), "é".repeat(160), format!(" {} \n", "é".repeat(160))] {
+        assert_eq!(title(&good).unwrap().title.as_deref(), Some(good.trim()));
+    }
+    for (bad, needle) in [("", "title is missing"), (" \n ", "title is missing"), ("Sign-up\r\nhere", "title must be one line"),
+        (&"é".repeat(161), "title is too long (161 characters, at most 160)")]
+    {
+        let e = title(bad).unwrap_err();
+        assert!(e.len() == 1 && e[0].contains(needle), "{bad:?}: {e:?}");
+    }
+    assert!(serde_json::from_value::<NewPr>(with(|v| v["title"] = json!(7))).is_err());
+}
+
+#[test]
 fn decision_fields_require_changes_but_folded_notes_do_not() {
     let mut base = good();
     base["technical"] = json!("Review the shelf plan.");

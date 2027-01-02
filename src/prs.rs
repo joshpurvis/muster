@@ -397,6 +397,9 @@ pub struct Pr {
     pub extra: crate::cards::Extra,
     #[serde(flatten)]
     pub rewrite: crate::card_writer::Rewrite,
+    /// The card's headline in plain words. Without one, the window shows GitHub's title.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub comparison_rows: Option<Vec<PrRow>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -716,6 +719,7 @@ pub struct PictureIn {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NewPr {
+    pub title: Option<String>,
     pub changes: Option<Vec<PrRow>>,
     pub subject: Option<String>,
     pub worked_example: Option<PrExample>,
@@ -743,6 +747,7 @@ pub struct NewPr {
 /// A card that passed the check, its pictures read, not yet stored.
 #[derive(Debug, Clone)]
 pub struct Checked {
+    pub title: Option<String>,
     pub changes: Option<Vec<PrRow>>,
     pub subject: Option<String>,
     pub worked_example: Option<PrExample>,
@@ -824,6 +829,10 @@ pub(crate) fn check_fields(mut c: NewPr, copied: bool) -> Result<Checked, Vec<St
     let head_sha = c.head_sha.trim().to_ascii_lowercase();
     if !crate::pr::sha_ok(&head_sha) {
         p.push("head_sha: the full 40-character id of the commit you mean (git rev-parse HEAD after you pushed); Merge merges only that commit".into());
+    }
+    if let Some(title) = &mut c.title {
+        *title = clean(title);
+        field(&mut p, "title", title, 1, 160, true, "a plain-English headline for the card, or leave title out to show GitHub's");
     }
     let summary = clean(&c.summary);
     let who_notices = clean(&c.who_notices);
@@ -915,7 +924,7 @@ pub(crate) fn check_fields(mut c: NewPr, copied: bool) -> Result<Checked, Vec<St
     if !p.is_empty() {
         return Err(p);
     }
-    Ok(Checked { repo, number: c.number, head_sha, summary, who_notices, pictures, tests, undo, after_merge, details,
+    Ok(Checked { title: c.title, repo, number: c.number, head_sha, summary, who_notices, pictures, tests, undo, after_merge, details,
         changes: c.changes, subject: c.subject, worked_example: c.worked_example, costs: c.costs, technical: c.technical })
 }
 
@@ -937,7 +946,7 @@ pub fn post(hub: &Hub, caller: SessionId, args: Value) -> anyhow::Result<Value> 
     }).collect::<Vec<_>>();
     let card = Pr {
         extra, id: 0, status: if rewrite.writing.is_some() { Status::Writing } else { Status::Waiting }, rewrite, created_at: now, updated_at: now, poster: poster.clone(), origin: route.origin.clone(),
-        hop: route.hop, repo: c.repo.clone(), number: c.number, head_sha: c.head_sha.clone(), summary: c.summary.clone(),
+        hop: route.hop, title: c.title.clone(), repo: c.repo.clone(), number: c.number, head_sha: c.head_sha.clone(), summary: c.summary.clone(),
         who_notices: c.who_notices.clone(), pictures: pictures_of(1), tests: c.tests.clone(), undo: c.undo.clone(),
         comparison_rows: c.changes.clone(), subject: c.subject.clone(), worked_example: c.worked_example.clone(),
         costs: c.costs.clone(), technical: c.technical.clone(),

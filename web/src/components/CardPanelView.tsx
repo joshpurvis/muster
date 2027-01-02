@@ -3,7 +3,7 @@ import { allItems, clock, fetchItem, withCardWriter } from "../cards.ts";
 import { completionLabel, deadline, type Item, projectColor, span } from "../cards_model.ts";
 import { parseCardTab } from "../layout/tree.ts";
 import { rpc } from "../rpc.ts";
-import { checkPrAgain, REFRESH_EVERY_MS, refreshPrs, resultIssues, stillWaits } from "../prs.ts";
+import { checkPrAgain, githubTitle, REFRESH_EVERY_MS, refreshPrs, resultIssues, stillWaits } from "../prs.ts";
 import { draftFor, notDelivered } from "../questions.ts";
 import { canResumeFromCard } from "../schedules.ts";
 import { schedules, toast } from "../state.ts";
@@ -19,6 +19,7 @@ import {
   Answering,
   Candidates,
   LinkedText,
+  MatrixBand,
   MatrixRow,
   MatrixTable,
   openLink,
@@ -154,7 +155,10 @@ function Comparison({ c }: { c: Item }) {
                 <MatrixRow key={i} columns={columns} label={r.what} values={[r.before, r.after]} />
               ))}
               {example && (
-                <MatrixRow label={example.case} columns={columns} values={[example.before, example.after]} />
+                <>
+                  <MatrixBand count={columns.length} label={`Example · ${example.case}`} />
+                  <MatrixRow label="In that case" columns={columns} values={[example.before, example.after]} />
+                </>
               )}
             </MatrixTable>
           )}
@@ -411,6 +415,13 @@ function CardBody({ c }: { c: Item }) {
               >
                 Check GitHub again
               </button>
+            )}
+            {p && githubTitle(p) && (
+              <p>
+                <strong>GitHub title</strong>
+                <br />
+                {githubTitle(p)}
+              </p>
             )}
             {p?.costs && Object.entries(p.costs).map(([label, value]) => (
               <p key={label}>

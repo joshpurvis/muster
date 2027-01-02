@@ -256,9 +256,14 @@ pub fn check_quiet_origin(origin: Origin) -> Result<(), Refusal> {
 }
 
 /// Only Claude sessions take quiet messages: their `UserPromptSubmit` hook carries them into
-/// the turn. `who` names the receiver in the refusal.
+/// the turn.
+pub fn takes(kind: SessionKind) -> bool {
+    kind == SessionKind::Claude
+}
+
+/// Refuse a receiver that doesn't take quiet messages. `who` names it in the refusal.
 pub fn check_receiver(kind: SessionKind, who: &str) -> Result<(), Refusal> {
-    if kind == SessionKind::Claude {
+    if takes(kind) {
         return Ok(());
     }
     Err(Refusal { limit: Limit::Waiting, why: format!(

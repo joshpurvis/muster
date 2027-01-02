@@ -42,6 +42,8 @@ import {
   upsertMessage,
   vendorGroups,
   agentEditOptions,
+  canSelfHandoff,
+  clearedBySwitch,
   leadDisclosure,
   leadPatch,
   kindSwitchMessage,
@@ -659,6 +661,21 @@ Deno.test("all agent kinds can switch when advertised, independently of lead", (
   assertEquals(agentEditOptions({ ...legacy, can_lead: true, lead: undefined }), { canLead: false, canSwitchKind: false });
   assertEquals(agentEditOptions(undefined), { canLead: false, canSwitchKind: false });
   assertEquals(agentEditOptions(agent({ kind: "codex" })), { canLead: false, canSwitchKind: false });
+});
+
+Deno.test("self handoff is offered to Claude and Antigravity agents and kept between them", () => {
+  const kinds = ["claude", "antigravity", "codex"] as const;
+  const offered = kinds.map((from) => kinds.map((to) => canSelfHandoff(agent({ kind: from, self_handoff: false }), to)));
+  assertEquals(offered, [[true, true, false], [true, true, false], [false, false, false]]);
+  // An older backend, and a new agent.
+  assertEquals(canSelfHandoff(agent({ kind: "claude" }), "claude"), false);
+  assertEquals(canSelfHandoff(undefined, "claude"), false);
+  const claude = agent({ kind: "claude", self_handoff: true });
+  check(!clearedBySwitch(claude, "antigravity").includes("self handoff"), "kept on Antigravity");
+  check(clearedBySwitch(claude, "codex").includes("self handoff"), "cleared on Codex");
+  const agy = agent({ kind: "antigravity", self_handoff: true });
+  assertEquals([clearedBySwitch(agy, "claude"), clearedBySwitch(agy, "codex")], ["", "Self handoff is cleared."]);
+  assertEquals(clearedBySwitch({ ...agy, self_handoff: false }, "codex"), "");
 });
 
 Deno.test("kind switch maps defaults and explicit modes as the backend does", () => {

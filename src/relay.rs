@@ -534,7 +534,7 @@ const HUMAN_TYPING_MS: u128 = 120_000;
 #[derive(Debug, Clone, Default)]
 pub struct FreshFacts {
     pub claude: bool,
-    /// An Antigravity agent: answers and card results follow the rule, idle agent resets don't.
+    /// An Antigravity agent: the rule covers it only while it is asleep (`rule_verdict`).
     pub antigravity: bool,
     /// Running and resting: idle, nothing queued.
     pub idle: bool,
@@ -613,9 +613,6 @@ pub fn rule_verdict(f: &FreshFacts, rule: Rule) -> Verdict {
     if rule == Rule::Asked {
         return Verdict::Fresh { why: "the human asked for a fresh start".into(), size_k: None };
     }
-    if f.antigravity && rule == Rule::Sweep {
-        return Keep("idle agent resets cover Claude agents only");
-    }
     if !f.claude && !f.antigravity {
         return Keep("only Claude and Antigravity agents report their conversation's size");
     }
@@ -685,8 +682,8 @@ pub fn fresh_facts(hub: &Hub, a: &Agent, session: Option<&SessionInfo>, now: i64
         // asleep, since its last turn (stopping the process isn't activity).
         idle_for: info.last_turn_at.map(|t| (now - if live { crate::sleep::idle_since(info, None) } else { t }).max(0)),
         tokens: hub.agents().context_reading(a, hub.session_run(info.id))
-            // Antigravity's reading is bound to the run, not the conversation: one from well before
-            // the last turn may be an earlier conversation's (a report lost since), so it is unknown.
+            // An Antigravity reading from well before the last turn is out of date (a report lost
+            // since), and one that names no conversation may be an earlier one's: unknown.
             .filter(|c| a.kind != SessionKind::Antigravity
                 || c.observed_at.zip(info.last_turn_at).is_some_and(|(seen, turn)| seen + AGY_SIZE_SLACK_MS >= turn))
             .map(|c| c.tokens),
@@ -1200,11 +1197,21 @@ mod tests {
         // A Codex agent: never.
         assert_eq!(sweep_keep(&FreshFacts { claude: false, ..warm(250_000, grace) }),
             "only Claude and Antigravity agents report their conversation's size");
-        // An Antigravity agent: answers and card results only, cold or warm.
-        assert_eq!(sweep_keep(&FreshFacts { claude: false, antigravity: true, ..warm(250_000, grace) }),
-            "idle agent resets cover Claude agents only");
-        assert_eq!(sweep_keep(&FreshFacts { claude: false, antigravity: true, ..cold_large() }),
-            "idle agent resets cover Claude agents only");
+        // An Antigravity agent: the same lines, once it is asleep.
+        let agy = |f: FreshFacts| FreshFacts { claude: false, antigravity: true, idle: false, asleep: true, ..f };
+        assert_eq!(rule_verdict(&agy(cold(100_000)), Rule::Sweep), rule_verdict(&cold(100_000), Rule::Sweep));
+        assert_eq!(rule_verdict(&agy(warm(200_000, 20 * MIN)), Rule::Sweep), rule_verdict(&warm(200_000, 20 * MIN), Rule::Sweep));
+        assert_eq!(sweep_keep(&agy(cold(99_999))), "its conversation is small");
+        assert_eq!(sweep_keep(&agy(warm(199_999, 20 * MIN))), "its prompt cache is still warm");
+        assert_eq!(sweep_keep(&agy(warm(250_000, grace - 1))), "its last turn ended a few minutes ago");
+        assert_eq!(sweep_keep(&agy(FreshFacts { tokens: None, ..cold_large() })), "its conversation's size is unknown");
+        assert_eq!(sweep_keep(&agy(FreshFacts { human_prompt_at: Some(NOW - 23 * HOUR), ..cold_large() })),
+            "the human worked in this conversation in the last 24 hours");
+        // Running and idle, cold or warm: a command it started may still be going.
+        for f in [warm(250_000, grace), cold_large()] {
+            assert_eq!(sweep_keep(&FreshFacts { claude: false, antigravity: true, ..f }),
+                "a running Antigravity agent may have a task under way that Muster can't see");
+        }
         // Mid-turn, queued, typing, a reset or move already due: never.
         let w = || warm(250_000, grace);
         assert_eq!(sweep_keep(&FreshFacts { idle: false, ..w() }), "it is in a turn, starting, or not running");

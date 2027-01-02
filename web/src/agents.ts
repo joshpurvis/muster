@@ -610,6 +610,27 @@ export function agentEditOptions(agent: Agent | undefined) {
   };
 }
 
+/** Can an agent of this kind start itself fresh (src/self_handoff.rs `supported`)? */
+export function startsFresh(kind: Agent["kind"]): boolean {
+  return kind === "claude" || kind === "antigravity";
+}
+
+/** Edit agent offers "Can start itself fresh": a backend that knows it, and a CLI that can do it
+ * both now and after the switch chosen in the dialog (`to`). */
+export function canSelfHandoff(agent: Agent | undefined, to: Agent["kind"]): boolean {
+  return !!agent && agent.self_handoff !== undefined && startsFresh(agent.kind) && startsFresh(to);
+}
+
+/** What a switch from `agent`'s kind to `to` clears, for the dialog's explanation. */
+export function clearedBySwitch(agent: Agent, to: Agent["kind"]): string {
+  if (agent.kind === "claude") {
+    return startsFresh(to)
+      ? "The Claude profile and tools up front are cleared."
+      : "The Claude profile, tools up front and self handoff are cleared.";
+  }
+  return agent.self_handoff && !startsFresh(to) ? "Self handoff is cleared." : "";
+}
+
 /** Preview the destination mode from `agents::switch_permissions` when changing an agent's kind. */
 export function switchPermissions(p: Permissions, from: Agent["kind"], to: Agent["kind"]): Permissions {
   if (from === "codex" && to === "claude") {

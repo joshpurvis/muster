@@ -1326,10 +1326,13 @@ function AutoResetDialog() {
             <span>Start idle agents with long conversations in a new one</span>
           </label>
           <ul id="auto-reset-when" class="auto-reset-when muted">
-            <li>Named Claude agents at rest: 100k tokens once their cache has expired, or 200k after 15 minutes idle.</li>
+            <li>Named Claude agents at rest and Antigravity agents asleep: 100k tokens once their cache has expired, or
+              200k after 15 minutes idle.</li>
+            <li>Awake, an Antigravity agent may be running a task Muster can't see. Turn on Sleep when idle in Edit
+              agent to include it.</li>
             <li>Left alone while they work, have messages waiting, or you are typing, and for a day after you prompt them.</li>
-            <li>The agent is put to sleep, and its next start is the new conversation. Each reset shows in the Agents
-              panel's messages, with why.</li>
+            <li>A running agent is put to sleep, and its next start is the new conversation. A notice says why each time.
+              Claude agents also get a message in the Agents panel.</li>
           </ul>
         </div>
         <div class="dlg-foot">

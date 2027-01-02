@@ -21,6 +21,7 @@ import {
   sessions,
   setPref,
   toast,
+  windowPrefs,
 } from "../state.ts";
 import * as A from "../actions.ts";
 import {
@@ -48,6 +49,8 @@ import {
   pendingMove,
   saveNotesBlocked,
   agentEditOptions,
+  canSelfHandoff,
+  clearedBySwitch,
   leadDisclosure,
   leadPatch,
   scheduleNamesAgent,
@@ -557,7 +560,7 @@ interface Draft {
   /** Minutes as typed; "" with `sleep` off. */
   sleepAfter: string;
   sleep: boolean;
-  /** May start itself fresh (Edit, Claude only; the human's to grant). */
+  /** May start itself fresh (Edit, Claude and Antigravity; the human's to grant). */
   selfHandoff: boolean;
   /** Muster's message tools in the prompt from the start (Edit, Claude only). */
   toolsUpFront: boolean;
@@ -845,8 +848,7 @@ export function AgentDialog(
   const tabMode = switching && tabPermissions && !permTouched
     ? switchPermissions(storedPermissions(tabPermissions), agent.kind, d.kind)
     : null;
-  /** Self handoff: an existing Claude agent (staying Claude) on a backend that knows it. */
-  const canSelfHandoff = !!agent && agent.kind === "claude" && d.kind === "claude" && agent.self_handoff !== undefined;
+  const offerSelfHandoff = canSelfHandoff(agent, d.kind);
   /** Message tools up front: an existing Claude agent (staying Claude) on a backend that knows it. */
   const canToolsUpFront = !!agent && agent.kind === "claude" && d.kind === "claude" && agent.tools_up_front !== undefined;
   /** May start sessions in: an existing agent on a backend that knows it, offered every workspace
@@ -863,7 +865,7 @@ export function AgentDialog(
     or && (d.provider === "openrouter" ? "OpenRouter" : "Subscription"),
     d.autostart ? "Autostart on" : "No autostart",
     d.sleep ? (sleepMin ? `Sleeps after ${sleepMin} min idle` : "Sleep time needs fixing") : "Never sleeps",
-    canSelfHandoff && d.selfHandoff && "Can start itself fresh",
+    offerSelfHandoff && d.selfHandoff && "Can start itself fresh",
     canToolsUpFront && d.toolsUpFront && "Message tools up front",
     startInPicked.length > 0 && `May start in ${startInPicked.length === 1 ? startIn.find((w) => w.id === startInPicked[0])?.name : `${startInPicked.length} workspaces`}`,
   ].filter(Boolean).join(" · ");
@@ -922,7 +924,7 @@ export function AgentDialog(
       if (d.persona !== before.persona) patch.persona = d.persona;
       if (d.autostart !== before.autostart) patch.autostart = d.autostart;
       if ((agent.sleep_after_min ?? 0) !== sleepMin) patch.sleep_after_min = sleepMin;
-      if (canSelfHandoff && d.selfHandoff !== before.selfHandoff) patch.self_handoff = d.selfHandoff;
+      if (offerSelfHandoff && d.selfHandoff !== before.selfHandoff) patch.self_handoff = d.selfHandoff;
       if (canToolsUpFront && d.toolsUpFront !== before.toolsUpFront) patch.tools_up_front = d.toolsUpFront;
       if (canLead) Object.assign(patch, leadPatch(openedRights.current, d.lead, d.mergePr));
       if (agent.spawn_workspaces !== undefined) {
@@ -1137,7 +1139,7 @@ export function AgentDialog(
                 {agent.kind !== "claude" && d.kind !== "claude"
                   ? "Muster backs up AGENTS.md before updating it for the new CLI."
                   : `Muster backs up ${agent.kind === "claude" ? "CLAUDE.md" : "AGENTS.md"} and writes the persona to ${d.kind === "claude" ? "CLAUDE.md" : "AGENTS.md"}.`}
-                {agent.kind === "claude" && " The Claude profile, tools up front and self handoff are cleared."}
+                {` ${clearedBySwitch(agent, d.kind)}`}
               </span>
               <span class="field-hint">
                 Permissions: {kindSummary(d.permissions, d.kind)}
@@ -1570,7 +1572,7 @@ export function AgentDialog(
                 </div>
               )}
             </div>
-            {canSelfHandoff && (
+            {offerSelfHandoff && (
               <div class="sleep-field">
                 <label class="toggle">
                   <input
@@ -1591,6 +1593,8 @@ export function AgentDialog(
                   When its conversation has grown long, it writes a handoff file and asks. Once it is idle, Muster
                   clears the conversation (its process and background tasks keep running) and points it at the
                   file. At most once every 30 minutes. Only you can turn this on.
+                  {d.kind === "antigravity" && windowPrefs.value?.antigravity_messaging === false &&
+                    " It also needs Automated messages to Antigravity (⋯ menu), which is off."}
                 </span>
               </div>
             )}

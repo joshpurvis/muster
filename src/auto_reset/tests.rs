@@ -8,18 +8,26 @@ use crate::agents::{NewAgent, Source};
 const MIN: i64 = 60_000;
 const HOUR: i64 = 60 * MIN;
 
-/// Session 1 Claude and 2 Codex, both in channel 1.
+/// Session 1 Claude, 2 Codex and 3 Antigravity, all in channel 1.
 fn fixture() -> Arc<Hub> {
-    let store = crate::store::Store::open_memory().unwrap();
+    fixture_on(crate::store::Store::open_memory().unwrap())
+}
+
+fn fixture_on(store: crate::store::Store) -> Arc<Hub> {
     let ws = store.insert_workspace("repo", "/w/repo", false, 0).unwrap();
     let mut ch = crate::mcp::guard::test_channel(0);
     ch.workspace_id = ws;
     store.insert_channel(&ch).unwrap();
-    for kind in [SessionKind::Claude, SessionKind::Codex] {
+    for kind in [SessionKind::Claude, SessionKind::Codex, SessionKind::Antigravity] {
         let mut info = crate::mcp::guard::test_session(0, None);
         info.kind = kind;
         store.insert_session(&crate::store::StoredSession { info, extra_args: vec![] }).unwrap();
     }
+    backend(store)
+}
+
+/// A backend on `store`, as one starts.
+fn backend(store: crate::store::Store) -> Arc<Hub> {
     let cfg = crate::hub::HubConfig {
         port: 0,
         client_token: "t".into(),
@@ -60,6 +68,23 @@ fn resting(hub: &Arc<Hub>, name: &str, kind: SessionKind, sid: SessionId, tokens
 
 fn claude(hub: &Arc<Hub>, tokens: Option<u64>, idle: i64, now: i64) -> Agent {
     resting(hub, "alpha", SessionKind::Claude, 1, tokens, idle, now)
+}
+
+/// An Antigravity agent on session 3. Its size comes as its tab's usage report does.
+fn agy(hub: &Arc<Hub>, tokens: Option<u64>, idle: i64, now: i64) -> Agent {
+    let a = resting(hub, "gamma", SessionKind::Antigravity, 3, None, idle, now);
+    if let Some(t) = tokens {
+        agy_size(hub, &a, "conv-old", t, now - idle);
+    }
+    a
+}
+
+/// Session 3's report at `at`: `tokens` in `conversation`.
+fn agy_size(hub: &Hub, a: &Agent, conversation: &str, tokens: u64, at: i64) {
+    hub.agents().record_context(a.id, crate::agents::ContextSize {
+        conversation: conversation.into(), session: Some(3), tokens, run: hub.session_run(3),
+        window_size: Some(1_048_576), observed_at: Some(at), api_ms: None,
+    }).unwrap();
 }
 
 fn resume_of(hub: &Hub, a: &Agent) -> Option<String> {
@@ -229,6 +254,146 @@ async fn a_running_agent_is_kept_in_a_turn_and_when_not_asleep() {
     hub.agents().set_asleep(hub.store(), a.id, None, None).unwrap();
     hub.edit_session_for_test(1, |i| i.state = AgentState::Working);
     assert!(!reset(&hub, &a, now).await);
+}
+
+#[tokio::test]
+async fn an_asleep_antigravity_agent_resets_on_the_same_lines() {
+    let now = now_ms();
+    // Cold: 100k and over.
+    let hub = fixture();
+    turn_on(&hub, true);
+    let a = agy(&hub, Some(99_999), 3 * HOUR, now);
+    assert!(!reset(&hub, &a, now).await);
+    agy_size(&hub, &a, "conv-old", 100_000, now - 3 * HOUR);
+    assert!(reset(&hub, &a, now).await);
+    // Warm: 200k and over, once it has rested 15 minutes.
+    let hub = fixture();
+    turn_on(&hub, true);
+    let a = agy(&hub, Some(199_999), 20 * MIN, now);
+    assert!(!reset(&hub, &a, now).await);
+    agy_size(&hub, &a, "conv-old", 200_000, now - 20 * MIN);
+    assert!(!reset(&hub, &a, now - 6 * MIN).await, "14 minutes after its last turn");
+    assert!(reset(&hub, &a, now).await);
+}
+
+#[tokio::test]
+async fn a_running_antigravity_agent_is_kept_even_idle() {
+    let now = now_ms();
+    let (host, dir, _input) = crate::terminal::testing::serving_host("agy-reset-awake");
+    let hub = fixture();
+    turn_on(&hub, true);
+    let a = agy(&hub, Some(500_000), 3 * HOUR, now);
+    hub.agents().set_asleep(hub.store(), a.id, None, None).unwrap();
+    hub.install_terminal_for_test(3, crate::terminal::testing::live(&host, 3, 1, &dir));
+    for state in [AgentState::Idle, AgentState::Working] {
+        hub.edit_session_for_test(3, |i| i.state = state);
+        assert!(!reset(&hub, &a, now).await, "{state:?}");
+    }
+    assert_eq!(hub.agents().by_id(a.id).unwrap().asleep_at, None, "nor put to sleep for it");
+}
+
+#[tokio::test]
+async fn the_humans_prompt_and_a_message_on_its_way_keep_an_antigravity_agent() {
+    let now = now_ms();
+    let hub = fixture();
+    turn_on(&hub, true);
+    let a = agy(&hub, Some(216_003), 3 * HOUR, now);
+    hub.agents().on_delivered(3, Source::Human, now - 23 * HOUR).unwrap();
+    assert!(!reset(&hub, &a, now).await);
+    hub.agents().on_delivered(3, Source::Human, now - 25 * HOUR).unwrap();
+    let on_its_way = crate::sleep::delivering(&hub, a.id);
+    assert!(!reset(&hub, &a, now).await);
+    drop(on_its_way);
+    assert!(reset(&hub, &a, now).await);
+}
+
+/// Never another conversation's size, nor one from before its last turns.
+#[tokio::test]
+async fn an_antigravity_size_that_is_unknown_stale_or_anothers_keeps_it() {
+    let now = now_ms();
+    let idle = 3 * HOUR;
+    let hub = fixture();
+    turn_on(&hub, true);
+    let a = agy(&hub, None, idle, now);
+    assert!(!reset(&hub, &a, now).await, "never reported");
+    agy_size(&hub, &a, "conv-other", 500_000, now - idle);
+    assert!(!reset(&hub, &a, now).await, "another conversation's, from the same run");
+    agy_size(&hub, &a, "conv-old", 500_000, now - idle - HOUR);
+    assert!(!reset(&hub, &a, now).await, "an hour before its last turn");
+    agy_size(&hub, &a, "conv-old", 500_000, now - idle);
+    assert!(reset(&hub, &a, now).await);
+}
+
+/// Antigravity takes no quiet messages: a reset there leaves no note and needs no room for one, and
+/// everything else is as for Claude: the log line, the notice, the forgotten conversation and clock.
+#[tokio::test]
+async fn an_antigravity_reset_is_logged_without_a_note() {
+    let now = now_ms();
+    let hub = fixture();
+    turn_on(&hub, true);
+    assert!(!hub.ui_prefs().antigravity_messaging, "nothing is typed or sent, so the setting plays no part");
+    let a = agy(&hub, Some(182_400), 10 * HOUR, now);
+    // What keeps a Claude agent, which couldn't take its note: a full quiet inbox and daily cap.
+    let route = Route { origin: Origin::Human, hop: 0, reply_to: None };
+    for n in 0..crate::mcp::guard::AGENT_DAILY_PROMPT_CAP {
+        let mut m = agents::message_record(&a, "lead", None, route, "x");
+        m.quiet = n < crate::quiet::WAITING_MAX;
+        hub.store().insert_agent_message(&m).unwrap();
+    }
+    let messages = hub.store().count_agent_messages_since(a.id, 0).unwrap();
+    let mut rx = hub.subscribe();
+    let done = sweep(&hub, now).await;
+    let why = "the old one was cold and large, about 182k tokens and idle 10 h";
+    assert_eq!(done, [Reset { agent: "gamma".into(), why: why.into(), stopped: false, note: None }]);
+    assert_eq!(hub.store().count_agent_messages_since(a.id, 0).unwrap(), messages, "no message, no refused one either");
+    let text = format!("Idle agent reset: gamma is asleep, and its next start is a new conversation, because {why}. \
+        Whatever wakes it starts the new one; its memory/ notes are kept.");
+    let (mut event, mut notice) = (None, None);
+    while event.is_none() || notice.is_none() {
+        match rx.recv().await.unwrap() {
+            crate::hub::ServerEvent::Event(e) if e.data.get("auto_reset").is_some() => event = Some(e),
+            crate::hub::ServerEvent::Notice { text, .. } => notice = Some(text),
+            _ => {}
+        }
+    }
+    let event = event.unwrap();
+    assert_eq!((event.session_id, event.data["text"].as_str()), (Some(3), Some(text.as_str())));
+    assert_eq!(event.data["auto_reset"]["note_msg"], serde_json::Value::Null);
+    assert_eq!(event.data["auto_reset"]["size_k"], 182);
+    assert_eq!(notice.as_deref(), Some(text.as_str()));
+    let after = hub.agents().by_id(a.id).unwrap();
+    assert_eq!((after.resume_id, after.asleep_at), (None, Some(now - 10 * HOUR)), "asleep, in no conversation");
+    let info = hub.session(3).unwrap();
+    assert_eq!((info.last_turn_at, info.cache_cold_at), (None, None));
+    assert!(sweep(&hub, now + HOUR).await.is_empty());
+}
+
+/// Its size outlives the run that reported it: a backend restart while it sleeps, and a wake that
+/// failed (the session is on another run then).
+#[tokio::test]
+async fn an_asleep_antigravity_agents_size_survives_a_backend_restart() {
+    let now = now_ms();
+    let dir = std::env::temp_dir().join(format!("muster-agy-reset-{}", crate::paths::random_token()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = dir.join("muster.sqlite");
+    let hub = fixture_on(crate::store::Store::open(&db).unwrap());
+    let a = agy(&hub, Some(216_003), 3 * HOUR, now);
+    hub.set_generation_for_test(3, 41);
+    agy_size(&hub, &a, "conv-old", 216_003, now - 3 * HOUR);
+    hub.store().update_session(&hub.session(3).unwrap()).unwrap();
+    drop(hub);
+    let hub = backend(crate::store::Store::open(&db).unwrap());
+    turn_on(&hub, true);
+    assert_ne!(hub.session_run(3), Some(41), "the run that reported it is gone");
+    let back = hub.agents().by_id(a.id).unwrap();
+    assert_eq!((back.resume_id.as_deref(), back.asleep_at), (Some("conv-old"), Some(now - 3 * HOUR)));
+    assert_eq!(hub.agents().context_size(&back, hub.session_run(3)), Some(216_003));
+    assert!(reset(&hub, &a, now).await);
+    // The conversation it starts next is another: the old size never counts for it.
+    hub.agents().update(hub.store(), a.id, |b| b.resume_id = Some("conv-new".into())).unwrap();
+    assert_eq!(hub.agents().context_size(&hub.agents().by_id(a.id).unwrap(), hub.session_run(3)), None);
+    drop(hub);
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]

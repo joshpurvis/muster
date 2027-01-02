@@ -4858,7 +4858,51 @@ mod tests {
         }).unwrap();
         let e = dispatch_via(&hub, &Principal::Local, "agent.update", json!({"name": "rpc-cody", "self_handoff": true}), Via::Window)
             .await.map_err(|e| e.0).unwrap_err();
-        assert!(e.contains("only Claude agents support self handoff"), "{e}");
+        assert!(e.contains("only Claude and Antigravity agents support self handoff"), "{e}");
+    }
+
+    /// The same right on an Antigravity agent: only the human's to grant, anyone's to take back,
+    /// its AGENTS.md follows, and a switch keeps it between Claude and Antigravity and clears it on
+    /// the way to Codex.
+    #[tokio::test]
+    async fn an_antigravity_agent_gets_self_handoff_and_a_switch_keeps_it_where_it_works() {
+        let (hub, _st) = fixture();
+        crate::agents::create(&hub, serde_json::from_value(json!({"name": "rpc-agy", "kind": "antigravity"})).unwrap()).unwrap();
+        let home = hub.agents().home_dir_for("rpc-agy");
+        let file = |name: &str| std::fs::read_to_string(home.join(name)).unwrap();
+        let window = |v| dispatch_via(&hub, &Principal::Local, "agent.update", v, Via::Window);
+        let on = json!({"name": "rpc-agy", "self_handoff": true});
+        let e = call(&hub, "agent.update", on.clone()).await.unwrap_err();
+        assert!(e.contains("only the human") && e.contains("--self-handoff on"), "{e}");
+        let mut from = on.clone();
+        from["from_session"] = json!(2);
+        assert!(OWNER_TERMINAL.scope(true, call(&hub, "agent.update", from)).await.unwrap_err().contains("only the human"));
+        assert!(!hub.agents().get("rpc-agy").unwrap().self_handoff && !file("AGENTS.md").contains("Starting fresh"));
+        // The owner's terminal, then the window; taken back from anywhere.
+        assert_eq!(OWNER_TERMINAL.scope(true, call(&hub, "agent.update", on.clone())).await.unwrap()["self_handoff"], true);
+        assert!(file("AGENTS.md").contains("## Starting fresh") && file("AGENTS.md").contains("ToolName `start_fresh`"));
+        assert_eq!(call(&hub, "agent.update", json!({"name": "rpc-agy", "self_handoff": false})).await.unwrap()["self_handoff"], false);
+        assert!(!file("AGENTS.md").contains("Starting fresh"));
+        assert_eq!(window(on.clone()).await.map_err(|e| e.0).unwrap()["self_handoff"], true);
+
+        // To Claude and back: kept, each persona file telling it how in its own CLI's words.
+        let r = window(json!({"name": "rpc-agy", "kind": "claude"})).await.map_err(|e| e.0).unwrap();
+        assert_eq!((r["kind"].as_str(), &r["self_handoff"]), (Some("claude"), &json!(true)));
+        assert!(file("CLAUDE.md").contains("muster MCP tool `start_fresh`") && !file("CLAUDE.md").contains("ToolName `start_fresh`"));
+        let r = window(json!({"name": "rpc-agy", "kind": "antigravity"})).await.map_err(|e| e.0).unwrap();
+        assert_eq!((r["kind"].as_str(), &r["self_handoff"]), (Some("antigravity"), &json!(true)));
+        assert!(file("AGENTS.md").contains("ToolName `start_fresh`"));
+        assert!(hub.store().load_agents().unwrap()[0].self_handoff, "saved");
+        // Switching and granting Codex at once is refused, and the agent stays as it was.
+        let e = window(json!({"name": "rpc-agy", "kind": "codex", "self_handoff": true})).await.map_err(|e| e.0).unwrap_err();
+        assert!(e.contains("only Claude and Antigravity agents support self handoff"), "{e}");
+        assert_eq!(hub.agents().get("rpc-agy").unwrap().kind, SessionKind::Antigravity);
+        // To Codex: cleared, and it doesn't come back with the kind.
+        let r = window(json!({"name": "rpc-agy", "kind": "codex"})).await.map_err(|e| e.0).unwrap();
+        assert_eq!((r["kind"].as_str(), &r["self_handoff"]), (Some("codex"), &json!(false)));
+        assert!(!file("AGENTS.md").contains("Starting fresh"));
+        let r = window(json!({"name": "rpc-agy", "kind": "antigravity"})).await.map_err(|e| e.0).unwrap();
+        assert_eq!(r["self_handoff"], false);
     }
 
     async fn check_hand_edit_refused(name: &str, patch: Value) {

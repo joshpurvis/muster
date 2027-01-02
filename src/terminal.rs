@@ -945,6 +945,11 @@ pub(crate) mod testing {
         terminal.status.lock().alive = false;
     }
 
+    /// The run printed something, as the next inventory poll would report.
+    pub(crate) fn note_output(terminal: &Terminal) {
+        terminal.status.lock().output_seq += 1;
+    }
+
     /// A live run's handle, as adopted from the host.
     pub(crate) fn live(service: &TerminalService, id: u32, generation: u64, directory: &Path) -> Arc<Terminal> {
         service.adopt(TerminalStatus { run: RunId { id, generation },

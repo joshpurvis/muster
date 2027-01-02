@@ -10,26 +10,35 @@
 //!   outside every Muster session (`check_grant`, `rpc::owner_terminal`). No MCP tool changes it,
 //!   and a call made from inside a session (an agent's, a shell tab's) is refused. Anyone may
 //!   turn it off.
-//! - A promoted Claude agent asks with the MCP tool `start_fresh` (`muster start-fresh FILE` calls
-//!   it with the session's own token): only for itself, with a handoff file that exists, is a
+//! - A promoted agent (Claude or Antigravity, `supported`) asks with the MCP tool `start_fresh`
+//!   (`muster start-fresh FILE` calls it with the session's own token): only for itself, with a
+//!   handoff file that exists, is a
 //!   regular file and lies inside its home folder or its session's working directory once
 //!   symlinks are resolved (`resolve_file`). One request waits at a time per agent; one fresh
 //!   start per `MIN_GAP_MS` (30 minutes, this constant).
 //! - Muster waits for the turn that asked to end (idle, nothing queued, no draft of the human's in
-//!   its input box, for `SETTLE`), types `/clear` (Claude Code's own new conversation: its
-//!   process and background tasks keep running), waits for Claude's SessionStart hook with source
-//!   `clear` (a `/clear` that never got typed in that time is taken back), then types one prompt
+//!   its input box, for `SETTLE`), types `/clear` (the CLI's own new conversation: its
+//!   process and background tasks keep running), waits for the CLI to say the new conversation
+//!   started (a `/clear` that never got typed in that time is taken back), then types one prompt
 //!   naming the file, saying the agent asked for it and when (`first_prompt`). Both carry the
 //!   asking turn's origin at hop zero. A handoff asked while handling scheduled or triggered work
 //!   stays that work and never becomes the human's.
 //! - Every request, refusal, cancellation, failure and finished handoff is a `system` event in the
 //!   agent's tab (`channel.timeline`, data `self_handoff`); a finished or failed one is a notice too.
+//! - How the CLI says so: Claude with its SessionStart hook, source `clear` (`cleared_event`).
+//!   Antigravity has no such hook; its state callback names the conversation on screen, and `/clear`
+//!   always opens one with a new id (agy 1.6.4, checked 2 Jan 2027: idle with the new id about
+//!   0.3 s after Enter, also when the old conversation was unused; a command it had started in the
+//!   background kept running). So the id differing from the one right before Enter says it
+//!   (`new_conversation`), never the screen, which looks cleared in other states too.
+//! - Antigravity agents need `antigravity-messaging` on (src/agy_switch.rs): `/clear` and the prompt
+//!   are Muster's own typing. Off, asking is refused, and a waiting request is cancelled.
 //! - Codex agents: not supported yet (granting and asking are refused).
 //!
 //! - Only the caller session's own processes may ask (`mcp::own_processes`): a session's token sits in
 //!   files other programs of the user can read.
 //! - `/clear` and the prompt are queued together, the prompt held at the head of the queue until
-//!   Claude's new conversation starts, so nothing queued meanwhile goes first
+//!   the new conversation starts, so nothing queued meanwhile goes first
 //!   (`inject::enqueue_handoff`); the injector checks the right again before typing `/clear`.
 //!
 //! Known gaps: without session isolation (`MUSTER_ISOLATION=off`) a program an agent detached
@@ -59,12 +68,29 @@ pub const MIN_GAP_MS: i64 = 30 * 60_000;
 const SETTLE: Duration = Duration::from_secs(2);
 /// How long a request waits for the agent to come to rest before it is given up.
 const WAIT_IDLE_MAX: Duration = Duration::from_secs(2 * 3600);
-/// How long Muster waits for Claude to say it started the new conversation after `/clear`.
+/// How long Muster waits for the CLI to say it started the new conversation after `/clear`.
 const CLEAR_WAIT: Duration = Duration::from_secs(5 * 60);
 /// How often the wait for idle looks again.
 const POLL: Duration = Duration::from_millis(250);
 /// `from` on the prompts Muster types for a handoff (the timeline's `prompt` events).
 const FROM: &str = "self-handoff";
+
+/// Why an agent of another kind can't be promoted, or ask.
+pub const UNSUPPORTED: &str = "only Claude and Antigravity agents support self handoff";
+
+/// Can agents of `kind` start themselves fresh?
+pub fn supported(kind: SessionKind) -> bool {
+    matches!(kind, SessionKind::Claude | SessionKind::Antigravity)
+}
+
+/// `CLEAR_WAIT`, unless a test shortened it.
+fn clear_wait(_hub: &Hub) -> Duration {
+    #[cfg(test)]
+    if let Some(wait) = *_hub.agents().self_handoff.clear_wait.lock() {
+        return wait;
+    }
+    CLEAR_WAIT
+}
 
 /// `MIN_GAP_MS`; a debug build can shorten it for the smoke test.
 fn min_gap_ms() -> i64 {
@@ -82,16 +108,29 @@ pub struct State {
     pending: Mutex<HashMap<i64, i64>>,
     /// Per session: which parts of its handoff the injector has submitted (`submitting`).
     typed: Mutex<HashMap<SessionId, Typed>>,
+    /// `CLEAR_WAIT`, shortened by a test.
+    #[cfg(test)]
+    pub(crate) clear_wait: Mutex<Option<Duration>>,
 }
 
 /// The parts of a session's handoff that were typed and submitted.
-#[derive(Debug, Default, Clone, Copy)]
+#[derive(Debug, Default, Clone)]
 struct Typed {
     clear: bool,
     prompt: bool,
+    /// The conversation its CLI was in right before Enter on `/clear` (`clearing`).
+    before: Option<String>,
 }
 
-/// The injector is about to press Enter on `part` of session `id`'s handoff (src/inject.rs).
+/// The injector is about to press Enter on session `id`'s `/clear` (src/inject.rs): keep which
+/// conversation it clears, so the next one is known by its id (`new_conversation`). Read here and
+/// not when the handoff is queued: the human may have changed conversations in between.
+pub(crate) fn clearing(hub: &Hub, id: SessionId) {
+    let before = hub.session_conversation(id);
+    hub.agents().self_handoff.typed.lock().entry(id).or_default().before = before;
+}
+
+/// The injector pressed Enter on `part` of session `id`'s handoff (src/inject.rs).
 pub(crate) fn submitting(hub: &Hub, id: SessionId, part: crate::inject::HandoffPart) {
     let mut typed = hub.agents().self_handoff.typed.lock();
     let t = typed.entry(id).or_default();
@@ -102,7 +141,7 @@ pub(crate) fn submitting(hub: &Hub, id: SessionId, part: crate::inject::HandoffP
 }
 
 fn typed(hub: &Hub, id: SessionId) -> Typed {
-    hub.agents().self_handoff.typed.lock().get(&id).copied().unwrap_or_default()
+    hub.agents().self_handoff.typed.lock().get(&id).cloned().unwrap_or_default()
 }
 
 /// Has agent `agent` asked to start itself fresh, waiting for it to rest? (Muster leaves its
@@ -140,10 +179,7 @@ pub fn grant_how(name: &str) -> String {
 /// May this `agent.update` turn the right on for `a`? `by_owner`: the call is the human's own
 /// (a click in Muster's window, or the CLI from a terminal outside every session).
 pub fn check_grant(a: &Agent, by_owner: bool) -> anyhow::Result<()> {
-    anyhow::ensure!(
-        a.kind == SessionKind::Claude,
-        "only Claude agents support self handoff"
-    );
+    anyhow::ensure!(supported(a.kind), UNSUPPORTED);
     anyhow::ensure!(
         by_owner,
         "only the human can let {} start itself fresh: {}. This call came from inside a Muster session (an agent, or a \
@@ -154,8 +190,15 @@ pub fn check_grant(a: &Agent, by_owner: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The section a promoted agent's CLAUDE.md gets (`agents::persona_text_for`).
-pub fn persona_section() -> String {
+/// The section a promoted agent's CLAUDE.md or AGENTS.md gets (`agents::persona_text_for`).
+/// Antigravity reaches Muster's tools through its `call_mcp_tool` (src/adapters/antigravity.rs).
+pub fn persona_section(kind: SessionKind) -> String {
+    let call = if kind == SessionKind::Antigravity {
+        format!("Call the muster tool `{TOOL}` using `call_mcp_tool` (ServerName `muster`, ToolName `{TOOL}`, Arguments \
+            `{{\"file\": \"<path>\"}}`), or run `muster start-fresh <path>`")
+    } else {
+        format!("Call the muster MCP tool `{TOOL}` with its path (or run `muster start-fresh <path>`)")
+    };
     format!(
         "\n## Starting fresh\n\n\
          The human lets you start a new conversation yourself. Use it between tasks when this conversation has \
@@ -163,7 +206,7 @@ pub fn persona_section() -> String {
          1. Write everything you need to carry on into a handoff file in this folder (for example \
          `memory/handoff.md`): open threads, decisions and their reasons, what to do next, and anything a \
          message you received still waits for.\n\
-         2. Call the muster MCP tool `{TOOL}` with its path (or run `muster start-fresh <path>`), then end your turn \
+         2. {call}, then end your turn \
          without starting anything else.\n\n\
          Once you are idle, Muster clears your conversation (`/clear`: your process and background tasks keep \
          running) and sends you one prompt that names the file and says you asked for it. At most once every {} \
@@ -216,8 +259,9 @@ pub fn check_request(agent: Option<&Agent>, session: &SessionInfo, file: &str, n
             the human allows it: this session isn't one. Ask the human to /clear it instead"
             .into());
     };
-    if a.kind != SessionKind::Claude {
-        return Err("only Claude agents support self handoff".into());
+    // Its tab's kind too: after a kind switch the tab runs the old CLI until its next start.
+    if !supported(a.kind) || !supported(session.kind) {
+        return Err(UNSUPPORTED.into());
     }
     if !a.self_handoff {
         return Err(format!(
@@ -289,7 +333,8 @@ pub fn request(hub: &Arc<Hub>, caller: SessionId, file: &str) -> anyhow::Result<
     let checked = {
         let mut pending = hub.agents().self_handoff.pending.lock();
         let waiting = agent.as_ref().is_some_and(|a| pending.contains_key(&a.id));
-        let r = own.clone().and_then(|()| check_request(agent.as_ref(), &session, file, now, waiting));
+        let r = own.clone().and_then(|()| check_request(agent.as_ref(), &session, file, now, waiting))
+            .and_then(|path| crate::agy_switch::check(hub, session.kind).map(|()| path).map_err(|no| no.why));
         if let (Ok(_), Some(a)) = (&r, &agent) {
             pending.insert(a.id, now);
         }
@@ -416,6 +461,10 @@ fn rest_now(hub: &Hub, ask: &Ask) -> Rest {
     if hub.is_shutting_down() {
         return Rest::Cancel("Muster's backend is stopping".into());
     }
+    // `antigravity-messaging` turned off while it waited: nothing is typed.
+    if let Some(Err(no)) = hub.session(ask.session).map(|s| crate::agy_switch::check(hub, s.kind)) {
+        return Rest::Cancel(no.why);
+    }
     let now = Now {
         live: hub.live_session_ids().contains(&ask.session) && hub.pty_generation(ask.session) == ask.generation,
         queue_idle: crate::inject::queue_idle(hub, ask.session),
@@ -430,6 +479,14 @@ fn cleared_event(e: &Event, sid: SessionId) -> bool {
         && e.kind == EventKind::Hook
         && e.data["event"] == "SessionStart"
         && e.data["summary"]["source"] == "clear"
+}
+
+/// Has session `sid` left the conversation its typed `/clear` cleared? For a CLI without Claude's
+/// hook (Antigravity): its state callback names the conversation it is in now. Both must be known:
+/// a first report after Enter may still name the old one.
+fn new_conversation(hub: &Hub, sid: SessionId) -> bool {
+    let t = typed(hub, sid);
+    t.clear && matches!((t.before, hub.session_conversation(sid)), (Some(before), Some(now)) if before != now)
 }
 
 async fn drive(hub: &Arc<Hub>, ask: &Ask) -> Result<(), Stop> {
@@ -461,6 +518,12 @@ async fn drive(hub: &Arc<Hub>, ask: &Ask) -> Result<(), Stop> {
     if let Some(why) = crate::spend::submit_gate(hub, ask.session, &Source::Chain(ask.prov)) {
         return Err(Stop::Cancelled(why));
     }
+    // The new conversation is known by its id differing from this one's (`new_conversation`).
+    let by_id = hub.session(ask.session).is_some_and(|s| s.kind == SessionKind::Antigravity);
+    if by_id && hub.session_conversation(ask.session).is_none() {
+        return Err(Stop::Cancelled("Antigravity hasn't said which conversation it is in, so Muster couldn't tell when the \
+            new one starts".into()));
+    }
     // 3. `/clear` and the prompt, queued together, the prompt held at the head of the queue so
     //    nothing queued meanwhile goes first. Counted for the rate limit before anything is typed.
     let mut rx = hub.subscribe();
@@ -475,17 +538,24 @@ async fn drive(hub: &Arc<Hub>, ask: &Ask) -> Result<(), Stop> {
     crate::inject::enqueue_handoff(hub, ask.session, ask.generation, prompt, Source::Chain(ask.prov), FROM)
         .map_err(|e| Stop::Failed(format!("queueing /clear: {e:#}")))?;
     let live = |hub: &Hub| hub.live_session_ids().contains(&ask.session) && hub.pty_generation(ask.session) == ask.generation;
-    // 4. Claude starts the new conversation (its SessionStart hook, source `clear`).
-    let deadline = tokio::time::Instant::now() + CLEAR_WAIT;
+    // 4. The CLI starts the new conversation: Claude's SessionStart hook, source `clear`, or the
+    //    new conversation's id in Antigravity's state callback.
+    let deadline = tokio::time::Instant::now() + clear_wait(hub);
     loop {
         if !live(hub) {
             return Err(Stop::Failed("its run ended or restarted while /clear was on its way".into()));
+        }
+        if by_id && new_conversation(hub, ask.session) {
+            break;
         }
         // `/clear` left the queue untyped: taken back by the injector (the right was taken back
         // while it was typed) or with the queue. Its prompt goes with it.
         let q = crate::inject::handoff_queued(hub, ask.session);
         if !q.clear_waiting && !q.clear_active && !typed(hub, ask.session).clear {
             crate::inject::withdraw_handoff(hub, ask.session).ok();
+            if let Some(Err(no)) = hub.session(ask.session).map(|s| crate::agy_switch::check(hub, s.kind)) {
+                return Err(Stop::Cancelled(no.why));
+            }
             return Err(Stop::Cancelled("/clear left the queue before it was typed (the right was taken back, or the \
                 queue was cleared), so the fresh start didn't happen".into()));
         }
@@ -507,16 +577,18 @@ async fn drive(hub: &Arc<Hub>, ask: &Ask) -> Result<(), Stop> {
                     CLEAR_WAIT.as_secs() / 60
                 )));
             }
+            let (who, sign) = if by_id { ("Antigravity", "its state callback named no new conversation") }
+                else { ("Claude", "no SessionStart hook with source clear") };
             return Err(Stop::Failed(format!(
-                "Claude didn't start a new conversation within {} minutes of /clear (no SessionStart hook with source \
-                 clear), so the prompt naming {} was taken back: its conversation may be unchanged",
+                "{who} didn't start a new conversation within {} minutes of /clear ({sign}), so the prompt naming {} was \
+                 taken back: its conversation may be unchanged",
                 CLEAR_WAIT.as_secs() / 60,
                 ask.file.display()
             )));
         }
         match tokio::time::timeout(left.min(Duration::from_secs(1)), rx.recv()).await {
-            Ok(Ok(ServerEvent::Event(e))) if cleared_event(&e, ask.session) => break,
-            Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => {
+            Ok(Ok(ServerEvent::Event(e))) if !by_id && cleared_event(&e, ask.session) => break,
+            Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) if !by_id => {
                 // Fell behind: the event log has it if it happened.
                 let seen = hub.timeline(ask.channel, None, 200).iter()
                     .any(|e| e.ts >= typed_at && cleared_event(e, ask.session));
@@ -536,7 +608,7 @@ async fn drive(hub: &Arc<Hub>, ask: &Ask) -> Result<(), Stop> {
     }
     crate::inject::release_handoff(hub, ask.session)
         .map_err(|e| Stop::Failed(format!("releasing the prompt: {e:#}")))?;
-    let deadline = tokio::time::Instant::now() + CLEAR_WAIT;
+    let deadline = tokio::time::Instant::now() + clear_wait(hub);
     loop {
         if typed(hub, ask.session).prompt {
             return Ok(());
@@ -628,7 +700,7 @@ mod tests {
     }
 
     #[test]
-    fn only_a_promoted_claude_agent_asks_and_only_for_a_file_of_its_own() {
+    fn only_a_promoted_agent_asks_and_only_for_a_file_of_its_own() {
         let (root, home, work) = dirs();
         let a = agent(&home);
         let s = session(&home, AgentState::Working);
@@ -647,7 +719,15 @@ mod tests {
         assert!(no.contains("isn't allowed") && no.contains("--self-handoff on") && no.contains("Edit agent"), "{no}");
         // A Codex agent (never promoted: it can't be) hears "not supported yet", not how to grant it.
         let codex = ok(&Agent { kind: SessionKind::Codex, self_handoff: false, ..a.clone() }, &s, "memory/handoff.md").unwrap_err();
-        assert!(codex.contains("only Claude agents support self handoff"), "{codex}");
+        assert_eq!(codex, "only Claude and Antigravity agents support self handoff");
+        // An Antigravity agent may ask as a Claude one may.
+        let agy = Agent { kind: SessionKind::Antigravity, ..a.clone() };
+        let agy_tab = SessionInfo { kind: SessionKind::Antigravity, ..s.clone() };
+        assert_eq!(ok(&agy, &agy_tab, "memory/handoff.md").unwrap(), real);
+        assert!(ok(&Agent { self_handoff: false, ..agy.clone() }, &agy_tab, "memory/handoff.md").unwrap_err().contains("isn't allowed"));
+        // Switched from Codex, its tab still on the old CLI until its next start: not yet.
+        let old_tab = SessionInfo { kind: SessionKind::Codex, ..s.clone() };
+        assert_eq!(ok(&agy, &old_tab, "memory/handoff.md").unwrap_err(), UNSUPPORTED);
         assert!(ok(&a, &session(&home, AgentState::Exited), "memory/handoff.md").is_err());
 
         // The file: missing, empty, a directory, outside home and cwd, a symlink out of home.
@@ -682,8 +762,13 @@ mod tests {
         assert!(check_grant(&a, true).is_ok());
         let e = check_grant(&a, false).unwrap_err().to_string();
         assert!(e.contains("only the human") && e.contains("inside a Muster session"), "{e}");
-        let e = check_grant(&Agent { kind: SessionKind::Codex, ..a }, true).unwrap_err().to_string();
-        assert!(e.contains("only Claude agents support self handoff"), "{e}");
+        let agy = Agent { kind: SessionKind::Antigravity, ..a.clone() };
+        assert!(check_grant(&agy, true).is_ok());
+        assert!(check_grant(&agy, false).unwrap_err().to_string().contains("only the human"));
+        for kind in [SessionKind::Codex, SessionKind::Shell] {
+            let e = check_grant(&Agent { kind, ..a.clone() }, true).unwrap_err().to_string();
+            assert_eq!(e, UNSUPPORTED, "{kind:?}");
+        }
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -746,6 +831,14 @@ mod tests {
         assert!(t.contains("## Starting fresh") && t.contains("`start_fresh`") && t.contains("muster start-fresh"), "{t}");
         assert!(!crate::agents::persona_text_for(&Agent { self_handoff: false, ..agent(&home) }).contains("Starting fresh"));
         assert!(!crate::agents::persona_text_for(&Agent { kind: SessionKind::Codex, ..agent(&home) }).contains("Starting fresh"));
+        assert!(!t.contains("call_mcp_tool"), "Claude calls the tool by its name");
+        // Antigravity's AGENTS.md: the same section, with the one tool agy reaches Muster's through.
+        let t = crate::agents::persona_text_for(&Agent { kind: SessionKind::Antigravity, ..agent(&home) });
+        let section = &t[t.find("## Starting fresh").expect("the section")..];
+        for part in ["`call_mcp_tool` (ServerName `muster`, ToolName `start_fresh`", r#"{"file": "<path>"}"#,
+            "`muster start-fresh <path>`", "then end your turn", "every 30 minutes"] {
+            assert!(section.contains(part), "{part}: {section}");
+        }
         std::fs::remove_dir_all(root).unwrap();
     }
 }

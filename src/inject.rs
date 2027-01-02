@@ -136,7 +136,7 @@ pub(crate) enum HandoffPart {
     /// `/clear`.
     Clear,
     /// The prompt naming the handoff file. While `held` it stays at the head of the queue and
-    /// nothing behind it is typed: it waits for Claude's new conversation (`release_handoff`).
+    /// nothing behind it is typed: it waits for the CLI's new conversation (`release_handoff`).
     Prompt { held: bool },
 }
 
@@ -582,7 +582,7 @@ pub(crate) fn enqueue_handoff(hub: &Arc<Hub>, id: SessionId, generation: Option<
     Ok(())
 }
 
-/// Let session `id`'s held handoff prompt go (Claude started the new conversation). True when
+/// Let session `id`'s held handoff prompt go (its CLI started the new conversation). True when
 /// one was held.
 pub(crate) fn release_handoff(hub: &Arc<Hub>, id: SessionId) -> anyhow::Result<bool> {
     let released = hub.injection.edit(id, |q| {
@@ -2448,6 +2448,7 @@ async fn deliver(hub: &Arc<Hub>, id: SessionId, mut item: Item) -> anyhow::Resul
             hub.spend.note_submitted(a.id);
         }
         let seq_before = hub.output_seq(id);
+        if item.handoff == Some(HandoffPart::Clear) { crate::self_handoff::clearing(hub, id); }
         // Refused only by Antigravity's last look (its turn went on, a dialog, an unreadable box):
         // the typed text is taken back below, outside the panels lock.
         if write_prompt_input(hub, id, generation, adapter, &adapter.submit_bytes(), PromptKey::Submit(Some(&item)))? {

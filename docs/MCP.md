@@ -137,7 +137,7 @@ and targets in them are refused.
 | `ask_agent` | `agent` (name, case-insensitive), `text`, `timeout_seconds? = 600` (max 1800) | `{agent, msg_id, session_id, reply, state, detail, timed_out, ended, origin, hop, sent_at_ms, started, woke, woke_note?, waited_ms, note?, unattributed_output?, warning?}`. Starts the agent if it has no live session (`woke: true` when it was asleep: it restarted into its conversation first), sends `[muster msg <id> from <sender> origin=<o> hop=<n>]` plus the text through the injection queue (`from = "session:<caller>"`), then waits for **this message's** turn: until the agent reports a final message attributed to it (Stop hook, Codex notify), or, after the message was typed in, stops on a prompt, question or error (`reply: null` and a `note`), or exits. If the agent goes idle after it with no attributed final message (3 s grace), `reply` is null and `unattributed_output` holds its last 60 terminal lines, with a `note` that they may belong to another prompt. The agent's `reply` to this message while the ask waits ends it with that text as `reply`. After a timeout, a later final message can reach a Claude sender as a quiet note. Every sender can find the full text in the message log. See "Agents" below. |
 | `tell_agent` | `agent`, `text`, `wake` (required) | Returns without waiting. The final message of a waking tell can reach a Claude sender as a quiet note. Codex and Antigravity senders see it in the message log. `wake: true`: delivered now as `ask_agent`'s message is (the agent starts or wakes if needed), without waiting for the turn: `{agent, msg_id, wake, status: "delivered"\|"queued", session_id, woke, started, origin, hop, sent_at_ms, note}`. `wake: false`: kept for the agent's next turn that can take it (`{agent, msg_id, wake, status: "waiting", waiting, origin, hop, sent_at_ms, note}`); see "Quiet messages" below. Same checks as `ask_agent` either way. Both forms have a `warning` on the last hop: see "Hop limit" below. |
 | `reply` | `msg_id`, `text`, `wake? = true` | `{msg_id, status, delivered, note, delivered_as, session_id, origin, hop}`. Answers a message delivered to the caller's agent after the turn that received it; see "Late replies" below. A waiting ask returns it only when it brings no origin the question's chain didn't have. The reply travels one hop beyond the question. Past the hop limit the carrier is a quiet end-of-chain note. A schedule's run whose turn left no final message takes it as its reply under the same rule (`status: "returned"`). With `wake: false`, unless a waiting ask takes it, the asker gets it at the start of its next turn that can take it instead of a new turn (refused, nothing stored, when the reply is rooted in two kinds of unattended work, or on `lead` work when an existing agent or a live session asked: send it with `wake: true`). Errors (nothing stored, no rate-limit slot used): the caller isn't a named agent, the message wasn't delivered to it (unknown, another agent's, refused, still queued), it already has a reply, empty or over 100 000 chars, starts with `!` (unless shell commands are allowed), or, with `wake: false`, over 6,000 characters (an emoji such as 😀 counts as two) or 150 lines. |
-| `start_fresh` | `file` (absolute, or relative to the caller's working directory; at most 4096 bytes) | `{status: "waiting", file, note}`. A named Claude agent the human promoted asks for its own fresh start; see "Self handoff" below. Only ever for the caller itself (no target argument). Refused (and recorded in its tab's timeline) when the caller isn't a named agent, isn't promoted (the error says how the human grants it), is a Codex agent (not supported yet), already has a request waiting, started fresh less than 30 minutes ago, or the file doesn't exist, isn't a regular file, or lies outside its home folder and working directory once symlinks are resolved. Counts toward the per-minute post rate limit. |
+| `start_fresh` | `file` (absolute, or relative to the caller's working directory; at most 4096 bytes) | `{status: "waiting", file, note}`. A named Claude or Antigravity agent the human promoted asks for its own fresh start; see "Self handoff" below. Only ever for the caller itself (no target argument). Refused (and recorded in its tab's timeline) when the caller isn't a named agent, isn't promoted (the error says how the human grants it), is a Codex agent (not supported yet), is an Antigravity agent while `antigravity-messaging` is off, already has a request waiting, started fresh less than 30 minutes ago, or the file doesn't exist, isn't a regular file, or lies outside its home folder and working directory once symlinks are resolved. Counts toward the per-minute post rate limit. |
 
 `whoami` also returns `agent` (the caller's agent name, or null) and `origin: {origin, hop}`.
 
@@ -823,7 +823,8 @@ CLI's `send`, `ask`, `keys`, `new` and `agent start` of an Antigravity agent run
 message log, as other refusals are. Schedules, reminders and triggers for an Antigravity agent are
 refused when they fire (the run is `refused` with that reason), an answer to a question or a pull
 request card's result is refused to its poster, panel events stay with their panels (read them with
-`list_panels` or `wait_for_panel_event`), and an asleep Antigravity agent stays asleep: the
+`list_panels` or `wait_for_panel_event`), `start_fresh` of an Antigravity agent is refused (or
+cancelled while it waits: "Self handoff"), and an asleep Antigravity agent stays asleep: the
 refusal comes before any wake. The prompt queue refuses too (src/inject.rs), so a path that missed
 its own check still can't type; turning the setting off takes back what already waits for an
 Antigravity session, refused to its sender, so it never lands later.
@@ -1215,7 +1216,7 @@ prompt typed in their terminal never clears provenance (stricter, never looser).
 Stop hook or Codex notify; without them `ask_agent` returns the unattributed terminal tail.
 
 **Self handoff.** Long-running agents grow large conversations; only the human could clear one.
-The human can promote a Claude agent to do it itself (`self_handoff`, off by default): "Can start
+The human can promote a Claude or Antigravity agent to do it itself (`self_handoff`, off by default): "Can start
 itself fresh" under More options in Edit agent, or `muster agent edit NAME --self-handoff on` in a
 terminal outside Muster. Only the human: no tool changes it, and `agent.update` refuses to turn it
 on from inside any Muster session (an agent's or a shell tab's, even one that dropped
@@ -1226,10 +1227,11 @@ session's own control group only when Muster isolates sessions (the default with
 manager; not with `MUSTER_ISOLATION=off`). As for every agent rule (docs/PROTOCOL.md "Channel
 permissions", Limits), an agent whose permissions let it act as the user outside its sandbox can
 get round it, for example by editing Muster's database. A promoted
-agent's `CLAUDE.md` gets a "Starting fresh" section saying how and when to use it. The agent writes
+agent's `CLAUDE.md` or `AGENTS.md` gets a "Starting fresh" section saying how and when to use it (an
+Antigravity agent calls the tool through its own `call_mcp_tool`). The agent writes
 a handoff file in its home folder or working directory, calls `start_fresh` with its path (or runs
 `muster start-fresh <path>`), and ends its turn. The call must come from the agent's own
-processes (its Claude, or a command it runs): its token used by another program is refused, so
+processes (its CLI, or a command it runs): its token used by another program is refused, so
 one agent can't reset another with a token read from its files. Muster then:
 
 1. waits for that turn to end: idle, nothing queued, no text in its input box (the human writing to
@@ -1239,9 +1241,10 @@ one agent can't reset another with a token read from its files. Muster then:
 2. checks the file again, and the spend caps for unattended work on OpenRouter;
 3. queues `/clear` and the prompt together, the prompt held at the head of the queue so a message
    that arrives meanwhile waits behind it, records the time (the rate limit: one per 30 minutes)
-   and types `/clear` (Claude Code's own new conversation: the process, its background tasks and
+   and types `/clear` (the CLI's own new conversation: the process, its background tasks and
    its tab stay), unless the right was taken back meanwhile;
-4. waits up to 5 minutes for Claude's `SessionStart` hook with `source: "clear"` (else both are
+4. waits up to 5 minutes for the new conversation: Claude's `SessionStart` hook with
+   `source: "clear"`, or a new conversation id in Antigravity's state callback (else both are
    taken back unsent where they still wait, say behind a draft);
 5. lets the prompt go, and records the handoff done once it is typed: `[muster self-handoff origin=<o> hop=0] You (<name>) asked Muster for this
    new conversation yourself at <time>, with the tool start_fresh; the human did not type this. …
@@ -1252,7 +1255,9 @@ handling scheduled or triggered work stays that work (the prompt says it is not 
 the human), and never becomes human-started. Every request, refusal, cancellation, failure and
 finished handoff is a `system` event in the agent's tab (`self_handoff.stage`); a finished or
 failed one is also a notice. "You cannot send a message to yourself" still holds for
-`send_message`. Codex agents: not supported yet. A request waits in the backend's memory: a
+`send_message`. Codex agents: not supported yet. Antigravity agents also need the
+`antigravity-messaging` setting on ("Messages to Antigravity"): off, the request is refused, or
+cancelled if it already waits. A request waits in the backend's memory: a
 backend restart forgets it (the agent can ask again), and settles what it left in the prompt
 queue (an untyped `/clear` is dropped with its prompt; after a typed one the prompt goes).
 Known gap: the file is checked when asked and again before `/clear`, not when the new
@@ -1835,7 +1840,7 @@ Antigravity agent whose conversation is cold (its prompt cache has likely expire
 whether or not the cold warnings are shown: docs/PROTOCOL.md "Cold prompt cache") and at least
 100,000 tokens (its last request's input: for Claude as its status line reported it for that
 conversation, a report that arrives after a newer one, or without the run's API time to order it
-by, being dropped; for Antigravity as its tab's usage report gave it for the run it still has, no older than ten
+by, being dropped; for Antigravity as its tab's usage report gave it for that conversation, no older than ten
 minutes before its last turn, and only while the agent is asleep: running, a command it started
 may still be going where Muster can't see it),
 Muster starts the agent in a new

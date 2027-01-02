@@ -617,6 +617,9 @@ pub struct Hub {
     pub(crate) video_tickets: crate::cards::Tickets,
     /// Wake the card worker on a new post or a writer reply.
     pub(crate) card_work: tokio::sync::Notify,
+    /// Wake the watcher of pull requests set to merge when their checks complete
+    /// (src/prs/auto_merge.rs): one was set, or GitHub was read for one.
+    pub(crate) armed_prs: tokio::sync::Notify,
     /// The agent messages an ask is waiting for (a late `reply` goes to it; src/agent_reply.rs).
     pub(crate) replies: crate::agent_reply::Waiters,
     pub(crate) injection: crate::inject::Queues,
@@ -1126,6 +1129,7 @@ impl Hub {
             notification_sinks: Default::default(),
             video_tickets: Default::default(),
             card_work: Default::default(),
+            armed_prs: Default::default(),
             replies: Default::default(),
             injection,
             mcp: Mutex::new(None),

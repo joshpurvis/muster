@@ -2173,6 +2173,8 @@ async fn daemon_main(openrouter_key: Option<openrouter::ApiKey>, launch: Option<
 
     // Open pull requests on GitHub that have no card (src/unlisted.rs).
     unlisted::spawn(hub.clone());
+    // Pull request cards set to merge when their checks complete, also those set before a restart.
+    prs::spawn_auto_merge(hub.clone());
 
     // Event log retention (also applied at startup).
     {

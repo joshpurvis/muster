@@ -92,7 +92,7 @@ impl LeadAttempt {
             anyhow::bail!("the human asked for changes to this commit on card P{id}. Push a new commit or leave the merge to the human.");
         }
         let (owner, attempt) = (hub.clone(), self.clone());
-        let outcome = checked_merge(gh, &self.repo, number, &self.head_sha, &self.base, move |_, _| {
+        let outcome = checked_merge(gh, &self.repo, number, &self.head_sha, &self.base, None, move |_, _| {
             // A slow GitHub read must not carry a grant across revocation, a restart
             // or the arrival of unattended work. Never lift scheduled provenance here.
             let (agent, prov) = owner.agents().session_agent_prov(attempt.session_id);
@@ -145,6 +145,8 @@ pub async fn lead_merge(hub: &Arc<Hub>, gh: Arc<Gh>, caller: SessionId, args: Va
         }.await;
         let (status, commit, detail) = match result {
             Ok(MergeOutcome::Merged(r)) => ("merged", r.merge_commit, None),
+            // (Only for a merge Muster starts by itself, which this isn't.)
+            Ok(MergeOutcome::Changed(_)) => ("refused", None, Some("the pull request changed before the merge".to_string())),
             Ok(MergeOutcome::Failed(ending, why, said, _)) => {
                 let status = if ending == Ending::Unknown { "unknown" } else { "refused" };
                 // The shared engine also gives the window instructions about its card.

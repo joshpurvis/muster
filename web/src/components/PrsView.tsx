@@ -11,6 +11,10 @@ import { RewriteLine, RewriteDetails } from "./CardRewrite.tsx";
 // down and merge at once. A merge's result never moves focus, the card shown or the list: the
 // card just says how it went, and a card merged from here keeps its place in the Waiting strip.
 //
+// While a check still runs, the button reads "Merge when checks complete": Muster itself then waits
+// for the checks and merges that exact commit, also with the window closed (src/prs/auto_merge.rs).
+// "Cancel auto-merge" takes the button's exact place until then.
+//
 // Why a stray key or click can't merge: no shortcut for Merge anywhere; plain Enter and Space on
 // it do nothing (Ctrl+Enter does); clicks are ignored for 600 ms after the card changes, a Cancel,
 // a reorder or the large view or list closing (the dock says so when it ignores one); the
@@ -27,11 +31,12 @@ import { RewriteLine, RewriteDetails } from "./CardRewrite.tsx";
 import { signal } from "@preact/signals";
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import {
-  arrivedPrs, askChanges, banner, baseName, canMerge, cardState, CLICK_GUARD_MS, COUNTDOWN_S, GROUPS, groupOf, leftOut, leftOutText, loadPrPicture,
+  arrivedPrs, askChanges, banner, baseName, canArmMerge, canMerge, cardState, checksText, CLICK_GUARD_MS, COUNTDOWN_S, GROUPS, groupOf, leftOut, leftOutText, loadPrPicture, lostClickText,
   makesWay, mergeCommand, mergedPrs, nb, nextReady, offReason, otherSide, pairs, pairText, pictureKey, pillMark, prPictures,
-  prs, prsFilter, prsInView, seenPr, refreshPrs, REFRESH_EVERY_MS, repoName, type Rule, rules, selectedPr, setLater, shortSha, sizeOf,
+  prs, prsFilter, prsInView, seenPr, stoppedText, checkPrAgain, refreshPrs, REFRESH_EVERY_MS, repoName, type Rule, rules, selectedPr, setLater, shortSha, sizeOf,
   resultIssues, resultNotDelivered, sortWaiting, stepPicture, tagText, target, titleOf, toldText, waitingPrs,
 } from "../prs.ts";
+import { cancelAutoMerge, lostClicks, setAutoMerge } from "../prs_auto.ts";
 import { cancelMerge, clearSettled, failedMerges, mergedHere, queuedMerges, startMerge } from "../prs_merges.ts";
 import { ageText, clockText, retryText } from "../questions_model.ts";
 import type { Pr } from "../types.ts";
@@ -475,7 +480,9 @@ function MergedBlock({ p, now }: { p: Pr; now: number }) {
         {target(p)} is in {baseName(p)}{commit ? <> as commit <span class="mono">{shortSha(commit)}</span></> : ""}
       </div>
       <div class="qv-words">
-        Merged at {clockText(p.merge?.done_at ?? p.updated_at, now)} by your click. {resultIssues(p).some(n => n.kind === "merged") ? "" : `${nb(toldText(p, "merged"))}. `}After the merge: “{p.after_merge}”
+        Merged at {clockText(p.merge?.done_at ?? p.updated_at, now)} {p.merge?.armed_at != null
+          ? `after its checks passed; you clicked “Merge when checks complete” at ${clockText(p.merge.armed_at, now)}`
+          : "by your click"}. {resultIssues(p).some(n => n.kind === "merged") ? "" : `${nb(toldText(p, "merged"))}. `}After the merge: “{p.after_merge}”
       </div>
     </div>
   );
@@ -585,6 +592,7 @@ export function Dock({ p, now, order, onPick, compact }: { compact?:import('prea
   const setWords = (next: string | null) => setAskDraft(cardTab("pr", p.id), p.post, next);
   const [mergeWidth, setMergeWidth] = useState(0);
   const guard = useRef(performance.now());
+  const disarmNow = useRef<() => Promise<void>>(async () => {});
   const hintTimer = useRef<ReturnType<typeof setTimeout>>();
   const say = (text: string) => {
     clearTimeout(hintTimer.current);
@@ -595,6 +603,8 @@ export function Dock({ p, now, order, onPick, compact }: { compact?:import('prea
   const ref = useRef<HTMLDivElement>(null);
   const s = cardState(p);
   const can = canMerge(p);
+  const canArm = canArmMerge(p);
+  const armed = s === "armed";
   const who = p.poster.label;
   const bump = guardBump.value;
   // This card's countdown or send, if it has one (prs_merges.ts: it runs whether or not this
@@ -604,6 +614,8 @@ export function Dock({ p, now, order, onPick, compact }: { compact?:import('prea
   // Why this card's last send from here failed (for this post and commit), until Merge is clicked again.
   const tried = failedMerges.value.get(p.id);
   const failed = tried && tried.post === p.post && tried.sha === p.head_sha ? tried : undefined;
+  // Its last click to merge when checks complete, or to cancel that, whose answer was lost.
+  const lost = lostClicks.value.get(p.id);
   // Re-renders the seconds left while it counts down.
   useNow(counting ? 200 : 60_000);
 
@@ -612,10 +624,10 @@ export function Dock({ p, now, order, onPick, compact }: { compact?:import('prea
   // paint, so no click lands in between.
   useLayoutEffect(() => { guard.current = performance.now(); }, [p.updated_at, p.head_sha, p.post, order, bump, !!queued]);
 
-  // Esc anywhere in the tab cancels the countdown of the card shown, unless a picture, the list
+  // Esc anywhere in the tab cancels the countdown, or the auto-merge, of the card shown, unless a picture, the list
   // or a card link is open (Esc closes that).
   useEffect(() => {
-    if (!counting) return;
+    if (!counting && !armed) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== "Escape" || e.repeat || !(e.target as HTMLElement)?.closest?.(".prs-view")) return;
       const tab = compact ? cardTab("pr", p.id) : PRS_TAB;
@@ -623,18 +635,20 @@ export function Dock({ p, now, order, onPick, compact }: { compact?:import('prea
       if (cardPeeks.peek().has(tab) || document.querySelector(".prs-view .pm-lightbox, .prs-view .pb-menu, .card-pop")) return;
       e.preventDefault();
       e.stopPropagation();
-      cancel();
+      if (armed) void disarmNow.current();
+      else cancel();
     };
     addEventListener("keydown", onKey, true);
     return () => removeEventListener("keydown", onKey, true);
-  }, [counting]);
+  }, [counting, armed, p.id, p.post]);
 
   const start = () => {
-    if (!can || queued || !p.github) return;
+    if (!(can || canArm) || queued || !p.github) return;
     if (performance.now() - guard.current < CLICK_GUARD_MS) {
       say("That click came right after the card changed, so Merge ignored it: click again.");
       return;
     }
+    if (canArm) return void arm();
     setMergeWidth(ref.current?.querySelector<HTMLElement>(".pm-merge")?.offsetWidth ?? 0);
     // The card stays shown through its result, even when it leaves the Waiting list.
     selectedPr.value = p.id;
@@ -647,11 +661,27 @@ export function Dock({ p, now, order, onPick, compact }: { compact?:import('prea
     focusTitle();
   }
 
+  const arm = async () => {
+    if (busy || !p.github) return;
+    setBusy(true);
+    setHint("");
+    await setAutoMerge(p, p.github.base);
+    setBusy(false);
+  };
+  // For the Esc listener, which is set while the click that set it is still being answered (busy).
+  disarmNow.current = disarm;
+  async function disarm() {
+    if (busy) return;
+    setBusy(true);
+    await cancelAutoMerge(p);
+    setBusy(false);
+  }
+
   const checkAgain = async () => {
     if (reading) return;
     setReading(true);
     try {
-      await refreshPrs(p.id);
+      await checkPrAgain(p);
     } catch (e) {
       toast("error", `Couldn't read ${target(p)}: ${errText(e)}`);
     } finally {
@@ -774,9 +804,21 @@ export function Dock({ p, now, order, onPick, compact }: { compact?:import('prea
   const size = sizeOf(p);
   const off = offReason(p);
   const status = counting ? `Merging in ${left} s` : sending ? "Asking GitHub to merge" : "";
-  const spoken = going ? `${status}: ${target(p)}, commit ${shortSha(seenSha)}, into ${baseName(p)}` : "";
+  const spoken = going ? `${status}: ${target(p)}, commit ${shortSha(seenSha)}, into ${baseName(p)}`
+    : armed ? `Will merge when checks complete: ${target(p)}. ${checksText(p)}` : "";
+  const stopped = stoppedText(p, (at) => clockText(at, now));
+  // Out of sight and reach, in place: Merge or Cancel never moves when the other buttons go.
+  const held = going || armed;
+  const whenReady = <><IconMerge />Merge when checks complete</>;
+  const first = p.merge_when_ready?.passed;
+  const instead = lost ? <span class="off pm-lost" role="status">Outcome unknown: {lostClickText(lost)}</span>
+    : first?.missing
+    ? <span>GitHub no longer lists the check {first.missing}. Muster looks again in 30 seconds, and stops if it is still missing.</span>
+    : first
+    ? <span>Every check has passed. Muster looks again in 30 seconds, then merges <span class="mono">{shortSha(p.head_sha)}</span> into {baseName(p)}. Check again merges now.</span>
+    : null;
   return (
-    <div class={cx("pb-dock", going && "counting")} ref={ref}>
+    <div class={cx("pb-dock", going && "counting", armed && "armed")} ref={ref}>
       {going && <div class="pm-drain" aria-hidden="true"><i style={{ width: `${(leftMs / (COUNTDOWN_S * 1000)) * 100}%` }} /></div>}
       <span class="sr-only" role="status" aria-live="polite">{spoken}</span>
       <div class="pb-dock-in">
@@ -789,7 +831,9 @@ export function Dock({ p, now, order, onPick, compact }: { compact?:import('prea
             </span>
           )}
           <span class={cx("pm-idle", going && "pm-held")}>
-                <span class="pm-h">Read from GitHub by Muster</span>
+                {armed
+                  ? <span class="pm-armed"><b>Will merge when checks complete</b> <span><span class="mono">{shortSha(p.merge_when_ready!.sha)}</span> into {p.merge_when_ready!.base}</span></span>
+                  : <span class="pm-h">Read from GitHub by Muster</span>}
                 {p.github && <span>{clockText(p.github.at, now)}, {ageText(now - p.github.at)}{now - p.github.at >= 60_000 ? " ago" : ""}</span>}
                 {p.read_error && <span class="pm-warn-text">The last read failed: {p.read_error.text}</span>}
                 <button type="button" class="qv-link" aria-disabled={reading} onClick={() => void checkAgain()}>
@@ -802,18 +846,19 @@ export function Dock({ p, now, order, onPick, compact }: { compact?:import('prea
                 )}
           </span>
         </div>
+        {stopped && <p class="pm-stopped pm-warn-text" role="status"><b>{stopped.head}.</b> Stopped at {stopped.when}, before merging.</p>}
         {list ? <Ticks list={list} /> : <p class="pb-reading">{p.read_error ? "Muster couldn't read it from GitHub." : "Reading GitHub…"}</p>}
         <div class="pb-btns">
-          <button type="button" class={cx("qv-btn", "pm-ask-btn", going && "pm-held")} aria-disabled={busy} tabIndex={going ? -1 : 0}
+          <button type="button" class={cx("qv-btn", "pm-ask-btn", held && "pm-held")} aria-disabled={busy} tabIndex={held ? -1 : 0}
             onClick={() => {
-              if (busy || going) return;
+              if (busy || held) return;
               setWords("");
               requestAnimationFrame(() => ref.current?.querySelector<HTMLElement>(".pm-ask textarea")?.focus());
             }}>
             Ask for changes
           </button>
-          {!compact && <button type="button" class={cx("qv-btn", going && "pm-held")} aria-disabled={busy} tabIndex={going ? -1 : 0}
-            onClick={() => { if (!going) void later(); }}>
+          {!compact && <button type="button" class={cx("qv-btn", held && "pm-held")} aria-disabled={busy} tabIndex={held ? -1 : 0}
+            onClick={() => { if (!held) void later(); }}>
             {p.later == null ? "Not now" : "Undo Not now"}
           </button>}
           {counting
@@ -829,23 +874,34 @@ export function Dock({ p, now, order, onPick, compact }: { compact?:import('prea
                 Merging…
               </button>
             )
+            : armed
+            ? (
+              // As wide as the button it replaces, whose words it keeps (hidden) for that. The second
+              // click of a double click, or a held key, doesn't undo the first.
+              <button type="button" class="qv-btn pm-cancel pm-disarm" aria-disabled={busy} data-keys="Esc"
+                onClick={(e) => { if (e.detail <= 1) void disarm(); }}
+                onKeyDown={(e) => { if (e.repeat) e.preventDefault(); }}>
+                <span class="pm-held" aria-hidden="true">{whenReady}</span>
+                <span>Cancel auto-merge</span>
+              </button>
+            )
             : (
-              <button type="button" class="qv-btn primary pm-merge" disabled={!can}
+              <button type="button" class="qv-btn primary pm-merge" disabled={!can && !canArm} aria-disabled={busy}
                 data-tip={can ? `Starts a ${COUNTDOWN_S} second countdown that keeps going when you move on; Cancel takes this button's place` : undefined}
-                data-keys={can ? "Ctrl+Enter" : undefined}
+                data-keys={can || canArm ? "Ctrl+Enter" : undefined}
                 onClick={(e) => { if (e.detail >= 1 && e.button === 0) start(); }}
                 onKeyDown={(e) => {
                   if (e.repeat) { e.preventDefault(); return; }
                   if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); start(); }
                   else if (e.key === "Enter" || e.key === " ") {
                     e.preventDefault();
-                    say("Ctrl+Enter starts Merge; Enter and Space do nothing here.");
+                    say("Press Ctrl+Enter to merge. Enter and Space are ignored here.");
                   }
                 }}>
-                <IconMerge />{compact?"Merge pull request":"Merge "+target(p)}
+                {canArm ? whenReady : <><IconMerge />{compact?"Merge pull request":"Merge "+target(p)}</>}
               </button>
             )}
-          {!going && compact}
+          {!going && compact && <span class={cx("pm-quick", armed && "pm-held")}>{compact}</span>}
         </div>
         <div class="pb-fine">
           {going && (
@@ -856,11 +912,25 @@ export function Dock({ p, now, order, onPick, compact }: { compact?:import('prea
           <span class={cx("pm-idle", going && "pm-held")}>
             {hint
               ? <span class="off" role="status">{hint}</span>
+              : lost && !(canArm || armed)
+              ? <span class="off pm-lost" role="status">Outcome unknown: {lostClickText(lost)}</span>
               : failed && can
               ? <span class="off" role="status">{failed.lost ? "Outcome unknown" : "Not merged"}: {failed.text}</span>
               : can
               ? !compact && <span class="pm-fine-text">A merge commit into {baseName(p)}; Muster leaves the branch alone. You get {COUNTDOWN_S} seconds to cancel, and can move on meanwhile.</span>
-              : off && <span class="off">Merge is off: {off}.</span>}
+              : canArm || armed
+              ? (
+                // What it says instead lies over the usual words, which keep their room (hidden): Cancel
+                // stays where it is, however many lines either takes.
+                <span class="pm-when">
+                  <span class={cx(!!instead && "pm-held")} aria-hidden={instead ? "true" : undefined}>
+                    Muster watches GitHub and merges commit <span class="mono">{shortSha(p.head_sha)}</span> into {baseName(p)} once every check passes. It stops if anything fails or changes.
+                  </span>
+                  {instead}
+                </span>
+              )
+              // Why its auto-merge stopped is said above: not twice.
+              : off && !(stopped && p.auto_merge_stopped?.reason === off) && <span class="off">Merge is off: {off}.</span>}
             {!compact && links}
           </span>
         </div>

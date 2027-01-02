@@ -356,13 +356,14 @@ async fn dispatch_inner(hub: &Arc<Hub>, who: &Principal, method: &str, params: V
         "pr.refresh" => {
             require_local(who, method)?;
             #[derive(Deserialize)] #[serde(deny_unknown_fields)]
-            struct P { #[serde(default)] id: Option<i64>, #[serde(default)] force: bool }
+            struct P { #[serde(default)] id: Option<i64>, #[serde(default)] force: bool, #[serde(default)] again: Option<crate::prs::Decision> }
             let p: P = parse(params)?;
-            Ok(crate::prs::refresh(hub, crate::prs::gh(hub), p.id, p.force).await?)
+            Ok(crate::prs::refresh(hub, crate::prs::gh(hub), p.id, refresh_why(p.force, p.again, via)).await?)
         }
         // Merging, asking for changes and setting aside: only a click in Muster's window
         // (`pr_from_window`), never the CLI, `/api/rpc` or a script, so no agent can merge.
-        "pr.merge" | "pr.ask_changes" | "pr.later" => Err(RpcError(crate::prs::MERGE_BY_CLICK.into())),
+        "pr.merge" | "pr.merge_when_ready" | "pr.cancel_merge_when_ready" | "pr.ask_changes" | "pr.later" =>
+            Err(RpcError(crate::prs::MERGE_BY_CLICK.into())),
         // Add-on registration and forwarding belong to the window (docs/ADDONS.md).
         "addon.save" | "addon.remove" | "addon.message" => Err(RpcError(crate::addon::BY_WINDOW.into())),
         "addon.list" => {
@@ -1887,13 +1888,25 @@ fn widening(method: &str) -> bool {
     )
 }
 
+/// `pr.refresh`: only a click on Check again in the window is the human's own.
+fn refresh_why(force: bool, again: Option<crate::prs::Decision>, via: Via) -> crate::prs::Refresh {
+    use crate::prs::Refresh;
+    match again {
+        Some(seen) if via == Via::Window => Refresh::CheckAgain(seen),
+        None if !force => Refresh::Routine,
+        _ => Refresh::Forced,
+    }
+}
+
 /// The WebSocket calls the router checks the window for before they run (`from_window`): those
 /// that open external links, make or widen unattended work (`widening`), and settings only a click there changes
 /// as asked: idle agent resets (`prefs.set {auto_reset}`) and automated messages to Antigravity
 /// (`prefs.set {antigravity_messaging}`, what the ⋯ menu sends, and `antigravity_messaging.set`).
+/// Check again (`pr.refresh {again}`) too: only the human's own merges on one read (src/prs/auto_merge.rs).
 fn by_window(method: &str, params: &Value) -> bool {
     widening(method)
         || matches!(method, "antigravity_messaging.set" | "card_writer.set" | "link.open" | "card.complete")
+        || (method == "pr.refresh" && params.get("again").is_some())
         || (method == "prefs.set" && ["auto_reset", "antigravity_messaging"].iter().any(|k| params.get(*k).is_some()))
 }
 
@@ -2046,7 +2059,8 @@ pub async fn question_from_window(hub: &Arc<Hub>, who: &Principal, conn: u64, li
 }
 
 /// `pr.merge` (`{id, sha, base, post}`: the card, and the commit, base branch and post the human
-/// saw), `pr.ask_changes` (`{id, post,
+/// saw), `pr.merge_when_ready` (the same: merge that once its checks pass),
+/// `pr.cancel_merge_when_ready` (`{id, post}`), `pr.ask_changes` (`{id, post,
 /// words}`) and `pr.later` (`{id, post, later}`): only with a click in the human's own window
 /// (`from_window`), never from the CLI, `/api/rpc`, a script, a device or a session. Muster merges
 /// only after this, with its own code (src/prs.rs).
@@ -2061,6 +2075,9 @@ pub async fn pr_from_window(hub: &Arc<Hub>, who: &Principal, conn: u64, link: &W
     struct M { id: i64, sha: String, base: String, post: u32 }
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
+    struct C { id: i64, post: u32 }
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
     struct A { id: i64, post: u32, words: String }
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
@@ -2069,6 +2086,14 @@ pub async fn pr_from_window(hub: &Arc<Hub>, who: &Principal, conn: u64, link: &W
         "pr.merge" => {
             let p: M = parse(params)?;
             crate::prs::merge(hub, crate::prs::gh(hub), p.id, &p.sha, &p.base, p.post)?
+        }
+        "pr.merge_when_ready" => {
+            let p: M = parse(params)?;
+            crate::prs::arm(hub, p.id, &p.sha, &p.base, p.post)?
+        }
+        "pr.cancel_merge_when_ready" => {
+            let p: C = parse(params)?;
+            crate::prs::disarm(hub, p.id, p.post)?
         }
         "pr.ask_changes" => {
             let p: A = parse(params)?;
@@ -3066,7 +3091,7 @@ async fn handle_request(
             });
         }
         // Merging a pull request: only a click in a UI window (see `pr_from_window`).
-        "pr.merge" | "pr.ask_changes" | "pr.later" => {
+        "pr.merge" | "pr.merge_when_ready" | "pr.cancel_merge_when_ready" | "pr.ask_changes" | "pr.later" => {
             let (hub, who, resp, link) = (hub.clone(), who.clone(), resp.clone(), link.clone());
             tokio::spawn(async move {
                 let r = pr_from_window(&hub, &who, conn, &link, &req.method, req.params).await;
@@ -4736,6 +4761,59 @@ mod tests {
         let (server_end, _) = listener.accept().unwrap();
         let link = WsLink { ui_origin: true, peer: Some(client.local_addr().unwrap()), server: Some(listener.local_addr().unwrap()) };
         (link, (client, server_end, listener))
+    }
+
+    /// "Merge when checks complete" and its Cancel, as the window sends them; refused from a page that
+    /// isn't Muster's, a connection that holds no window, and on a session's behalf.
+    #[tokio::test]
+    async fn only_the_window_sets_a_pull_request_to_merge_when_its_checks_complete() {
+        let (hub, _st) = fixture();
+        let head = "48dfa61af872fdf6d21c1e80ced33fdd50948ace";
+        crate::prs::post(&hub, 3, json!({"repo": "acme/notes-app", "number": 7, "head_sha": head, "summary": "Each note now shows its word count under the text.",
+            "who_notices": "Everyone who writes notes.", "tests": "Ran the unit tests (212 passed).", "undo": "Revert the merge commit.",
+            "after_merge": "Reload the window."})).unwrap();
+        hub.store().update_pr(1, |p| {
+            p.github = Some(serde_json::from_value(json!({"at": 1, "state": "OPEN", "draft": false, "head_sha": head, "base": "main",
+                "mergeable": "MERGEABLE", "merge_state": "UNSTABLE", "title": "t", "url": "https://github.com/acme/notes-app/pull/7",
+                "author": "a", "additions": 1, "deletions": 1, "files": 1,
+                "checks": {"total": 2, "passed": 1, "failed": 0, "running": 1, "all": ["CI / lint", "CI / test"]}}))?);
+            p.verdict = p.github.as_ref().map(|r| crate::prs::verdict(r, head));
+            Ok(())
+        }).unwrap();
+        let (link, _w) = window_link();
+        let (mut page, _p) = window_link();
+        page.ui_origin = false;
+        hub.claim_window(9, None).unwrap();
+        let set = json!({"id": 1, "sha": head, "base": "main", "post": 1});
+        let cancel = json!({"id": 1, "post": 1});
+        let armed = || hub.store().pr(1).unwrap().unwrap().merge_when_ready.is_some();
+        // Check again is looked at the same way: only the human's own merges on one read, and only the
+        // decision it names. Opening a card reads it at once too (`force`), which is not that click.
+        use crate::prs::{Decision, Refresh};
+        let again = json!({"post": 1, "sha": head, "base": "main", "armed_at": 5});
+        assert!(by_window("pr.refresh", &json!({"id": 1, "force": true, "again": again})));
+        assert!(!by_window("pr.refresh", &json!({"id": 1})) && !by_window("pr.refresh", &json!({"id": 1, "force": true})));
+        let seen: Decision = serde_json::from_value(again).unwrap();
+        for (force, again, via, why) in [(true, true, Via::Window, Refresh::CheckAgain(seen.clone())), (true, true, Via::Outside, Refresh::Forced),
+            (true, false, Via::Window, Refresh::Forced), (false, true, Via::Outside, Refresh::Forced), (false, false, Via::Window, Refresh::Routine)]
+        {
+            assert_eq!(refresh_why(force, again.then(|| seen.clone()), via), why, "force {force}, again {again}, {via:?}");
+        }
+        // A bare `true` says nothing of what the human saw.
+        assert!(call(&hub, "pr.refresh", json!({"id": 1, "force": true, "again": true})).await.is_err());
+        for (method, params) in [("pr.merge_when_ready", &set), ("pr.cancel_merge_when_ready", &cancel)] {
+            let before = armed();
+            let mut as_session = params.clone();
+            as_session["from_session"] = json!(3);
+            for (conn, link, params) in [(9, &page, params), (8, &link, params), (9, &link, &as_session)] {
+                let r = ws_call(&hub, conn, link, method, params.clone()).await;
+                assert!(r["error"]["message"].is_string(), "{method} on {conn}: {r}");
+                assert_eq!(armed(), before, "{method} on {conn}");
+            }
+            let r = ws_call(&hub, 9, &link, method, params.clone()).await;
+            assert_eq!(r["result"]["status"], "waiting", "{method}: {r}");
+            assert_eq!(armed(), !before, "{method}");
+        }
     }
 
     /// Where the owner's window isn't the caller (the CLI, `/api/rpc`, a script, an agent that

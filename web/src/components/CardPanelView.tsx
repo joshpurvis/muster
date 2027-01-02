@@ -3,7 +3,7 @@ import { allItems, clock, fetchItem, withCardWriter } from "../cards.ts";
 import { completionLabel, deadline, type Item, projectColor, span } from "../cards_model.ts";
 import { parseCardTab } from "../layout/tree.ts";
 import { rpc } from "../rpc.ts";
-import { REFRESH_EVERY_MS, refreshPrs, resultIssues, stillWaits } from "../prs.ts";
+import { checkPrAgain, REFRESH_EVERY_MS, refreshPrs, resultIssues, stillWaits } from "../prs.ts";
 import { draftFor, notDelivered } from "../questions.ts";
 import { canResumeFromCard } from "../schedules.ts";
 import { schedules, toast } from "../state.ts";
@@ -407,7 +407,7 @@ function CardBody({ c }: { c: Item }) {
               <button
                 type="button"
                 class="qv-link"
-                onClick={() => refreshPrs(p.id).catch((e) => toast("error", String(e)))}
+                onClick={() => checkPrAgain(p).catch((e) => toast("error", String(e)))}
               >
                 Check GitHub again
               </button>
@@ -446,7 +446,13 @@ function CardBody({ c }: { c: Item }) {
             </div>
           )
           : !open
-          ? <span>{d.status.replaceAll("_", " ")} {d.rejected?.reason}</span>
+          ? (
+            <span>
+              {p?.status === "merged" && p.merge?.armed_at != null
+                ? "Merged after its checks passed"
+                : d.status.replaceAll("_", " ")} {d.rejected?.reason}
+            </span>
+          )
           : p
           ? (
             <Dock

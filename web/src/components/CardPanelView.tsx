@@ -1,4 +1,4 @@
-import { useContext, useEffect, useState } from "preact/hooks";
+import { useContext, useEffect, useId, useLayoutEffect, useRef, useState } from "preact/hooks";
 import { allItems, clock, fetchItem, withCardWriter } from "../cards.ts";
 import { completionLabel, deadline, type Item, projectColor, span } from "../cards_model.ts";
 import { parseCardTab } from "../layout/tree.ts";
@@ -142,22 +142,35 @@ function Comparison({ c }: { c: Item }) {
   const example = c.pr?.worked_example ?? c.action?.worked_example;
   const columns = [{ key: "before", title: "Before" }, { key: "after", title: "After" }];
   const subject = q?.subject || c.pr?.subject || "What changes";
-  if (!rows?.length && !q?.changes?.length && !example && !q?.worked_example) return null;
+  const boxRef = useRef<HTMLDivElement>(null);
+  const [narrow, setNarrow] = useState(false);
+  const exampleId = useId();
+  const show = !!(rows?.length || q?.changes?.length || example || q?.worked_example);
+  useLayoutEffect(() => {
+    const el = boxRef.current;
+    if (!el) return;
+    const size = () => setNarrow(el.clientWidth > 0 && el.clientWidth < 460);
+    const ro = new ResizeObserver(size);
+    ro.observe(el);
+    size();
+    return () => ro.disconnect();
+  }, [show]);
+  if (!show) return null;
   return (
     <section class="a-sect">
       <h2 class="h2">{subject}</h2>
-      <div class="mk-card comparison">
+      <div class="mk-card comparison" ref={boxRef}>
         {q
-          ? <QuestionMatrix q={q} narrow={false} picked={q.answer?.picked ?? (q.status === "open" ? draftFor(q).pick : [])} shown="a" />
+          ? <QuestionMatrix q={q} narrow={narrow} picked={q.answer?.picked ?? (q.status === "open" ? draftFor(q).pick : [])} shown="a" />
           : (
-            <MatrixTable columns={columns} subject={subject}>
+            <MatrixTable columns={columns} small={narrow} subject={subject}>
               {rows?.map((r, i) => (
                 <MatrixRow key={i} columns={columns} label={r.what} values={[r.before, r.after]} />
               ))}
               {example && (
                 <>
-                  <MatrixBand count={columns.length} label={`Example · ${example.case}`} />
-                  <MatrixRow label="In that case" columns={columns} values={[example.before, example.after]} />
+                  <MatrixBand id={exampleId} count={columns.length} label={`Example · ${example.case}`} />
+                  <MatrixRow label="In that case" columns={columns} bandId={exampleId} values={[example.before, example.after]} />
                 </>
               )}
             </MatrixTable>

@@ -795,7 +795,7 @@ fn field(p: &mut Vec<String>, name: &str, value: &str, min: usize, max: usize, o
     } else if n > max {
         p.push(format!("{name} is too long ({n} characters, at most {max})"));
     }
-    if one_line && value.contains('\n') {
+    if one_line && value.contains(['\n', '\r', '\u{2028}', '\u{2029}']) {
         p.push(format!("{name} must be one line"));
     }
 }

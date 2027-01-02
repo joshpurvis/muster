@@ -220,6 +220,7 @@
 .card-panel-view .mx-table .mx-chosen{background:var(--mk-accent-soft)}
 .card-panel-view .mx-table .mx-number{display:block;font:600 13.5px/1.3 var(--font-mono);color:var(--mk-text);margin-bottom:3px}
 .card-panel-view .mx-table .mx-band{padding:8px 11px;background:var(--mk-sunken);font-size:12px;font-weight:550;line-height:1.45;letter-spacing:normal;text-transform:none;color:var(--mk-text-3)}
+.card-panel-view .mx-table .mx-mobile-label th{padding:8px 11px 2px;border-bottom:0;font-size:12px;font-weight:600;color:var(--mk-text);background:transparent}
 .card-panel-view .mx-table .mx-gutter{width:30%}
 .card-panel-view .mx-table thead tr>:not(.mx-chosen){box-shadow:none}
 .card-panel-view .mx-table tbody tr:last-child>*{border-bottom:0}

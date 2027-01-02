@@ -436,6 +436,7 @@ fn a_title_is_one_line_of_1_to_160_characters() {
         assert_eq!(title(&good).unwrap().title.as_deref(), Some(good.trim()));
     }
     for (bad, needle) in [("", "title is missing"), (" \n ", "title is missing"), ("Sign-up\r\nhere", "title must be one line"),
+        ("Sign-up\u{2028}here", "title must be one line"), ("Sign-up\u{2029}here", "title must be one line"),
         (&"é".repeat(161), "title is too long (161 characters, at most 160)")]
     {
         let e = title(bad).unwrap_err();

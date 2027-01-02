@@ -29,7 +29,7 @@ import { RewriteLine, RewriteDetails } from "./CardRewrite.tsx";
 // with the tab on screen is read from GitHub at once (prs.ts). Off screen, prs_notice.ts posts a
 // toast instead.
 import { signal } from "@preact/signals";
-import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
+import { useEffect, useId, useLayoutEffect, useRef, useState } from "preact/hooks";
 import {
   arrivedPrs, askChanges, banner, baseName, canArmMerge, canMerge, cardState, checksText, CLICK_GUARD_MS, COUNTDOWN_S, GROUPS, groupOf, leftOut, leftOutText, loadPrPicture, lostClickText,
   makesWay, mergeCommand, mergedPrs, nb, nextReady, offReason, otherSide, pairs, pairText, pictureKey, pillMark, prPictures,
@@ -502,11 +502,12 @@ function PrMatrix({ p, narrow, onZoom }: { p: Pr; narrow: boolean; onZoom: (i: n
     return { ...pic, src: got?.src, message: got?.error, stale: cardState(p) === "stale", open: () => onZoom(i) };
   };
   const ex = p.worked_example;
+  const exampleId = useId();
   return <MatrixTable columns={columns} small={narrow} subject={p.subject ?? "What changes"}>
     {p.comparison_rows?.map((r, i) => <MatrixRow key={i} label={r.what} columns={columns}
       values={[r.before, r.after]} />)}
-    {ex && <><MatrixBand count={2} label={`Example · ${ex.case}`} />
-      <MatrixRow columns={columns} label="In that case" values={[ex.before, ex.after]} />
+    {ex && <><MatrixBand id={exampleId} count={2} label={`Example · ${ex.case}`} />
+      <MatrixRow columns={columns} label="In that case" bandId={exampleId} values={[ex.before, ex.after]} />
     </>}
     {pairs(p).map((pair, i) => <MatrixPictures columns={columns} key={i} pair={[picture(pair.before), picture(pair.after)]} openAllCrops />)}
     <MatrixBand count={2} label="What merging costs" />

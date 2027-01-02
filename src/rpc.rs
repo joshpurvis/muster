@@ -118,7 +118,9 @@ pub fn hello(hub: &Hub) -> Value {
         "addon_revision": addons.revision,
         "panel_origin": format!("http://127.0.0.1:{}", hub.panels.port.load(Ordering::Relaxed)),
         "cards": true,
-        "capabilities": {"cards": true, "window_takeover": true},
+        // `auto_reset_kinds`: which agents an idle agent reset covers; absent from older backends,
+        // which reset Claude agents only.
+        "capabilities": {"cards": true, "window_takeover": true, "auto_reset_kinds": crate::auto_reset::KINDS},
         "notes": crate::notes::list(hub).unwrap_or_default(),
         // How many closed tabs "Archived sessions" lists; absent from older backends.
         "ended_sessions": hub.ended_session_count().unwrap_or(0),
@@ -5126,6 +5128,9 @@ mod tests {
         let initial = crate::agents::agent_json(&a, None);
         assert_eq!(initial["switch_kinds"], json!(["claude", "antigravity", "codex"]));
         assert_eq!(initial["can_lead"], true);
+        // What a window reads to offer self handoff and describe idle agent resets.
+        assert_eq!(initial["self_handoff_kinds"], json!(["claude", "antigravity"]));
+        assert_eq!(hello(&hub)["capabilities"]["auto_reset_kinds"], json!(["claude", "antigravity"]));
         hub.agents().link_session(hub.store(), a.id, Some(3)).unwrap();
         let file = hub.agents().home_dir_for(&a.name).join("AGENTS.md");
         let base = std::fs::read_to_string(&file).unwrap();

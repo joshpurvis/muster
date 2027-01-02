@@ -168,8 +168,12 @@ fn a_queued_slot_cannot_cross_the_end_but_manual_runs_do_not_use_the_limit() {
     r.msg_id = Some(msg);
     f.hub.store().update_run(&r).unwrap();
     let source = crate::agents::Source::Chain(Prov { origin: Origin::Schedule, hop: 0, msg_id: Some(msg) });
-    assert!(submit_gate(&f.hub, &source, false).is_none());
+    assert!(submit_gate(&f.hub, &source, true).is_none());
+    // Another Enter on the same prompt: its own first one isn't "the previous run".
+    assert!(matches!(submit_gate(&f.hub, &source, true), Some(Action::Skip(why)) if why.starts_with("too soon")));
+    assert!(resubmit_gate(&f.hub, &source).is_none());
     f.set(t + MIN);
+    assert_eq!(resubmit_gate(&f.hub, &source), Some(Action::Skip(plan::OUTSIDE_WINDOW.into())));
     let action = submit_gate(&f.hub, &source, true).unwrap();
     assert_eq!(action, Action::Skip(plan::OUTSIDE_WINDOW.into()));
     run::unsent(&f.hub, msg, action);

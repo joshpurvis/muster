@@ -225,6 +225,7 @@ type Agent = { id: number; name: string; kind: "claude" | "codex" | "antigravity
              asleep: boolean; asleep_at: number | null /* unix ms */;
              self_handoff: boolean /* may start itself fresh ("Self handoff") */;
              self_handoff_at: number | null /* unix ms: when it last did (the rate limit) */;
+             self_handoff_kinds: ("claude" | "antigravity")[] /* the kinds this backend lets do it. If absent: Claude only */;
              tools_up_front: boolean /* message tools in the prompt from the start (docs/MCP.md) */,
              can_lead: boolean /* this backend supports lead for this kind. If absent, Codex cannot lead. */,
              switch_kinds: ("claude" | "antigravity" | "codex")[] /* all three for every named agent */,
@@ -357,23 +358,38 @@ taken back), then lets go of the prompt that names the file and says the agent a
 (`[muster self-handoff origin=<o> hop=0] …`). Both prompts start a new chain at hop 0 and keep the asking turn's origin. Each request, refusal, cancellation, failure and finished handoff is a `system` event in the
 agent's tab (`data.self_handoff.stage`: `requested`, `refused`, `cancelled`, `failed`, `done`); a
 finished or failed one is also a `notice`. Rate limit: one per agent per 30 minutes, counted from
-the `/clear` (`MIN_GAP_MS` in `src/self_handoff.rs`; `self_handoff_at` on the record). Turning the right off before `/clear`
-is typed cancels it (the injector checks again right before typing it). A request waits in the
-backend's memory: a backend restart forgets it, and the prompt queue it left is settled at the
-next start (an untyped `/clear` is dropped with its prompt; after a typed one the prompt goes).
+when `/clear` is queued (`MIN_GAP_MS` in `src/self_handoff.rs`; `self_handoff_at` on the record). One that is
+taken back before the CLI took `/clear` doesn't count: `self_handoff_at` goes back to what it was. A `/clear` that
+may have worked counts.
 Codex agents: not supported yet.
+
+- **Every Enter is checked.** Before Enter on either prompt, and again before each repeat of it
+  (Muster presses Enter again when the text still sits in the box after 3 s), the injector checks that the agent
+  still has the right (for `/clear`), that the held prompt still waits behind it, and that
+  `antigravity-messaging` is still on. When one of these is gone, it takes the text back out of the
+  box and the handoff is cancelled. The same checks guard every other automated prompt's repeated Enter.
+- **Nothing goes before the handoff prompt** once `/clear` was entered, also after the prompt is released and
+  until it is submitted: a prompt sent with `interrupt` still ends the running turn, and is typed after it.
+- **Backend restarts.** A request whose turn hasn't ended yet is only in the backend's memory: a restart
+  forgets it. From the moment `/clear` is queued, the queue keeps a record: the run, the time and,
+  once `/clear` is entered, the conversation it was entered in. The next backend goes on from it. `/clear` not
+  entered: both are dropped, and the handoff is cancelled and not counted. `/clear` entered: the prompt
+  stays held until the CLI confirms the new conversation as below (what it said while no backend ran
+  counts), for the rest of the 5 minutes and at least 30 s. Without that it is taken back and the human gets a notice.
+  A held prompt with no record (queued by an older backend) is taken back with a notice too.
 
 How the CLI says the new conversation started:
 
 - Claude: its `SessionStart` hook with `source: "clear"`.
 - Antigravity: its state callback names a conversation id other than the one it was in right before
-  Enter on `/clear`. agy opens a new id on every `/clear` (agy 1.6.4: about 0.3 s after Enter, also
+  Enter on `/clear` (every callback that came before that Enter is read first, so an earlier change
+  of conversation never counts). agy opens a new id on every `/clear` (agy 1.6.4: about 0.3 s after Enter, also
   from an unused conversation). The screen is never used. If Muster doesn't know the id agy is in
   when the agent comes to rest, the request is cancelled before anything is typed.
 
 Antigravity also needs the `antigravity-messaging` setting on, since Muster types both prompts. Off,
 `start_fresh` is refused with how to turn it on; turned off while a request waits, the request is
-cancelled and doesn't count toward the rate limit.
+cancelled and doesn't count toward the rate limit unless the CLI took `/clear`.
 
 ### Sleep and wake
 
@@ -1427,8 +1443,16 @@ have a command under way that Muster can't see, and stopping it would end that c
 own sleep setting (`sleep_after_min`) or the human's Sleep puts it to sleep; the next look resets it
 there. Its size is kept with the id of the conversation it was reported for and counts only while the
 agent resumes that conversation, so it survives a sleep, a backend restart and a failed wake, and
-never passes for another conversation's. It is unknown when reported over 10 minutes before the
-agent's last turn. The `antigravity-messaging` setting plays no part: nothing is typed or sent.
+never passes for another conversation's. A size reported without a conversation id (by an older
+helper) is shown by `agent context` but never leads to a new conversation, here or with an answer. It is
+unknown when reported over 10 minutes before the agent's last turn. The `antigravity-messaging` setting plays no part: nothing is typed or sent.
+
+**Not covered: an Antigravity agent that works in a repository** (`working_location` other than `home`). Started there,
+agy gets its memory/ folder but not its home's `AGENTS.md`, which says to read it, and a reset leaves
+Antigravity no note, so the new conversation would start without its notes. It keeps its conversation.
+An answer can still start it in a new one, since the answer's own text says to read the notes, and a Claude agent is
+reset wherever it works: its persona goes with it. `hello.capabilities.auto_reset_kinds` lists the
+kinds a backend resets (absent from older ones: Claude only).
 
 - A running Claude agent is put to sleep first, as `agent.sleep` does ("Sleep and wake"): the last
   check and the stop are one step against keys typed, messages and prompts on their way, and keys
@@ -1451,7 +1475,7 @@ agent's last turn. The `antigravity-messaging` setting plays no part: nothing is
   origins, daily message cap and waiting quiet messages (fewer than 20) are checked before
   anything stops: an agent that couldn't take it keeps its conversation, and nothing is recorded.
   Antigravity takes no quiet messages, so its reset leaves none (`note_msg` null) and skips these
-  checks; its `AGENTS.md` tells every new conversation to read its memory/ notes first.
+  checks; its home's `AGENTS.md` tells every new conversation to read its memory/ notes first.
 - The agent's tab gets a `system` event `{text, level: "info", auto_reset: {agent, agent_id, why,
   size_k, stopped, note_msg}}` and the window a notice, text `Idle agent reset: <name> is asleep,
   and its next start is a new conversation, because <why>. Whatever wakes it starts the new one;

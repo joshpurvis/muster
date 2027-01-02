@@ -692,10 +692,12 @@ conversation re-reads all of it with its next message, which uses a lot of the p
 keeps its memory/ notes and reads them first; the switch's description) and four short lines on
 when: named Claude agents at rest and Antigravity agents asleep, 100k tokens once their cache has
 expired or 200k after 15 minutes idle; a running Antigravity agent may have a task Muster can't see,
-so Sleep when idle (Edit agent) is what includes it; left alone while they work, have messages
+so Sleep when idle (Edit agent) is what includes it, and one that works in a repository is always left
+alone (docs/PROTOCOL.md says why); left alone while they work, have messages
 waiting or you are typing, and for a day after you prompt them; a running agent is put to sleep and
 its next start is the new conversation, with a notice saying why each time and, for a Claude agent,
-a message in the Agents panel. Save sends it only when it changed; only a
+a message in the Agents panel. A backend that resets Claude agents only (no `auto_reset_kinds` in
+`hello`) gets the three lines about those. Save sends it only when it changed; only a
 click in Muster's window changes it (the backend refuses it from the command line, a script or an
 agent, docs/PROTOCOL.md "Idle agent resets"). Its body scrolls in a short window. Each reset
 leaves a Claude agent a quiet message from `muster` in the sidebar's message log ("Muster started

@@ -15,6 +15,8 @@
 //!   may have a command under way that stopping it would end. Its own sleep setting
 //!   (`Agent::sleep_after_min`) or the owner's Sleep decides when that is fine; the sweep then resets
 //!   it where it lies. The `antigravity-messaging` switch plays no part: nothing is typed or sent.
+//!   Never one that works in a repository: started there, agy gets its memory/ folder but not its
+//!   home's AGENTS.md, which tells a new conversation to read it, and a reset leaves it no note.
 //! - `sweep` looks every `SWEEP_EVERY`. Each agent is decided under the cold-answer rule's
 //!   per-agent lock and the start lock, the order the answer path takes them, so an answer and a
 //!   reset never both act on it, and nothing starts it in between.
@@ -48,6 +50,9 @@ use crate::agents::{self, Agent, Origin, Route};
 use crate::hub::Hub;
 use crate::model::*;
 use crate::relay::{self, Rule, Verdict};
+
+/// The kinds of agent it resets (`capabilities.auto_reset_kinds` in `hello`).
+pub const KINDS: [SessionKind; 2] = [SessionKind::Claude, SessionKind::Antigravity];
 
 /// How often resting agents are looked at.
 pub const SWEEP_EVERY: Duration = Duration::from_secs(5 * 60);
@@ -105,7 +110,7 @@ pub async fn sweep(hub: &Arc<Hub>, now: i64) -> Vec<Reset> {
     }
     for a in hub.agents().list() {
         // A look without the locks first: most agents are kept, and a lock would wait on a start.
-        if !matches!(a.kind, SessionKind::Claude | SessionKind::Antigravity) || !matches!(verdict(hub, &a, now), Verdict::Fresh { .. }) {
+        if !KINDS.contains(&a.kind) || !matches!(verdict(hub, &a, now), Verdict::Fresh { .. }) {
             continue;
         }
         if let Some(r) = reset_one(hub, a.id, a.created_at, now).await {

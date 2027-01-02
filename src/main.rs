@@ -2093,6 +2093,9 @@ async fn daemon_main(openrouter_key: Option<openrouter::ApiKey>, launch: Option<
     release.activate()?;
     card_writer::resume(&hub)?;
     inject::spawn_tasks(hub.clone());
+    // Fresh starts the previous backend had queued: each prompt goes only once its new conversation
+    // is confirmed (src/self_handoff.rs).
+    self_handoff::recover(&hub);
     panels::spawn(hub.clone());
     detect::spawn(hub.clone());
     notify::spawn(hub.clone());

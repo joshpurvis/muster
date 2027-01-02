@@ -30,6 +30,7 @@ import {
   windowId,
   windowOfSession,
   windowPrefs,
+  autoResetKinds,
   windowChannels,
   windows,
   workspaces,
@@ -41,7 +42,7 @@ import { Kbd, SessionDot, Spinner, StateDot } from "./common.tsx";
 import { IconAntigravity, IconBranch, IconCheck, IconCodex, IconFolder, IconNote, IconPanel, IconPlus, IconSpark, IconTerminal, IconTrash, IconX } from "../icons.tsx";
 import { noteTab, panelTab } from "../layout/tree.ts";
 import { authorName, notes, searchNotes } from "../notes.ts";
-import { ago } from "../agents.ts";
+import { ago, autoResetRules } from "../agents.ts";
 import type { CacheTtl, ModelCatalog, NoteInfo } from "../types.ts";
 import { CACHE_TTL_MAX, CACHE_TTL_ROWS, DEFAULT_CACHE_TTL, parseTtl, ttlText } from "../cache.ts";
 import type { Permissions, ProfileChoice, SessionKind } from "../types.ts";
@@ -1326,13 +1327,7 @@ function AutoResetDialog() {
             <span>Start idle agents with long conversations in a new one</span>
           </label>
           <ul id="auto-reset-when" class="auto-reset-when muted">
-            <li>Named Claude agents at rest and Antigravity agents asleep: 100k tokens once their cache has expired, or
-              200k after 15 minutes idle.</li>
-            <li>Awake, an Antigravity agent may be running a task Muster can't see. Turn on Sleep when idle in Edit
-              agent to include it.</li>
-            <li>Left alone while they work, have messages waiting, or you are typing, and for a day after you prompt them.</li>
-            <li>A running agent is put to sleep, and its next start is the new conversation. A notice says why each time.
-              Claude agents also get a message in the Agents panel.</li>
+            {autoResetRules(autoResetKinds.value).map((rule) => <li key={rule}>{rule}</li>)}
           </ul>
         </div>
         <div class="dlg-foot">

@@ -29,8 +29,9 @@
 //!   Antigravity has no such hook; its state callback names the conversation on screen, and `/clear`
 //!   always opens one with a new id (agy 1.6.4, checked 2 Jan 2027: idle with the new id about
 //!   0.3 s after Enter, also when the old conversation was unused; a command it had started in the
-//!   background kept running). So the id differing from the one right before Enter says it
-//!   (`new_conversation`), never the screen, which looks cleared in other states too.
+//!   background kept running). So the id differing from the one right before Enter, read after the
+//!   last waiting callback (`inject::note_clearing`), says it (`new_conversation`), never the
+//!   screen, which looks cleared in other states too.
 //! - Antigravity agents need `antigravity-messaging` on (src/agy_switch.rs): `/clear` and the prompt
 //!   are Muster's own typing. Off, asking is refused, and a waiting request is cancelled.
 //! - Codex agents: not supported yet (granting and asking are refused).
@@ -39,14 +40,19 @@
 //!   files other programs of the user can read.
 //! - `/clear` and the prompt are queued together, the prompt held at the head of the queue until
 //!   the new conversation starts, so nothing queued meanwhile goes first
-//!   (`inject::enqueue_handoff`); the injector checks the right again before typing `/clear`.
+//!   (`inject::enqueue_handoff`). Before every Enter on `/clear` the injector checks again that the
+//!   human still allows it and that the prompt still waits to follow it.
+//! - A fresh start counts for the rate limit from before `/clear` is typed, and no longer once it
+//!   ended with `/clear` known not to have been entered (`settle`).
+//! - What was queued is saved with the queue (`Queued`). After a backend restart (`muster reload`)
+//!   `recover` goes on from there: the prompt goes only once the new conversation is confirmed,
+//!   else it is taken back and the human is told.
 //!
 //! Known gaps: without session isolation (`MUSTER_ISOLATION=off`) a program an agent detached
 //! from its session can't be told from the owner's terminal or window (docs/MCP.md "Self
-//! handoff", Limit). A request waits in this backend's memory, so a backend restart (`muster reload`)
-//! forgets it (the agent can ask again); the queue it left is settled at the next start
-//! (`inject::settle_orphaned_handoff`). The file is checked when asked and again before `/clear`,
-//! not when the new conversation reads it.
+//! handoff", Limit). A request still waiting for the agent to come to rest is in this backend's
+//! memory only, so a backend restart forgets it (the agent can ask again). The file is checked when
+//! asked and again before `/clear`, not when the new conversation reads it.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -54,6 +60,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::agents::{Agent, Origin, Prov, Source};
@@ -70,6 +77,12 @@ const SETTLE: Duration = Duration::from_secs(2);
 const WAIT_IDLE_MAX: Duration = Duration::from_secs(2 * 3600);
 /// How long Muster waits for the CLI to say it started the new conversation after `/clear`.
 const CLEAR_WAIT: Duration = Duration::from_secs(5 * 60);
+/// A later backend gives the new conversation at least this long to be reported: callbacks that
+/// came while no backend ran are read first.
+const RECOVER_WAIT: Duration = Duration::from_secs(30);
+/// How long `recover` waits before its first look, so Muster's windows are connected again and see
+/// its notices. The prompt is held meanwhile.
+const RECOVER_AFTER: Duration = Duration::from_secs(if cfg!(test) { 0 } else { 3 });
 /// How often the wait for idle looks again.
 const POLL: Duration = Duration::from_millis(250);
 /// `from` on the prompts Muster types for a handoff (the timeline's `prompt` events).
@@ -78,9 +91,12 @@ const FROM: &str = "self-handoff";
 /// Why an agent of another kind can't be promoted, or ask.
 pub const UNSUPPORTED: &str = "only Claude and Antigravity agents support self handoff";
 
+/// The kinds of agent that can start themselves fresh (`self_handoff_kinds` in `agents::agent_json`).
+pub const KINDS: [SessionKind; 2] = [SessionKind::Claude, SessionKind::Antigravity];
+
 /// Can agents of `kind` start themselves fresh?
 pub fn supported(kind: SessionKind) -> bool {
-    matches!(kind, SessionKind::Claude | SessionKind::Antigravity)
+    KINDS.contains(&kind)
 }
 
 /// `CLEAR_WAIT`, unless a test shortened it.
@@ -106,38 +122,58 @@ fn min_gap_ms() -> i64 {
 #[derive(Default)]
 pub struct State {
     pending: Mutex<HashMap<i64, i64>>,
-    /// Per session: which parts of its handoff the injector has submitted (`submitting`).
+    /// Per session: what the injector entered of its handoff.
     typed: Mutex<HashMap<SessionId, Typed>>,
     /// `CLEAR_WAIT`, shortened by a test.
     #[cfg(test)]
     pub(crate) clear_wait: Mutex<Option<Duration>>,
 }
 
-/// The parts of a session's handoff that were typed and submitted.
+/// What was entered of a session's handoff.
 #[derive(Debug, Default, Clone)]
 struct Typed {
-    clear: bool,
+    /// `/clear`, unless it is known not to have gone in.
+    clear: Option<Cleared>,
     prompt: bool,
-    /// The conversation its CLI was in right before Enter on `/clear` (`clearing`).
-    before: Option<String>,
 }
 
-/// The injector is about to press Enter on session `id`'s `/clear` (src/inject.rs): keep which
-/// conversation it clears, so the next one is known by its id (`new_conversation`). Read here and
-/// not when the handoff is queued: the human may have changed conversations in between.
-pub(crate) fn clearing(hub: &Hub, id: SessionId) {
-    let before = hub.session_conversation(id);
-    hub.agents().self_handoff.typed.lock().entry(id).or_default().before = before;
+/// Enter on a handoff's `/clear`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Cleared {
+    /// When (Unix ms).
+    pub at: i64,
+    /// The conversation its CLI was in right before. Read then and not when the handoff is queued: the
+    /// human may have changed conversations in between.
+    pub conversation: Option<String>,
 }
 
-/// The injector pressed Enter on `part` of session `id`'s handoff (src/inject.rs).
-pub(crate) fn submitting(hub: &Hub, id: SessionId, part: crate::inject::HandoffPart) {
-    let mut typed = hub.agents().self_handoff.typed.lock();
-    let t = typed.entry(id).or_default();
-    match part {
-        crate::inject::HandoffPart::Clear => t.clear = true,
-        crate::inject::HandoffPart::Prompt { .. } => t.prompt = true,
-    }
+/// A handoff whose prompts were queued, saved with the queue (`inject::SessQ`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Queued {
+    pub ask: Ask,
+    /// When it was counted for the rate limit (`Agent::self_handoff_at`), and the time that replaced.
+    counted_at: i64,
+    counted_before: Option<i64>,
+    /// Enter was pressed on `/clear` (None: never, or it is known not to have gone in).
+    #[serde(default)]
+    pub cleared: Option<Cleared>,
+    /// The prompt was submitted.
+    #[serde(default)]
+    pub prompted: bool,
+}
+
+/// The injector is about to press Enter on session `id`'s `/clear`, or knows that it didn't go in.
+pub(crate) fn set_cleared(hub: &Hub, id: SessionId, cleared: Option<Cleared>) {
+    hub.agents().self_handoff.typed.lock().entry(id).or_default().clear = cleared;
+}
+
+pub(crate) fn cleared(hub: &Hub, id: SessionId) -> Option<Cleared> {
+    typed(hub, id).clear
+}
+
+/// The injector submitted the prompt of session `id`'s handoff.
+pub(crate) fn prompted(hub: &Hub, id: SessionId) {
+    hub.agents().self_handoff.typed.lock().entry(id).or_default().prompt = true;
 }
 
 fn typed(hub: &Hub, id: SessionId) -> Typed {
@@ -373,7 +409,10 @@ pub fn request(hub: &Arc<Hub>, caller: SessionId, file: &str) -> anyhow::Result<
     let guard = PendingGuard { hub: hub.clone(), agent: a.id };
     let hub2 = hub.clone();
     tokio::spawn(async move {
-        let outcome = drive(&hub2, &ask).await;
+        let outcome = match rested(&hub2, &ask).await {
+            Ok(()) => start(&hub2, &ask).await,
+            Err(stop) => Err(stop),
+        };
         // Done waiting before it is recorded: whoever reads the record may ask again.
         drop(guard);
         finish(&hub2, &ask, outcome);
@@ -395,13 +434,14 @@ fn fresh_chain(asking: Option<Prov>) -> Prov {
 }
 
 /// A request that passed its checks.
-struct Ask {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Ask {
     agent: i64,
     name: String,
-    session: SessionId,
+    pub session: SessionId,
     channel: ChannelId,
     /// The run that asked: a restart since cancels it.
-    generation: Option<u64>,
+    pub generation: Option<u64>,
     file: PathBuf,
     /// Shared by the queued source and the first prompt's label.
     prov: Prov,
@@ -481,16 +521,23 @@ fn cleared_event(e: &Event, sid: SessionId) -> bool {
         && e.data["summary"]["source"] == "clear"
 }
 
-/// Has session `sid` left the conversation its typed `/clear` cleared? For a CLI without Claude's
-/// hook (Antigravity): its state callback names the conversation it is in now. Both must be known:
-/// a first report after Enter may still name the old one.
-fn new_conversation(hub: &Hub, sid: SessionId) -> bool {
-    let t = typed(hub, sid);
-    t.clear && matches!((t.before, hub.session_conversation(sid)), (Some(before), Some(now)) if before != now)
+/// Has Claude said since `since` (Unix ms) that a `/clear` started a new conversation in the session
+/// that asked? From its saved events.
+fn cleared_since(hub: &Hub, ask: &Ask, since: i64) -> bool {
+    hub.timeline(ask.channel, None, 200).iter().any(|e| e.ts >= since && cleared_event(e, ask.session))
 }
 
-async fn drive(hub: &Arc<Hub>, ask: &Ask) -> Result<(), Stop> {
-    // 1. The turn that asked ends: idle, nothing queued, for SETTLE.
+/// Has session `sid` left the conversation its entered `/clear` cleared? For a CLI without Claude's
+/// hook (Antigravity): its state callback names the conversation it is in now. Both must be known:
+/// a first report after Enter may still name the old one.
+pub(crate) fn new_conversation(hub: &Hub, sid: SessionId) -> bool {
+    let before = cleared(hub, sid).and_then(|c| c.conversation);
+    matches!((before, hub.session_conversation(sid)), (Some(before), Some(now)) if before != now)
+}
+
+/// Wait for the turn that asked to end, and check again what was checked when it asked.
+async fn rested(hub: &Arc<Hub>, ask: &Ask) -> Result<(), Stop> {
+    // The turn that asked ends: idle, nothing queued, for SETTLE.
     let deadline = tokio::time::Instant::now() + WAIT_IDLE_MAX;
     let mut idle_since: Option<tokio::time::Instant> = None;
     loop {
@@ -509,7 +556,7 @@ async fn drive(hub: &Arc<Hub>, ask: &Ask) -> Result<(), Stop> {
         }
         tokio::time::sleep(POLL).await;
     }
-    // 2. Checked again now: the file, and the spend caps (an unattended turn on OpenRouter).
+    // Checked again now: the file, and the spend caps (an unattended turn on OpenRouter).
     let home = hub.agents().by_id(ask.agent).map(|a| a.home_dir).unwrap_or_default();
     let cwd = hub.session(ask.session).map(|s| s.cwd).unwrap_or_default();
     if let Err(why) = resolve_file(&ask.file.to_string_lossy(), Path::new(&home), Path::new(&cwd)) {
@@ -519,29 +566,125 @@ async fn drive(hub: &Arc<Hub>, ask: &Ask) -> Result<(), Stop> {
         return Err(Stop::Cancelled(why));
     }
     // The new conversation is known by its id differing from this one's (`new_conversation`).
-    let by_id = hub.session(ask.session).is_some_and(|s| s.kind == SessionKind::Antigravity);
-    if by_id && hub.session_conversation(ask.session).is_none() {
+    if by_id(hub, ask) && hub.session_conversation(ask.session).is_none() {
         return Err(Stop::Cancelled("Antigravity hasn't said which conversation it is in, so Muster couldn't tell when the \
             new one starts".into()));
     }
-    // 3. `/clear` and the prompt, queued together, the prompt held at the head of the queue so
-    //    nothing queued meanwhile goes first. Counted for the rate limit before anything is typed.
-    let mut rx = hub.subscribe();
-    let typed_at = now_ms();
-    hub.agents().set_self_handoff_at(hub.store(), ask.agent, typed_at)
+    Ok(())
+}
+
+/// Is the agent's new conversation known by its id (Antigravity), not by Claude's hook?
+fn by_id(hub: &Hub, ask: &Ask) -> bool {
+    hub.session(ask.session).is_some_and(|s| s.kind == SessionKind::Antigravity)
+}
+
+/// The agent rests: queue `/clear` and the prompt together, the prompt held at the head of the queue
+/// so nothing queued meanwhile goes first, and follow them. Counted for the rate limit before
+/// anything is typed (`settle`).
+async fn start(hub: &Arc<Hub>, ask: &Ask) -> Result<(), Stop> {
+    let rx = hub.subscribe();
+    hub.agents().self_handoff.typed.lock().remove(&ask.session);
+    let counted_before = hub.agents().by_id(ask.agent).and_then(|a| a.self_handoff_at);
+    let counted_at = now_ms();
+    hub.agents().set_self_handoff_at(hub.store(), ask.agent, counted_at)
         .map_err(|e| Stop::Failed(format!("recording the fresh start: {e:#}")))?;
-    if let Some(a) = hub.agents().by_id(ask.agent) {
+    publish(hub, ask.agent);
+    let q = Queued { ask: ask.clone(), counted_at, counted_before, cleared: None, prompted: false };
+    let prompt = first_prompt(&ask.name, &ask.file, ask.asked_at, ask.prov);
+    let outcome = match crate::inject::enqueue_handoff(hub, q.clone(), prompt, Source::Chain(ask.prov), FROM) {
+        Ok(()) => follow(hub, &q, rx, tokio::time::Instant::now() + clear_wait(hub)).await,
+        Err(e) => Err(Stop::Failed(format!("queueing /clear: {e:#}"))),
+    };
+    settle(hub, &q, &outcome);
+    outcome
+}
+
+fn publish(hub: &Hub, agent: i64) {
+    if let Some(a) = hub.agents().by_id(agent) {
         crate::agents::publish(hub, &a);
     }
-    hub.agents().self_handoff.typed.lock().remove(&ask.session);
-    let prompt = first_prompt(&ask.name, &ask.file, ask.asked_at, ask.prov);
-    crate::inject::enqueue_handoff(hub, ask.session, ask.generation, prompt, Source::Chain(ask.prov), FROM)
-        .map_err(|e| Stop::Failed(format!("queueing /clear: {e:#}")))?;
+}
+
+/// Handoff `q` ended with `outcome`. Stopped with `/clear` known not to have been entered, it was no
+/// fresh start: it doesn't count for the rate limit.
+fn settle(hub: &Hub, q: &Queued, outcome: &Result<(), Stop>) {
+    if outcome.is_err() && cleared(hub, q.ask.session).is_none() {
+        match hub.agents().uncount_self_handoff(hub.store(), q.ask.agent, q.counted_at, q.counted_before) {
+            Ok(()) => publish(hub, q.ask.agent),
+            Err(e) => tracing::warn!(agent = q.ask.name, "a fresh start that didn't happen still counts for the rate limit: {e:#}"),
+        }
+    }
+    crate::inject::end_handoff(hub, q.ask.session, q.ask.generation);
+}
+
+/// At daemon start: go on with the handoffs whose prompts an earlier backend queued. Their prompts are
+/// held until then (`inject::Queues::load`).
+pub fn recover(hub: &Arc<Hub>) {
+    for (session, queued) in crate::inject::take_left_handoffs(hub) {
+        let Some(q) = queued else {
+            // Queued by a backend that saved no record: nothing says which conversation was cleared.
+            crate::inject::withdraw_handoff(hub, session).ok();
+            let name = hub.agents().by_session(session).map_or_else(|| format!("session:{session}"), |a| a.name);
+            let text = format!("{name}'s fresh start failed: Muster's backend restarted and can't tell whether the new \
+                conversation started, so the prompt naming its handoff file was taken back: tell it to read that file");
+            record(hub, hub.session(session).map(|s| s.channel_id), Some(session), "warn", "failed", &text, json!({ "agent": name }));
+            hub.notice("warn", text);
+            continue;
+        };
+        *hub.agents().self_handoff.typed.lock().entry(session).or_default() =
+            Typed { clear: q.cleared.clone(), prompt: q.prompted };
+        hub.agents().self_handoff.pending.lock().insert(q.ask.agent, q.ask.asked_at);
+        let guard = PendingGuard { hub: hub.clone(), agent: q.ask.agent };
+        let hub = hub.clone();
+        tokio::spawn(async move {
+            let rx = hub.subscribe();
+            tokio::time::sleep(RECOVER_AFTER).await;
+            let outcome = resume(&hub, &q, rx).await;
+            settle(&hub, &q, &outcome);
+            drop(guard);
+            finish(&hub, &q.ask, outcome);
+        });
+    }
+}
+
+/// `follow` for a handoff an earlier backend queued.
+async fn resume(hub: &Arc<Hub>, q: &Queued, rx: Events) -> Result<(), Stop> {
+    let Some(entered) = &q.cleared else {
+        let queue = crate::inject::handoff_queued(hub, q.ask.session);
+        crate::inject::withdraw_handoff(hub, q.ask.session).ok();
+        let left = if queue.clear_active {
+            format!("; /clear may still be in its input box: clear it, then run `muster queue {} --resume`", q.ask.session)
+        } else { String::new() };
+        return Err(Stop::Cancelled(format!("Muster's backend restarted before /clear was entered{left}")));
+    };
+    // The rest of its time, and never less than the callbacks that came meanwhile need.
+    let waited = Duration::from_millis((now_ms() - entered.at).max(0) as u64);
+    let left = clear_wait(hub).saturating_sub(waited).max(RECOVER_WAIT.min(clear_wait(hub)));
+    follow(hub, q, rx, tokio::time::Instant::now() + left).await
+}
+
+type Events = tokio::sync::broadcast::Receiver<ServerEvent>;
+
+/// From the queued `/clear` to the submitted prompt: wait until `deadline` for the CLI to say that
+/// the new conversation started, then let the prompt go.
+async fn follow(hub: &Arc<Hub>, q: &Queued, mut rx: Events, deadline: tokio::time::Instant) -> Result<(), Stop> {
+    let ask = &q.ask;
+    let by_id = by_id(hub, ask);
     let live = |hub: &Hub| hub.live_session_ids().contains(&ask.session) && hub.pty_generation(ask.session) == ask.generation;
-    // 4. The CLI starts the new conversation: Claude's SessionStart hook, source `clear`, or the
-    //    new conversation's id in Antigravity's state callback.
-    let deadline = tokio::time::Instant::now() + clear_wait(hub);
-    loop {
+    // An earlier backend may have confirmed it and let the prompt go, or Claude have said so before
+    // this one listened.
+    let mut confirmed = q.cleared.is_some() && {
+        let queue = crate::inject::handoff_queued(hub, ask.session);
+        q.prompted || (queue.prompt && !queue.held) || (!by_id && cleared_since(hub, ask, q.counted_at))
+    };
+    // The CLI starts the new conversation: Claude's SessionStart hook, source `clear`, or the new
+    // conversation's id in Antigravity's state callback.
+    while !confirmed {
+        // This backend is stopping: the next one goes on from the saved queue (`recover`).
+        if hub.is_shutting_down() {
+            tokio::time::sleep(POLL).await;
+            continue;
+        }
         if !live(hub) {
             return Err(Stop::Failed("its run ended or restarted while /clear was on its way".into()));
         }
@@ -550,8 +693,8 @@ async fn drive(hub: &Arc<Hub>, ask: &Ask) -> Result<(), Stop> {
         }
         // `/clear` left the queue untyped: taken back by the injector (the right was taken back
         // while it was typed) or with the queue. Its prompt goes with it.
-        let q = crate::inject::handoff_queued(hub, ask.session);
-        if !q.clear_waiting && !q.clear_active && !typed(hub, ask.session).clear {
+        let queue = crate::inject::handoff_queued(hub, ask.session);
+        if !queue.clear_waiting && !queue.clear_active && cleared(hub, ask.session).is_none() {
             crate::inject::withdraw_handoff(hub, ask.session).ok();
             if let Some(Err(no)) = hub.session(ask.session).map(|s| crate::agy_switch::check(hub, s.kind)) {
                 return Err(Stop::Cancelled(no.why));
@@ -561,7 +704,7 @@ async fn drive(hub: &Arc<Hub>, ask: &Ask) -> Result<(), Stop> {
         }
         // Taken back while `/clear` still waits: both go. One being typed is the injector's to
         // take back (it checks again before Enter); once typed, the prompt still follows.
-        if !still_allowed(hub, ask.session) && q.clear_waiting {
+        if !still_allowed(hub, ask.session) && queue.clear_waiting {
             let (clear, _) = crate::inject::withdraw_handoff(hub, ask.session).unwrap_or((false, false));
             if clear {
                 return Err(Stop::Cancelled("the human took back its right to start itself fresh before /clear was typed".into()));
@@ -570,7 +713,7 @@ async fn drive(hub: &Arc<Hub>, ask: &Ask) -> Result<(), Stop> {
         let left = deadline.saturating_duration_since(tokio::time::Instant::now());
         if left.is_zero() {
             let (clear, _) = crate::inject::withdraw_handoff(hub, ask.session).unwrap_or((false, false));
-            if clear || !typed(hub, ask.session).clear {
+            if clear || cleared(hub, ask.session).is_none() {
                 return Err(Stop::Cancelled(format!(
                     "/clear couldn't be typed within {} minutes (something was in the way, such as text in its input \
                      box), so the fresh start was taken back unsent",
@@ -587,14 +730,10 @@ async fn drive(hub: &Arc<Hub>, ask: &Ask) -> Result<(), Stop> {
             )));
         }
         match tokio::time::timeout(left.min(Duration::from_secs(1)), rx.recv()).await {
-            Ok(Ok(ServerEvent::Event(e))) if !by_id && cleared_event(&e, ask.session) => break,
+            Ok(Ok(ServerEvent::Event(e))) if !by_id && cleared_event(&e, ask.session) => confirmed = true,
             Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) if !by_id => {
                 // Fell behind: the event log has it if it happened.
-                let seen = hub.timeline(ask.channel, None, 200).iter()
-                    .any(|e| e.ts >= typed_at && cleared_event(e, ask.session));
-                if seen {
-                    break;
-                }
+                confirmed = cleared_since(hub, ask, q.counted_at);
             }
             Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) => {
                 return Err(Stop::Failed("Muster's backend is stopping".into()));
@@ -602,7 +741,7 @@ async fn drive(hub: &Arc<Hub>, ask: &Ask) -> Result<(), Stop> {
             _ => {}
         }
     }
-    // 5. The prompt goes (first, whatever was queued meanwhile); done once it is submitted.
+    // The prompt goes (first, whatever was queued meanwhile); done once it is submitted.
     if !live(hub) {
         return Err(Stop::Failed("its run ended or restarted right after /clear".into()));
     }
@@ -612,6 +751,10 @@ async fn drive(hub: &Arc<Hub>, ask: &Ask) -> Result<(), Stop> {
     loop {
         if typed(hub, ask.session).prompt {
             return Ok(());
+        }
+        if hub.is_shutting_down() {
+            tokio::time::sleep(POLL).await;
+            continue;
         }
         if !crate::inject::handoff_queued(hub, ask.session).prompt {
             return Err(Stop::Failed(format!(

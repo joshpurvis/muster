@@ -1242,7 +1242,9 @@ one agent can't reset another with a token read from its files. Muster then:
 3. queues `/clear` and the prompt together, the prompt held at the head of the queue so a message
    that arrives meanwhile waits behind it, records the time (the rate limit: one per 30 minutes)
    and types `/clear` (the CLI's own new conversation: the process, its background tasks and
-   its tab stay), unless the right was taken back meanwhile;
+   its tab stay). The right is checked before every Enter, also when Muster presses it again: taken
+   back meanwhile, `/clear` comes back out of the box. A handoff taken back before the
+   CLI took `/clear` doesn't count toward the rate limit;
 4. waits up to 5 minutes for the new conversation: Claude's `SessionStart` hook with
    `source: "clear"`, or a new conversation id in Antigravity's state callback (else both are
    taken back unsent where they still wait, say behind a draft);
@@ -1257,9 +1259,10 @@ finished handoff is a `system` event in the agent's tab (`self_handoff.stage`); 
 failed one is also a notice. "You cannot send a message to yourself" still holds for
 `send_message`. Codex agents: not supported yet. Antigravity agents also need the
 `antigravity-messaging` setting on ("Messages to Antigravity"): off, the request is refused, or
-cancelled if it already waits. A request waits in the backend's memory: a
-backend restart forgets it (the agent can ask again), and settles what it left in the prompt
-queue (an untyped `/clear` is dropped with its prompt; after a typed one the prompt goes).
+cancelled if it already waits. A backend restart forgets a request whose turn hasn't ended (the agent
+can ask again). Later than that, the next backend goes on from what the queue saved: `/clear` not entered
+yet is dropped with its prompt and not counted; after an entered one the prompt still goes only once the new
+conversation is confirmed, and is taken back with a notice otherwise (docs/PROTOCOL.md "Self handoff").
 Known gap: the file is checked when asked and again before `/clear`, not when the new
 conversation reads it.
 

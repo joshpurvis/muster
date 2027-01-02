@@ -158,21 +158,23 @@ fn held(item: &Item) -> bool {
     matches!(item.handoff, Some(HandoffPart::Prompt { held: true }))
 }
 
-/// After a backend restart nothing drives a self handoff any more: one whose `/clear` was never
-/// typed is dropped whole (it never clears the conversation out of turn, without its prompt);
-/// one whose `/clear` was typed lets its prompt go. True when something changed.
-fn settle_orphaned_handoff(queue: &mut SessQ) -> bool {
-    if queue.items.iter().any(|item| item.handoff == Some(HandoffPart::Clear)) {
-        queue.items.retain(|item| item.handoff.is_none());
-        return true;
-    }
-    let mut changed = false;
-    for item in queue.items.iter_mut().filter(|item| held(item)) {
-        item.handoff = Some(HandoffPart::Prompt { held: false });
-        changed = true;
-    }
-    changed
+/// The prompt of a self handoff, held or released: first in its queue until it is submitted.
+fn handoff_prompt(item: &Item) -> bool {
+    matches!(item.handoff, Some(HandoffPart::Prompt { .. }))
 }
+
+/// After a backend restart, a self handoff whose `/clear` still waited in the queue is dropped whole:
+/// it never clears the conversation out of turn. One whose `/clear` left the queue keeps its prompt
+/// held until `self_handoff::recover` knows that the new conversation started. True when dropped.
+fn drop_waiting_handoff(queue: &mut SessQ) -> bool {
+    let waits = queue.items.iter().any(|item| item.handoff == Some(HandoffPart::Clear));
+    if waits { queue.items.retain(|item| item.handoff.is_none()); }
+    waits
+}
+
+/// A self handoff an earlier backend left in session `.0`'s queue (`self_handoff::recover`). `.1` is
+/// None for one queued by a backend that kept no record of it.
+pub(crate) type LeftHandoff = (SessionId, Option<crate::self_handoff::Queued>);
 
 /// Panel events admitted to a prompt. They live here, not in `panel_events`, until the
 /// prompt's fate is known: dropped before typing, they return to their panels; once typing
@@ -274,6 +276,10 @@ struct SessQ {
     /// joins them instead of taking them back to the stopped run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     parked_from: Option<u64>,
+    /// The self handoff whose prompts were queued here (src/self_handoff.rs), until it ends: what a
+    /// later backend needs to finish or cancel it. An older backend ignores it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    handoff: Option<crate::self_handoff::Queued>,
 }
 
 impl SessQ {
@@ -336,8 +342,10 @@ pub struct Queues {
     /// terminal since, so text that reads as `last_sent` is Muster's, cursor at its end
     /// (`untouched_since_typed`). A backend restart forgets it: then nothing is taken back.
     typed: Mutex<HashMap<SessionId, Option<u64>>>,
+    /// In memory only: the self handoffs found in the queues at start (`take_left_handoffs`).
+    left: Mutex<Vec<LeftHandoff>>,
     #[cfg(test)]
-    before_enter: std::sync::OnceLock<fn(&Hub, SessionId)>,
+    pub(crate) before_enter: std::sync::OnceLock<fn(&Hub, SessionId)>,
 }
 
 impl Queues {
@@ -345,6 +353,7 @@ impl Queues {
 
     pub fn load(store: &crate::store::Store) -> anyhow::Result<Self> {
         let mut queues: HashMap<SessionId, SessQ> = store.load_runtime("prompt-queues")?.unwrap_or_default();
+        let mut left = Vec::new();
         for (&session, queue) in &mut queues {
             if let Some(active) = queue.active.take() {
                 if active.stage == Stage::Selected {
@@ -359,16 +368,17 @@ impl Queues {
                 .any(|item| matches!(item.source, crate::agents::Source::Chain(_)) && item.text.starts_with("[muster ")) {
                 queue.letters = store.queued_receipts(session)?.into_iter().filter(|r| queue.holds_letter(*r)).collect();
             }
-            if settle_orphaned_handoff(queue) {
-                tracing::warn!("a self handoff was waiting when the backend stopped: its prompts were settled");
+            if drop_waiting_handoff(queue) {
+                tracing::warn!(session, "a self handoff waited when the backend stopped: its /clear is not typed any more");
             }
+            if queue.handoff.is_some() || queue.items.iter().any(held) { left.push((session, queue.handoff.clone())); }
         }
         store.save_runtime("prompt-queues", &queues)?;
         let (settled, settlements) = tokio::sync::mpsc::unbounded_channel();
         Ok(Self {
             settled, settlements: Mutex::new(Some(settlements)), inner: Mutex::new(queues), store: store.clone(),
             retry_at: Mutex::default(), view_noticed: Mutex::default(), stalls: Mutex::default(), held: Mutex::default(),
-            returns: Mutex::default(), opening: Mutex::default(), typed: Mutex::default(),
+            returns: Mutex::default(), opening: Mutex::default(), typed: Mutex::default(), left: Mutex::new(left),
             #[cfg(test)]
             before_enter: std::sync::OnceLock::new(),
         })
@@ -554,11 +564,12 @@ fn refuse_queued(hub: &Arc<Hub>, id: SessionId) {
     sync_queued(hub, id);
 }
 
-/// Queue a self handoff for session `id` in run `generation`: `/clear`, then `prompt` held at
+/// Queue self handoff `handoff` for the session and run that asked: `/clear`, then `prompt` held at
 /// the head of the queue until `release_handoff` (src/self_handoff.rs). Refused when the run
 /// changed or another handoff is queued.
-pub(crate) fn enqueue_handoff(hub: &Arc<Hub>, id: SessionId, generation: Option<u64>, prompt: String,
+pub(crate) fn enqueue_handoff(hub: &Arc<Hub>, handoff: crate::self_handoff::Queued, prompt: String,
     source: crate::agents::Source, from: &str) -> anyhow::Result<()> {
+    let (id, generation) = (handoff.ask.session, handoff.ask.generation);
     anyhow::ensure!(!hub.is_shutting_down(), "application backend is stopping");
     anyhow::ensure!(is_live(hub, id), "session {id} is not running");
     if let Some(info) = hub.session(id) {
@@ -574,12 +585,56 @@ pub(crate) fn enqueue_handoff(hub: &Arc<Hub>, id: SessionId, generation: Option<
         anyhow::ensure!(!queued, "a fresh start is already queued");
         q.items.push_back(item("/clear", HandoffPart::Clear));
         q.items.push_back(item(&prompt, HandoffPart::Prompt { held: true }));
+        q.handoff = Some(handoff);
         Ok(())
     })??;
     sync_queued(hub, id);
     log_prompt(hub, id, "/clear", from, true);
     kick(hub.clone(), id);
     Ok(())
+}
+
+/// The self handoffs an earlier backend left in its queues, once (`self_handoff::recover`).
+pub(crate) fn take_left_handoffs(hub: &Hub) -> Vec<LeftHandoff> {
+    std::mem::take(&mut *hub.injection.left.lock())
+}
+
+/// Session `id`'s self handoff ended, however it ended: forget its record.
+pub(crate) fn end_handoff(hub: &Hub, id: SessionId, generation: Option<u64>) {
+    if !hub.injection.inner.lock().get(&id).is_some_and(|q| q.handoff.is_some()) { return }
+    let ended = hub.injection.edit(id, |q| {
+        if q.handoff.as_ref().is_some_and(|h| h.ask.generation == generation) { q.handoff = None; }
+    });
+    if let Err(error) = ended { tracing::warn!(session = id, "forgetting a finished self handoff: {error:#}"); }
+}
+
+/// May session `id`'s handoff `/clear` still be entered? The human still allows it, and its prompt
+/// still waits to follow it: taken back with the queue, or by a switch turned off, a `/clear` alone
+/// would leave the agent in an empty conversation without its handoff file.
+fn may_clear(hub: &Hub, id: SessionId) -> bool {
+    crate::self_handoff::still_allowed(hub, id)
+        && hub.injection.inner.lock().get(&id).is_some_and(|q| q.items.iter().any(held))
+}
+
+/// Enter goes next on session `id`'s handoff `/clear`: save which conversation it clears, so the new
+/// one is known by its id, also to a later backend. Decided under the queue lock together with its
+/// prompt still waiting, so a handoff taken back meanwhile (`withdraw_handoff`) is never entered.
+/// False: don't press Enter.
+fn note_clearing(hub: &Hub, id: SessionId, generation: Option<u64>) -> anyhow::Result<bool> {
+    let cleared = crate::self_handoff::Cleared { at: crate::model::now_ms(), conversation: hub.session_conversation(id) };
+    hub.injection.edit(id, |q| {
+        if q.generation != generation || !q.items.iter().any(held) { return false }
+        if let Some(h) = &mut q.handoff { h.cleared = Some(cleared.clone()); }
+        crate::self_handoff::set_cleared(hub, id, Some(cleared));
+        true
+    })
+}
+
+/// Session `id`'s handoff `/clear` is known not to have gone in (still in the input box, or Enter
+/// never pressed): what `note_clearing` saved goes back to `before`.
+fn clearing_undone(hub: &Hub, id: SessionId, before: Option<crate::self_handoff::Cleared>) -> anyhow::Result<()> {
+    crate::self_handoff::set_cleared(hub, id, before.clone());
+    hub.injection.edit(id, |q| if let Some(h) = &mut q.handoff { h.cleared = before; })
 }
 
 /// Let session `id`'s held handoff prompt go (its CLI started the new conversation). True when
@@ -591,6 +646,12 @@ pub(crate) fn release_handoff(hub: &Arc<Hub>, id: SessionId) -> anyhow::Result<b
             item.handoff = Some(HandoffPart::Prompt { held: false });
             any = true;
         }
+        // The new conversation shows that a `/clear` paused for review (its delivery was cut off by a
+        // restart, or gave up) went in after all.
+        if q.blocked && !q.busy && q.active.as_ref().is_some_and(|a| a.item.handoff == Some(HandoffPart::Clear)) {
+            q.active = None;
+            q.blocked = false;
+        }
         any
     })?;
     if let Some(text) = released.then(|| handoff_prompt_text(hub, id)).flatten() {
@@ -601,8 +662,7 @@ pub(crate) fn release_handoff(hub: &Arc<Hub>, id: SessionId) -> anyhow::Result<b
 }
 
 fn handoff_prompt_text(hub: &Hub, id: SessionId) -> Option<String> {
-    hub.injection.inner.lock().get(&id)?.items.iter()
-        .find(|i| matches!(i.handoff, Some(HandoffPart::Prompt { .. }))).map(|i| i.text.clone())
+    hub.injection.inner.lock().get(&id)?.items.iter().find(|i| handoff_prompt(i)).map(|i| i.text.clone())
 }
 
 /// Where session `id`'s self handoff stands in its queue.
@@ -614,6 +674,8 @@ pub(crate) struct HandoffQueued {
     pub clear_active: bool,
     /// The prompt waits or is being typed.
     pub prompt: bool,
+    /// The prompt is held: the new conversation hasn't been confirmed yet.
+    pub held: bool,
 }
 
 pub(crate) fn handoff_queued(hub: &Hub, id: SessionId) -> HandoffQueued {
@@ -623,7 +685,8 @@ pub(crate) fn handoff_queued(hub: &Hub, id: SessionId) -> HandoffQueued {
     HandoffQueued {
         clear_waiting: q.items.iter().any(|i| i.handoff == Some(HandoffPart::Clear)),
         clear_active: active.is_some_and(|i| i.handoff == Some(HandoffPart::Clear)),
-        prompt: q.items.iter().chain(active).any(|i| matches!(i.handoff, Some(HandoffPart::Prompt { .. }))),
+        prompt: q.items.iter().chain(active).any(handoff_prompt),
+        held: q.items.iter().any(held),
     }
 }
 
@@ -632,7 +695,7 @@ pub(crate) fn handoff_queued(hub: &Hub, id: SessionId) -> HandoffQueued {
 pub(crate) fn withdraw_handoff(hub: &Hub, id: SessionId) -> anyhow::Result<(bool, bool)> {
     let removed = hub.injection.edit_with(id, Unsent::Discard, |q| {
         let clear = q.items.iter().any(|i| i.handoff == Some(HandoffPart::Clear));
-        let prompt = q.items.iter().any(|i| matches!(i.handoff, Some(HandoffPart::Prompt { .. })));
+        let prompt = q.items.iter().any(handoff_prompt);
         q.items.retain(|i| i.handoff.is_none());
         (clear, prompt)
     })?;
@@ -1232,9 +1295,9 @@ pub(crate) async fn send_with_receipt(
             anyhow::ensure!(current == generation, "the terminal run changed");
             rebase(q, generation);
             join_parked(hub, q, &item)?;
-            // Never ahead of a held self-handoff prompt: the new conversation reads it first.
-            // Nor ahead of Antigravity's MCP startup step.
-            let at = q.items.iter().take_while(|i| held(i) || i.new_conversation).count();
+            // Never ahead of a self handoff's prompt, held or released but not yet submitted: the new
+            // conversation reads it first. Nor ahead of Antigravity's MCP startup step.
+            let at = q.items.iter().take_while(|i| handoff_prompt(i) || i.new_conversation).count();
             q.items.insert(at, item);
             Ok(q.items.len() as u32)
         })??;
@@ -1440,11 +1503,16 @@ pub fn enqueue_panels(hub: &Arc<Hub>, id: SessionId, panels: &[(crate::model::Pa
 
 fn finish(hub: &Arc<Hub>, id: SessionId, generation: Option<u64>, result: &anyhow::Result<bool>) {
     let ok = result.is_ok();
+    let owner = hub.clone();
     let settle = move |q: &mut SessQ| {
         if q.generation != generation { return }
         q.busy = false;
         if ok {
-            q.active = None;
+            // Submitted for good (one taken back out left `active` before this, or is only Selected).
+            if q.active.take().is_some_and(|a| a.stage == Stage::Submitting && handoff_prompt(&a.item)) {
+                if let Some(h) = &mut q.handoff { h.prompted = true; }
+                crate::self_handoff::prompted(&owner, id);
+            }
         } else if let Some(active) = q.active.take() {
             if active.stage == Stage::Selected {
                 q.items.push_front(active.item);
@@ -2048,7 +2116,21 @@ fn dialog_blocks_input(adapter: &dyn Adapter, screen: &crate::adapters::ScreenSn
 }
 
 #[derive(Clone, Copy)]
-enum PromptKey<'a> { Interrupt, Paste, Submit(Option<&'a Item>) }
+enum PromptKey<'a> {
+    Interrupt,
+    Paste,
+    /// The first Enter on a typed prompt.
+    Submit(&'a Item),
+    /// Another Enter: the prompt still sits in the input box.
+    Again(&'a Item),
+}
+
+impl PromptKey<'_> {
+    /// The handoff `/clear` this Enter is for.
+    fn clears(&self) -> bool {
+        matches!(self, Self::Submit(i) | Self::Again(i) if i.handoff == Some(HandoffPart::Clear))
+    }
+}
 
 /// Keep the sequence checked against the screen through to the input queue.
 /// None means the human has never typed in this session.
@@ -2064,7 +2146,7 @@ fn owned_slash_command(hub: &Hub, id: SessionId, current: &str) -> Option<SlashC
 fn write_prompt_input(hub: &Hub, id: SessionId, generation: Option<u64>, adapter: &dyn Adapter,
     bytes: &[u8], key: PromptKey<'_>) -> anyhow::Result<bool> {
     let write = |command: Option<SlashCommand>| {
-        if let PromptKey::Submit(Some(item)) = key {
+        if let PromptKey::Submit(item) = key {
             let now = crate::model::now_ms();
             hub.note_prompt_delivery(id, generation, item.source, now)?;
             if let crate::agents::Source::Chain(prov) = item.source
@@ -2079,15 +2161,31 @@ fn write_prompt_input(hub: &Hub, id: SessionId, generation: Option<u64>, adapter
             mark_stage(hub, id, generation, Stage::Typing)?;
         }
         // Attribution and queue bookkeeping may have taken time since the screen check.
-        if adapter.kind() == SessionKind::Antigravity && matches!(key, PromptKey::Paste | PromptKey::Submit(Some(_))) {
+        if adapter.kind() == SessionKind::Antigravity && !matches!(key, PromptKey::Interrupt) {
             hub.drain_antigravity_callbacks(id);
             if !hub.session(id).is_some_and(|s| adapter.is_ready(s.state)) { return Ok(false); }
         }
-        if let Some(command) = command {
-            return hub.write_if_untouched(id, generation, bytes, command.human_seq);
+        let press = || {
+            if let Some(command) = command {
+                return hub.write_if_untouched(id, generation, bytes, command.human_seq);
+            }
+            hub.write_input_generation(id, generation, bytes)?;
+            Ok(true)
+        };
+        if !key.clears() { return press() }
+        // The conversation this Enter clears is read here, after the last waiting callback: one that
+        // changed it earlier must not pass for the answer to this Enter.
+        let before = crate::self_handoff::cleared(hub, id);
+        // An earlier Enter on it took effect after all: another would clear the new conversation.
+        if matches!(key, PromptKey::Again(_)) && crate::self_handoff::new_conversation(hub, id) { return Ok(false) }
+        let noted = note_clearing(hub, id, generation);
+        if !matches!(noted, Ok(true)) {
+            crate::self_handoff::set_cleared(hub, id, before);
+            return noted;
         }
-        hub.write_input_generation(id, generation, bytes)?;
-        Ok(true)
+        let pressed = press();
+        if !matches!(pressed, Ok(true)) { clearing_undone(hub, id, before)?; }
+        pressed
     };
     if adapter.kind() == SessionKind::Antigravity {
         return write_antigravity_input(hub, id, adapter, key, || hub.screen(id), write);
@@ -2107,7 +2205,7 @@ fn write_antigravity_input(hub: &Hub, id: SessionId, adapter: &dyn Adapter, key:
     match key {
         PromptKey::Interrupt if matches!(info.state, AgentState::Working | AgentState::Stuck) => write(None),
         PromptKey::Paste if at_rest && composer_on_screen(hub, id, adapter, &screen).is_some_and(|s| s.trim().is_empty()) => write(None),
-        PromptKey::Submit(_) if at_rest => {
+        PromptKey::Submit(_) | PromptKey::Again(_) if at_rest => {
             let Some(text) = adapter.composer_text(&screen) else { return Ok(false) };
             if !text.trim_start().starts_with('/') { return write(None) }
             // Enter runs the command on screen. Only submit our own, even on retry.
@@ -2261,6 +2359,62 @@ fn refuse_active(hub: &Hub, id: SessionId, item: &Item, why: &str) -> anyhow::Re
     })
 }
 
+/// Why a typed prompt may not be submitted now.
+enum Withheld {
+    /// The panel batch's opener left its task.
+    Panel,
+    /// A newer PR result replaced this one.
+    Superseded,
+    /// `antigravity-messaging` was turned off.
+    SwitchedOff,
+    Schedule(crate::schedules::plan::Action),
+    Spend(String),
+    /// The self handoff was taken back.
+    Handoff,
+}
+
+/// What may have changed since `item` was typed, asked right before every Enter on it; `again`: not
+/// the first one. A panel batch is asked under the lock session moves take.
+fn withheld(hub: &Hub, id: SessionId, kind: SessionKind, item: &Item, again: bool) -> anyhow::Result<Option<Withheld>> {
+    if item.panel.as_ref().is_some_and(|batch| !panel_bound(hub, id, batch)) { return Ok(Some(Withheld::Panel)) }
+    if superseded_pr(hub, id, item)? { return Ok(Some(Withheld::Superseded)) }
+    if switched_off(hub, kind, item) { return Ok(Some(Withheld::SwitchedOff)) }
+    let schedule = if again { crate::schedules::resubmit_gate(hub, &item.source) }
+        else { crate::schedules::submit_gate(hub, &item.source, true) };
+    if let Some(no) = schedule { return Ok(Some(Withheld::Schedule(no))) }
+    if let Some(why) = crate::spend::submit_gate(hub, id, &item.source) { return Ok(Some(Withheld::Spend(why))) }
+    Ok((item.handoff == Some(HandoffPart::Clear) && !may_clear(hub, id)).then_some(Withheld::Handoff))
+}
+
+/// Take the typed `item` back out of the input box and settle it as `why` says: what `deliver`
+/// returns. A panel batch's events go back to their panel.
+fn take_out(hub: &Arc<Hub>, id: SessionId, generation: Option<u64>, adapter: &dyn Adapter, item: &Item, why: Withheld) -> anyhow::Result<bool> {
+    clear_typed(hub, id, generation, adapter, item)?;
+    if item.handoff == Some(HandoffPart::Clear) { clearing_undone(hub, id, None)?; }
+    match why {
+        Withheld::SwitchedOff if item.panel.is_none() => {
+            refuse_active(hub, id, item, crate::agy_switch::REFUSAL)?;
+            crate::agy_switch::not_typed(hub, &item.source);
+        }
+        Withheld::Panel | Withheld::SwitchedOff => {
+            mark_stage(hub, id, generation, Stage::Selected)?;
+            return Ok(false);
+        }
+        Withheld::Superseded => refuse_old_result(hub, id, item)?,
+        Withheld::Schedule(no) => {
+            refuse_active(hub, id, item, "the scheduled prompt was taken back")?;
+            crate::schedules::not_submitted(hub, &item.source, no);
+        }
+        Withheld::Spend(why) => {
+            refuse_active(hub, id, item, &why)?;
+            crate::spend::not_submitted(hub, &item.source, why);
+        }
+        // Out of the queue before its stage can read as submitted.
+        Withheld::Handoff => refuse_active(hub, id, item, "the fresh start was taken back")?,
+    }
+    Ok(true)
+}
+
 /// Type and submit one prompt. Ok(true) = accepted; Ok(false) = put back in the queue.
 async fn deliver(hub: &Arc<Hub>, id: SessionId, mut item: Item) -> anyhow::Result<bool> {
     let info = hub
@@ -2302,8 +2456,8 @@ async fn deliver(hub: &Arc<Hub>, id: SessionId, mut item: Item) -> anyhow::Resul
         crate::schedules::not_submitted(hub, &item.source, no);
         return Ok(true);
     }
-    // A self handoff's /clear whose right was taken back meanwhile is never typed.
-    if item.handoff == Some(HandoffPart::Clear) && !crate::self_handoff::still_allowed(hub, id) {
+    // A self handoff's /clear that was taken back meanwhile is never typed.
+    if item.handoff == Some(HandoffPart::Clear) && !may_clear(hub, id) {
         return Ok(true);
     }
     // Unattended work for an OpenRouter session past a spend cap (or with today's spend
@@ -2402,44 +2556,9 @@ async fn deliver(hub: &Arc<Hub>, id: SessionId, mut item: Item) -> anyhow::Resul
             item.attempts = item.attempts.saturating_sub(1);
             return requeue(item);
         }
-        if let Some(batch) = &item.panel && !panel_bound(hub, id, batch) {
-            // Typed but not submitted: take the text back out; the events return to the panel.
-            clear_typed(hub, id, generation, adapter, &item)?;
-            mark_stage(hub, id, generation, Stage::Selected)?;
-            return Ok(false);
-        }
         // Checked again right before Enter (the rules may have changed while it was typed).
-        if superseded_pr(hub, id, &item)? {
-            clear_typed(hub, id, generation, adapter, &item)?;
-            refuse_old_result(hub, id, &item)?;
-            return Ok(true);
-        }
-        if switched_off(hub, info.kind, &item) {
-            clear_typed(hub, id, generation, adapter, &item)?;
-            if item.panel.is_some() {
-                mark_stage(hub, id, generation, Stage::Selected)?;
-                return Ok(false);
-            }
-            refuse_active(hub, id, &item, crate::agy_switch::REFUSAL)?;
-            crate::agy_switch::not_typed(hub, &item.source);
-            return Ok(true);
-        }
-        if let Some(no) = crate::schedules::submit_gate(hub, &item.source, true) {
-            clear_typed(hub, id, generation, adapter, &item)?;
-            refuse_active(hub, id, &item, "the scheduled prompt was taken back")?;
-            crate::schedules::not_submitted(hub, &item.source, no);
-            return Ok(true);
-        }
-        if let Some(why) = crate::spend::submit_gate(hub, id, &item.source) {
-            clear_typed(hub, id, generation, adapter, &item)?;
-            refuse_active(hub, id, &item, &why)?;
-            crate::spend::not_submitted(hub, &item.source, why);
-            return Ok(true);
-        }
-        // A self handoff's /clear whose right was taken back while it was typed: taken back out.
-        if item.handoff == Some(HandoffPart::Clear) && !crate::self_handoff::still_allowed(hub, id) {
-            clear_typed(hub, id, generation, adapter, &item)?;
-            return Ok(true);
+        if let Some(why) = withheld(hub, id, info.kind, &item, false)? {
+            return take_out(hub, id, generation, adapter, &item, why);
         }
         // Its turn is OpenRouter spend from now on, even before the screen shows it working.
         if let Some(a) = hub.agents().by_session(id)
@@ -2448,18 +2567,9 @@ async fn deliver(hub: &Arc<Hub>, id: SessionId, mut item: Item) -> anyhow::Resul
             hub.spend.note_submitted(a.id);
         }
         let seq_before = hub.output_seq(id);
-        if item.handoff == Some(HandoffPart::Clear) { crate::self_handoff::clearing(hub, id); }
-        // Refused only by Antigravity's last look (its turn went on, a dialog, an unreadable box):
-        // the typed text is taken back below, outside the panels lock.
-        if write_prompt_input(hub, id, generation, adapter, &adapter.submit_bytes(), PromptKey::Submit(Some(&item)))? {
-            // Enter reached the terminal: a self handoff's part counts as typed from here on.
-            if let Some(part) = item.handoff {
-                crate::self_handoff::submitting(hub, id, part);
-            }
-            Some(seq_before)
-        } else {
-            None
-        }
+        // Refused only by the last look (Antigravity's turn went on, a dialog, an unreadable box; a
+        // handoff taken back this instant): the typed text is taken back below, outside the panels lock.
+        write_prompt_input(hub, id, generation, adapter, &adapter.submit_bytes(), PromptKey::Submit(&item))?.then_some(seq_before)
     };
     let Some(seq_before) = seq_before else { return take_back_typed(hub, id, generation, adapter, item).await };
 
@@ -2473,10 +2583,21 @@ async fn deliver(hub: &Arc<Hub>, id: SessionId, mut item: Item) -> anyhow::Resul
     if unsafe_to_type(hub, id, adapter, generation).is_some() {
         return Ok(true);
     }
-    tracing::debug!(session = id, "prompt not accepted yet; submitting again");
-    mark_stage(hub, id, generation, Stage::Submitting)?;
-    let seq_before = hub.output_seq(id);
-    if !write_prompt_input(hub, id, generation, adapter, &adapter.submit_bytes(), PromptKey::Submit(None))? { return Ok(true); }
+    let in_box = || composer(hub, id, adapter).is_some_and(|c| box_holds(&c, &item.text));
+    let seq_before = {
+        let _op = item.panel.as_ref().map(|_| hub.panels.operations.lock());
+        // Every Enter needs what the first one needed. Only text still in the box is known not to
+        // have gone in, and is taken back out; else the first Enter may have worked: no second one.
+        if let Some(why) = withheld(hub, id, info.kind, &item, true)? {
+            tracing::info!(session = id, "a prompt not accepted yet may not be submitted any more");
+            return if in_box() { take_out(hub, id, generation, adapter, &item, why) } else { Ok(true) };
+        }
+        tracing::debug!(session = id, "prompt not accepted yet; submitting again");
+        mark_stage(hub, id, generation, Stage::Submitting)?;
+        let seq_before = hub.output_seq(id);
+        if !write_prompt_input(hub, id, generation, adapter, &adapter.submit_bytes(), PromptKey::Again(&item))? { return Ok(true); }
+        seq_before
+    };
     match accepted(hub, id, generation, adapter, &item.text, seq_before, VERIFY_RETRY_FOR).await {
         Outcome::Accepted => { crate::mcp::communication::accepted(hub, id, &item.text); return Ok(true); },
         Outcome::Gone => anyhow::bail!("the session exited"),
@@ -2484,10 +2605,10 @@ async fn deliver(hub: &Arc<Hub>, id: SessionId, mut item: Item) -> anyhow::Resul
     }
 
     // 4. Still sitting in the box: take it back out and retry later.
-    let still_there = composer(hub, id, adapter).is_some_and(|c| box_holds(&c, &item.text));
-    if still_there && unsafe_to_type(hub, id, adapter, generation).is_none() {
+    if in_box() && unsafe_to_type(hub, id, adapter, generation).is_none() {
         // Enter was pressed (twice): the stage stays Submitting, so a review never says it wasn't.
         clear_typed(hub, id, generation, adapter, &item)?;
+        if item.handoff == Some(HandoffPart::Clear) { clearing_undone(hub, id, None)?; }
         if item.attempts < MAX_ATTEMPTS {
             return requeue(item);
         }
@@ -2717,6 +2838,7 @@ mod tests {
 
     #[test]
     fn antigravity_another_sessions_callback_during_paste_does_not_park_the_prompt() {
+        let any = some_item();
         let hub = hub_fixture();
         hub.test_unconfirmed_launch(1, true, "");
         hub.edit_session_for_test(1, |s| { s.kind = SessionKind::Antigravity; s.state = AgentState::Idle; });
@@ -2734,7 +2856,7 @@ mod tests {
         // An approval committed for this run during the screen read blocks either key,
         // even while the background consumer is busy processing an unrelated callback.
         let consumer = hub.callback_inbox.lock();
-        for key in [PromptKey::Paste, PromptKey::Submit(None)] {
+        for key in [PromptKey::Paste, PromptKey::Again(&any)] {
             let wrote = write_antigravity_input(&hub, 1, adapter_for(SessionKind::Antigravity), key, || {
                 writer.enqueue("run-token", "state", br#"{"tool_confirmation_pending":true}"#).unwrap();
                 Some(crate::adapters::tui::testutil::snap(include_str!("adapters/fixtures/antigravity_idle_auto.txt")))
@@ -2759,6 +2881,7 @@ mod tests {
     /// `esc to cancel`. That is the menu's hint, not a running turn: Enter must go, not a take-back.
     #[test]
     fn antigravity_queued_slash_command_is_submitted_through_its_command_menu() {
+        let any = some_item();
         use crate::adapters::tui::testutil::snap;
         let agy = adapter_for(SessionKind::Antigravity);
         let hub = hub_fixture();
@@ -2785,17 +2908,17 @@ mod tests {
             assert_eq!(screen_unsafe(agy, &screen, AgentState::Idle), None, "{text}");
             assert_eq!(after_typing(screen_unsafe(agy, &screen, AgentState::Idle), 1), AfterTyping::Submit, "{text}");
             typed(text);
-            assert!(key(PromptKey::Submit(None), &screen), "Enter refused on the menu for {text}");
+            assert!(key(PromptKey::Again(&any), &screen), "Enter refused on the menu for {text}");
         }
         // Muster typed `/exit` and the human replaced it with `/clear` before Enter: Enter would run
         // the human's command, so it isn't pressed. The same once any key of theirs arrived since.
         typed("/exit");
-        assert!(!key(PromptKey::Submit(None), &snap(clear)), "Enter ran a slash command Muster didn't type");
+        assert!(!key(PromptKey::Again(&any), &snap(clear)), "Enter ran a slash command Muster didn't type");
         hub.note_human_keys(1, b"x");
-        assert!(!key(PromptKey::Submit(None), &snap(&exit)), "Enter after a key of the human's");
+        assert!(!key(PromptKey::Again(&any), &snap(&exit)), "Enter after a key of the human's");
         // An ordinary message keeps today's check: a readable box is enough.
         let message = include_str!("adapters/fixtures/antigravity_typed_34_cols.txt");
-        assert!(key(PromptKey::Submit(None), &snap(message)));
+        assert!(key(PromptKey::Again(&any), &snap(message)));
         // A turn that really runs still reads as working, menu or not: agy's own footer, with no
         // menu hint above it, and the callback's state.
         let running = snap(&clear.replace("  ↑/↓ Navigate · enter Select · tab Complete", ""));
@@ -2805,6 +2928,7 @@ mod tests {
 
     #[test]
     fn a_turn_that_resumes_between_typing_and_enter_takes_the_text_back() {
+        let any = some_item();
         use crate::adapters::tui::testutil::snap;
         let agy = adapter_for(SessionKind::Antigravity);
         let hub = hub_fixture();
@@ -2823,7 +2947,7 @@ mod tests {
         // Right after the paste, 34 columns wide (captured): the check before Enter lets it go.
         let typed_34 = fixture(include_str!("adapters/fixtures/antigravity_typed_34_cols.txt"));
         assert_eq!(after_typing(screen_unsafe(agy, &typed_34, AgentState::Idle), 1), AfterTyping::Submit);
-        assert!(key(PromptKey::Submit(None), &typed_34));
+        assert!(key(PromptKey::Again(&any), &typed_34));
         // 11:59:07, the run went on with Muster's text still in the box. Its screen can say so
         // before its callback does: either way Enter is not pressed and nothing is paused.
         let resumed = fixture(include_str!("adapters/fixtures/antigravity_working_typed_task.txt"));
@@ -2834,7 +2958,7 @@ mod tests {
             // Each take-back counts: at the last attempt the text stays and the delivery stops for
             // review, so no prompt can keep the queue in a loop (review finding 2).
             assert!(matches!(after_typing(screen_unsafe(agy, &resumed, state), MAX_ATTEMPTS), AfterTyping::Fail(_)));
-            assert!(!key(PromptKey::Submit(None), &resumed), "Enter into a running turn ({state:?})");
+            assert!(!key(PromptKey::Again(&any), &resumed), "Enter into a running turn ({state:?})");
             // The box shows exactly what was typed, with no key since: Ctrl-U per line takes it back.
             assert_eq!(take_back_step(agy, &resumed, state, typed, true), TakeBack::Keys(vec![0x15; 3]));
         }
@@ -3459,6 +3583,11 @@ mod tests {
         assert!(text.len() <= 2048);
     }
 
+    fn some_item() -> Item {
+        Item { generation: None, text: "check the build".into(), clear_first: false, attempts: 0, draft_noticed: false,
+            source: crate::agents::Source::Human, panel: None, handoff: None, new_conversation: false }
+    }
+
     fn hub_fixture() -> Arc<Hub> {
         let store = crate::store::Store::open_memory().unwrap();
         store.insert_workspace("test", "/tmp", false, 0).unwrap();
@@ -3506,7 +3635,7 @@ mod tests {
     /// nothing queued after it goes first; it can be taken back; a backend restart never leaves
     /// a `/clear` to be typed out of turn.
     #[test]
-    fn a_self_handoff_holds_the_queue_and_settles_after_a_restart() {
+    fn a_self_handoff_holds_the_queue_and_never_clears_out_of_turn_after_a_restart() {
         let hub = hub_fixture();
         let item = |text: &str, handoff| Item { generation: None, text: text.into(), clear_first: false, attempts: 0,
             draft_noticed: false, source: crate::agents::Source::Human, panel: None, handoff, new_conversation: false };
@@ -3515,7 +3644,7 @@ mod tests {
             q.active = Some(Active { item: item("/clear", Some(HandoffPart::Clear)), stage: Stage::Typing });
             q.items.extend([item("read the file", Some(HandoffPart::Prompt { held: true })), item("later", None)]);
         }).unwrap();
-        assert_eq!(handoff_queued(&hub, 1), HandoffQueued { clear_waiting: false, clear_active: true, prompt: true });
+        assert_eq!(handoff_queued(&hub, 1), HandoffQueued { clear_waiting: false, clear_active: true, prompt: true, held: true });
         // Held at the head: nothing is popped (`kick`) and the queue counts as busy.
         assert!(held(hub.injection.inner.lock()[&1].items.front().unwrap()));
         assert!(!queue_idle(&hub, 1));
@@ -3523,26 +3652,18 @@ mod tests {
         assert_eq!(withdraw_handoff(&hub, 1).unwrap(), (false, true));
         assert_eq!(texts(&hub), ["later"]);
         assert_eq!(withdraw_handoff(&hub, 2).unwrap(), (false, false), "another session's queue");
-        // An interrupting send goes behind a held prompt, never ahead of it.
-        hub.injection.edit(1, |q| {
-            q.active = None;
-            q.items.push_front(item("read the file", Some(HandoffPart::Prompt { held: true })));
-            let at = q.items.iter().take_while(|i| held(i)).count();
-            q.items.insert(at, item("urgent", None));
-        }).unwrap();
-        assert_eq!(texts(&hub), ["read the file", "urgent", "later"]);
 
-        // A restart: an untyped /clear goes with its prompt; a typed one lets its prompt go.
+        // A restart: an untyped /clear goes with its prompt; once /clear left the queue, the prompt
+        // stays held until the new conversation is confirmed (`self_handoff::recover`).
         let mut q = SessQ::default();
         q.items.extend([item("/clear", Some(HandoffPart::Clear)), item("read", Some(HandoffPart::Prompt { held: true })),
             item("later", None)]);
-        assert!(settle_orphaned_handoff(&mut q));
+        assert!(drop_waiting_handoff(&mut q));
         assert_eq!(q.items.iter().map(|i| i.text.as_str()).collect::<Vec<_>>(), ["later"]);
         let mut q = SessQ::default();
         q.items.extend([item("read", Some(HandoffPart::Prompt { held: true })), item("later", None)]);
-        assert!(settle_orphaned_handoff(&mut q));
-        assert!(!held(&q.items[0]));
-        assert!(!settle_orphaned_handoff(&mut SessQ::default()));
+        assert!(!drop_waiting_handoff(&mut q));
+        assert!(held(&q.items[0]) && q.items.len() == 2);
     }
 
     #[test]

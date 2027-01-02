@@ -1572,8 +1572,18 @@ impl Registry {
     pub(crate) fn set_self_handoff_at(&self, store: &Store, id: i64, at: i64) -> anyhow::Result<()> {
         let mut g = self.inner.lock();
         let a = g.agents.get_mut(&id).ok_or_else(|| anyhow::anyhow!("agent {id} was removed"))?;
-        store.set_agent_self_handoff_at(id, at)?;
+        store.set_agent_self_handoff_at(id, Some(at))?;
         a.self_handoff_at = Some(at);
+        Ok(())
+    }
+
+    /// The fresh start of agent `id` counted at `counted` never cleared its conversation: the time of
+    /// the one before it stands again, unless another was counted since.
+    pub(crate) fn uncount_self_handoff(&self, store: &Store, id: i64, counted: i64, before: Option<i64>) -> anyhow::Result<()> {
+        let mut g = self.inner.lock();
+        let Some(a) = g.agents.get_mut(&id).filter(|a| a.self_handoff_at == Some(counted)) else { return Ok(()) };
+        store.set_agent_self_handoff_at(id, before)?;
+        a.self_handoff_at = before;
         Ok(())
     }
 
@@ -4788,6 +4798,8 @@ pub fn agent_json(b: &Agent, session: Option<&SessionInfo>) -> Value {
         "asleep_at": b.asleep_at,
         "self_handoff": b.self_handoff,
         "self_handoff_at": b.self_handoff_at,
+        // The kinds that can be given it; absent from older backends, which knew Claude only.
+        "self_handoff_kinds": crate::self_handoff::KINDS,
         "tools_up_front": b.tools_up_front,
         "lead": b.lead,
         "merge_pr": b.merge_pr,

@@ -54,6 +54,7 @@ import {
   leadDisclosure,
   leadPatch,
   scheduleNamesAgent,
+  selfHandoffPatch,
   kindSwitchMessage,
   switchMessage,
   switchPermissions,
@@ -666,7 +667,7 @@ export function AgentDialog(
   /** "May start sessions in" as the dialog opened: Save sends only the ticks changed here, applied to
    * the list as it is then, so a workspace taken away meanwhile (another window) doesn't come back. */
   const openedStartIn = useRef(d.spawnWorkspaces);
-  const openedRights = useRef({ lead: agent?.lead, merge_pr: agent?.merge_pr });
+  const openedRights = useRef({ lead: agent?.lead, merge_pr: agent?.merge_pr, self_handoff: agent?.self_handoff });
   const openedKind = useRef(agent?.kind);
   const [kindTouched, setKindTouched] = useState(false);
   const [permTouched, setPermTouched] = useState(false);
@@ -924,7 +925,7 @@ export function AgentDialog(
       if (d.persona !== before.persona) patch.persona = d.persona;
       if (d.autostart !== before.autostart) patch.autostart = d.autostart;
       if ((agent.sleep_after_min ?? 0) !== sleepMin) patch.sleep_after_min = sleepMin;
-      if (offerSelfHandoff && d.selfHandoff !== before.selfHandoff) patch.self_handoff = d.selfHandoff;
+      if (offerSelfHandoff) Object.assign(patch, selfHandoffPatch(openedRights.current.self_handoff, d.selfHandoff));
       if (canToolsUpFront && d.toolsUpFront !== before.toolsUpFront) patch.tools_up_front = d.toolsUpFront;
       if (canLead) Object.assign(patch, leadPatch(openedRights.current, d.lead, d.mergePr));
       if (agent.spawn_workspaces !== undefined) {

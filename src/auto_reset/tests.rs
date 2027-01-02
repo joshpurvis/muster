@@ -368,6 +368,44 @@ async fn an_antigravity_reset_is_logged_without_a_note() {
     assert!(sweep(&hub, now + HOUR).await.is_empty());
 }
 
+/// Review finding 2: `/clear` changes the conversation but neither the session nor its run, so a size
+/// that names no conversation (an older helper's) may be the one before it. `agent context` still
+/// shows it; a reset never acts on it.
+#[tokio::test]
+async fn an_antigravity_size_without_its_conversation_never_resets() {
+    let now = now_ms();
+    let hub = fixture();
+    turn_on(&hub, true);
+    let a = agy(&hub, None, 3 * HOUR, now);
+    agy_size(&hub, &a, "", 500_000, now - 3 * HOUR);
+    hub.agents().update(hub.store(), a.id, |b| b.resume_id = Some("conv-new".into())).unwrap();
+    let b = hub.agents().by_id(a.id).unwrap();
+    assert_eq!(hub.agents().context_size(&b, hub.session_run(3)), Some(500_000), "the same session and run");
+    assert!(sweep(&hub, now).await.is_empty());
+    assert_eq!(resume_of(&hub, &a).as_deref(), Some("conv-new"));
+}
+
+/// Review finding 8: started in a repository, agy doesn't get its home's AGENTS.md, which says to
+/// read memory/, and a reset leaves it no note: it keeps its conversation. Claude's persona goes along.
+#[tokio::test]
+async fn an_antigravity_agent_in_a_repository_is_kept() {
+    use crate::agents::WorkingLocation;
+    let now = now_ms();
+    let hub = fixture();
+    turn_on(&hub, true);
+    let a = agy(&hub, Some(500_000), 3 * HOUR, now);
+    let works_in = |id: i64, place: WorkingLocation| hub.agents().update(hub.store(), id, |b| b.working_location = place.clone()).unwrap();
+    for place in [WorkingLocation::Main { workspace_id: 1 }, WorkingLocation::Worktree { workspace_id: 1 }] {
+        works_in(a.id, place);
+        assert!(!reset(&hub, &a, now).await);
+    }
+    let c = claude(&hub, Some(500_000), 3 * HOUR, now);
+    works_in(c.id, WorkingLocation::Main { workspace_id: 1 });
+    assert!(reset(&hub, &c, now).await);
+    works_in(a.id, WorkingLocation::Home);
+    assert!(reset(&hub, &a, now).await);
+}
+
 /// Its size outlives the run that reported it: a backend restart while it sleeps, and a wake that
 /// failed (the session is on another run then).
 #[tokio::test]

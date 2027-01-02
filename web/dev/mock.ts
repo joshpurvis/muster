@@ -940,6 +940,7 @@ function agentJson(a: MockAgent) {
   return {
     ...a, state: s?.state ?? null, detail: s?.state_detail ?? null,
     can_lead: true,
+    self_handoff_kinds: ["claude", "antigravity"],
     switch_kinds: ["claude", "antigravity", "codex"],
   };
 }
@@ -2172,7 +2173,7 @@ async function handle(method: string, p: any, ws?: WebSocket): Promise<unknown> 
       return {
         ui_protocol: 2,
         cards: true,
-        capabilities: { cards: true, window_takeover: true },
+        capabilities: { cards: true, window_takeover: true, auto_reset_kinds: ["claude", "antigravity"] },
         version: "0.0.0-mock",
         workspaces,
         channels: channels.filter((c) => !c.archived),

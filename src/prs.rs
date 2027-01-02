@@ -19,14 +19,21 @@
 //!   posted commit>` (src/pr.rs `Gh`), and reads it back: merged as commit X, refused with GitHub's
 //!   words, or not known yet (it may still merge; the next read settles it). A restart in the middle
 //!   reads GitHub again at the next start (`resume`).
+//! - `arm` ("Merge when checks complete", from the same clicks) keeps the human's decision for the
+//!   commit, base and post they reviewed while its checks still run. Muster reads it on a timer
+//!   (src/prs/auto_merge.rs) and then starts that same merge, or stops and says why on the card.
+//!   Never GitHub's own auto-merge: Muster's rules hold, also where GitHub has no such setting.
 //! - Every outcome the poster should know (merged, refused, changes asked, stale) is a message in
 //!   the card's `outbox`, stored first, then delivered as an answer to a question is
 //!   (src/relay.rs): to the posting agent by name, else its session, else its lead; a restart
 //!   finishes it.
 
+mod auto_merge;
 mod lead;
+pub use auto_merge::{arm, disarm, ensure_off as ensure_auto_merge_off, spawn as spawn_auto_merge};
 pub use lead::{LeadAttempt, lead_merge};
 
+use std::collections::BTreeSet;
 use crate::questions::{Cell, Costs, Focus, matrix_optional, matrix_text, require_changes};
 use std::sync::Arc;
 
@@ -184,6 +191,10 @@ pub struct Checks {
     pub failing: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub waiting: Vec<String>,
+    /// Every one of them by name (`check_id`), `total` in all (empty: read before Muster kept them).
+    /// Only Muster's own: `view` leaves it out.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub all: BTreeSet<String>,
 }
 
 /// What Muster read from GitHub about a card's pull request (`gh pr view`).
@@ -272,6 +283,71 @@ pub struct MergeTry {
     /// The merge commit GitHub made.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub commit: Option<String>,
+    /// Muster started it once the checks had passed (`at` is then that moment): when the human
+    /// clicked "Merge when checks complete".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub armed_at: Option<i64>,
+    /// With `armed_at`: the checks that had all passed then. The merge goes ahead only if GitHub's
+    /// read before it lists exactly these, all passed. Only Muster's own: `view` leaves it out.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub checks: BTreeSet<String>,
+}
+
+/// "Merge when checks complete": the human's decision, waiting for the checks. Only a waiting card
+/// has one. It is for exactly the commit, post and base branch the human saw.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MergeWhenReady {
+    pub at: i64,
+    pub sha: String,
+    pub post: u32,
+    pub base: String,
+    /// Every check GitHub has listed for the commit, from what the human saw on: each must pass.
+    /// Only Muster's own: `view` leaves it out.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub seen: BTreeSet<String>,
+    /// Every check listed had passed at the last read: Muster reads once more before it merges.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passed: Option<ChecksPassed>,
+}
+
+/// The first read that found every check it lists passed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChecksPassed {
+    pub at: i64,
+    /// How many checks GitHub listed then. More of them later: it wasn't every check yet.
+    pub total: u32,
+    /// The checks it listed before and doesn't any more ("CI / integration and 2 more"). Still so at
+    /// the next read: Muster stops instead of merging.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub missing: Option<String>,
+}
+
+/// The decision ("Merge when checks complete") a window showed when the human clicked Check again
+/// there. Cancelled, set again or changed since: that click was about another one.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Decision {
+    pub post: u32,
+    pub sha: String,
+    pub base: String,
+    /// `MergeWhenReady::at`.
+    pub armed_at: i64,
+}
+
+impl Decision {
+    fn is(&self, arm: &MergeWhenReady) -> bool {
+        (self.post, self.sha.as_str(), self.base.as_str(), self.armed_at) == (arm.post, arm.sha.as_str(), arm.base.as_str(), arm.at)
+    }
+}
+
+/// Why Muster didn't go through with a `MergeWhenReady`: the card waits for the human again.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutoMergeStopped {
+    pub at: i64,
+    /// When the human had clicked "Merge when checks complete".
+    pub armed_at: i64,
+    /// In plain words, after "Auto-merge stopped: " ("1 of 3 checks failed").
+    pub reason: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -370,6 +446,11 @@ pub struct Pr {
     pub refused: Option<Refusal>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub merge: Option<MergeTry>,
+    /// Set by `arm`; gone once the merge starts, stops or is cancelled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge_when_ready: Option<MergeWhenReady>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_merge_stopped: Option<AutoMergeStopped>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub changes: Option<Changes>,
     /// The poster was told its card went stale (once per post).
@@ -381,6 +462,15 @@ pub struct Pr {
     pub closed: Option<Ended>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub outbox: Vec<Note>,
+}
+
+impl Pr {
+    /// Forget "Merge when checks complete" and why it last stopped: the card left the human's list,
+    /// or a click on Merge took over.
+    pub(crate) fn drop_auto_merge(&mut self) {
+        self.merge_when_ready = None;
+        self.auto_merge_stopped = None;
+    }
 }
 
 /// Why `Store::post_pr` refused a card.
@@ -425,6 +515,22 @@ fn check_mark(c: &Value) -> Mark {
 fn check_name(c: &Value) -> String {
     let name = if s(c, "__typename") == "StatusContext" { s(c, "context") } else { s(c, "name") };
     clip(&plain(name), 80)
+}
+
+/// Check `c`'s name in `Checks::all`, as GitHub shows it ("CI / integration"). `listed` has the ones
+/// before it: two of the same name (a check run and a status, or no name at all) stay two.
+fn check_id(c: &Value, listed: &BTreeSet<String>) -> String {
+    let (flow, name) = match s(c, "__typename") {
+        "StatusContext" => ("", s(c, "context")),
+        _ => (s(c, "workflowName"), s(c, "name")),
+    };
+    let name = match (plain(flow), plain(name)) {
+        (_, name) if name.is_empty() => "without a name".to_string(),
+        (flow, name) if flow.is_empty() => name,
+        (flow, name) => format!("{flow} / {name}"),
+    };
+    if !listed.contains(&name) { return name }
+    (2..).map(|n| format!("{name} ({n})")).find(|id| !listed.contains(id)).unwrap_or(name)
 }
 
 /// Identity key for deduplicating repeated runs of the same check on one commit SHA.
@@ -502,6 +608,7 @@ pub fn read_view(v: &Value, at: i64) -> Read {
     let rollup = v.get("statusCheckRollup").and_then(Value::as_array).unwrap_or(&empty);
     for c in latest_checks(rollup) {
         checks.total += 1;
+        checks.all.insert(check_id(c, &checks.all));
         match check_mark(c) {
             Mark::Pass => checks.passed += 1,
             Mark::Wait => {
@@ -835,8 +942,8 @@ pub fn post(hub: &Hub, caller: SessionId, args: Value) -> anyhow::Result<Value> 
         comparison_rows: c.changes.clone(), subject: c.subject.clone(), worked_example: c.worked_example.clone(),
         costs: c.costs.clone(), technical: c.technical.clone(),
         after_merge: c.after_merge.clone(), details: c.details.clone(), post: 1, later: None, github: None, verdict: None,
-        read_error: None, refused: None, merge: None, changes: None, stale_told: false, withdrawn: None, closed: None,
-        outbox: Vec::new(),
+        read_error: None, refused: None, merge: None, merge_when_ready: None, auto_merge_stopped: None, changes: None,
+        stale_told: false, withdrawn: None, closed: None, outbox: Vec::new(),
     };
     // The pictures go into the post's own directory before the card is stored (the store calls
     // `write` inside its transaction): a card never shows without them, and a failed copy leaves
@@ -995,6 +1102,7 @@ pub fn withdraw(hub: &Hub, caller: SessionId, repo: &str, number: u64, reason: &
         anyhow::ensure!(p.status != Status::Merging, "the human is merging it right now; wait for the result message");
         anyhow::ensure!(OPEN_STATUSES.contains(&p.status), "card P{} is {} already", p.id, p.status.as_str());
         p.status = Status::Withdrawn;
+        p.drop_auto_merge();
         p.withdrawn = Some(Ended { at: now_ms(), reason });
         Ok(())
     })?;
@@ -1036,9 +1144,12 @@ pub fn publish(hub: &Hub, pr: &Pr) {
 }
 
 /// A card as the window shows it: the record, with its number, without the words sent to the
-/// poster (their delivery stays).
+/// poster (their delivery stays) and the names of all its checks.
 pub fn view(pr: &Pr) -> Value {
     let mut v = serde_json::to_value(pr).unwrap_or(Value::Null);
+    for (of, names) in [("/github/checks", "all"), ("/merge_when_ready", "seen"), ("/merge", "checks")] {
+        if let Some(m) = v.pointer_mut(of).and_then(Value::as_object_mut) { m.remove(names); }
+    }
     v["card"] = json!(format!("P{}", pr.id));
     if let Some(out) = v.get_mut("outbox").and_then(Value::as_array_mut) {
         for o in out {
@@ -1125,44 +1236,69 @@ fn reading() -> &'static std::sync::Mutex<std::collections::HashSet<(usize, i64)
     READING.get_or_init(Default::default)
 }
 
+/// Card `id` is being read: no other read of it starts until this is dropped.
+struct Reading((usize, i64));
+
+impl Reading {
+    /// `None`: a read of it is under way.
+    fn claim(hub: &Arc<Hub>, id: i64) -> Option<Self> {
+        let key = (Arc::as_ptr(hub) as usize, id);
+        let free = reading().lock().unwrap_or_else(|e| e.into_inner()).insert(key);
+        // Made only when it is free: dropping one takes the lock, and ends the other read's claim.
+        free.then(|| Self(key))
+    }
+}
+
+impl Drop for Reading {
+    fn drop(&mut self) {
+        reading().lock().unwrap_or_else(|e| e.into_inner()).remove(&self.0);
+    }
+}
+
 fn read_gate() -> Arc<tokio::sync::Semaphore> {
     static GATE: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
     GATE.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(PARALLEL_READS))).clone()
 }
 
+/// Who wants GitHub read again (`refresh`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Refresh {
+    /// A window, on its timer.
+    Routine,
+    /// `force`: a window that opened the card, or any other client.
+    Forced,
+    /// `again`: the human clicked Check again in Muster's window, on a card it showed set to merge
+    /// by this decision. If that still stands when the read is recorded, and every check has passed,
+    /// the card merges on this read. Otherwise, and for more than one card, as `Forced`.
+    CheckAgain(Decision),
+}
+
 /// `pr.refresh`: read card `id`'s pull request again (None: every waiting, stale or changes-asked
-/// card), when its last read is older than `REFRESH_MS` (`force`, Check again: `FORCED_REFRESH_MS`)
+/// card), when its last read is older than `REFRESH_MS` (`FORCED_REFRESH_MS` unless it is `Routine`)
 /// and no read of it is under way. Returns what `get` or `list` returns.
-pub async fn refresh(hub: &Arc<Hub>, gh: Arc<Gh>, id: Option<i64>, force: bool) -> anyhow::Result<Value> {
+pub async fn refresh(hub: &Arc<Hub>, gh: Arc<Gh>, id: Option<i64>, why: Refresh) -> anyhow::Result<Value> {
     let cards = match id {
         Some(id) => vec![hub.store().pr(id)?.with_context(|| format!("no pull request card P{id}"))?],
         None => hub.store().prs(&[Status::Waiting, Status::Stale, Status::ChangesAsked], MAX_OPEN)?,
     };
     let now = now_ms();
-    let gap = if force { FORCED_REFRESH_MS } else { REFRESH_MS };
-    let key = Arc::as_ptr(hub) as usize;
-    let due: Vec<Pr> = {
-        let mut busy = reading().lock().unwrap_or_else(|e| e.into_inner());
-        cards.into_iter().filter(|p| matches!(p.status, Status::Waiting | Status::Stale | Status::ChangesAsked)
-            && { let last = p.github.as_ref().map_or(0, |r| r.at).max(p.read_error.as_ref().map_or(0, |e| e.at));
-                 last > now || now - last >= gap }
-            && busy.insert((key, p.id))).collect()
+    let gap = if why == Refresh::Routine { REFRESH_MS } else { FORCED_REFRESH_MS };
+    let asked = match why {
+        Refresh::CheckAgain(d) if id.is_some() => Some(d),
+        _ => None,
     };
     let mut tasks = Vec::new();
-    for p in due {
-        let (hub, gh) = (hub.clone(), gh.clone());
-        // Each in its own task, so a window that goes away doesn't leave a read half recorded.
-        tasks.push(tokio::spawn(async move {
-            let gate = read_gate();
-            let r = {
-                let _slot = gate.acquire().await;
-                read_gh(&gh, &p.repo, p.number).await
-            };
-            if let Err(e) = apply_read(&hub, p.id, p.post, r).await {
-                tracing::warn!(card = p.id, "recording a GitHub read: {e:#}");
-            }
-            reading().lock().unwrap_or_else(|e| e.into_inner()).remove(&(key, p.id));
-        }));
+    for p in cards {
+        // Check again between the two reads that have to pass: it merges now, however fresh the first is.
+        let passed = asked.as_ref().is_some_and(|d| p.merge_when_ready.as_ref().is_some_and(|a| a.passed.is_some() && d.is(a)));
+        let gap = if passed { 0 } else { gap };
+        let last = p.github.as_ref().map_or(0, |r| r.at).max(p.read_error.as_ref().map_or(0, |e| e.at));
+        if matches!(p.status, Status::Waiting | Status::Stale | Status::ChangesAsked)
+            && (last > now || now - last >= gap)
+            && let Some(busy) = Reading::claim(hub, p.id)
+        {
+            tasks.push(read_card(hub, &gh, &p, busy, asked.clone()));
+        }
     }
     match id {
         // Check again: this card's read, waited for.
@@ -1180,6 +1316,26 @@ pub async fn refresh(hub: &Arc<Hub>, gh: Arc<Gh>, id: Option<i64>, force: bool) 
     }
 }
 
+/// Read card `p` from GitHub and record it, in a task of its own, so a window that goes away
+/// doesn't leave a read half recorded. `asked`: the decision the human clicked Check again on.
+fn read_card(hub: &Arc<Hub>, gh: &Arc<Gh>, p: &Pr, busy: Reading, asked: Option<Decision>) -> tokio::task::JoinHandle<()> {
+    let (hub, gh, id, post, repo, number) = (hub.clone(), gh.clone(), p.id, p.post, p.repo.clone(), p.number);
+    tokio::spawn(async move {
+        let gate = read_gate();
+        let r = {
+            let _slot = gate.acquire().await;
+            read_gh(&gh, &repo, number).await
+        };
+        let armed = apply_read(&hub, &gh, id, post, r, asked).await.unwrap_or_else(|e| {
+            tracing::warn!(card = id, "recording a GitHub read: {e:#}");
+            false
+        });
+        drop(busy);
+        // The watcher works out when to read it next (src/prs/auto_merge.rs).
+        if armed { hub.armed_prs.notify_one(); }
+    })
+}
+
 /// The pictures of merged and closed cards past the newest `DONE_LIMIT` (no window shows them).
 fn prune_done_pictures(hub: &Hub) {
     let Ok(done) = hub.store().prs(&[Status::Merged, Status::Closed], 100_000) else { return };
@@ -1188,81 +1344,101 @@ fn prune_done_pictures(hub: &Hub) {
     }
 }
 
-/// Record read `r` of card `id` as it was posted at `post`: the rules, and what it says about the
-/// card (merged by this card's click, merged or closed elsewhere, new commits). Dropped when it
-/// is of an earlier post, or older than what the card holds (a merge does its own reads). Only
-/// while the card waits or is stale; a card the human asked changes on is only closed by it.
-async fn apply_read(hub: &Arc<Hub>, id: i64, post: u32, r: Result<Read, ReadError>) -> anyhow::Result<()> {
-    let (pr, notes) = hub.store().update_pr(id, |p| {
+/// What read `r` changes on card `p`, which waits, is stale or had changes asked: the rules, and what
+/// it says about the card (merged by this card's click, merged or closed elsewhere, new commits,
+/// which the poster is told of once). The same after a restart. Returns whether the card is Merging
+/// now, for the caller to start that merge (`auto_merge::settle`).
+fn record(p: &mut Pr, r: Result<Read, ReadError>, asked: Option<&Decision>) -> bool {
+    match r {
+        Err(e) => {
+            p.read_error = Some(e);
+            auto_merge::unread(p);
+        }
+        Ok(read) => {
+            let v = verdict(&read, &p.head_sha);
+            // A merge of exactly the commit this card's click sent to GitHub, whose result
+            // Muster never read back (gh timed out, the read failed, a restart): that click's.
+            let ours = p.merge.as_ref().is_some_and(|m| m.sent_at.is_some() && m.sha == read.head_sha && m.commit.is_none())
+                && p.refused.as_ref().is_none_or(|f| f.unknown);
+            if read.state == "MERGED" && ours && p.status != Status::ChangesAsked {
+                let commit = read.merge_commit.clone();
+                p.read_error = None;
+                p.github = Some(read);
+                p.verdict = Some(v);
+                merged(p, commit);
+            } else if read.state == "MERGED" || read.state == "CLOSED" {
+                p.status = Status::Closed;
+                p.closed = Some(Ended { at: read.at, reason: if read.state == "MERGED" {
+                    "merged on GitHub, not from this card".into()
+                } else {
+                    "closed on GitHub".into()
+                } });
+                p.read_error = None;
+                p.github = Some(read);
+                p.verdict = Some(v);
+            } else if p.status == Status::ChangesAsked {
+                // Still open: it waits for its poster to post it again (kept, so the next
+                // read waits its turn).
+                p.read_error = None;
+                p.github = Some(read);
+            } else {
+                p.read_error = None;
+                let moved = !read.head_sha.is_empty() && read.head_sha != p.head_sha;
+                if moved {
+                    p.status = Status::Stale;
+                    if !p.stale_told {
+                        p.stale_told = true;
+                        push(p, NoteKind::Stale, "muster", stale_text(p, &read.head_sha));
+                    }
+                } else if p.status == Status::Stale {
+                    p.status = Status::Waiting;
+                }
+                // A refused merge stays shown until a later read passes.
+                if v.ok && p.refused.as_ref().is_some_and(|f| f.at < read.at) {
+                    p.refused = None;
+                }
+                p.github = Some(read);
+                p.verdict = Some(v);
+            }
+            return auto_merge::settle(p, asked);
+        }
+    }
+    false
+}
+
+/// Record read `r` of card `id` as it was posted at `post` (`record`). Dropped when it is of an
+/// earlier post, or older than what the card holds (a merge does its own reads). Only while the
+/// card waits or is stale; a card the human asked changes on is only closed by it.
+/// A card set to merge when its checks complete starts its merge here, or stops waiting for them
+/// (`auto_merge::settle`; `asked`: the decision the human clicked Check again on, if that is what
+/// the read is for). Returns whether it still waits for them.
+async fn apply_read(hub: &Arc<Hub>, gh: &Arc<Gh>, id: i64, post: u32, r: Result<Read, ReadError>, asked: Option<Decision>)
+    -> anyhow::Result<bool> {
+    let (pr, (notes, go)) = hub.store().update_pr(id, |p| {
         if p.post != post || !matches!(p.status, Status::Waiting | Status::Stale | Status::ChangesAsked) {
-            return Ok(false);
+            return Ok((false, false));
         }
         let at = match &r { Ok(read) => read.at, Err(e) => e.at };
         let newest = p.github.as_ref().map_or(0, |g| g.at).max(p.read_error.as_ref().map_or(0, |e| e.at))
             .max(p.refused.as_ref().map_or(0, |f| f.at));
         // (A newest time ahead of the clock, after the clock was set back, never blocks a read.)
         if at <= newest && newest <= now_ms() {
-            return Ok(false);
+            return Ok((false, false));
         }
         let before = p.outbox.len();
-        match r {
-            Err(e) => p.read_error = Some(e),
-            Ok(read) => {
-                let v = verdict(&read, &p.head_sha);
-                // A merge of exactly the commit this card's click sent to GitHub, whose result
-                // Muster never read back (gh timed out, the read failed, a restart): that click's.
-                let ours = p.merge.as_ref().is_some_and(|m| m.sent_at.is_some() && m.sha == read.head_sha && m.commit.is_none())
-                    && p.refused.as_ref().is_none_or(|f| f.unknown);
-                if read.state == "MERGED" && ours && p.status != Status::ChangesAsked {
-                    let commit = read.merge_commit.clone();
-                    p.read_error = None;
-                    p.github = Some(read);
-                    p.verdict = Some(v);
-                    merged(p, commit);
-                } else if read.state == "MERGED" || read.state == "CLOSED" {
-                    p.status = Status::Closed;
-                    p.closed = Some(Ended { at: read.at, reason: if read.state == "MERGED" {
-                        "merged on GitHub, not from this card".into()
-                    } else {
-                        "closed on GitHub".into()
-                    } });
-                    p.read_error = None;
-                    p.github = Some(read);
-                    p.verdict = Some(v);
-                } else if p.status == Status::ChangesAsked {
-                    // Still open: it waits for its poster to post it again (kept, so the next
-                    // read waits its turn).
-                    p.read_error = None;
-                    p.github = Some(read);
-                } else {
-                    p.read_error = None;
-                    let moved = !read.head_sha.is_empty() && read.head_sha != p.head_sha;
-                    if moved {
-                        p.status = Status::Stale;
-                        if !p.stale_told {
-                            p.stale_told = true;
-                            push(p, NoteKind::Stale, "muster", stale_text(p, &read.head_sha));
-                        }
-                    } else if p.status == Status::Stale {
-                        p.status = Status::Waiting;
-                    }
-                    // A refused merge stays shown until a later read passes.
-                    if v.ok && p.refused.as_ref().is_some_and(|f| f.at < read.at) {
-                        p.refused = None;
-                    }
-                    p.github = Some(read);
-                    p.verdict = Some(v);
-                }
-            }
-        }
-        Ok(p.outbox.len() > before)
+        let go = record(p, r, asked.as_ref());
+        Ok((p.outbox.len() > before, go))
     })?;
     publish(hub, &pr);
     if_ended(hub, &pr);
+    if go {
+        tracing::info!(card = id, "its checks passed: merging it as the human asked");
+        start_merge(hub, gh.clone(), id);
+    }
     if notes {
         send_notes(hub, id).await;
     }
-    Ok(())
+    Ok(pr.merge_when_ready.is_some())
 }
 
 /// Call after anything GitHub said settled `p`: a pull request that was merged or closed is no
@@ -1323,18 +1499,28 @@ fn stale_text(p: &Pr, newest: &str) -> String {
         if it isn't meant to be merged.\n\n{}", p.repo, p.number, short(newest), short(&p.head_sha), card_lines(p))
 }
 
+/// How the human started `p`'s merge, for its poster.
+fn clicked(p: &Pr, now: i64) -> String {
+    let at = local_time(p.merge.as_ref().map_or(now, |m| m.at));
+    match p.merge.as_ref().and_then(|m| m.armed_at) {
+        Some(armed) => format!("The human clicked \"Merge when checks complete\" in Muster's PRs to merge tab ({}), and Muster \
+            started the merge once every check had passed ({at})", local_time(armed)),
+        None => format!("The human clicked Merge in Muster's PRs to merge tab ({at})"),
+    }
+}
+
 /// Mark `p` merged by its click, as commit `commit`, and tell its poster.
 fn merged(p: &mut Pr, commit: Option<String>) {
     let at = now_ms();
     p.status = Status::Merged;
     p.refused = None;
     let m = p.merge.get_or_insert(MergeTry { at, sha: p.head_sha.clone(), post: p.post, base: String::new(), sent_at: Some(at),
-        done_at: None, commit: None });
+        done_at: None, commit: None, armed_at: None, checks: BTreeSet::new() });
     m.done_at = Some(at);
     m.commit = commit.clone();
     let base = p.github.as_ref().map(|r| r.base.clone()).filter(|b| !b.is_empty()).unwrap_or_else(|| "the base branch".into());
-    let clicked = local_time(p.merge.as_ref().map_or(at, |m| m.at));
-    let text = format!("Merge result for {} #{}: merged.\nThe human clicked Merge in Muster's PRs to merge tab ({clicked}). \
+    let clicked = clicked(p, at);
+    let text = format!("Merge result for {} #{}: merged.\n{clicked}. \
         Muster merged commit {} into {base} as a merge commit{}; Muster didn't delete the branch (GitHub does if the repo is set \
         to delete merged branches). Do what comes after the merge now: \"{}\"\n\n{}",
         p.repo, p.number, p.head_sha, commit.map(|c| format!(" {c}")).unwrap_or_default(), p.after_merge, card_lines(p));
@@ -1388,14 +1574,14 @@ fn refused(p: &mut Pr, ending: Ending, reason: String, github_said: Option<Strin
     }
     let said = github_said.as_deref().map(said_to_poster).filter(|s| !s.is_empty())
         .map(|s| format!(" GitHub said: \"{s}\"")).unwrap_or_default();
-    let clicked = local_time(p.merge.as_ref().map_or(at, |m| m.at));
+    let clicked = clicked(p, at);
     let text = match ending {
-        Ending::Refused => format!("Merge result for {} #{}: not merged: {reason}.\nThe human clicked Merge in Muster's PRs to merge \
-            tab ({clicked}).{said} Nothing was merged. Don't merge it yourself: only the human's click in Muster merges. Once it is \
+        Ending::Refused => format!("Merge result for {} #{}: not merged: {reason}.\n{clicked}.{said} Nothing was \
+            merged. Don't merge it yourself: only the human's click in Muster merges. Once it is \
             fixed, post the card again with post_pr (the same repo and number replace it).\n\n{}",
             p.repo, p.number, card_lines(p)),
-        Ending::Unknown => format!("Merge result for {} #{}: not known yet: {reason}.\nThe human clicked Merge in Muster's PRs to \
-            merge tab ({clicked}) and Muster asked GitHub to merge commit {}, but couldn't confirm the result.{said} It may still be \
+        Ending::Unknown => format!("Merge result for {} #{}: not known yet: {reason}.\n{clicked}. \
+            Muster asked GitHub to merge commit {}, but couldn't confirm the result.{said} It may still be \
             merged. Don't push to its branch or merge it yourself. Muster reads it again when the human opens the tab or clicks \
             Check again; if it merged you get \"Merge result for {} #{}: merged\".\n\n{}",
             p.repo, p.number, p.head_sha, p.repo, p.number, card_lines(p)),
@@ -1408,6 +1594,28 @@ fn refused(p: &mut Pr, ending: Ending, reason: String, github_said: Option<Strin
 pub const MERGE_BY_CLICK: &str = "only a click in Muster's window merges a pull request, asks for changes or sets one aside: \
     open the PRs to merge tab there";
 
+/// A click is about the card as the human saw it: still waiting, at post `post` for commit `sha`
+/// into branch `base`.
+fn as_seen(p: &Pr, sha: &str, base: &str, post: u32) -> anyhow::Result<()> {
+    match p.status {
+        Status::Waiting => {}
+        Status::Merging => anyhow::bail!("{} #{} is being merged already", p.repo, p.number),
+        Status::Merged => anyhow::bail!("{} #{} was merged already", p.repo, p.number),
+        Status::Stale => anyhow::bail!("{} #{} has new commits since it was posted: Merge is off until it is posted again",
+            p.repo, p.number),
+        Status::ChangesAsked => anyhow::bail!("you asked for changes on {} #{}: it comes back when it is posted again",
+            p.repo, p.number),
+        Status::Writing | Status::Rejected | Status::Withdrawn | Status::Closed =>
+            anyhow::bail!("{} #{} is no longer waiting ({})", p.repo, p.number, p.status.as_str()),
+    }
+    anyhow::ensure!(p.post == post && p.head_sha == sha,
+        "the card for {} #{} changed since you looked (it was posted again): look at it again", p.repo, p.number);
+    let seen = p.github.as_ref().map(|r| r.base.as_str()).unwrap_or("");
+    anyhow::ensure!(!seen.is_empty() && seen == base,
+        "the card for {} #{} changed since you looked (GitHub's base branch is {:?} now): look at it again", p.repo, p.number, seen);
+    Ok(())
+}
+
 /// `pr.merge` (only a click in Muster's window gets here: `rpc::pr_from_window`): merge card `id`,
 /// which the human saw at post `post` for commit `sha` into branch `base`. Claimed in one
 /// transaction (a second click, or another window, is refused); returns the card, merging, at
@@ -1416,26 +1624,20 @@ pub const MERGE_BY_CLICK: &str = "only a click in Muster's window merges a pull 
 pub fn merge(hub: &Arc<Hub>, gh: Arc<Gh>, id: i64, sha: &str, base: &str, post: u32) -> anyhow::Result<Value> {
     let sha = sha.trim().to_ascii_lowercase();
     let (pr, ()) = hub.store().update_pr(id, |p| {
-        match p.status {
-            Status::Waiting => {}
-            Status::Merging => anyhow::bail!("{} #{} is being merged already", p.repo, p.number),
-            Status::Merged => anyhow::bail!("{} #{} was merged already", p.repo, p.number),
-            Status::Stale => anyhow::bail!("{} #{} has new commits since it was posted: Merge is off until it is posted again",
-                p.repo, p.number),
-            Status::ChangesAsked => anyhow::bail!("you asked for changes on {} #{}: it comes back when it is posted again",
-                p.repo, p.number),
-            Status::Writing | Status::Rejected | Status::Withdrawn | Status::Closed => anyhow::bail!("{} #{} is no longer waiting ({})", p.repo, p.number, p.status.as_str()),
-        }
-        anyhow::ensure!(p.post == post && p.head_sha == sha,
-            "the card for {} #{} changed since you looked (it was posted again): look at it again", p.repo, p.number);
-        let seen = p.github.as_ref().map(|r| r.base.as_str()).unwrap_or("");
-        anyhow::ensure!(!seen.is_empty() && seen == base,
-            "the card for {} #{} changed since you looked (GitHub's base branch is {:?} now): look at it again", p.repo, p.number, seen);
+        as_seen(p, &sha, base, post)?;
+        p.drop_auto_merge();
         p.status = Status::Merging;
-        p.merge = Some(MergeTry { at: now_ms(), sha: sha.clone(), post, base: base.to_string(), sent_at: None, done_at: None, commit: None });
+        p.merge = Some(MergeTry { at: now_ms(), sha: sha.clone(), post, base: base.to_string(), sent_at: None, done_at: None,
+            commit: None, armed_at: None, checks: BTreeSet::new() });
         Ok(())
     })?;
     publish(hub, &pr);
+    start_merge(hub, gh, id);
+    Ok(view(&pr))
+}
+
+/// Run the merge card `id` was claimed for (status Merging), in its own task.
+fn start_merge(hub: &Arc<Hub>, gh: Arc<Gh>, id: i64) {
     let h = hub.clone();
     tokio::spawn(async move {
         let h2 = h.clone();
@@ -1461,7 +1663,6 @@ pub fn merge(hub: &Arc<Hub>, gh: Arc<Gh>, id: i64, sha: &str, base: &str, post: 
             Err(e) => tracing::warn!(card = id, "recording a merge that stopped: {e:#}"),
         }
     });
-    Ok(view(&pr))
 }
 
 /// Hold the key, not a lock, for the lifetime of a post or lead merge. A human merge
@@ -1483,18 +1684,37 @@ impl Drop for PrClaim<'_> {
 enum MergeOutcome {
     Merged(Read),
     Failed(Ending, String, Option<String>, Option<Read>),
+    /// Only for an `AutoMerge`: GitHub was not asked to merge, because this read, the last one before
+    /// that, no longer shows what the decision to merge rested on (or that decision is too old).
+    Changed(Result<Read, ReadError>),
+}
+
+/// A merge Muster starts by itself once the checks have passed: what that rested on.
+struct AutoMerge {
+    armed_at: i64,
+    checks: BTreeSet<String>,
 }
 
 /// Both paths share every GitHub check, the sole write and result verification. The
 /// caller must claim the PR before entry and confirm its authority at the write boundary.
-async fn checked_merge(gh: &Arc<Gh>, repo: &str, number: u64, sha: &str, base: &str,
+/// `auto`: no click started it just now, so it also ends (`Changed`) unless GitHub still lists
+/// exactly the checks that had passed, all passed, and the human's decision still holds.
+async fn checked_merge(gh: &Arc<Gh>, repo: &str, number: u64, sha: &str, base: &str, auto: Option<AutoMerge>,
     before_write: impl FnOnce(Read, Verdict) -> anyhow::Result<()> + Send + 'static) -> anyhow::Result<MergeOutcome> {
-    use MergeOutcome::{Merged, Failed};
+    use MergeOutcome::{Changed, Merged, Failed};
+    let armed_at = auto.as_ref().map(|a| a.armed_at);
+    let expired = move || armed_at.is_some_and(|at| auto_merge::expired(at, now_ms()));
     let read = match read_gh(gh, repo, number).await {
+        Err(e) if auto.is_some() => return Ok(Changed(Err(e))),
         Err(e) => return Ok(Failed(Ending::Refused, "Muster couldn't read the pull request on GitHub".into(), Some(e.text), None)),
         Ok(read) => read,
     };
     let v = verdict(&read, sha);
+    if let Some(a) = &auto
+        && (expired() || !v.ok || read.checks.all != a.checks || read.base != base || !same_pr(&read.url, repo, number))
+    {
+        return Ok(Changed(Ok(read)));
+    }
     let blocked = if let Some(reason) = v.reason.clone() {
         Some((reason, None))
     } else if !same_pr(&read.url, repo, number) {
@@ -1528,9 +1748,14 @@ async fn checked_merge(gh: &Arc<Gh>, repo: &str, number: u64, sha: &str, base: &
     // 3. Recheck authority inside the blocking worker, after any wait for a thread.
     let (g, target, s) = (gh.clone(), repo.to_string(), sha.to_string());
     let out = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+        if expired() { return Ok(Err(read)) }
         before_write(read, v)?;
-        Ok(g.merge(&target, number, &s))
-    }).await.unwrap_or_else(|e| Ok(Err((GhError::Other(format!("the merge call stopped: {e}")), true))))?;
+        Ok(Ok(g.merge(&target, number, &s)))
+    }).await.unwrap_or_else(|e| Ok(Ok(Err((GhError::Other(format!("the merge call stopped: {e}")), true)))))?;
+    let out = match out {
+        Ok(out) => out,
+        Err(read) => return Ok(Changed(Ok(read))),
+    };
     // 4. Read it back (GitHub may take a moment to show it merged).
     let mut back = read_gh(gh, repo, number).await;
     for _ in 1..RESULT_READS {
@@ -1570,7 +1795,8 @@ async fn run_merge(hub: &Arc<Hub>, gh: &Arc<Gh>, id: i64) -> anyhow::Result<Pr> 
     let tried = pr.merge.clone().context("the card has no merge under way")?;
     let sha = tried.sha.clone();
     let owner = hub.clone();
-    let outcome = checked_merge(gh, &pr.repo, pr.number, &sha, &tried.base, move |read, v| {
+    let auto = tried.armed_at.map(|armed_at| AutoMerge { armed_at, checks: tried.checks });
+    let outcome = checked_merge(gh, &pr.repo, pr.number, &sha, &tried.base, auto, move |read, v| {
         let (stored, ()) = owner.store().update_pr(id, |p| {
             anyhow::ensure!(p.status == Status::Merging, "the card is no longer being merged");
             p.github = Some(read);
@@ -1590,12 +1816,14 @@ async fn run_merge(hub: &Arc<Hub>, gh: &Arc<Gh>, id: i64) -> anyhow::Result<Pr> 
                     merged(p, commit);
                 }
                 MergeOutcome::Failed(ending, reason, said, read) => refused(p, ending, reason, said, read),
+                MergeOutcome::Changed(r) => { auto_merge::resume(p, &r); }
             }
         }
         Ok(())
     })?;
     publish(hub, &pr);
     if_ended(hub, &pr);
+    if pr.merge_when_ready.is_some() { hub.armed_prs.notify_one(); }
     send_notes(hub, id).await;
     Ok(hub.store().pr(id)?.unwrap_or(pr))
 }
@@ -1611,6 +1839,7 @@ pub async fn ask_changes(hub: &Arc<Hub>, id: i64, post: u32, words: &str) -> any
             "{} #{} is {}: changes are asked of a waiting card", p.repo, p.number, p.status.as_str());
         let at = now_ms();
         p.status = Status::ChangesAsked;
+        p.drop_auto_merge();
         p.changes = Some(Changes { at, words: words.clone() });
         let text = format!("Changes asked on {} #{}: the human's words, from Muster's PRs to merge tab ({}): \"{words}\"\n\
             The card left the list and nothing was merged. Once it is changed and pushed, post it again with post_pr (the new \
@@ -1629,6 +1858,7 @@ pub fn later(hub: &Hub, id: i64, post: u32, on: bool) -> anyhow::Result<Value> {
     let (pr, ()) = hub.store().update_pr(id, |p| {
         anyhow::ensure!(p.post == post, "{} #{} was posted again since you looked: look at it again", p.repo, p.number);
         anyhow::ensure!(matches!(p.status, Status::Waiting | Status::Stale), "{} #{} is {}", p.repo, p.number, p.status.as_str());
+        auto_merge::ensure_off(p)?;
         p.later = on.then(now_ms);
         Ok(())
     })?;
@@ -1856,31 +2086,27 @@ async fn resume_one(hub: &Arc<Hub>, gh: &Arc<Gh>, u: &Unfinished) -> anyhow::Res
                     refused(p, Ending::Unknown, "Muster restarted while GitHub was merging it, and couldn't confirm the result".into(),
                         said, read);
                 }
+                // Cut off before the write: nothing was sent to GitHub, and the poster never heard of
+                // the click, so it isn't told of that. The read itself counts as any other (`record`).
                 other => {
-                    // Cut off before the write: nothing was sent to GitHub, and the poster never
-                    // heard of the click, so it isn't told.
-                    p.status = Status::Waiting;
-                    if let Some(m) = p.merge.as_mut() { m.done_at = Some(now_ms()); }
-                    let (said, read) = match other { Ok(r) => (None, Some(r)), Err(e) => (Some(e.text), None) };
-                    if let Some(r) = read {
-                        p.verdict = Some(verdict(&r, &p.head_sha));
-                        if r.state == "MERGED" || r.state == "CLOSED" {
-                            p.status = Status::Closed;
-                            p.closed = Some(Ended { at: r.at, reason: if r.state == "MERGED" {
-                                "merged on GitHub, not from this card".into() } else { "closed on GitHub".into() } });
-                        } else if !r.head_sha.is_empty() && r.head_sha != p.head_sha {
-                            p.status = Status::Stale;
-                        }
-                        p.github = Some(r);
+                    // One Muster had started goes on by itself, by what GitHub says now.
+                    if !auto_merge::resume(p, &other) {
+                        p.status = Status::Waiting;
+                        if let Some(m) = p.merge.as_mut() { m.done_at = Some(now_ms()); }
+                        let said = match other {
+                            Ok(r) => { record(p, Ok(r), None); None }
+                            Err(e) => Some(e.text),
+                        };
+                        p.refused = Some(Refusal { at: now_ms(), reason: "the merge didn't start: Muster restarted first".into(),
+                            github_said: said, unknown: false, not_told: true });
                     }
-                    p.refused = Some(Refusal { at: now_ms(), reason: "the merge didn't start: Muster restarted first".into(),
-                        github_said: said, unknown: false, not_told: true });
                 }
             }
             Ok(())
         })?;
         publish(hub, &stored);
         if_ended(hub, &stored);
+        if stored.merge_when_ready.is_some() { hub.armed_prs.notify_one(); }
     }
     // Messages the previous backend was delivering when it stopped: what got through? (Only
     // those: one this backend has claimed since is its own.)

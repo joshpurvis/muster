@@ -4,7 +4,8 @@
 // `mock.pr_seed` puts in the sample cards (every state the tab shows), `mock.pr_seed_tall` two
 // cards with a full-page phone picture (too tall to read: one posted after post_pr left such pictures
 // out, one stored before), `mock.pr_post` one new ready card ({n, repo, title}) or posts open card `again`
-// again (both unread, as the daemon posts them: `pr.refresh` gives their read), `mock.pr_withdraw` withdraws card `id`; dev/mock.ts routes `pr.*` and `mock.pr_*` here. Every repo, name, commit and picture is invented: this repo is public.
+// again (both unread, as the daemon posts them: `pr.refresh` gives their read), `mock.pr_withdraw` withdraws card `id`, `mock.pr_unconfirmed` leaves the next merge of card `id` unconfirmed, `mock.pr_checks` changes what "GitHub" says of card `id`
+// (see `checks`), as the daemon's next read of it would; dev/mock.ts routes `pr.*` and `mock.pr_*` here. Every repo, name, commit and picture is invented: this repo is public.
 
 import type { Pr, PrRead, PrVerdict } from "../src/types.ts";
 
@@ -323,7 +324,11 @@ export function prMock(d: PrDeps) {
   }
 
   function finish(c: Pr) {
-    if (c.verdict?.ok && !c.refused) {
+    if (unconfirmed.delete(c.id)) {
+      c.status = "waiting";
+      c.merge = { ...c.merge!, sent_at: d.now(), done_at: d.now() };
+      c.refused = { at: d.now(), reason: "Muster couldn't read the result back from GitHub", unknown: true };
+    } else if (c.verdict?.ok && !c.refused) {
       c.status = "merged";
       c.merge = { ...c.merge!, sent_at: d.now(), done_at: d.now(), commit: sha("abc1234") };
       if (c.github) c.github = { ...c.github, state: "MERGED", merge_commit: sha("abc1234") };
@@ -338,6 +343,79 @@ export function prMock(d: PrDeps) {
     publish(c);
   }
 
+  /** Cards whose next merge GitHub doesn't confirm (`mock.pr_unconfirmed`), until `mock.pr_checks`
+   * with `merged` finds it. */
+  const unconfirmed = new Set<number>();
+
+  /** Start the merge of card `c`; the result comes as an event (as the daemon does). */
+  function startMerge(c: Pr, base: string, armedAt?: number) {
+    c.status = "merging";
+    c.merge = { at: d.now(), sha: c.head_sha, post: c.post, base, ...(armedAt == null ? {} : { armed_at: armedAt }) };
+    delete c.merge_when_ready;
+    delete c.auto_merge_stopped;
+    touch(c);
+    publish(c);
+    setTimeout(() => finish(c), 1200);
+  }
+
+  /** The card as the human saw it, still waiting. */
+  function asSeen(p: any): Pr {
+    const c = get(p.id);
+    if (c.status !== "waiting") throw new Error(`${c.repo} #${c.number} is ${c.status}`);
+    if (c.head_sha !== String(p.sha).toLowerCase() || c.github?.base !== p.base || c.post !== p.post) {
+      throw new Error(`the card for ${c.repo} #${c.number} changed since you looked`);
+    }
+    return c;
+  }
+
+  /** A new read of card `id`: `checks` [total, passed, failed, running], `head` (a short commit id:
+   * new commits), `base`, `draft`, `error` (the read failed), `missing` (a check it listed before and
+   * doesn't any more), `merged` (GitHub did merge it: this card's own merge, as after an
+   * unconfirmed one). A card set to merge when its checks
+   * complete then merges, waits on or stops, as in src/prs/auto_merge.rs, but without the times: not
+   * the 5 seconds a click can be taken back in, nor 30 seconds between the two reads that pass. */
+  function checks(p: { id: number; checks?: [number, number, number, number]; head?: string; base?: string; draft?: boolean; error?: string;
+    missing?: string; merged?: boolean }): Pr {
+    const c = get(p.id);
+    if (p.merged) {
+      delete c.refused;
+      finish(c);
+      return c;
+    }
+    if (p.error) {
+      c.read_error = { at: d.now(), text: p.error };
+      touch(c);
+      publish(c);
+      return c;
+    }
+    const [total, passed, failed, running] = p.checks ?? [c.github!.checks.total, c.github!.checks.passed, c.github!.checks.failed, c.github!.checks.running];
+    const r: PrRead = { ...c.github!, at: d.now(), checks: { total, passed, failed, running },
+      ...(p.head ? { head_sha: sha(p.head) } : {}), ...(p.base ? { base: p.base } : {}), ...(p.draft == null ? {} : { draft: p.draft }) };
+    c.github = r;
+    const v = c.verdict = verdictOf(r, c.head_sha);
+    delete c.read_error;
+    if (v.ok) delete c.refused;
+    if (v.commit !== "pass") Object.assign(c, { status: "stale", stale_told: true });
+    const arm = c.merge_when_ready;
+    if (arm) {
+      const why = r.base !== arm.base ? `its base branch changed to ${r.base} since you clicked (you saw ${arm.base})`
+        : v.ok && p.missing && arm.passed?.missing ? `GitHub no longer lists the check ${p.missing}`
+        : v.ok || (v.reason === "a check is still running") ? undefined : v.reason;
+      if (why) {
+        delete c.merge_when_ready;
+        c.auto_merge_stopped = { at: d.now(), armed_at: arm.at, reason: why };
+      } else if (v.ok && !p.missing && arm.passed?.total === total) {
+        startMerge(c, arm.base, arm.at);
+        return c;
+      } else {
+        c.merge_when_ready = { ...arm, passed: v.ok ? { at: r.at, total, missing: p.missing } : undefined };
+      }
+    }
+    touch(c);
+    publish(c);
+    return c;
+  }
+
   /** A card posted again: a new commit, words and pictures; what Muster read and what the human
    * did with the old post start over (src/prs.rs `post`). */
   function postAgain(c: Pr): Pr {
@@ -345,7 +423,7 @@ export function prMock(d: PrDeps) {
     const posted = sha((c.post + 1).toString(16) + "e4d2c1");
     const read: PrRead = { ...(c.github ?? unread.get(c.id)!), at: d.now(), state: "OPEN", head_sha: posted, mergeable: "MERGEABLE",
       checks: { total: 2, passed: 2, failed: 0, running: 0 } };
-    for (const k of ["refused", "merge", "later", "changes", "closed", "stale_told", "github", "verdict"] as const) delete c[k];
+    for (const k of ["refused", "merge", "merge_when_ready", "auto_merge_stopped", "later", "changes", "closed", "stale_told", "github", "verdict"] as const) delete c[k];
     Object.assign(c, { status: "waiting", post: c.post + 1, created_at: d.now(), head_sha: posted });
     unread.set(c.id, read);
     const pics = c.pictures ?? [];
@@ -389,28 +467,54 @@ export function prMock(d: PrDeps) {
               c.verdict = verdictOf(c.github, c.head_sha);
             } else if (!c.github) continue;
             else c.github = { ...c.github, at: d.now() };
+            const arm = c.merge_when_ready, seen = p.again;
+            if (p.id != null && seen && arm && c.verdict?.ok && !arm.passed?.missing && seen.armed_at === arm.at &&
+              seen.post === arm.post && seen.sha === arm.sha && seen.base === arm.base) {
+              startMerge(c, arm.base, arm.at);
+              continue;
+            }
             touch(c);
             publish(c);
           }
           return p.id != null ? get(p.id) : { prs: listed() };
         }
         case "pr.merge": {
-          const c = get(p.id);
-          if (c.status !== "waiting") throw new Error(`${c.repo} #${c.number} is ${c.status}`);
-          if (c.head_sha !== String(p.sha).toLowerCase()) throw new Error(`the card for ${c.repo} #${c.number} changed since you looked`);
-          if (c.github?.base !== p.base || c.post !== p.post) throw new Error(`the card for ${c.repo} #${c.number} changed since you looked`);
-          c.status = "merging";
-          c.merge = { at: d.now(), sha: c.head_sha, post: c.post, base: String(p.base) };
-          touch(c);
-          publish(c);
-          // Answered at once, merging; the result comes as an event (as the daemon does).
-          setTimeout(() => finish(c), 1200);
+          const c = asSeen(p);
+          startMerge(c, String(p.base));
           return { ...c };
         }
+        case "pr.merge_when_ready": {
+          const c = asSeen(p);
+          const v = c.verdict;
+          if (c.merge_when_ready) throw new Error(`${c.repo} #${c.number} is set to merge when its checks complete: cancel that first`);
+          if (v?.ok) throw new Error(`the checks of ${c.repo} #${c.number} have completed: you can merge it now`);
+          if (c.refused || v?.reason !== "a check is still running") throw new Error(`${c.repo} #${c.number} can't merge when its checks complete`);
+          for (const k of ["later", "snoozed_until", "auto_merge_stopped"] as const) delete c[k];
+          c.merge_when_ready = { at: d.now(), sha: c.head_sha, post: c.post, base: String(p.base) };
+          touch(c);
+          publish(c);
+          return c;
+        }
+        case "pr.cancel_merge_when_ready": {
+          const c = get(p.id);
+          if (c.status === "merging") throw new Error(`too late to cancel: ${c.repo} #${c.number} is being merged now`);
+          if (c.post !== p.post || !c.merge_when_ready) throw new Error(`${c.repo} #${c.number} isn't set to merge when its checks complete`);
+          delete c.merge_when_ready;
+          touch(c);
+          publish(c);
+          return c;
+        }
+        case "mock.pr_unconfirmed":
+          unconfirmed.add(p.id);
+          return {};
+        case "mock.pr_checks":
+          return checks(p);
         case "pr.ask_changes": {
           const c = get(p.id);
           if (!String(p.words ?? "").trim()) throw new Error("say what to change (1 to 4000 characters)");
           c.status = "changes_asked";
+          delete c.merge_when_ready;
+          delete c.auto_merge_stopped;
           c.changes = { at: d.now(), words: String(p.words).trim() };
           c.outbox = [...(c.outbox ?? []), { kind: "changes_asked", at: d.now(), from: "human", delivery: { status: "delivered" } }];
           touch(c);
@@ -419,6 +523,7 @@ export function prMock(d: PrDeps) {
         }
         case "pr.later": {
           const c = get(p.id);
+          if (c.merge_when_ready) throw new Error(`${c.repo} #${c.number} is set to merge when its checks complete: cancel that first`);
           if (p.later) c.later = d.now();
           else delete c.later;
           touch(c);
@@ -441,6 +546,8 @@ export function prMock(d: PrDeps) {
         case "mock.pr_withdraw": {
           const c = get(p.id);
           c.status = "withdrawn";
+          delete c.merge_when_ready;
+          delete c.auto_merge_stopped;
           touch(c);
           publish(c);
           return c;

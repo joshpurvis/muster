@@ -1,5 +1,5 @@
 import {
-  arrivalText, makesWay, prBadgeCount, resultNotDelivered, PostBook, stillNew,
+  arrivalText, autoMergeEnd, canArmMerge, checksText, lostClickEnd, lostClickText, makesWay, stoppedText, prBadgeCount, resultNotDelivered, PostBook, stillNew,
   banner, canMerge, leftOutOf, leftOutText, cardState, dotClass, firstLine, pillMark, toldText, groupOf, nextReady, offReason, otherSide, pairs, pairText, rules, sortMerged,
   sortWaiting, stepPicture, tagText, viewOrder, worthShowing,
 } from "./prs_model.ts";
@@ -233,4 +233,126 @@ Deno.test("merged and changes-requested cards stay visible when their result nee
   equal(resultNotDelivered(changes), false);
   equal(sortWaiting([changes, merged]).map(p => p.id), [2]);
   equal(worthShowing([merged], Number.MAX_SAFE_INTEGER), true);
+});
+
+// ---------- "Merge when checks complete" ----------
+
+const waits: PrVerdict = { ...ok, ok: false, checks: "wait", reason: "a check is still running" };
+const running = (over: Partial<Pr> = {}) =>
+  pr(1, { github: read({ checks: { total: 3, passed: 1, failed: 0, running: 2 } }), verdict: waits, ...over });
+const set = { at: 40, sha: HEAD, post: 1, base: "master" };
+
+Deno.test("only a card whose checks still run can be set to merge; once set it waits by itself", () => {
+  equal(canArmMerge(running()), true);
+  for (const p of [pr(1), running({ refused: { at: 1, reason: "x" } }), running({ status: "stale" }), running({ merge_when_ready: set }),
+    pr(1, { verdict: { ...ok, ok: false, checks: "fail" } }), running({ verdict: { ...waits, base: "fail" } })]) equal(canArmMerge(p), false);
+  const armed = running({ merge_when_ready: set });
+  equal(cardState(armed), "armed");
+  equal(canMerge(armed), false);
+  // Also in the moment between its checks passing and the merge.
+  equal(cardState(pr(1, { merge_when_ready: set })), "armed");
+  // It stays where it was in the list, and isn't counted.
+  equal(groupOf(armed), groupOf(running()));
+  equal(sortWaiting([pr(2), armed]).map((p) => p.id), [2, 1]);
+  equal([prBadgeCount([pr(2), running()]), prBadgeCount([pr(2), armed])], [2, 1]);
+  equal([dotClass(armed), tagText(armed).text, offReason(armed)], ["run", "merges after checks", "it merges when its checks complete"]);
+  equal(banner(armed, (at) => `t${at}`)!.body.startsWith("You clicked at t40."), true);
+});
+
+Deno.test("how far the checks are", () => {
+  equal(checksText(running()), "1 of 3 checks passed · 2 running");
+  equal(checksText(pr(1, { github: read({ checks: { total: 1, passed: 1, failed: 0, running: 0 } }) })), "1 of 1 check passed");
+  // All passed, and set to merge: Muster looks once more, in case GitHub lists another check.
+  equal(checksText(pr(1, { merge_when_ready: { ...set, passed: { at: 50, total: 1 } }, github: read({ checks: { total: 1, passed: 1, failed: 0, running: 0 } }) })),
+    "1 of 1 check passed · looking once more");
+  equal(checksText(pr(1, { merge_when_ready: { ...set, passed: { at: 50, total: 1, missing: "CI / integration" } }, github: read({ checks: { total: 1, passed: 1, failed: 0, running: 0 } }) })),
+    "A check is missing · looking once more");
+  equal(checksText(running({ read_error: { at: 9, text: "offline" } })), "Couldn't read GitHub, trying again");
+  equal(checksText(pr(1, { github: undefined })), "Reading GitHub…");
+});
+
+Deno.test("a card whose auto-merge stopped says when and why, and what is next", () => {
+  const clock = (at: number) => `t${at}`;
+  const a = { at: 90, armed_at: 40, reason: "1 of 3 checks failed" };
+  const failed = running({ verdict: { ...ok, ok: false, checks: "fail", reason: a.reason }, auto_merge_stopped: a });
+  const b = banner(failed, clock)!;
+  equal([b.tone, b.head], ["stopped", "Auto-merge stopped: 1 of 3 checks failed"]);
+  equal(b.body, "You clicked “Merge when checks complete” at t40; it stopped at t90, before merging. The rule that fails is marked below.");
+  equal(banner(running({ auto_merge_stopped: a }), clock)!.body.endsWith("set it again below."), true);
+  equal(banner(pr(1, { auto_merge_stopped: a }), clock)!.body.endsWith("you can merge it."), true);
+  equal(banner(running({ status: "stale", auto_merge_stopped: a, stale_told: true }), clock)!.body.endsWith("Muster told builder-2."), true);
+  // Not on a card set again, merging, merged or closed, nor beside a refusal, which says more.
+  for (const over of [{ merge_when_ready: set }, { status: "merging" }, { status: "merged" }, { status: "closed" },
+    { refused: { at: 99, reason: "x" } }] as Partial<Pr>[]) equal(stoppedText(running({ auto_merge_stopped: a, ...over }), clock), null);
+});
+
+Deno.test("a merge GitHub didn't confirm is not called stopped, and is followed until a read tells", () => {
+  const end = (over: Partial<Pr>) => autoMergeEnd(pr(1, over), 40, 1);
+  const merge = { at: 80, sha: HEAD, armed_at: 40, sent_at: 82 };
+  const unknown = { at: 91, reason: "Muster couldn't read the result back from GitHub", unknown: true };
+  const e = end({ refused: unknown, merge })!;
+  equal([e.level, e.show, e.unsure], ["warn", true, 91]);
+  equal(e.text, "Muster asked GitHub to merge acme/notes-app #201 but couldn't confirm it. Check again shows whether it merged");
+  // Read again, and still open: GitHub may be slow, so it isn't over. Then it merged.
+  equal(end({ merge }), undefined);
+  equal(end({ status: "stale", merge }), undefined);
+  equal(end({ status: "merged", merge: { ...merge, commit: HEAD } }), { level: "success", text: "Merged acme/notes-app #201 after checks passed", show: false });
+  // Known not to have merged (`sent_at` is gone), closed, or taken over by another click.
+  equal(end({ refused: { at: 92, reason: "GitHub refused the merge" }, merge: { at: 80, sha: HEAD, armed_at: 40 } })!.level, "error");
+  equal(end({ status: "closed", closed: { at: 92, reason: "closed on GitHub" }, merge })!.text, "Auto-merge stopped on acme/notes-app #201: closed on GitHub");
+  equal(end({ refused: unknown, merge: { at: 95, sha: HEAD, sent_at: 96 } }), null);
+});
+
+Deno.test("a click whose answer was lost: unknown until the card tells, and then which it was", () => {
+  const was = { kind: "set" as const, post: 1, sha: HEAD };
+  equal(lostClickText(was).startsWith("Muster's answer was lost, so it may be set to merge."), true);
+  equal(lostClickText({ ...was, kind: "cancel" }).includes("its auto-merge may still be on"), true);
+  const toast = (level: string, text: string, show: boolean) => ({ level, text, show });
+  const a = { at: 90, armed_at: 40, reason: "1 of 3 checks failed" };
+  const merge = { at: 80, sha: HEAD, armed_at: 40 };
+  // Nothing new about the card yet, then a list that shows it as it was: Muster never got the click.
+  equal(lostClickEnd(running(), was, false), undefined);
+  equal(lostClickEnd(running(), was, true), toast("warn", "acme/notes-app #201 isn't set to merge: Muster didn't get your click", true));
+  // It did, whatever came of it since.
+  equal(lostClickEnd(running({ merge_when_ready: set }), was, false), toast("success", "acme/notes-app #201 is set: it merges when its checks complete", false));
+  equal(lostClickEnd(running({ auto_merge_stopped: a }), was, true), toast("warn", "Auto-merge stopped on acme/notes-app #201: 1 of 3 checks failed", true));
+  equal(lostClickEnd(running({ auto_merge_stopped: a }), { ...was, stopped: 40 }, true)!.text.includes("isn't set to merge"), true);
+  equal(lostClickEnd(pr(1, { status: "merging", merge }), was, true), undefined);
+  equal(lostClickEnd(pr(1, { status: "merged", merge }), was, true), toast("success", "Merged acme/notes-app #201 after checks passed", false));
+  // Cancel.
+  const c = { ...was, kind: "cancel" as const };
+  equal(lostClickEnd(running({ merge_when_ready: set }), c, false), undefined);
+  equal(lostClickEnd(running({ merge_when_ready: set }), c, true), toast("warn", "acme/notes-app #201 is still set to merge: Muster didn't get your Cancel", true));
+  equal(lostClickEnd(running(), c, false), toast("success", "Auto-merge of acme/notes-app #201 is cancelled", false));
+  // It ended by itself first (said already), or the card is another one now, or gone.
+  for (const over of [{ status: "merging", merge }, { status: "merged", merge }, { auto_merge_stopped: a }] as Partial<Pr>[]) equal(lostClickEnd(running(over), c, true), null);
+  for (const k of [was, c]) {
+    for (const over of [{ post: 2 }, { head_sha: "1".repeat(40) }, { status: "withdrawn" }] as Partial<Pr>[]) equal(lostClickEnd(running(over), k, true), null);
+    equal([lostClickEnd(undefined, k, false), lostClickEnd(undefined, k, true)], [undefined, null]);
+  }
+});
+
+Deno.test("the toast for how an auto-merge ended", () => {
+  const end = (over: Partial<Pr>) => autoMergeEnd(running(over), 40, 1);
+  const merge = { at: 80, sha: HEAD, armed_at: 40 };
+  // Still on its way.
+  equal(end({ merge_when_ready: set }), undefined);
+  equal(end({ status: "merging", merge }), undefined);
+  equal(end({ status: "merged", merge }), { level: "success", text: "Merged acme/notes-app #201 after checks passed", show: false });
+  const stop = (reason: string, level = "warn", show = true) => ({ level, text: `Auto-merge stopped on acme/notes-app #201: ${reason}`, show });
+  const a = { at: 90, armed_at: 40, reason: "1 of 3 checks failed" };
+  equal(end({ auto_merge_stopped: a }), stop("1 of 3 checks failed"));
+  equal(end({ status: "stale", auto_merge_stopped: { ...a, reason: "it has new commits since it was posted" } }),
+    stop("it has new commits since it was posted"));
+  equal(end({ refused: { at: 91, reason: "GitHub refused the merge" }, merge }), stop("GitHub refused the merge", "error"));
+  equal(end({ status: "closed", closed: { at: 91, reason: "closed on GitHub" } }), stop("closed on GitHub"));
+  equal(end({ status: "withdrawn" }), stop("builder-2 withdrew it", "warn", false));
+  // The human's own doing, a new post, or an older stop: no toast.
+  for (const over of [{}, { status: "changes_asked" }, { status: "rejected" }, { post: 2, auto_merge_stopped: a },
+    { auto_merge_stopped: { ...a, armed_at: 7 } }, { status: "merging", merge: { at: 80, sha: HEAD } }] as Partial<Pr>[]) equal(end(over), null);
+});
+
+Deno.test("a refused auto-merge names both moments", () => {
+  const b = banner(pr(1, { refused: { at: 91, reason: "GitHub refused the merge" }, merge: { at: 80, sha: HEAD, armed_at: 40 } }), (at) => `t${at}`)!;
+  equal(b.body.startsWith("You clicked “Merge when checks complete” at t40, and its checks passed at t80."), true);
 });

@@ -10,6 +10,7 @@ import {
   actionItems,
   changeItem,
   clock,
+  merging,
   openItems,
   railProject,
   railSort,
@@ -32,8 +33,11 @@ import {
   waitingSince,
 } from "../cards_model.ts";
 import { notDelivered } from "../questions.ts";
+import { checksText, target } from "../prs.ts";
+import { cancelAutoMerge } from "../prs_auto.ts";
 import { AnswerActions } from "./QuestionsView.tsx";
 import { queuedMerges } from "../prs_merges.ts";
+import type { Pr } from "../types.ts";
 import { rejectDraft, setRejectDraft } from "../card_drafts.ts";
 
 export function SymbolIcon({ name }: { name: string }) {
@@ -325,6 +329,33 @@ function Row({ c, first }: { c: Item; first: boolean }) {
     </article>
   );
 }
+/** A pull request Muster merges when its checks complete: how far they are, Cancel and Open. */
+function MergingRow({ c, p }: { c: Item; p: Pr }) {
+  const shown = hereIds.value.has(c.tab) && !!layout.value && allPanes(layout.value.root).some((x) => x.active === c.tab);
+  return (
+    <article class={"a-card merging" + (shown ? " shown" : "")} aria-current={shown ? "true" : undefined} data-kind="pr"
+      style={{ "--pc": projectColor(c.project) }}>
+      <div class="m">
+        <span class="pb">
+          <i />
+          {c.project}
+        </span>
+        <span class="ty">
+          <span class="a-num">{c.number}</span>
+        </span>
+      </div>
+      <h4>{c.title}</h4>
+      <p title={p.read_error?.text}>{checksText(p)}</p>
+      <div class="f">
+        <button type="button" class="a-start a-cancel" aria-label={`Cancel auto-merge of ${target(p)}`}
+          onClick={() => void cancelAutoMerge(p)}>
+          Cancel
+        </button>
+        <button type="button" class="a-start" onClick={() => startCard(c)}>Open</button>
+      </div>
+    </article>
+  );
+}
 export function ActionRail() {
   const rail = railSettings(channelLayout.value?.rail);
   const drag = useRef<{ x: number; width: number } | null>(null);
@@ -334,7 +365,8 @@ export function ActionRail() {
   const all = openItems.value, projects = Array.from(new Set(all.map((c) => c.project))).sort();
   const project = projects.includes(railProject.value) ? railProject.value : "";
   const filtered = all.filter((c) => !project || c.project === project);
-  const rows = filtered.filter((c) => snoozed(c) === sleeping.value);
+  const rows = filtered.filter((c) => snoozed(c) === sleeping.value && !merging(c));
+  const later = sleeping.value || railType.value !== "all" && railType.value !== "pr" ? [] : filtered.filter(merging);
   const groups = sections(
     rows.filter((c) => railType.value === "all" || railType.value === c.kind),
     railSort.value,
@@ -450,10 +482,19 @@ export function ActionRail() {
           <p class="rail-empty">
             {sleeping.value
               ? "No snoozed cards"
-              : all.length
+              : all.some((c) => !merging(c))
               ? "No cards match these filters"
               : "You’re all caught up."}
           </p>
+        )}
+        {later.length > 0 && (
+          <section class="a-merging">
+            <div class="a-sec">
+              Merging when checks complete
+              <span>{later.length}</span>
+            </div>
+            {later.map((c) => <MergingRow key={c.tab} c={c} p={c.pr!} />)}
+          </section>
         )}
       </div>
     </aside>

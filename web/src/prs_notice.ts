@@ -5,8 +5,13 @@
 // a card that stops waiting leaves it, a toast that has gone isn't named again, and a refresh or a
 // reload of the list brings none. While the window itself is out of sight the
 // toast waits until it is back. On screen, the tab says it itself (PrsView.tsx).
+//
+// Also a toast for how "Merge when checks complete" ended, for each card this window saw set: the
+// human has moved on by then, so it shows wherever they are ("Merged <repo> #<n> after checks
+// passed", or why it stopped, with Show). When GitHub was asked but didn't confirm the merge, a toast
+// says that, and the card is followed on until a later read tells.
 import { effect, signal, untracked } from "@preact/signals";
-import { arrivalText, arrivedPrs, prsInView } from "./prs.ts";
+import { arrivalText, arrivedPrs, autoMergeEnd, type CardToast, prs, prsInView } from "./prs.ts";
 import { dismissToastKey, toast, toasts } from "./state.ts";
 import { openPrsTab } from "./actions.ts";
 
@@ -53,5 +58,40 @@ effect(() => {
     drop();
     batch = next;
     toast("info", arrivalText(ps), SHOW_MS, KEY, { label: "Show", run: () => openPrsTab(ps[0].id) });
+  });
+});
+
+/** Cards seen set to merge when their checks complete, by id, until that has ended. */
+const armed = new Map<number, { at: number; post: number; unsure?: number }>();
+/** How those ended, until the window is in sight to say it. */
+const ended = signal<(CardToast & { id: number })[]>([]);
+/** Show toast `t` about card `t.id` once the window is in sight. */
+export const toastWhenSeen = (t: CardToast & { id: number }) => { ended.value = [...ended.peek(), t]; };
+
+effect(() => {
+  const fresh = [];
+  for (const p of prs.value.values()) {
+    const was = armed.get(p.id);
+    const end = was && autoMergeEnd(p, was.at, was.post);
+    if (was && end?.unsure !== undefined) {
+      // Said once. It may still merge: then that is said too.
+      if (was.unsure === end.unsure) continue;
+      was.unsure = end.unsure;
+    } else if (end !== undefined) armed.delete(p.id);
+    if (end) fresh.push({ id: p.id, level: end.level, text: end.text, show: end.show });
+    if (p.merge_when_ready) armed.set(p.id, { at: p.merge_when_ready.at, post: p.post });
+  }
+  if (fresh.length) ended.value = [...ended.peek(), ...fresh];
+});
+
+effect(() => {
+  const list = ended.value;
+  if (!list.length || !windowVisible.value) return;
+  untracked(() => {
+    ended.value = [];
+    for (const e of list) {
+      toast(e.level, e.text, e.level === "success" ? 8000 : SHOW_MS, undefined,
+        e.show ? { label: "Show", run: () => openPrsTab(e.id) } : undefined);
+    }
   });
 });

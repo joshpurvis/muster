@@ -196,6 +196,7 @@ const updates = { ui_release: null as string | null, backend: null as string | n
 /** The pretend backend and terminal host (`hello.pid`, `hello.terminal_host`); a restart replaces both. */
 const mockBackend = { pid: 4242, host: "mock-host-1", hostPid: 4243, build: "0000000000a1" };
 /** `mock.restart_delay`: how long `daemon.restart`'s checks pretend to take (ms). */
+let dropAnswer: { method: string; unheard: boolean } | null = null;
 let restartDelay = 0;
 /** Shared window preferences (`prefs.get` / `prefs.set`). */
 const windowPrefs = {
@@ -1883,6 +1884,10 @@ async function handle(method: string, p: any, ws?: WebSocket): Promise<unknown> 
     setTimeout(() => { for (const c of clients) c.close(); }, 150);
     return {};
   }
+  if (method === "mock.drop_answer") {
+    dropAnswer = { method: String(p.method), unheard: p.unheard === true };
+    return {};
+  }
   if (method === "mock.restart_delay") {
     restartDelay = Number(p.ms) || 0;
     return {};
@@ -2001,6 +2006,10 @@ async function handle(method: string, p: any, ws?: WebSocket): Promise<unknown> 
   if (method === "blocked.dismiss" && (!ws || !holding.has(ws) || Object.hasOwn(p, "from_session"))) {
     throw new Error("only a click in Muster's window dismisses blocked work");
   }
+  if (/^pr\.(merge|merge_when_ready|cancel_merge_when_ready|ask_changes|later)$/.test(method) &&
+    (!ws || !holding.has(ws) || Object.hasOwn(p, "from_session"))) {
+    throw new Error("only a click in Muster's window merges a pull request, asks for changes or sets one aside: open the PRs to merge tab there");
+  }
   if (method.startsWith("blocked.") || method.startsWith("mock.blocked_")) return blockedLog.handle(method, p);
   if (method === "mock.rail_seed") return seedRail(p.resume_schedule_id);
   if (method === "mock.action_card") return putAction(p);
@@ -2025,9 +2034,10 @@ async function handle(method: string, p: any, ws?: WebSocket): Promise<unknown> 
   if (method === "card.picture") return {src:checkout(p.index>0)};
   if (/^pr\.(snooze|unsnooze|reject)$/.test(method)) {
     const c=prsMock.handle("pr.get",p) as Pr;
+    if (method==="pr.snooze"&&c.merge_when_ready) throw new Error(`${c.repo} #${c.number} is set to merge when its checks complete: cancel that first`);
     c.updated_at=Math.max(c.updated_at+1,now());
     c.snoozed_until=p.snoozed_until;
-    if (method==="pr.reject"){c.status="rejected";c.rejected={reason:p.reason,at:now()}}
+    if (method==="pr.reject"){delete c.merge_when_ready;delete c.auto_merge_stopped;c.status="rejected";c.rejected={reason:p.reason,at:now()}}
     broadcast("pr_upserted",c);
     return c;
   }
@@ -2780,6 +2790,19 @@ function onSocket(ws: WebSocket, isDevice = false) {
     }
     const msg = JSON.parse(e.data);
     try {
+      // `mock.drop_answer`: the connection goes before the answer to the next such call, or any word of
+      // the change, is out (`unheard`: before the call got here, so nothing is done).
+      if (dropAnswer?.method === msg.method) {
+        const { unheard } = dropAnswer!;
+        dropAnswer = null;
+        clients.delete(ws);
+        try {
+          if (!unheard) await handle(msg.method, msg.params ?? {}, ws);
+        } finally {
+          ws.close();
+        }
+        return;
+      }
       const result: any = await handle(msg.method, msg.params ?? {}, ws);
       if (result && result.__attach !== undefined) {
         const sid = result.__attach;

@@ -1423,9 +1423,13 @@ pub fn human(hub: &Arc<Hub>, method: &str, args: Value) -> Result<Value> {
                         && args["post"] == p.post,
                     "check the current pull request"
                 );
+                if action == "snooze" {
+                    prs::ensure_auto_merge_off(p)?;
+                }
                 change(&mut p.extra)?;
                 if action == "reject" {
                     p.status = prs::Status::Rejected;
+                    p.drop_auto_merge();
                 }
                 Ok(())
             })?;

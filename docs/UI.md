@@ -437,7 +437,9 @@ to resize between 260 and 440 pixels. Double-click the edge to return to 310 pix
 Each window remembers its side, visibility and width.
 
 The badge counts active items across all projects, including failed deliveries that still
-need attention. Choose a type and a project to narrow the list. **Deadline first** shows
+need attention. A pull request set to merge when its checks complete isn't counted: it has a row
+under **Merging when checks complete** at the end of the list, with how far its checks are,
+**Cancel** and **Open**. If that stops, the card is back in the list and counted again. Choose a type and a project to narrow the list. **Deadline first** shows
 the earliest deadlines first, followed by undated cards in order of longest wait. You can
 also sort by age in either direction or group by project. Action cards that hold up production
 (`blocking_prod`, docs/MCP.md) come before all of these, under **Blocking production**, longest
@@ -500,7 +502,35 @@ the commit, tests, risks when supplied, how to undo the change and a manual refr
 
 **Merge pull request** starts a five-second countdown. **Cancel** stops it. Switching tabs
 leaves it running. Muster checks the exact post, commit and base again before merging, makes
-a merge commit and keeps the branch. **Ask for changes** sends your words to the poster.
+a merge commit and keeps the branch.
+
+While a check is still running the button reads **Merge when checks complete**. Click it once you
+have reviewed the card, and move on: Muster watches GitHub and merges that exact commit into that
+base once every check has passed, also with the window closed or after Muster restarts. It is
+Muster's own, so it works in any repository, also where GitHub's auto-merge is off.
+**Cancel auto-merge** takes the button's place. Esc on the card and **Cancel** in Needs you do the
+same. Nothing merges in the first five seconds, so a click by mistake can be taken back.
+When every check has passed, Muster looks once more after 30 seconds and only then merges: GitHub may
+list a job that needs another one only after that one has passed. If one more check shows up, also in
+the last look right before the merge, Muster waits for it and starts over. A check that GitHub no
+longer lists has not passed: the card names it, and Muster stops if it is still missing at the next
+look. **Check again** is your own look: if every check has passed, it merges at once. It needs a
+connected window, and counts only for the auto-merge the card showed when you clicked.
+Like Merge, the button ignores Enter and Space (Ctrl+Enter works), and clicks that land right after
+the card changed. Snooze, Discuss, Reject and Ask for changes come back once it is cancelled.
+
+Muster stops instead of merging when a check fails, new commits arrive, the pull request conflicts,
+becomes a draft, is closed or changes base, GitHub's own auto-merge is turned on, or 24 hours have
+passed since your click, even if the checks have passed by then (the computer was asleep, say). The
+card then says when and why, and a toast says it in the window you are in, with **Show**. If GitHub
+can't be reached, Muster keeps trying. A merge that goes through shows **Merged … after checks passed**. If GitHub was asked to merge but didn't confirm it, a toast
+says so, and another one follows once Muster finds it merged.
+
+If the connection drops before Muster answers your click on **Merge when checks complete** or its
+Cancel, the card says the outcome is unknown. Once the window is connected again, a toast says
+whether Muster got the click.
+
+**Ask for changes** sends your words to the poster.
 See [merge checks and results](PROTOCOL.md#pull-requests-to-merge).
 
 ### Links

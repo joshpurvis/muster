@@ -5,8 +5,9 @@
 //! (`refusal`): an agent's or session's message (ask_agent, tell_agent, send_message, reply,
 //! request_session, the CLI's `send`, `ask`, `keys` and `new` run inside a Muster session), a
 //! spawn of an Antigravity session (prompt or not), a schedule's, reminder's or trigger's run, the answer to a question or the
-//! result of a pull request card, a waiting message handed over at a start, panel events, and a
-//! wake of an asleep agent for any of these (refused before it wakes). The checks sit at each entry
+//! result of a pull request card, a waiting message handed over at a start, panel events, an
+//! agent's own fresh start (`start_fresh`, src/self_handoff.rs: Muster types its `/clear` and
+//! prompt), and a wake of an asleep agent for any of these (refused before it wakes). The checks sit at each entry
 //! (`check`, `check_agent`), so the sender hears why before anything is stored, queued or woken;
 //! src/inject.rs refuses at its one delivery point too (`automated`), so a path missed there still
 //! can't type. Turning it off takes back what already waits in a queue (`inject::refuse_antigravity`).

@@ -508,7 +508,7 @@ With --no-wake an asker that stopped waiting gets it at the start of its next tu
 Runs the session's MCP `start_fresh` tool. Once the agent is idle, Muster types /clear (its process\n\
 and background tasks keep running) and then one prompt naming the file. The file must exist inside\n\
 the agent's home folder or working directory; at most one fresh start every 30 minutes; Claude\n\
-agents only (docs/MCP.md, \"Self handoff\").")]
+and Antigravity agents only (docs/MCP.md, \"Self handoff\").")]
     StartFresh {
         /// The handoff file: absolute, or relative to this directory.
         file: PathBuf,
@@ -674,7 +674,7 @@ enum AgentCmd {
         /// wakes it into the same conversation.
         #[arg(long, value_name = "TIME")]
         sleep_after: Option<String>,
-        /// Let this Claude agent start itself fresh from a handoff file it wrote (`muster
+        /// Let this Claude or Antigravity agent start itself fresh from a handoff file it wrote (`muster
         /// start-fresh`). Only the human turns it on: from Muster's window, or this command in a
         /// terminal outside Muster (refused inside any Muster tab). Anyone may turn it off.
         #[arg(long, value_name = "on|off", value_parser = ["on", "off"])]
@@ -2093,6 +2093,9 @@ async fn daemon_main(openrouter_key: Option<openrouter::ApiKey>, launch: Option<
     release.activate()?;
     card_writer::resume(&hub)?;
     inject::spawn_tasks(hub.clone());
+    // Fresh starts the previous backend had queued: each prompt goes only once its new conversation
+    // is confirmed (src/self_handoff.rs).
+    self_handoff::recover(&hub);
     panels::spawn(hub.clone());
     detect::spawn(hub.clone());
     notify::spawn(hub.clone());

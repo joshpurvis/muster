@@ -30,7 +30,7 @@ mode 0600: `{"pid": 123, "port": 7433, "panel_port": 7434, "token": "<client tok
 | `POST /hook/guard_passed` | `Authorization: Bearer <session token>` | `{tool}`: the first call of that tool the guards let through after a refusal. Settles it, also when an earlier session of the same named agent was refused. Not sent for Muster's own tools, whose calls the backend sees itself. |
 | `POST /quiet/take` | `Authorization: Bearer <session token>` | Body `{"msg": <id> \| null, "permission_mode": <string> \| null}`: the message id of the envelope the prompt starts with (null: a prompt Muster didn't type in, the human's turn), and the `permission_mode` of Claude Code's `UserPromptSubmit` payload, the mode the process runs in now (`plan`, `default`, `acceptEdits`, `auto`, or `bypassPermissions`). An unknown mode or null uses the tab's configured width. The quiet messages waiting for the turn this session's `UserPromptSubmit` hook is starting (docs/MCP.md "Quiet messages"), marked offered: `{context: string \| null, quiet: {agent: number[], session: number[]}, left: number}`. Only that session's own, and only while the token's run is its current one; `context` is null when none wait for this turn or the session isn't Claude. Not reachable through a funnel or proxy. |
 | `POST /usage/claude` | `Authorization: Bearer <session token>` | A Claude session's status-line usage report (`muster statusline`): `{rate_limits: {five_hour?, seven_day?: {used_percentage, resets_at}}, api_duration_ms?, context?: {conversation, tokens, context_window_size?}}` (`api_duration_ms`: the run's `cost.total_api_duration_ms`; more than the run's previous report is the evidence that the numbers are newly fetched; a report may carry it alone, as the baseline before the run's first response; `context`: the conversation's id, Claude Code's `session_id`, and its size, `context_window.current_usage`'s input, cache-write and cache-read tokens, kept per named agent with that conversation for the cold-answer rule (only from a report that carries `api_duration_ms`, which orders them), docs/MCP.md "Questions for the human"; other fields are ignored), at most 16 KiB. Attributed by the token to its session and run, and filed under the configuration folder recorded at that run's launch; a run without one is ignored. See "Claude account profiles". |
-| `POST /usage/antigravity` | `Authorization: Bearer <session token>` | An Antigravity tab's plan quota, sent by its title callback (`muster hook antigravity state`) along with its current context: `{context?: {tokens, context_window_size}, quota?: {<bucket>: {used_percentage, resets_at}}}` for the buckets `gemini-5h`, `gemini-weekly` (the Gemini models' pool), `3p-5h` and `3p-weekly` (the Claude and GPT models' pool, shown as Gemini Opus), from agy's `quota` (`used_percentage` is 100 × (1 − `remaining_fraction`), one decimal; `resets_at` Unix s from `reset_time`, null while no window is running; a bucket whose `reset_time` can't be read is not sent, so the last good reading stays). Context is session-specific. Its two unsigned integers are checked before either reading is recorded. Other buckets and fields are ignored. The callback skips identical payloads after a successful POST until the run restarts. The token must belong to an Antigravity session. Tabs share one login. The daemon keeps the quota agy fetched last, higher or lower, and the quota each tab holds, in `runtime_state` across restarts. A tab repeating its quota with a new context, or leaving out some of its buckets, does not count as a new fetch. See `antigravity_usage.get`. |
+| `POST /usage/antigravity` | `Authorization: Bearer <session token>` | An Antigravity tab's plan quota, sent by its title callback (`muster hook antigravity state`) along with its current context: `{context?: {tokens, context_window_size, conversation?}, quota?: {<bucket>: {used_percentage, resets_at}}}` for the buckets `gemini-5h`, `gemini-weekly` (the Gemini models' pool), `3p-5h` and `3p-weekly` (the Claude and GPT models' pool, shown as Gemini Opus), from agy's `quota` (`used_percentage` is 100 × (1 − `remaining_fraction`), one decimal; `resets_at` Unix s from `reset_time`, null while no window is running; a bucket whose `reset_time` can't be read is not sent, so the last good reading stays). `conversation` is the id of the conversation the size is for (agy's `conversation_id`, left out before the first turn); a named agent's size counts only while it resumes that conversation, and one without it only for the run that sent it. Its two unsigned integers are checked before either reading is recorded. Other buckets and fields are ignored. The callback skips identical payloads after a successful POST until the run restarts. The token must belong to an Antigravity session. Tabs share one login. The daemon keeps the quota agy fetched last, higher or lower, and the quota each tab holds, in `runtime_state` across restarts. A tab repeating its quota with a new context, or leaving out some of its buckets, does not count as a new fetch. See `antigravity_usage.get`. |
 | `POST /mcp` | `Authorization: Bearer <session token>` | MCP Streamable HTTP. Clients accepting SSE can stream tool-call progress, receive a pending legacy tool-list notice on a call, or open a modern `subscriptions/listen` stream. Ordinary tool results use JSON. See [MCP](MCP.md#progress-during-long-waits). |
 | `GET /api/health` | none | `{"ok":true,"version":"..."}` |
 | `POST /api/trigger/<name>` | `Authorization: Bearer <the trigger's secret>` | Fire a URL trigger (body: up to 16 KiB of data, handed to its agent as quoted untrusted text). This machine only; see "Schedules", Phase 2. |
@@ -195,7 +195,7 @@ All ids are numbers. Types (`Workspace`, `Channel`, `SessionInfo`, `Event`) are 
 | `session.wait` | `{id, until?: string[], timeout_ms? = 600000, after_ms?}` | `{session: SessionInfo, matched: bool, timed_out: bool}`. Returns as soon as the state is in `until` (default `["idle","needs_approval","asking_question","error","stuck","exited"]`). `until` may also contain `needs_human` (any `needs_human()` state) and `done` (= `idle`); unknown names are an error. Returns immediately when already matching. If the session exits while waiting for other states: `matched: false, timed_out: false`. Max timeout 1 h. `after_ms` (unix ms, e.g. taken just before a `session.send`) applies MCP `wait_for_state`'s staleness rules (docs/MCP.md): a state entered before it doesn't count, and an `idle` from before it only counts once no state change showed up for 15 s. |
 | `session.input` | `{id, data, keys? = false, from_session?}` | `{}` raw bytes (UTF-8 string, escapes already applied) written to the PTY, like a keyboard `0x02` frame. Without `from_session` (and from a shell with no provenance) it counts as the human's input for provenance; from an agent session (`muster keys` passes `$MUSTER_SESSION_ID`) it doesn't, and is refused for Claude or any Lead agent on a non-human chain (including `lead`). For keys to a Lead the connection must belong to the named sender’s process tree. Local calls without a sender require owner proof. With `keys: true`, unmodified cursor keys (`CSI A`–`D`, `CSI H`, `CSI F`) are sent as `SS3` while the terminal is in application cursor mode, as a keyboard would. Refused while the session's input is interrupted (see `0x02`). |
 | `agent.create` | `{name, kind? = "claude", provider? = "subscription", model?, effort?, persona?, accepts?: ("human"\|"schedule"\|"webhook")[], permissions?: Permissions, autostart? = false, sleep_after_min?}` | `Agent` (below). Names: 1-40 letters, digits, `-`, `_`, unique case-insensitively. Creates `<data>/agents/<lowercase name>/` (0700) with `memory/` and `CLAUDE.md` / `AGENTS.md` from the persona; a symbolic link at any of those paths is refused and the persona file is opened with `O_NOFOLLOW`. `model`/`effort` must be one plain word (no leading `-`) and go through the agent-argument allowlist. Default `accepts`: `["human"]` for claude and antigravity, all three for codex. `permissions` (see Channel permissions): the profile its tab gets (default: the defaults). `provider: "openrouter"` runs it on OpenRouter (see "OpenRouter"): available for Claude and Codex with a backend key, and Codex requires a `model`. Emits `agent_upserted`. |
-| `agent.update` | `{name, kind?, provider?, model?, effort?, persona?, accepts?, autostart?, permissions?, sleep_after_min?, overwrite_hand_edits?, account_profile?, now?, save_notes?, handoff_reason?, self_handoff?, tools_up_front?, lead?, merge_pr?, spawn_workspaces?, from_session?}` | `Agent`, plus `switch` after a move to another account (see "Moving a named agent to another account" under Claude profiles), and `kind_switch` after a kind switch (`{from, to, now, running, kept_aside, outcome: next_start\|restarted\|busy\|replaced\|failed, why?, error?}`; see "Switching an agent's kind" below). `sleep_after_min`: sleep after this many idle minutes, 5 to 10080; `0` turns sleeping off (see "Sleep and wake"). `self_handoff`: let a Claude agent start itself fresh from a handoff file (see "Self handoff"); `true` only from the human: a click in Muster's window, or `/api/rpc` with the client token, no `from_session` (`muster agent edit --self-handoff` passes `$MUSTER_SESSION_ID`), on a connection whose program descends from no session's process and runs in no session's own control group (`rpc::owner_terminal`; the check `schedule.approve` makes of a window, which now also looks at control groups); refused for Codex agents. `false` works from anywhere. `tools_up_front`: a Claude agent's sessions get Muster's seven message tools in the prompt from the start instead of through Claude Code's tool search (docs/MCP.md "Message tools up front"); from its next start. `true` only from the human, as for `self_handoff` (`muster agent edit --tools-up-front` passes `$MUSTER_SESSION_ID`), and refused for Codex agents; `false` works from anywhere. `lead` (off by default) makes a Claude, Codex or Antigravity agent a lead agent, whose messages and spawns in a turn a reminder or schedule started go as origin `lead`, taken like the human's (docs/MCP.md "Lead agents"); at once. `true` only from the human, as for `self_handoff` (`muster agent edit --lead` passes `$MUSTER_SESSION_ID`). If the resulting `accepts` includes `schedule` or `webhook`, turning it on requires a click in Muster's window. `false` works from anywhere. `merge_pr` separately grants direct GitHub merges without a click on active human-origin turns. It requires `lead` and the same owner and window checks to enable. It defaults to false for new and existing agents. Disabling the role or switching to an unsupported kind clears the grant. Persona rewrites compare the recorded `## Persona` text and preserve unrecognised headings or extra instructions. Muster regenerates its own Memory, Links, Messages, Schedules, Starting fresh, Lead agent and Merge plumbing PRs sections from the current template. A hand edit produces a short diff. `overwrite_hand_edits: true` preserves the old file as `<file>.before-edit-<ms>` before rewriting it. Revocation alone preserves a hand-edited file. The optional `persona_note` reports the saved copy or skipped rewrite. `spawn_workspaces`: the whole list of workspace ids, besides its own, the agent may start sessions in (docs/MCP.md "Starting sessions in another workspace"); adding an id only from a click in Muster's window (the CLI is refused, even from the owner's terminal), and it must exist; the same list or a shorter one works from anywhere; at once. `kind`: switch among `claude`, `antigravity` and `codex`, only from the human, as for `self_handoff` (`muster agent edit --kind` passes `$MUSTER_SESSION_ID`); see "Switching an agent's kind". Absent fields stay; an empty `model`/`effort` clears it; unknown fields are refused, and `name` can't change. A new persona rewrites the persona file (memory/ untouched); a new profile is also set on the agent's tab. Provider, model, effort and permissions apply from its next start. Switching to `openrouter` needs the key (editing an agent already there doesn't); a Codex agent there keeps needing a model. From outside Muster's window, widening its unattended work is refused ("Held" under Schedules). Emits `agent_upserted`. |
+| `agent.update` | `{name, kind?, provider?, model?, effort?, persona?, accepts?, autostart?, permissions?, sleep_after_min?, overwrite_hand_edits?, account_profile?, now?, save_notes?, handoff_reason?, self_handoff?, tools_up_front?, lead?, merge_pr?, spawn_workspaces?, from_session?}` | `Agent`, plus `switch` after a move to another account (see "Moving a named agent to another account" under Claude profiles), and `kind_switch` after a kind switch (`{from, to, now, running, kept_aside, outcome: next_start\|restarted\|busy\|replaced\|failed, why?, error?}`; see "Switching an agent's kind" below). `sleep_after_min`: sleep after this many idle minutes, 5 to 10080; `0` turns sleeping off (see "Sleep and wake"). `self_handoff`: let a Claude or Antigravity agent start itself fresh from a handoff file (see "Self handoff"); `true` only from the human: a click in Muster's window, or `/api/rpc` with the client token, no `from_session` (`muster agent edit --self-handoff` passes `$MUSTER_SESSION_ID`), on a connection whose program descends from no session's process and runs in no session's own control group (`rpc::owner_terminal`; the check `schedule.approve` makes of a window, which now also looks at control groups); refused for Codex agents. `false` works from anywhere. `tools_up_front`: a Claude agent's sessions get Muster's seven message tools in the prompt from the start instead of through Claude Code's tool search (docs/MCP.md "Message tools up front"); from its next start. `true` only from the human, as for `self_handoff` (`muster agent edit --tools-up-front` passes `$MUSTER_SESSION_ID`), and refused for Codex agents; `false` works from anywhere. `lead` (off by default) makes a Claude, Codex or Antigravity agent a lead agent, whose messages and spawns in a turn a reminder or schedule started go as origin `lead`, taken like the human's (docs/MCP.md "Lead agents"); at once. `true` only from the human, as for `self_handoff` (`muster agent edit --lead` passes `$MUSTER_SESSION_ID`). If the resulting `accepts` includes `schedule` or `webhook`, turning it on requires a click in Muster's window. `false` works from anywhere. `merge_pr` separately grants direct GitHub merges without a click on active human-origin turns. It requires `lead` and the same owner and window checks to enable. It defaults to false for new and existing agents. Disabling the role or switching to an unsupported kind clears the grant. Persona rewrites compare the recorded `## Persona` text and preserve unrecognised headings or extra instructions. Muster regenerates its own Memory, Links, Messages, Schedules, Starting fresh, Lead agent and Merge plumbing PRs sections from the current template. A hand edit produces a short diff. `overwrite_hand_edits: true` preserves the old file as `<file>.before-edit-<ms>` before rewriting it. Revocation alone preserves a hand-edited file. The optional `persona_note` reports the saved copy or skipped rewrite. `spawn_workspaces`: the whole list of workspace ids, besides its own, the agent may start sessions in (docs/MCP.md "Starting sessions in another workspace"); adding an id only from a click in Muster's window (the CLI is refused, even from the owner's terminal), and it must exist; the same list or a shorter one works from anywhere; at once. `kind`: switch among `claude`, `antigravity` and `codex`, only from the human, as for `self_handoff` (`muster agent edit --kind` passes `$MUSTER_SESSION_ID`); see "Switching an agent's kind". Absent fields stay; an empty `model`/`effort` clears it; unknown fields are refused, and `name` can't change. A new persona rewrites the persona file (memory/ untouched); a new profile is also set on the agent's tab. Provider, model, effort and permissions apply from its next start. Switching to `openrouter` needs the key (editing an agent already there doesn't); a Codex agent there keeps needing a model. From outside Muster's window, widening its unattended work is refused ("Held" under Schedules). Emits `agent_upserted`. |
 | `agent.templates` | `{}` | `Template[]` (below): Blank, Orchestrator, Researcher, Reviewer, PR reviewer, Background worker, for the New agent dialog. |
 | `agent.models` | `{}` | `{claude: KindModels, codex: KindModels, antigravity: KindModels}` (below): the models and effort levels the agent dialog offers per CLI. A curated list in `src/agents.rs` (`model_catalog`), not read from the CLIs; any other one-word value is still accepted by `agent.create` / `agent.update`. |
 | `openrouter.models` | `{}` | `{key_present, models: OpenRouterModel[], fetched_at, stale, error}`: OpenRouter's models a coding agent can use, for the agent dialog (see "OpenRouter"). No device scope. |
@@ -225,6 +225,7 @@ type Agent = { id: number; name: string; kind: "claude" | "codex" | "antigravity
              asleep: boolean; asleep_at: number | null /* unix ms */;
              self_handoff: boolean /* may start itself fresh ("Self handoff") */;
              self_handoff_at: number | null /* unix ms: when it last did (the rate limit) */;
+             self_handoff_kinds: ("claude" | "antigravity")[] /* the kinds this backend lets do it. If absent: Claude only */;
              tools_up_front: boolean /* message tools in the prompt from the start (docs/MCP.md) */,
              can_lead: boolean /* this backend supports lead for this kind. If absent, Codex cannot lead. */,
              switch_kinds: ("claude" | "antigravity" | "codex")[] /* all three for every named agent */,
@@ -300,8 +301,9 @@ both CLIs use `provider: "subscription"`. Changing a Claude agent's provider ret
   pending account move. When the stopped tab changes CLI, it drops the previous launch arguments
   and Codex thread. Model and effort use the new CLI's defaults and the provider resets to
   `subscription` unless supplied in the edit. Codex on OpenRouter requires a model. Leaving
-  Claude clears the account profile, tools up front and self handoff. Choose the destination
-  Claude account and grant Claude-only options in a separate edit.
+  Claude clears the account profile and tools up front. Self handoff stays on a switch between
+  Claude and Antigravity; a switch to Codex clears it. Choose the destination Claude account and
+  grant Claude-only options in a separate edit.
 - The agent and its tab each map their own source permissions. For an archived tab or changed
   location requiring a new tab, delivery checks use the saved agent permissions for that new tab.
   The edit can override individual fields after mapping. Claude and Antigravity keep Plan,
@@ -340,7 +342,7 @@ current conversation id.
 
 ### Self handoff
 
-A named Claude agent the human promoted (`self_handoff: true`, off by default) may ask for its own
+A named Claude or Antigravity agent the human promoted (`self_handoff: true`, off by default) may ask for its own
 fresh start from a handoff file it wrote: MCP `start_fresh` (docs/MCP.md "Self handoff"), or
 `muster start-fresh FILE` in its session, which calls that tool with the session's own token.
 `start_fresh` is refused unless the `/mcp` request comes from the caller session's own
@@ -350,17 +352,44 @@ The handoff file's path must have no control characters. Muster waits until the 
 has ended (idle, nothing queued, no draft in its input box, for 2 s), queues `/clear` and the
 prompt together, the prompt held at the head of the queue so nothing queued meanwhile goes
 before it, types `/clear`
-into the agent's tab (Claude Code's own new conversation: the process and its background tasks
-keep running), waits up to 5 minutes for Claude's `SessionStart` hook with `source: "clear"` (else both are
+into the agent's tab (the CLI's own new conversation: the process and its background tasks
+keep running), waits up to 5 minutes for the CLI to say the new conversation started (else both are
 taken back), then lets go of the prompt that names the file and says the agent asked for it, when, and on what work
 (`[muster self-handoff origin=<o> hop=0] …`). Both prompts start a new chain at hop 0 and keep the asking turn's origin. Each request, refusal, cancellation, failure and finished handoff is a `system` event in the
 agent's tab (`data.self_handoff.stage`: `requested`, `refused`, `cancelled`, `failed`, `done`); a
 finished or failed one is also a `notice`. Rate limit: one per agent per 30 minutes, counted from
-the `/clear` (`MIN_GAP_MS` in `src/self_handoff.rs`; `self_handoff_at` on the record). Turning the right off before `/clear`
-is typed cancels it (the injector checks again right before typing it). A request waits in the
-backend's memory: a backend restart forgets it, and the prompt queue it left is settled at the
-next start (an untyped `/clear` is dropped with its prompt; after a typed one the prompt goes).
+when `/clear` is queued (`MIN_GAP_MS` in `src/self_handoff.rs`; `self_handoff_at` on the record). One that is
+taken back before the CLI took `/clear` doesn't count: `self_handoff_at` goes back to what it was. A `/clear` that
+may have worked counts.
 Codex agents: not supported yet.
+
+- **Every Enter is checked.** Before Enter on either prompt, and again before each repeat of it
+  (Muster presses Enter again when the text still sits in the box after 3 s), the injector checks that the agent
+  still has the right (for `/clear`), that the held prompt still waits behind it, and that
+  `antigravity-messaging` is still on. When one of these is gone, it takes the text back out of the
+  box and the handoff is cancelled. The same checks guard every other automated prompt's repeated Enter.
+- **Nothing goes before the handoff prompt** once `/clear` was entered, also after the prompt is released and
+  until it is submitted: a prompt sent with `interrupt` still ends the running turn, and is typed after it.
+- **Backend restarts.** A request whose turn hasn't ended yet is only in the backend's memory: a restart
+  forgets it. From the moment `/clear` is queued, the queue keeps a record: the run, the time and,
+  once `/clear` is entered, the conversation it was entered in. The next backend goes on from it. `/clear` not
+  entered: both are dropped, and the handoff is cancelled and not counted. `/clear` entered: the prompt
+  stays held until the CLI confirms the new conversation as below (what it said while no backend ran
+  counts), for the rest of the 5 minutes and at least 30 s. Without that it is taken back and the human gets a notice.
+  A held prompt with no record (queued by an older backend) is taken back with a notice too.
+
+How the CLI says the new conversation started:
+
+- Claude: its `SessionStart` hook with `source: "clear"`.
+- Antigravity: its state callback names a conversation id other than the one it was in right before
+  Enter on `/clear` (every callback that came before that Enter is read first, so an earlier change
+  of conversation never counts). agy opens a new id on every `/clear` (agy 1.6.4: about 0.3 s after Enter, also
+  from an unused conversation). The screen is never used. If Muster doesn't know the id agy is in
+  when the agent comes to rest, the request is cancelled before anything is typed.
+
+Antigravity also needs the `antigravity-messaging` setting on, since Muster types both prompts. Off,
+`start_fresh` is refused with how to turn it on; turned off while a request waits, the request is
+cancelled and doesn't count toward the rate limit unless the CLI took `/clear`.
 
 ### Sleep and wake
 
@@ -1381,7 +1410,8 @@ the fields given. An out-of-range value or unknown key rejects the whole call.
 
 Antigravity uses the same cold send and wake warnings as other agents, and the cold-answer rule
 (docs/MCP.md "Questions for the human": answers and card results start a cold, large conversation
-fresh). Its cache estimate does not enable automated messages or trigger idle agent resets.
+fresh), and idle agent resets while it is asleep. Its cache estimate does not enable automated
+messages.
 Measured on this machine's transcripts (10 Nov to 17 Dec 2026, requests of 30k tokens and over):
 after 30 to 55 idle minutes 85% of Antigravity requests still read 80% or more from cache, after
 65 to 120 minutes 49%, after 2 to 6 hours 6%, after 6 hours none.
@@ -1399,18 +1429,34 @@ of the same delivery (its message, else its panel batch, else its text) is recor
 
 With `prefs.auto_reset` on (off by default; changed only by a click in Muster's window, see
 `prefs.set`), the backend looks at the named agents every 5 minutes (`src/auto_reset.rs`) and
-gives a resting Claude agent with a very large conversation a new one by itself. The rule is the
+gives a resting Claude or Antigravity agent with a very large conversation a new one by itself. The rule is the
 cold-answer rule (docs/MCP.md "Questions for the human"; one function, `relay::rule_verdict`) with
 one more line: resting (idle with an empty input queue and no sub-agent, background task or
 just-typed turn under way, or asleep), nothing else on its way to it, nobody typing into it, no
 reset, account move or self handoff already due, no prompt of the human's own taken in by it in
-the last 24 hours, its size known from its status line, and either cold (past `cache_ttl`) and at
+the last 24 hours, its size known (from Claude's status line or Antigravity's usage report), and either cold (past `cache_ttl`) and at
 least 100,000 tokens, or warm, resting at least 15 minutes since its last turn (a follow-up
 within minutes belongs in the conversation that knows the work) and at least 200,000 tokens.
 Answers to questions keep warm conversations. Codex agents, agents of unknown size and plain
-sessions: never. Antigravity agents: answers and card results only, never an idle reset. Each agent is decided under the same per-agent lock as an answer and the start lock.
+sessions: never. Each agent is decided under the same per-agent lock as an answer and the start lock.
 
-- A running agent is put to sleep first, as `agent.sleep` does ("Sleep and wake"): the last
+Antigravity agents are reset only while asleep. agy reports no background tasks, so a running one may
+have a command under way that Muster can't see, and stopping it would end that command. The agent's
+own sleep setting (`sleep_after_min`) or the human's Sleep puts it to sleep; the next look resets it
+there. Its size is kept with the id of the conversation it was reported for and counts only while the
+agent resumes that conversation, so it survives a sleep, a backend restart and a failed wake, and
+never passes for another conversation's. A size reported without a conversation id (by an older
+helper) is shown by `agent context` but never leads to a new conversation, here or with an answer. It is
+unknown when reported over 10 minutes before the agent's last turn. The `antigravity-messaging` setting plays no part: nothing is typed or sent.
+
+**Not covered: an Antigravity agent that works in a repository** (`working_location` other than `home`). Started there,
+agy gets its memory/ folder but not its home's `AGENTS.md`, which says to read it, and a reset leaves
+Antigravity no note, so the new conversation would start without its notes. It keeps its conversation.
+An answer can still start it in a new one, since the answer's own text says to read the notes, and a Claude agent is
+reset wherever it works: its persona goes with it. `hello.capabilities.auto_reset_kinds` lists the
+kinds a backend resets (absent from older ones: Claude only).
+
+- A running Claude agent is put to sleep first, as `agent.sleep` does ("Sleep and wake"): the last
   check and the stop are one step against keys typed, messages and prompts on their way, and keys
   typed in the last two minutes keep it. After a backend restart, text in its input box that the
   backend didn't see typed (a draft can't be told from Claude's suggestion) keeps it.
@@ -1424,12 +1470,14 @@ sessions: never. Antigravity agents: answers and card results only, never an idl
   before the conversation is forgotten, for a hook handled at that moment or during the wake). Whatever wakes it next starts a new conversation; no
   start is spent now. A backend restart between the sleep and this step leaves it asleep in its
   old conversation, for the next sweep.
-- It leaves one quiet message from `muster` (origin `human`, hop 0; docs/MCP.md "Quiet messages"):
+- It leaves a Claude agent one quiet message from `muster` (origin `human`, hop 0; docs/MCP.md "Quiet messages"):
   `Muster started you in a new conversation while you were idle, because <why>. Read your memory/
   notes first, before anything else.` It never wakes the agent, arrives as context when its next
   turn starts, and expires unshown after 7 days like any quiet message. The agent's accepted
   origins, daily message cap and waiting quiet messages (fewer than 20) are checked before
   anything stops: an agent that couldn't take it keeps its conversation, and nothing is recorded.
+  Antigravity takes no quiet messages, so its reset leaves none (`note_msg` null) and skips these
+  checks; its home's `AGENTS.md` tells every new conversation to read its memory/ notes first.
 - The agent's tab gets a `system` event `{text, level: "info", auto_reset: {agent, agent_id, why,
   size_k, stopped, note_msg}}` and the window a notice, text `Idle agent reset: <name> is asleep,
   and its next start is a new conversation, because <why>. Whatever wakes it starts the new one;
@@ -1567,7 +1615,7 @@ copied in. They are read at each launch; a missing or malformed file adds none.
 The helper forwards only a validated `agent_state`, boolean `tool_confirmation_pending`
 and a valid conversation ID as `session_id`. It drops account and usage fields before
 the durable inbox or HTTP transport. Separately, it sends the plan quota's four allowlisted
-buckets, as numbers only, to `POST /usage/antigravity` (above); nothing else of the input. The `state` event updates the tab and supplies
+buckets, as numbers only, and the conversation's id to `POST /usage/antigravity` (above); nothing else of the input. The `state` event updates the tab and supplies
 the ID for `--conversation` on restart. Set `MUSTER_ANTIGRAVITY_SETTINGS=0` on the
 daemon for screen detection alone. Once a callback arrives, it controls working and idle.
 Visible dialogs take precedence. A trust or settings dialog needs an answer in the terminal.

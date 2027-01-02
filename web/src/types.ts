@@ -393,6 +393,8 @@ export interface Agent {
   self_handoff?: boolean;
   /** When it last did (Unix ms). */
   self_handoff_at?: number | null;
+  /** The kinds this backend lets start themselves fresh. Absent from older backends: Claude only. */
+  self_handoff_kinds?: Agent["kind"][];
   /** Its sessions get Muster's message tools in the prompt from the start, instead of through
    * Claude Code's tool search (src/mcp/tools.rs `UP_FRONT`). Older daemons: absent. */
   tools_up_front?: boolean;
@@ -1286,6 +1288,8 @@ export interface HelloResult {
   capabilities?: {
     /** `window.claim` heeds `force`. Missing from older backends. */
     window_takeover?: boolean;
+    /** Which agents idle agent resets cover. Missing from older backends: Claude only. */
+    auto_reset_kinds?: Agent["kind"][];
   };
   home: string;
   default_shell: string;

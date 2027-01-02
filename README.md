@@ -188,8 +188,8 @@ conversation (PLAN.md §10): `muster agent new reviewer --persona "Reviews diffs
 In the UI, each agent lives in its channel's row in the sidebar: start it with a click, hover the
 row (or press →) for its card, create one from a template (New agent… in the Channels `⋯`), edit
 its persona and memory from its menu, and watch the messages agents send each other. You can
-also let a Claude agent start itself fresh from a handoff file it writes once its conversation
-grows long (docs/MCP.md, "Self handoff").
+also let a Claude or Antigravity agent start itself fresh from a handoff file it writes once its
+conversation grows long (docs/MCP.md, "Self handoff").
 
 Agent panels are described in [docs/AGENT_PANELS.md](docs/AGENT_PANELS.md); the agent skills
 that use them in [docs/CLI.md](docs/CLI.md#agent-skills).

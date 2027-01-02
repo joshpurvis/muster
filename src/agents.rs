@@ -404,8 +404,8 @@ pub fn persona_file(kind: SessionKind) -> &'static str {
 /// start itself fresh (`Agent::self_handoff`), and the lead section for a lead agent.
 pub fn persona_text_for(a: &Agent) -> String {
     let mut t = persona_text(&a.name, a.kind, &a.persona);
-    if a.self_handoff && a.kind == SessionKind::Claude {
-        t.push_str(&crate::self_handoff::persona_section());
+    if a.self_handoff && crate::self_handoff::supported(a.kind) {
+        t.push_str(&crate::self_handoff::persona_section(a.kind));
     }
     if is_lead(a) {
         t.push_str(LEAD_SECTION);
@@ -1230,14 +1230,15 @@ struct QuietPending {
 /// A named agent's last accepted context reading. Older Claude entries lack a capacity and timestamp.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ContextSize {
-    /// Antigravity reports only numbers and is bound to a session/run.
+    /// The Antigravity session that reported it (None for Claude).
     #[serde(default)]
     pub session: Option<SessionId>,
     #[serde(default)]
     pub window_size: Option<u64>,
     #[serde(default)]
     pub observed_at: Option<i64>,
-    /// Claude's conversation id (the original runtime format). Empty for a session-bound reading.
+    /// The conversation it is the size of. Empty for an Antigravity reading that named none (from a
+    /// helper of an older backend): that one counts only for the session and run that reported it.
     pub conversation: String,
     /// The input tokens of its last model request: what resuming it re-reads.
     pub tokens: u64,
@@ -1416,9 +1417,16 @@ impl Registry {
         self.record_context(id, ContextSize::claude(conversation, tokens, None, run, api_ms))
     }
 
+    /// The size of the conversation agent `a` resumes. A reading that names its conversation counts
+    /// for that conversation alone, whatever run it is in now: it outlives a sleep, a backend
+    /// restart and a wake that failed (each can leave the session on another run), and never passes
+    /// for the next conversation's after a `/clear`. `run`: the session's run now, for an
+    /// Antigravity reading that names none.
     pub fn context_reading(&self, a: &Agent, run: Option<u64>) -> Option<ContextSize> {
         self.context.lock().get(&a.id).filter(|c| match a.kind {
             SessionKind::Claude => c.session.is_none() && a.resume_id.as_deref() == Some(&c.conversation),
+            SessionKind::Antigravity if !c.conversation.is_empty() =>
+                c.session.is_some() && a.resume_id.as_deref() == Some(&c.conversation),
             SessionKind::Antigravity => c.session.is_some() && c.session == a.session_id && c.run == run,
             _ => false,
         }).cloned()
@@ -1564,8 +1572,18 @@ impl Registry {
     pub(crate) fn set_self_handoff_at(&self, store: &Store, id: i64, at: i64) -> anyhow::Result<()> {
         let mut g = self.inner.lock();
         let a = g.agents.get_mut(&id).ok_or_else(|| anyhow::anyhow!("agent {id} was removed"))?;
-        store.set_agent_self_handoff_at(id, at)?;
+        store.set_agent_self_handoff_at(id, Some(at))?;
         a.self_handoff_at = Some(at);
+        Ok(())
+    }
+
+    /// The fresh start of agent `id` counted at `counted` never cleared its conversation: the time of
+    /// the one before it stands again, unless another was counted since.
+    pub(crate) fn uncount_self_handoff(&self, store: &Store, id: i64, counted: i64, before: Option<i64>) -> anyhow::Result<()> {
+        let mut g = self.inner.lock();
+        let Some(a) = g.agents.get_mut(&id).filter(|a| a.self_handoff_at == Some(counted)) else { return Ok(()) };
+        store.set_agent_self_handoff_at(id, before)?;
+        a.self_handoff_at = before;
         Ok(())
     }
 
@@ -2495,6 +2513,9 @@ fn switch_kind(next: &mut Agent, to: SessionKind) {
     if to != SessionKind::Claude {
         next.account_profile_id = None;
         next.tools_up_front = false;
+    }
+    // The human's grant is the agent's: it stays where the new CLI can use it.
+    if !crate::self_handoff::supported(to) {
         next.self_handoff = false;
     }
 }
@@ -2888,14 +2909,14 @@ pub fn update_full(hub: &Hub, req: AgentUpdate, outside: bool) -> anyhow::Result
     if let Some(list) = req.spawn_workspaces {
         next.spawn_workspaces = check_spawn_workspaces(hub, &cur, list, req.by_owner && !outside)?;
     }
-    // Checked against the kind it has after this edit: a switch away from Claude can't keep or
-    // grant what only Claude has.
+    // Checked against the kind it has after this edit: a switch can't keep or grant what the new
+    // CLI doesn't have.
     if next.kind != SessionKind::Claude {
         anyhow::ensure!(!next.tools_up_front, "loading message tools up front is for Claude agents only: {} uses {}",
             next.name, next.kind.label());
-        anyhow::ensure!(!next.self_handoff, "starting itself fresh is for Claude agents only: {} uses {}",
-            next.name, next.kind.label());
     }
+    anyhow::ensure!(!next.self_handoff || crate::self_handoff::supported(next.kind), "{}: {} uses {}",
+        crate::self_handoff::UNSUPPORTED, next.name, next.kind.label());
     if outside && let Some(why) = widens_unattended(hub, &cur, &next) {
         anyhow::bail!("{why}");
     }
@@ -4777,6 +4798,8 @@ pub fn agent_json(b: &Agent, session: Option<&SessionInfo>) -> Value {
         "asleep_at": b.asleep_at,
         "self_handoff": b.self_handoff,
         "self_handoff_at": b.self_handoff_at,
+        // The kinds that can be given it; absent from older backends, which knew Claude only.
+        "self_handoff_kinds": crate::self_handoff::KINDS,
         "tools_up_front": b.tools_up_front,
         "lead": b.lead,
         "merge_pr": b.merge_pr,

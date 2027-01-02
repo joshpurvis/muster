@@ -9,8 +9,8 @@
 //! `3p-weekly`; the owner's name for it, 1 Dec 2026). A pool
 //! nobody has used reads `remaining_fraction: 1` with `reset_time` 1970-01-01 (no window running).
 //!
-//! - The hook ([`hook_body`]) forwards the current context token count and capacity, plus the four allowlisted buckets as a used
-//!   percentage and a reset time, to `POST /usage/antigravity` with the run's session token. The
+//! - The hook ([`hook_body`]) forwards the current context token count and capacity with the id of the
+//!   conversation they are for, plus the four allowlisted buckets as a used percentage and a reset time, to `POST /usage/antigravity` with the run's session token. The
 //!   payload's email, account, plan, paths and everything else never leave the hook.
 //! - The daemon checks the shape again ([`parse_report`]). All tabs share one login, but
 //!   each redraws its own cached quota, so [`merge`] works out which one agy fetched last. The
@@ -75,7 +75,15 @@ pub fn hook_body(payload: &Value) -> Option<Vec<u8>> {
         body.insert("quota".into(), Value::Object(out));
     }
     if let Some((tokens, capacity)) = hook_context(&payload["context_window"]) {
-        body.insert("context".into(), json!({"tokens": tokens, "context_window_size": capacity}));
+        let mut context = json!({"tokens": tokens, "context_window_size": capacity});
+        // Which conversation it is the size of: one Muster keeps past the run that reported it
+        // must never pass for another conversation's (src/agents.rs `context_reading`).
+        if let Some(id) = ["conversation_id", "session_id"].iter().find_map(|k| payload[*k].as_str())
+            .filter(|id| crate::agents::valid_resume_id(id))
+        {
+            context["conversation"] = id.into();
+        }
+        body.insert("context".into(), context);
     }
     if body.is_empty() { return None }
     serde_json::to_vec(&body).ok()
@@ -417,6 +425,8 @@ mod tests {
     /// agy 1.5.13's real title-callback input, shape as captured on 25 Nov 2026 (account fields,
     /// paths and numbers invented).
     const REAL: &str = include_str!("fixtures/antigravity_title_1.5.13.json");
+    /// The conversation it names.
+    const CONV: &str = "11111111-2222-4333-8444-555555555555";
 
     #[test]
     fn the_hook_forwards_only_quota_and_context_from_the_real_input() {
@@ -424,7 +434,7 @@ mod tests {
         input["context_window"]["total_input_tokens"] = json!(912_345);
         input["context_window"]["used_percentage"] = json!(12.5);
         let body: Value = serde_json::from_slice(&hook_body(&input).unwrap()).unwrap();
-        assert_eq!(body, json!({"context":{"tokens":65_536,"context_window_size":524_288}, "quota": {
+        assert_eq!(body, json!({"context":{"conversation":CONV,"tokens":65_536,"context_window_size":524_288}, "quota": {
             "gemini-5h": {"used_percentage": 29.9, "resets_at": 1_783_324_232},
             "gemini-weekly": {"used_percentage": 83.6, "resets_at": 1_783_595_700},
             "3p-5h": {"used_percentage": 0.0, "resets_at": null},
@@ -434,7 +444,14 @@ mod tests {
         input["context_window"]["current_usage"] = json!({"input_tokens":7, "cache_read_input_tokens":200,
             "cache_creation_input_tokens":30, "output_tokens":400});
         let only: Value = serde_json::from_slice(&hook_body(&input).unwrap()).unwrap();
-        assert_eq!(only, json!({"context":{"tokens":237,"context_window_size":524_288}}));
+        assert_eq!(only, json!({"context":{"conversation":CONV,"tokens":237,"context_window_size":524_288}}));
+        // No id before the first turn, and never one Muster couldn't resume: the size goes alone.
+        for id in [json!(""), json!("--x"), Value::Null] {
+            input["conversation_id"] = id.clone();
+            input["session_id"] = id;
+            let none: Value = serde_json::from_slice(&hook_body(&input).unwrap()).unwrap();
+            assert_eq!(none, json!({"context":{"tokens":237,"context_window_size":524_288}}));
+        }
         input["context_window"]["current_usage"]["input_tokens"] = json!("7");
         assert_eq!(hook_body(&input), None);
         let text = body.to_string();

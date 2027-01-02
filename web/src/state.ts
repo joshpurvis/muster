@@ -41,7 +41,7 @@ import { endedRevision, endedSupported } from "./ended.ts";
 import { applyQuestion, loadQuestions, refreshForMessage } from "./questions.ts";
 import { applyPr, loadPrs } from "./prs.ts";
 import { debounce, load, save } from "./util.ts";
-import { upsertMessage } from "./agents.ts";
+import { resetKinds, upsertMessage } from "./agents.ts";
 import { newerRun, upsertRun } from "./schedules.ts";
 import { ownerOf } from "./sidebar.ts";
 import { type Dismissed, releaseOfScript, type RestartWait, restartWait, type UpdateStatus } from "./updates.ts";
@@ -186,6 +186,8 @@ export const dismissedUpdates = signal<Dismissed>(load<Dismissed>("dismissedUpda
 effect(() => save("dismissedUpdates", dismissedUpdates.value));
 /** Preferences every window shares (`prefs.get`); null from backends without them. */
 export const windowPrefs = signal<WindowPrefs | null>(null);
+/** Which agents this backend's idle agent resets cover (older backends: Claude only). */
+export const autoResetKinds = signal<Agent["kind"][]>(["claude"]);
 
 // ---------------- cold prompt cache (src/cache.ts) ----------------
 
@@ -1119,6 +1121,7 @@ export function applyHello(h: HelloResult) {
     windowsSupported.value = Array.isArray(h.windows);
     windows.value = [...(h.windows ?? [])].sort((a, b) => a.id - b.id);
     canTakeOver.value = !!h.capabilities?.window_takeover;
+    autoResetKinds.value = resetKinds(h.capabilities);
     if (h.channel_folders) folderSync.heard(h.channel_folders);
     else sharedFolders.value = null;
     const prev = sessions.value;

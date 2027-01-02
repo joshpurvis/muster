@@ -224,6 +224,35 @@ async fn a_prompt_entered_twice_is_never_reviewed_as_not_entered() {
     assert!(review.contains("may already be in the terminal"), "{review}");
 }
 
+/// Self handoff review, finding 3: every Enter needs what the first one needed. An agent's message
+/// that agy didn't take is not entered again once `antigravity-messaging` is off: it is taken back out
+/// of the box. With the setting still on, the second Enter goes.
+#[tokio::test]
+async fn a_prompt_is_not_entered_again_once_messaging_is_off() {
+    for off in [true, false] {
+        let rig = Rig::new("rig-second-enter", SessionKind::Antigravity, &task_wait(false));
+        crate::agy_switch::set(&rig.hub, true, true).unwrap();
+        rig.script(|data, screen| {
+            if is_paste(data) { *screen = snap(&task_wait(true)) } else if is_ctrl_u(data) { *screen = snap(&task_wait(false)) }
+        });
+        let hub = rig.hub.clone();
+        let received = rig.received.clone();
+        let switch = tokio::spawn(async move {
+            while !received.inputs.lock().iter().any(|(_, d)| d == b"\r") { tokio::time::sleep(Duration::from_millis(10)).await; }
+            if off { crate::agy_switch::set(&hub, false, true).unwrap(); }
+        });
+        let from = crate::agents::Source::Chain(crate::agents::Prov { origin: crate::agents::Origin::Human, hop: 2, msg_id: None });
+        let result = rig.deliver(Item { source: from, ..item(TYPED) }).await;
+        switch.await.unwrap();
+        let inputs = rig.inputs();
+        assert_eq!(inputs.iter().filter(|d| *d == b"\r").count(), if off { 1 } else { 2 }, "{inputs:?}");
+        assert!(is_ctrl_u(inputs.last().unwrap()), "taken back out: {inputs:?}");
+        // Refused for good, or back in the queue for another attempt.
+        assert_eq!(result.unwrap(), off);
+        assert!(rig.hub.injection.inner.lock()[&1].active.is_none());
+    }
+}
+
 /// A phone takes the size before sending. An idle hook is already in, but both the
 /// draft gate and the final paste check still have to read the narrow screen.
 #[tokio::test]

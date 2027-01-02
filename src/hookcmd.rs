@@ -909,8 +909,8 @@ mod tests {
         assert!(req.ends_with(r#"{"type":"agent-turn-complete"}"#));
     }
 
-    /// The title callback sends agy's context and quota numbers, and nothing else of its input, to
-    /// `/usage/antigravity` only when they change.
+    /// The title callback sends agy's context (with its conversation's id) and quota numbers, and
+    /// nothing else of its input, to `/usage/antigravity` only when they change.
     #[test]
     fn antigravity_quota_goes_to_its_own_endpoint_once_per_change() {
         let dir = std::env::temp_dir().join(format!("muster-hook-agy-usage-{}", crate::paths::random_token()));
@@ -924,10 +924,12 @@ mod tests {
         let req = h.join().unwrap();
         assert!(req.starts_with("POST /usage/antigravity HTTP/1.1\r\n"), "{req}");
         assert!(req.contains("Authorization: Bearer tok\r\n"));
-        for private in ["example.invalid", "alpha", "demo-app", "Pro", "transcript", "11111111"] {
+        for private in ["example.invalid", "alpha", "demo-app", "Pro", "transcript"] {
             assert!(!req.contains(private), "{private} sent: {req}");
         }
         assert!(req.contains(r#""gemini-5h":{"resets_at":1783324232,"used_percentage":29.9}"#), "{req}");
+        // The conversation its size is for, which the state callback names to the same backend.
+        assert!(req.contains(r#""conversation":"11111111-2222-4333-8444-555555555555""#), "{req}");
         // An unchanged title never renews cached quota, however long the tab sits idle.
         assert!(antigravity_usage(&url, "tok", real, last.clone()).is_none());
         std::fs::File::open(&last).unwrap().set_modified(std::time::SystemTime::UNIX_EPOCH).unwrap();

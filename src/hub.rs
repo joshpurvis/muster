@@ -1494,8 +1494,11 @@ impl Hub {
             let capacity = context["context_window_size"].as_u64().filter(|n| *n > 0)
                 .context("context.context_window_size must be a positive integer")?;
             if let Some(a) = self.agents.by_session(session).filter(|a| a.kind == SessionKind::Antigravity) {
+                // Empty from a helper an older backend launched: then only the run tells it apart.
+                let conversation = context["conversation"].as_str().map(str::trim)
+                    .filter(|id| crate::agents::valid_resume_id(id)).unwrap_or_default().to_string();
                 self.agents.record_context(a.id, crate::agents::ContextSize {
-                    conversation: String::new(), session: Some(session), tokens, run: Some(generation),
+                    conversation, session: Some(session), tokens, run: Some(generation),
                     window_size: Some(capacity), observed_at: Some(now_ms()), api_ms: None,
                 })?;
             }
@@ -2316,6 +2319,11 @@ impl Hub {
     /// confirmed by, one run (src/quiet.rs).
     pub(crate) fn session_run(&self, id: SessionId) -> Option<u64> {
         self.inner.lock().sessions.get(&id).map(|e| e.generation)
+    }
+
+    /// The conversation session `id`'s run is in, as its CLI last reported it (`SessEntry::conversation`).
+    pub(crate) fn session_conversation(&self, id: SessionId) -> Option<String> {
+        self.inner.lock().sessions.get(&id)?.conversation.clone()
     }
 
     /// The session and run a session token belongs to, read together (src/quiet.rs).
@@ -6124,6 +6132,7 @@ pub fn derive_name(
 
 #[cfg(test)]
 mod tests {
+    mod agy_handoff;
     mod agy_messaging;
     mod card_writer;
     mod last_launch;
@@ -6492,9 +6501,28 @@ mod tests {
             assert!(hub.record_antigravity_usage("beta", &report).unwrap_err().to_string().contains(field));
             report["context"][field] = original;
         }
+        // The size is for the conversation the report names, whatever run the tab is in now.
         let beta = hub.agents.get("beta").unwrap();
+        assert_eq!(hub.agents.context_size(&beta, hub.session_run(1)), None, "it isn't known to be in that conversation");
+        let named = report["context"]["conversation"].as_str().unwrap().to_owned();
+        hub.agents.update(&hub.store, beta.id, |a| a.resume_id = Some("another".into())).unwrap();
+        assert_eq!(hub.agents.context_size(&hub.agents.get("beta").unwrap(), hub.session_run(1)), None, "another conversation's");
+        hub.agents.update(&hub.store, beta.id, |a| a.resume_id = Some(named)).unwrap();
+        let beta = hub.agents.get("beta").unwrap();
+        for run in [hub.session_run(1), hub.session_run(1).map(|n| n + 1), None] {
+            assert_eq!(hub.agents.context_size(&beta, run), Some(131_072));
+        }
+        // A helper an older backend launched names none: only the run that reported it has it.
+        let conversation = report["context"]["conversation"].take();
+        hub.record_antigravity_usage("beta", &report).unwrap();
         assert_eq!(hub.agents.context_size(&beta, hub.session_run(1)), Some(131_072));
-        assert_eq!(hub.agents.context_size(&beta, Some(hub.session_run(1).unwrap() + 1)), None);
+        assert_eq!(hub.agents.context_size(&beta, hub.session_run(1).map(|n| n + 1)), None);
+        // An id Muster couldn't resume is never stored.
+        report["context"]["conversation"] = json!("--x");
+        hub.record_antigravity_usage("beta", &report).unwrap();
+        assert_eq!(hub.agents.context_reading(&beta, hub.session_run(1)).unwrap().conversation, "");
+        report["context"]["conversation"] = conversation;
+        hub.record_antigravity_usage("beta", &report).unwrap();
 
         // Only hook and state events move the clock. This real transition also changes the row's state.
         hub.store.insert_event(Some(1), Some(1), EventKind::Hook, &json!({}), 100).unwrap();

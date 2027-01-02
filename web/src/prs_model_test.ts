@@ -262,6 +262,9 @@ Deno.test("only a card whose checks still run can be set to merge; once set it w
 Deno.test("how far the checks are", () => {
   equal(checksText(running()), "1 of 3 checks passed · 2 running");
   equal(checksText(pr(1, { github: read({ checks: { total: 1, passed: 1, failed: 0, running: 0 } }) })), "1 of 1 check passed");
+  // All passed, and set to merge: Muster looks once more, in case GitHub lists another check.
+  equal(checksText(pr(1, { merge_when_ready: { ...set, passed: { at: 50, total: 1 } }, github: read({ checks: { total: 1, passed: 1, failed: 0, running: 0 } }) })),
+    "1 of 1 check passed · looking once more");
   equal(checksText(running({ read_error: { at: 9, text: "offline" } })), "Couldn't read GitHub, trying again");
   equal(checksText(pr(1, { github: undefined })), "Reading GitHub…");
 });

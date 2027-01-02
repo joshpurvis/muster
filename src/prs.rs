@@ -292,6 +292,17 @@ pub struct MergeWhenReady {
     pub sha: String,
     pub post: u32,
     pub base: String,
+    /// Every check had passed at the last read: Muster reads once more before it merges.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passed: Option<ChecksPassed>,
+}
+
+/// The first read that found every check passed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChecksPassed {
+    pub at: i64,
+    /// How many checks GitHub listed then. More of them later: it wasn't every check yet.
+    pub total: u32,
 }
 
 /// Why Muster didn't go through with a `MergeWhenReady`: the card waits for the human again.
@@ -1194,24 +1205,39 @@ fn read_gate() -> Arc<tokio::sync::Semaphore> {
     GATE.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(PARALLEL_READS))).clone()
 }
 
+/// Who wants GitHub read again (`refresh`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refresh {
+    /// A window, on its timer.
+    Routine,
+    /// `force`: a window that opened the card, or any other client.
+    Forced,
+    /// `again`: the human clicked Check again in Muster's window. A card set to merge when its
+    /// checks complete then merges on this read, if every check has passed.
+    CheckAgain,
+}
+
 /// `pr.refresh`: read card `id`'s pull request again (None: every waiting, stale or changes-asked
-/// card), when its last read is older than `REFRESH_MS` (`force`, Check again: `FORCED_REFRESH_MS`)
+/// card), when its last read is older than `REFRESH_MS` (`FORCED_REFRESH_MS` unless it is `Routine`)
 /// and no read of it is under way. Returns what `get` or `list` returns.
-pub async fn refresh(hub: &Arc<Hub>, gh: Arc<Gh>, id: Option<i64>, force: bool) -> anyhow::Result<Value> {
+pub async fn refresh(hub: &Arc<Hub>, gh: Arc<Gh>, id: Option<i64>, why: Refresh) -> anyhow::Result<Value> {
     let cards = match id {
         Some(id) => vec![hub.store().pr(id)?.with_context(|| format!("no pull request card P{id}"))?],
         None => hub.store().prs(&[Status::Waiting, Status::Stale, Status::ChangesAsked], MAX_OPEN)?,
     };
     let now = now_ms();
-    let gap = if force { FORCED_REFRESH_MS } else { REFRESH_MS };
+    let gap = if why == Refresh::Routine { REFRESH_MS } else { FORCED_REFRESH_MS };
     let mut tasks = Vec::new();
     for p in cards {
+        // Check again between the two reads that have to pass: it merges now, however fresh the first is.
+        let passed = p.merge_when_ready.as_ref().is_some_and(|a| a.passed.is_some());
+        let gap = if why == Refresh::CheckAgain && passed { 0 } else { gap };
         let last = p.github.as_ref().map_or(0, |r| r.at).max(p.read_error.as_ref().map_or(0, |e| e.at));
         if matches!(p.status, Status::Waiting | Status::Stale | Status::ChangesAsked)
             && (last > now || now - last >= gap)
             && let Some(busy) = Reading::claim(hub, p.id)
         {
-            tasks.push(read_card(hub, &gh, &p, busy, force));
+            tasks.push(read_card(hub, &gh, &p, busy, why == Refresh::CheckAgain));
         }
     }
     match id {
@@ -1951,8 +1977,8 @@ async fn resume_one(hub: &Arc<Hub>, gh: &Arc<Gh>, u: &Unfinished) -> anyhow::Res
         let sha = pr.merge.as_ref().map_or(pr.head_sha.clone(), |m| m.sha.clone());
         let sent = pr.merge.as_ref().is_some_and(|m| m.sent_at.is_some());
         let read = read_gh(gh, &pr.repo, pr.number).await;
-        let (stored, go) = hub.store().update_pr(id, |p| {
-            if !ours(p) { return Ok(false) }
+        let (stored, ()) = hub.store().update_pr(id, |p| {
+            if !ours(p) { return Ok(()) }
             match read {
                 Ok(r) if r.state == "MERGED" && r.head_sha == sha && sent => {
                     let commit = r.merge_commit.clone();
@@ -1986,20 +2012,24 @@ async fn resume_one(hub: &Arc<Hub>, gh: &Arc<Gh>, u: &Unfinished) -> anyhow::Res
                     }
                     if armed {
                         // The human may have moved on: it goes on by itself, by what GitHub says now.
-                        let Some(e) = failed else { return Ok(auto_merge::settle(p, false)) };
-                        p.read_error = Some(e);
-                        auto_merge::unread(p);
+                        // (This is at most the first of its two reads, so nothing merges yet.)
+                        match failed {
+                            None => { auto_merge::settle(p, false); }
+                            Some(e) => {
+                                p.read_error = Some(e);
+                                auto_merge::unread(p);
+                            }
+                        }
                     } else {
                         p.refused = Some(Refusal { at: now_ms(), reason: "the merge didn't start: Muster restarted first".into(),
                             github_said: failed.map(|e| e.text), unknown: false, not_told: true });
                     }
                 }
             }
-            Ok(false)
+            Ok(())
         })?;
         publish(hub, &stored);
         if_ended(hub, &stored);
-        if go { start_merge(hub, gh.clone(), id); }
         if stored.merge_when_ready.is_some() { hub.armed_prs.notify_one(); }
     }
     // Messages the previous backend was delivering when it stopped: what got through? (Only

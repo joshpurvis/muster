@@ -8,6 +8,9 @@
 //! - Every read of such a card, whoever asked for it, goes through `settle`: start the merge the
 //!   human asked for, keep waiting, or stop and say why on the card, which then waits for the human
 //!   again. The merge is the one a click on Merge runs (`start_merge`), with its own checks.
+//! - "Every check passed" takes two reads, `CONFIRM_MS` apart, that list as many checks: GitHub may
+//!   list a job that needs another one only once that one has passed, and a read in between would
+//!   take the first ones for all of them. Only the human's own Check again merges on one read.
 //!
 //! The poster hears of none of this until the merge has a result. New commits still send it the
 //! usual stale notice.
@@ -15,6 +18,8 @@ use super::*;
 
 /// Nothing merges by itself this soon after the click, so a click by mistake can be taken back.
 pub(super) const GRACE_MS: i64 = 5_000;
+/// Between the first read that finds every check passed and the one that merges.
+pub(super) const CONFIRM_MS: i64 = 30_000;
 /// The checks get this long to complete.
 pub(super) const TIMEOUT_MS: i64 = 24 * 3_600_000;
 const MINUTE: i64 = 60_000;
@@ -39,7 +44,7 @@ pub fn arm(hub: &Hub, id: i64, sha: &str, base: &str, post: u32) -> anyhow::Resu
         p.later = None;
         p.extra.snoozed_until = None;
         p.auto_merge_stopped = None;
-        p.merge_when_ready = Some(MergeWhenReady { at: now_ms(), sha: sha.clone(), post, base: base.to_string() });
+        p.merge_when_ready = Some(MergeWhenReady { at: now_ms(), sha: sha.clone(), post, base: base.to_string(), passed: None });
         Ok(())
     })?;
     tracing::info!(card = id, "set to merge when its checks complete");
@@ -70,16 +75,18 @@ pub fn ensure_off(p: &Pr) -> anyhow::Result<()> {
 }
 
 /// A restart cut off the merge that `settle` had started, before anything went to GitHub: wait
-/// for the checks again. False: a click on Merge had started it.
+/// for the checks again, both reads. False: a click on Merge had started it.
 pub(super) fn rearm(p: &mut Pr) -> bool {
     let Some(m) = p.merge.take_if(|m| m.armed_at.is_some()) else { return false };
-    p.merge_when_ready = Some(MergeWhenReady { at: m.armed_at.unwrap_or(m.at), sha: m.sha, post: m.post, base: m.base });
+    p.merge_when_ready = Some(MergeWhenReady { at: m.armed_at.unwrap_or(m.at), sha: m.sha, post: m.post, base: m.base,
+        passed: None });
     true
 }
 
 enum Step {
     Merge,
-    Wait,
+    /// With the first read that found every check passed, when that still holds.
+    Wait(Option<ChecksPassed>),
     Stop(String),
 }
 
@@ -107,11 +114,17 @@ fn step(p: &Pr, arm: &MergeWhenReady, read: &Read, v: &Verdict, asked: bool, now
         return failed();
     }
     match v.checks {
-        // The human's own Check again, made since the click, needn't wait out the grace period.
-        Mark::Pass if in_grace(arm, now) && !(asked && read.at >= arm.at) => Step::Wait,
-        Mark::Pass => Step::Merge,
+        // The human's own Check again, made since the click: they are looking, so it merges now.
+        Mark::Pass if asked && read.at >= arm.at => Step::Merge,
+        Mark::Pass => match &arm.passed {
+            // (A first read dated after this one, from before the clock was set back, doesn't count.)
+            Some(first) if first.total == read.checks.total && first.at <= read.at => {
+                if read.at - first.at >= CONFIRM_MS && !in_grace(arm, now) { Step::Merge } else { Step::Wait(Some(first.clone())) }
+            }
+            _ => Step::Wait(Some(ChecksPassed { at: read.at, total: read.checks.total })),
+        },
         Mark::Wait if now - arm.at >= TIMEOUT_MS => Step::Stop("checks didn't finish within 24 hours".into()),
-        Mark::Wait => Step::Wait,
+        Mark::Wait => Step::Wait(None),
         // They were running at the click, so none at all isn't "every check passed".
         Mark::None => Step::Stop("GitHub no longer lists any checks for it".into()),
         Mark::Fail | Mark::Warn => failed(),
@@ -126,13 +139,13 @@ fn stop(p: &mut Pr, arm: &MergeWhenReady, reason: String) {
 /// Act on the read just recorded on `p`, when it is set to merge (`asked`: the human's Check
 /// again). True: it is now Merging and the caller starts that merge.
 pub(super) fn settle(p: &mut Pr, asked: bool) -> bool {
-    let Some(arm) = p.merge_when_ready.take() else { return false };
+    let Some(mut arm) = p.merge_when_ready.take() else { return false };
     // Merged or closed on GitHub: the card says so itself.
     if !matches!(p.status, Status::Waiting | Status::Stale) { return false }
     let now = now_ms();
     let next = match (&p.github, &p.verdict) {
         (Some(read), Some(v)) => step(p, &arm, read, v, asked, now),
-        _ => Step::Wait,
+        _ => Step::Wait(None),
     };
     match next {
         Step::Merge => {
@@ -141,7 +154,13 @@ pub(super) fn settle(p: &mut Pr, asked: bool) -> bool {
                 commit: None, armed_at: Some(arm.at) });
             return true;
         }
-        Step::Wait => p.merge_when_ready = Some(arm),
+        Step::Wait(passed) => {
+            if passed.is_some() && passed != arm.passed {
+                tracing::info!(card = p.id, "its checks passed: reading it once more before merging");
+            }
+            arm.passed = passed;
+            p.merge_when_ready = Some(arm);
+        }
         Step::Stop(reason) => stop(p, &arm, reason),
     }
     false
@@ -158,16 +177,21 @@ pub(super) fn unread(p: &mut Pr) {
 
 /// Milliseconds from `now` until card `p`, set to merge as `arm` says, is read again (0: now).
 /// First when the grace period ends, then every 30 seconds for 15 minutes, every minute up to an
-/// hour, and every 5 minutes after that. Failing reads come further and further apart.
+/// hour, and every 5 minutes after that; once every check has passed, `CONFIRM_MS` after the read
+/// that found so. Failing reads come further and further apart.
 pub(super) fn next_read(p: &Pr, arm: &MergeWhenReady, now: i64) -> i64 {
     if in_grace(arm, now) { return arm.at + GRACE_MS - now }
     // (A time ahead of the clock, after the clock was set back, counts for nothing.)
     let read = p.github.as_ref().map(|r| r.at).filter(|t| *t <= now);
     let failed = p.read_error.as_ref().map(|e| e.at).filter(|t| *t <= now);
     let Some(last) = read.max(failed) else { return 0 };
+    if let Some(first) = arm.passed.as_ref().filter(|first| first.at <= now && failed <= read) {
+        return (first.at + CONFIRM_MS - now).max(0);
+    }
     // Not read since the click, or only while the grace period held the merge back.
     if arm.at <= now && last < arm.at + GRACE_MS { return 0 }
     let every = match now - arm.at {
+        _ if arm.passed.is_some() => CONFIRM_MS,
         ..900_000 => 30_000,
         900_000..3_600_000 => MINUTE,
         _ => SLOWEST_MS,

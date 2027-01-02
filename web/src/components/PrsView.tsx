@@ -33,7 +33,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import {
   armMergeWhenReady, arrivedPrs, askChanges, banner, baseName, canArmMerge, cancelMergeWhenReady, canMerge, cardState, checksText, CLICK_GUARD_MS, COUNTDOWN_S, GROUPS, groupOf, leftOut, leftOutText, loadPrPicture,
   makesWay, mergeCommand, mergedPrs, nb, nextReady, offReason, otherSide, pairs, pairText, pictureKey, pillMark, prPictures,
-  prs, prsFilter, prsInView, seenPr, stoppedText, refreshPrs, REFRESH_EVERY_MS, repoName, type Rule, rules, selectedPr, setLater, shortSha, sizeOf,
+  prs, prsFilter, prsInView, seenPr, stoppedText, checkPrAgain, refreshPrs, REFRESH_EVERY_MS, repoName, type Rule, rules, selectedPr, setLater, shortSha, sizeOf,
   resultIssues, resultNotDelivered, sortWaiting, stepPicture, tagText, target, titleOf, toldText, waitingPrs,
 } from "../prs.ts";
 import { cancelMerge, clearSettled, failedMerges, mergedHere, queuedMerges, startMerge } from "../prs_merges.ts";
@@ -688,7 +688,7 @@ export function Dock({ p, now, order, onPick, compact }: { compact?:import('prea
     if (reading) return;
     setReading(true);
     try {
-      await refreshPrs(p.id);
+      await checkPrAgain(p.id);
     } catch (e) {
       toast("error", `Couldn't read ${target(p)}: ${errText(e)}`);
     } finally {
@@ -916,6 +916,13 @@ export function Dock({ p, now, order, onPick, compact }: { compact?:import('prea
               ? <span class="off" role="status">{failed.lost ? "Outcome unknown" : "Not merged"}: {failed.text}</span>
               : can
               ? !compact && <span class="pm-fine-text">A merge commit into {baseName(p)}; Muster leaves the branch alone. You get {COUNTDOWN_S} seconds to cancel, and can move on meanwhile.</span>
+              : p.merge_when_ready?.passed
+              // As long as the words it replaces, so Cancel stays where it is.
+              ? (
+                <span class="pm-when">
+                  Every check has passed. Muster looks again in 30 seconds, then merges <span class="mono">{shortSha(p.head_sha)}</span> into {baseName(p)}. Check again merges now.
+                </span>
+              )
               : canArm || armed
               ? (
                 <span class="pm-when">

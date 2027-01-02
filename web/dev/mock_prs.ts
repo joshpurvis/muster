@@ -362,8 +362,8 @@ export function prMock(d: PrDeps) {
 
   /** A new read of card `id`: `checks` [total, passed, failed, running], `head` (a short commit id:
    * new commits), `base`, `draft`, `error` (the read failed). A card set to merge when its checks
-   * complete then merges, waits on or stops, as in src/prs/auto_merge.rs, but at once: without the
-   * 5 seconds a click can be taken back in. */
+   * complete then merges, waits on or stops, as in src/prs/auto_merge.rs, but without the times: not
+   * the 5 seconds a click can be taken back in, nor 30 seconds between the two reads that pass. */
   function checks(p: { id: number; checks?: [number, number, number, number]; head?: string; base?: string; draft?: boolean; error?: string }): Pr {
     const c = get(p.id);
     if (p.error) {
@@ -387,9 +387,11 @@ export function prMock(d: PrDeps) {
       if (why) {
         delete c.merge_when_ready;
         c.auto_merge_stopped = { at: d.now(), armed_at: arm.at, reason: why };
-      } else if (v.ok) {
+      } else if (v.ok && arm.passed?.total === total) {
         startMerge(c, arm.base, arm.at);
         return c;
+      } else {
+        c.merge_when_ready = { ...arm, passed: v.ok ? { at: r.at, total } : undefined };
       }
     }
     touch(c);
@@ -448,6 +450,10 @@ export function prMock(d: PrDeps) {
               c.verdict = verdictOf(c.github, c.head_sha);
             } else if (!c.github) continue;
             else c.github = { ...c.github, at: d.now() };
+            if (p.again && c.merge_when_ready && c.verdict?.ok) {
+              startMerge(c, c.merge_when_ready.base, c.merge_when_ready.at);
+              continue;
+            }
             touch(c);
             publish(c);
           }

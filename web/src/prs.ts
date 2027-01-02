@@ -107,8 +107,8 @@ export async function loadPrs() {
   }
 }
 
-/** Read GitHub again: every waiting card (at most once a minute each), or card `id` now (Check
- * again: at most every 3 seconds; `force` false: at most once a minute, as for every card). */
+/** Read GitHub again: every waiting card (at most once a minute each), or card `id` now (at most
+ * every 3 seconds; `force` false: at most once a minute, as for every card). */
 export async function refreshPrs(id?: number, force = true): Promise<void> {
   if (!prsSupported.peek()) return;
   if (id === undefined) {
@@ -117,6 +117,12 @@ export async function refreshPrs(id?: number, force = true): Promise<void> {
   } else {
     applyPr(await rpc.call<Pr>("pr.refresh", { id, force }));
   }
+}
+
+/** The human's click on Check again: reads card `id` now and, when it is set to merge when its
+ * checks complete and every check has passed, merges it without looking once more. */
+export async function checkPrAgain(id: number): Promise<void> {
+  if (prsSupported.peek()) applyPr(await rpc.call<Pr>("pr.refresh", { id, force: true, again: true }));
 }
 
 export type { Seen } from "./prs_merge_queue.ts";

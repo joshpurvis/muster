@@ -510,6 +510,9 @@ base once every check has passed, also with the window closed or after Muster re
 Muster's own, so it works in any repository, also where GitHub's auto-merge is off.
 **Cancel auto-merge** takes the button's place. Esc on the card and **Cancel** in Needs you do the
 same. Nothing merges in the first five seconds, so a click by mistake can be taken back.
+When every check has passed, Muster looks once more after 30 seconds and only then merges: GitHub may
+list a job that needs another one only after that one has passed. If one more check shows up, Muster
+waits for it. **Check again** is your own look: if every check has passed, it merges at once.
 Like Merge, the button ignores Enter and Space (Ctrl+Enter works), and clicks that land right after
 the card changed. Snooze, Discuss, Reject and Ask for changes come back once it is cancelled.
 

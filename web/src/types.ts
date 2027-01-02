@@ -958,8 +958,9 @@ export interface Pr extends CardRewrite, CardExtra {
   merge?: { at: number; sha: string; post?: number; base?: string; sent_at?: number; done_at?: number; commit?: string;
     /** Muster started it once the checks passed: when the human clicked "Merge when checks complete". */
     armed_at?: number };
-  /** "Merge when checks complete": merge that commit once its checks pass (only a waiting card). */
-  merge_when_ready?: { at: number; sha: string; post: number; base: string };
+  /** "Merge when checks complete": merge that commit once its checks pass (only a waiting card).
+   * `passed`: they all had at the last read; Muster reads once more before it merges. */
+  merge_when_ready?: { at: number; sha: string; post: number; base: string; passed?: { at: number; total: number } };
   /** Why that stopped before it merged; the card waits for the human again. */
   auto_merge_stopped?: { at: number; armed_at: number; reason: string };
   changes?: { at: number; words: string };

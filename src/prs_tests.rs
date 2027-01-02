@@ -687,7 +687,7 @@ async fn click(hub: &Arc<Hub>, gh: &FakeGh, id: i64, sha: &str) -> anyhow::Resul
 
 /// `pr.refresh` of every card, waiting for its reads (they go on after it answers).
 async fn refresh_all(hub: &Arc<Hub>, gh: &FakeGh) {
-    refresh(hub, gh.gh.clone(), None, false).await.unwrap();
+    refresh(hub, gh.gh.clone(), None, Refresh::Routine).await.unwrap();
     let key = Arc::as_ptr(hub) as usize;
     for _ in 0..500 {
         if !reading().lock().unwrap().iter().any(|(k, _)| *k == key) { return }
@@ -698,7 +698,8 @@ async fn refresh_all(hub: &Arc<Hub>, gh: &FakeGh) {
 
 /// What the window shows before a click: a first read of card `id`.
 async fn first_read(hub: &Arc<Hub>, gh: &FakeGh, id: i64) {
-    refresh(hub, gh.gh.clone(), Some(id), true).await.unwrap();
+    let v = refresh(hub, gh.gh.clone(), Some(id), Refresh::CheckAgain).await.unwrap();
+    assert!(v.get("read_error").is_none(), "{}", v["read_error"]);
 }
 
 fn notes(hub: &Hub, id: i64, kind: NoteKind) -> Vec<Note> {
@@ -805,10 +806,10 @@ async fn a_failing_check_new_commits_or_a_conflict_refuse_without_a_write() {
         if reason.contains("checks failed") {
             gh.set("view.json", CHECKS_PASSED);
             // Check again within 3 s of the last read doesn't read again.
-            refresh(&hub, gh.gh.clone(), Some(1), true).await.unwrap();
+            refresh(&hub, gh.gh.clone(), Some(1), Refresh::CheckAgain).await.unwrap();
             assert!(hub.store().pr(1).unwrap().unwrap().refused.is_some());
             age(&hub, 1);
-            refresh(&hub, gh.gh.clone(), Some(1), true).await.unwrap();
+            refresh(&hub, gh.gh.clone(), Some(1), Refresh::CheckAgain).await.unwrap();
             let pr = hub.store().pr(1).unwrap().unwrap();
             assert!(pr.refused.is_none() && pr.verdict.unwrap().ok);
         }
@@ -908,7 +909,7 @@ async fn a_merge_whose_result_couldnt_be_read_is_found_by_the_next_read() {
     // GitHub answers again: merged by this card's click.
     std::fs::remove_file(gh.dir.join("view.err")).unwrap();
     age(&hub, 1);
-    let v = refresh(&hub, gh.gh.clone(), Some(1), true).await.unwrap();
+    let v = refresh(&hub, gh.gh.clone(), Some(1), Refresh::CheckAgain).await.unwrap();
     assert_eq!(v["status"], "merged", "{v}");
     assert_eq!(v["merge"]["commit"], MERGE_COMMIT);
     assert!(v.get("refused").is_none(), "{v}");
@@ -928,7 +929,7 @@ async fn a_refused_click_never_takes_credit_for_a_merge_done_elsewhere() {
     // Then merged on GitHub's website: closed, not "merged by your click", and no Merged note.
     gh.set("view.json", &merged_view());
     age(&hub, 1);
-    let v = refresh(&hub, gh.gh.clone(), Some(1), true).await.unwrap();
+    let v = refresh(&hub, gh.gh.clone(), Some(1), Refresh::CheckAgain).await.unwrap();
     assert_eq!((v["status"].as_str(), v["closed"]["reason"].as_str()), (Some("closed"), Some("merged on GitHub, not from this card")));
     assert!(notes(&hub, 1, NoteKind::Merged).is_empty());
     assert!(gh.merges().is_empty());
@@ -1120,7 +1121,7 @@ async fn a_write_github_refused_never_takes_credit_for_a_later_merge() {
     assert_eq!(click(&hub, &gh, 1, HEAD).await.unwrap()["refused"]["reason"], "GitHub refused the merge");
     gh.set("view.json", &merged_view());
     age(&hub, 1);
-    let v = refresh(&hub, gh.gh.clone(), Some(1), true).await.unwrap();
+    let v = refresh(&hub, gh.gh.clone(), Some(1), Refresh::CheckAgain).await.unwrap();
     assert_eq!(v["status"], "closed", "{v}");
     assert!(notes(&hub, 1, NoteKind::Merged).is_empty());
 }
@@ -1141,7 +1142,7 @@ async fn a_stale_notice_never_goes_on_to_the_lead_of_an_ended_poster() {
     // Session 4 (started by 2) posts; this fixture's sessions don't run, so its words would go to 2.
     post(&hub, 4, good()).unwrap();
     let gh = FakeGh::new(&view_with(|v| v["headRefOid"] = json!(OTHER)));
-    refresh(&hub, gh.gh.clone(), Some(1), true).await.unwrap();
+    refresh(&hub, gh.gh.clone(), Some(1), Refresh::CheckAgain).await.unwrap();
     let n = notes(&hub, 1, NoteKind::Stale);
     assert_eq!(n[0].delivery.status, DeliveryStatus::Undelivered, "{:?}", n[0].delivery);
     // Its recipient and provenance were fixed when it was written.
@@ -1264,7 +1265,7 @@ async fn new_commits_make_the_card_stale_and_the_poster_is_told_once() {
     assert!(merge(&hub, gh.gh.clone(), 1, HEAD, "trunk", 1).unwrap_err().to_string().contains("new commits"));
     // The head goes back (a force-push undone): waiting again, no second message.
     gh.set("view.json", CHECKS_PASSED);
-    refresh(&hub, gh.gh.clone(), Some(1), true).await.unwrap();
+    refresh(&hub, gh.gh.clone(), Some(1), Refresh::CheckAgain).await.unwrap();
     assert_eq!(hub.store().pr(1).unwrap().unwrap().status, Status::Waiting);
     assert_eq!(notes(&hub, 1, NoteKind::Stale).len(), 1);
     // Without force, a fresh read isn't repeated.
@@ -1284,7 +1285,7 @@ async fn a_read_of_an_earlier_post_or_a_closed_pr_is_handled() {
     let pr = hub.store().pr(1).unwrap().unwrap();
     assert!(pr.github.is_none() && pr.status == Status::Waiting, "{pr:?}");
     // Merged on GitHub by something else (no click on this card): closed, not merged.
-    let v = refresh(&hub, gh.gh.clone(), Some(1), true).await.unwrap();
+    let v = refresh(&hub, gh.gh.clone(), Some(1), Refresh::CheckAgain).await.unwrap();
     assert_eq!(v["status"], "closed", "{v}");
     assert_eq!(v["closed"]["reason"], "merged on GitHub, not from this card");
     // A failed read is kept beside the last good one.
@@ -1292,7 +1293,7 @@ async fn a_read_of_an_earlier_post_or_a_closed_pr_is_handled() {
     post(&hub, 3, good()).unwrap();
     let gh = FakeGh::new(CHECKS_PASSED);
     gh.set("view.err", NOT_FOUND);
-    let v = refresh(&hub, gh.gh.clone(), Some(1), true).await.unwrap();
+    let v = refresh(&hub, gh.gh.clone(), Some(1), Refresh::CheckAgain).await.unwrap();
     assert!(v["read_error"]["text"].as_str().unwrap().contains("Could not resolve to a PullRequest"), "{v}");
     assert_eq!(v["status"], "waiting");
 }
@@ -1897,7 +1898,7 @@ async fn a_click_or_a_read_that_ends_a_pull_request_keeps_it_off_the_card_about_
     ask_changes(&hub, 1, 1, "Keep the old heading.").await.unwrap();
     assert!(swept(&hub, "acme/notes-app", 15068).await.is_some());
     gh.set("view.json", &view_with(|v| v["state"] = json!("CLOSED")));
-    refresh(&hub, gh.gh.clone(), Some(1), true).await.unwrap();
+    refresh(&hub, gh.gh.clone(), Some(1), Refresh::CheckAgain).await.unwrap();
     assert_eq!(hub.store().pr(1).unwrap().unwrap().status, Status::Closed);
     assert_eq!(open_title(&hub), None);
 }
@@ -1961,7 +1962,10 @@ async fn armed() -> (Arc<Hub>, FakeGh) {
 /// As if the click, and the last read of GitHub, were `ms` longer ago.
 fn earlier(hub: &Hub, ms: i64) {
     hub.store().update_pr(1, |p| {
-        if let Some(a) = p.merge_when_ready.as_mut() { a.at -= ms; }
+        if let Some(a) = p.merge_when_ready.as_mut() {
+            a.at -= ms;
+            if let Some(first) = a.passed.as_mut() { first.at -= ms; }
+        }
         if let Some(r) = p.github.as_mut() { r.at -= ms; }
         if let Some(e) = p.read_error.as_mut() { e.at -= ms; }
         Ok(())
@@ -1981,6 +1985,15 @@ async fn watched(hub: &Arc<Hub>, gh: &FakeGh, done: impl Fn(&Pr) -> bool) -> Pr 
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     panic!("the watcher never got there: {:?}", card(hub));
+}
+
+/// Run the watcher until it has read card 1 with every check passed, and again `CONFIRM_MS` later,
+/// until the card is `done`.
+async fn watched_twice(hub: &Arc<Hub>, gh: &FakeGh, done: impl Fn(&Pr) -> bool) -> Pr {
+    let p = watched(hub, gh, |p| p.merge_when_ready.as_ref().is_none_or(|a| a.passed.is_some())).await;
+    assert!(p.status == Status::Waiting && p.merge_when_ready.is_some() && gh.merges().is_empty(), "one read is not enough: {p:?}");
+    earlier(hub, auto_merge::CONFIRM_MS);
+    watched(hub, gh, done).await
 }
 
 #[tokio::test]
@@ -2056,7 +2069,10 @@ async fn the_watcher_merges_the_reviewed_commit_once_its_checks_pass() {
     gh.set("view.json", CHECKS_PASSED);
     earlier(&hub, 60_000);
     let clicked = card(&hub).merge_when_ready.unwrap().at;
-    let p = watched(&hub, &gh, |p| p.status == Status::Merged).await;
+    let p = watched_twice(&hub, &gh, |p| p.status == Status::Merged).await;
+    let clicked = clicked - auto_merge::CONFIRM_MS;
+    assert_eq!(gh.calls().iter().filter(|c| c.starts_with("pr view")).count(), reads + 3 + 2,
+        "one while it ran, two that passed, and the two of every merge: {:?}", gh.calls());
     assert!(p.merge_when_ready.is_none() && p.auto_merge_stopped.is_none() && p.refused.is_none());
     let m = p.merge.unwrap();
     assert_eq!((m.armed_at, m.sha.as_str(), m.base.as_str(), m.post, m.commit.as_deref()),
@@ -2105,9 +2121,9 @@ async fn a_click_can_be_taken_back_for_five_seconds_even_when_the_checks_just_pa
     let wait = auto_merge::next_read(&p, p.merge_when_ready.as_ref().unwrap(), now_ms());
     assert!((1..=auto_merge::GRACE_MS).contains(&wait), "read again as it ends: {wait}");
     assert!(gh.merges().is_empty());
-    // After it, the watcher's next read merges.
+    // After it, the second read that finds them passed merges.
     earlier(&hub, auto_merge::GRACE_MS);
-    assert_eq!(watched(&hub, &gh, |p| p.status == Status::Merged).await.status, Status::Merged);
+    watched_twice(&hub, &gh, |p| p.status == Status::Merged).await;
 
     // Check again is the human's own click: it needn't wait. One from before the click must.
     let (hub, gh) = armed().await;
@@ -2118,13 +2134,65 @@ async fn a_click_can_be_taken_back_for_five_seconds_even_when_the_checks_just_pa
     assert_eq!(card(&hub).status, Status::Waiting);
     gh.set("view.json", CHECKS_PASSED);
     hub.store().update_pr(1, |p| { p.github.as_mut().unwrap().at -= 120_000; Ok(()) }).unwrap();
-    let v = refresh(&hub, gh.gh.clone(), Some(1), true).await.unwrap();
+    let v = refresh(&hub, gh.gh.clone(), Some(1), Refresh::CheckAgain).await.unwrap();
     assert!(v["merge"]["armed_at"].is_i64() && v.get("merge_when_ready").is_none(), "{v}");
     for _ in 0..500 {
         if card(&hub).status == Status::Merged { return }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     panic!("never merged: {:?}", card(&hub));
+}
+
+/// A workflow whose `deploy` job needs the others: GitHub lists it only once they have passed.
+#[tokio::test]
+async fn a_job_github_lists_late_never_lets_it_merge_early() {
+    let (hub, gh) = armed().await;
+    let passed = |hub: &Hub| card(hub).merge_when_ready.unwrap().passed.map(|first| first.total);
+    gh.set("view.json", CHECKS_PASSED);
+    earlier(&hub, 60_000);
+    watched(&hub, &gh, |p| p.merge_when_ready.as_ref().unwrap().passed.is_some()).await;
+    assert_eq!(passed(&hub), Some(3));
+    // Read again too soon, by a window's timer, or as it opens the card: neither is the second read.
+    for why in [Refresh::Routine, Refresh::Forced] {
+        hub.store().update_pr(1, |p| { p.github.as_mut().unwrap().at -= 61_000; Ok(()) }).unwrap();
+        refresh(&hub, gh.gh.clone(), Some(1), why).await.unwrap();
+        assert_eq!((card(&hub).status, passed(&hub)), (Status::Waiting, Some(3)), "{why:?}");
+    }
+    // The second read finds the late job running: it waits for that one, and starts over.
+    gh.set("view.json", &running_view());
+    earlier(&hub, auto_merge::CONFIRM_MS);
+    watched(&hub, &gh, |p| p.merge_when_ready.as_ref().unwrap().passed.is_none()).await;
+    gh.set("view.json", CHECKS_PASSED);
+    earlier(&hub, 60_000);
+    watched(&hub, &gh, |p| p.merge_when_ready.as_ref().unwrap().passed.is_some()).await;
+    // Or finds it passed already: one more check than before, so others may still come.
+    gh.set("view.json", &view_with(|v| v["statusCheckRollup"].as_array_mut().unwrap()
+        .push(json!({"__typename": "CheckRun", "name": "deploy", "workflowName": "CI", "status": "COMPLETED", "conclusion": "SUCCESS"}))));
+    earlier(&hub, auto_merge::CONFIRM_MS);
+    watched(&hub, &gh, |p| p.merge_when_ready.as_ref().unwrap().passed.as_ref().is_some_and(|first| first.total == 4)).await;
+    assert!(gh.merges().is_empty());
+    // The same four again: merged.
+    earlier(&hub, auto_merge::CONFIRM_MS);
+    watched(&hub, &gh, |p| p.status == Status::Merged).await;
+    assert_eq!(gh.merges().len(), 1);
+
+    // A check that fails in between stops it.
+    let (hub, gh) = armed().await;
+    gh.set("view.json", CHECKS_PASSED);
+    earlier(&hub, 60_000);
+    watched(&hub, &gh, |p| p.merge_when_ready.as_ref().unwrap().passed.is_some()).await;
+    gh.set("view.json", &running_view().replacen("\"SUCCESS\"", "\"FAILURE\"", 1));
+    earlier(&hub, auto_merge::CONFIRM_MS);
+    let p = watched(&hub, &gh, |p| p.merge_when_ready.is_none()).await;
+    assert!(p.auto_merge_stopped.unwrap().reason.contains("checks failed") && gh.merges().is_empty());
+
+    // The human's own Check again between the two reads merges right away, however fresh the first.
+    let (hub, gh) = armed().await;
+    gh.set("view.json", CHECKS_PASSED);
+    earlier(&hub, 60_000);
+    watched(&hub, &gh, |p| p.merge_when_ready.as_ref().unwrap().passed.is_some()).await;
+    let v = refresh(&hub, gh.gh.clone(), Some(1), Refresh::CheckAgain).await.unwrap();
+    assert!(v["status"] != "waiting" && v["merge"]["armed_at"].is_i64(), "{v}");
 }
 
 #[tokio::test]
@@ -2179,7 +2247,7 @@ async fn checks_that_never_finish_stop_it_after_24_hours() {
     let (hub, gh) = armed().await;
     gh.set("view.json", CHECKS_PASSED);
     earlier(&hub, DAY);
-    watched(&hub, &gh, |p| p.status == Status::Merged).await;
+    watched_twice(&hub, &gh, |p| p.status == Status::Merged).await;
 }
 
 #[tokio::test]
@@ -2192,6 +2260,15 @@ async fn a_failed_read_keeps_waiting() {
     std::fs::remove_file(gh.dir.join("view.err")).unwrap();
     gh.set("view.json", CHECKS_PASSED);
     earlier(&hub, 120_000);
+    // One that fails between the two that pass doesn't start them over.
+    let p = watched(&hub, &gh, |p| p.merge_when_ready.as_ref().unwrap().passed.is_some()).await;
+    assert!(p.read_error.is_none());
+    gh.set("view.err", "error connecting to api.github.com");
+    earlier(&hub, auto_merge::CONFIRM_MS);
+    let p = watched(&hub, &gh, |p| p.read_error.is_some()).await;
+    assert!(p.merge_when_ready.unwrap().passed.is_some() && gh.merges().is_empty());
+    std::fs::remove_file(gh.dir.join("view.err")).unwrap();
+    earlier(&hub, 120_000);
     let p = watched(&hub, &gh, |p| p.status == Status::Merged).await;
     assert!(p.read_error.is_none());
 }
@@ -2201,15 +2278,31 @@ async fn reads_slow_down_as_checks_take_longer_or_github_fails() {
     const MIN: i64 = 60_000;
     let (hub, _gh) = armed().await;
     let p = card(&hub);
-    // Clicked `clicked` ago, GitHub last answered `ok` ago and last failed `no` ago.
-    let wait = |clicked: i64, ok: i64, no: Option<i64>| {
+    // Clicked `clicked` ago, GitHub last answered `ok` ago and last failed `no` ago; it first found
+    // every check passed `passed` ago.
+    let waits = |clicked: i64, ok: i64, no: Option<i64>, passed: Option<i64>| {
         let now = 1_000 * MIN * 60;
         let mut p = p.clone();
-        p.merge_when_ready.as_mut().unwrap().at = now - clicked;
+        let arm = p.merge_when_ready.as_mut().unwrap();
+        arm.at = now - clicked;
+        arm.passed = passed.map(|first| ChecksPassed { at: now - first, total: 3 });
         p.github.as_mut().unwrap().at = now - ok;
         p.read_error = no.map(|no| ReadError { at: now - no, text: "e".into() });
         auto_merge::next_read(&p, p.merge_when_ready.as_ref().unwrap(), now)
     };
+    let wait = |clicked: i64, ok: i64, no: Option<i64>| waits(clicked, ok, no, None);
+    for (clicked, ok, no, passed, want) in [
+        // Every check had passed: the second read 30 seconds after the first, also hours later,
+        // whoever has read it in between; further apart while reads fail.
+        (10 * MIN, 1_000, None, 1_000, 29_000), (20 * 60 * MIN, 1_000, None, 1_000, 29_000), (10 * MIN, 5_000, None, 20_000, 10_000),
+        (10 * MIN, 40_000, None, 40_000, 0), (1_000, 500, None, 500, 4_000), (6_000, 5_500, None, 5_500, 24_500),
+        (20 * 60 * MIN, 31_000, Some(1_000), 31_000, 29_000), (20 * 60 * MIN, 3 * MIN, Some(0), 3 * MIN, 3 * MIN),
+        // Dated ahead of the clock, which was set back: read now, and it starts over.
+        (-60 * MIN, -MIN, None, -MIN, 0),
+    ] {
+        assert_eq!(waits(clicked, ok, no, Some(passed)), want, "clicked {clicked}, read {ok}, failed {no:?}, passed {passed}");
+    }
+
     for (clicked, ok, no, want) in [
         // The grace period, whenever it was last read; then at once.
         (0, 100_000, None, 5_000), (4_000, 0, None, 1_000), (5_000, 3_000, None, 0), (6_000, 7_000, None, 0),
@@ -2281,7 +2374,7 @@ async fn a_merge_github_refuses_comes_back_like_one_from_a_click() {
     gh.set("merge.exit", "1");
     gh.set("merge.err", "X Pull request acme/notes-app#15068 is not mergeable: the base branch policy prohibits the merge.");
     earlier(&hub, 60_000);
-    let p = watched(&hub, &gh, |p| p.refused.is_some()).await;
+    let p = watched_twice(&hub, &gh, |p| p.refused.is_some()).await;
     assert_eq!((p.status, p.refused.unwrap().reason.as_str()), (Status::Waiting, "GitHub refused the merge"));
     assert!(p.merge_when_ready.is_none() && p.auto_merge_stopped.is_none());
     let n = notes(&hub, 1, NoteKind::Refused);
@@ -2308,7 +2401,7 @@ async fn a_restart_keeps_waiting_for_the_checks() {
     assert_eq!(card(&hub).merge_when_ready, Some(clicked));
     assert!(unfinished(&hub).is_empty(), "the watcher has it, not `resume`");
     earlier(&hub, 60_000);
-    let p = watched(&hub, &gh, |p| p.status == Status::Merged).await;
+    let p = watched_twice(&hub, &gh, |p| p.status == Status::Merged).await;
     assert!(p.merge.unwrap().armed_at.is_some());
     let _ = std::fs::remove_dir_all(&dir);
 
@@ -2332,7 +2425,9 @@ async fn a_restart_keeps_waiting_for_the_checks() {
             assert!(p.refused.as_ref().is_some_and(|f| f.unknown) && p.merge_when_ready.is_none(), "{p:?}");
             assert!(notes(&hub, 1, NoteKind::Refused)[0].text.contains("Merge when checks complete"));
         } else if view == CHECKS_PASSED {
-            watched(&hub, &gh, |p| p.status == Status::Merged).await;
+            // What it read at the start is the first of the two.
+            assert!(p.merge_when_ready.as_ref().is_some_and(|a| a.passed.is_some()) && p.merge.is_none(), "{p:?}");
+            watched_twice(&hub, &gh, |p| p.status == Status::Merged).await;
             assert_eq!(gh.merges().len(), 1);
         } else if view == fails {
             assert!(p.auto_merge_stopped.is_some_and(|s| s.reason == "1 of 3 checks failed") && p.refused.is_none());

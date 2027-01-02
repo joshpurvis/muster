@@ -72,12 +72,14 @@ export function canArmMerge(p: Pr): boolean {
   return cardState(p) === "running";
 }
 
-/** How far a card's checks are: "1 of 2 checks passed · 1 running". */
+/** How far a card's checks are: "1 of 2 checks passed · 1 running", or "2 of 2 checks passed ·
+ * looking once more" before Muster merges it. */
 export function checksText(p: Pr): string {
   if (p.read_error) return "Couldn't read GitHub, trying again";
   const c = p.github?.checks;
   if (!c?.total) return "Reading GitHub…";
-  return `${c.passed} of ${c.total} ${c.total === 1 ? "check" : "checks"} passed${c.running ? ` · ${c.running} running` : ""}`;
+  return `${c.passed} of ${c.total} ${c.total === 1 ? "check" : "checks"} passed${
+    c.running ? ` · ${c.running} running` : p.merge_when_ready?.passed ? " · looking once more" : ""}`;
 }
 
 export const shortSha = (sha: string | undefined) => (sha ?? "").slice(0, 7);

@@ -354,9 +354,9 @@ async fn dispatch_inner(hub: &Arc<Hub>, who: &Principal, method: &str, params: V
         "pr.refresh" => {
             require_local(who, method)?;
             #[derive(Deserialize)] #[serde(deny_unknown_fields)]
-            struct P { #[serde(default)] id: Option<i64>, #[serde(default)] force: bool }
+            struct P { #[serde(default)] id: Option<i64>, #[serde(default)] force: bool, #[serde(default)] again: bool }
             let p: P = parse(params)?;
-            Ok(crate::prs::refresh(hub, crate::prs::gh(hub), p.id, p.force).await?)
+            Ok(crate::prs::refresh(hub, crate::prs::gh(hub), p.id, refresh_why(p.force, p.again, via)).await?)
         }
         // Merging, asking for changes and setting aside: only a click in Muster's window
         // (`pr_from_window`), never the CLI, `/api/rpc` or a script, so no agent can merge.
@@ -1886,13 +1886,25 @@ fn widening(method: &str) -> bool {
     )
 }
 
+/// `pr.refresh`: only a click on Check again in the window is the human's own.
+fn refresh_why(force: bool, again: bool, via: Via) -> crate::prs::Refresh {
+    use crate::prs::Refresh;
+    match via {
+        Via::Window if again => Refresh::CheckAgain,
+        _ if force || again => Refresh::Forced,
+        _ => Refresh::Routine,
+    }
+}
+
 /// The WebSocket calls the router checks the window for before they run (`from_window`): those
 /// that open external links, make or widen unattended work (`widening`), and settings only a click there changes
 /// as asked: idle agent resets (`prefs.set {auto_reset}`) and automated messages to Antigravity
 /// (`prefs.set {antigravity_messaging}`, what the ⋯ menu sends, and `antigravity_messaging.set`).
+/// Check again (`pr.refresh {again}`) too: only the human's own merges on one read (src/prs/auto_merge.rs).
 fn by_window(method: &str, params: &Value) -> bool {
     widening(method)
         || matches!(method, "antigravity_messaging.set" | "card_writer.set" | "link.open" | "card.complete")
+        || (method == "pr.refresh" && params["again"] == true)
         || (method == "prefs.set" && ["auto_reset", "antigravity_messaging"].iter().any(|k| params.get(*k).is_some()))
 }
 
@@ -4773,6 +4785,16 @@ mod tests {
         let set = json!({"id": 1, "sha": head, "base": "main", "post": 1});
         let cancel = json!({"id": 1, "post": 1});
         let armed = || hub.store().pr(1).unwrap().unwrap().merge_when_ready.is_some();
+        // Check again is looked at the same way: only the human's own merges on one read.
+        // Opening a card reads it at once too (`force`), which is not that click.
+        assert!(by_window("pr.refresh", &json!({"id": 1, "force": true, "again": true})));
+        assert!(!by_window("pr.refresh", &json!({"id": 1})) && !by_window("pr.refresh", &json!({"id": 1, "force": true})));
+        use crate::prs::Refresh;
+        for (force, again, via, why) in [(true, true, Via::Window, Refresh::CheckAgain), (true, true, Via::Outside, Refresh::Forced),
+            (true, false, Via::Window, Refresh::Forced), (false, true, Via::Outside, Refresh::Forced), (false, false, Via::Window, Refresh::Routine)]
+        {
+            assert_eq!(refresh_why(force, again, via), why, "force {force}, again {again}, {via:?}");
+        }
         for (method, params) in [("pr.merge_when_ready", &set), ("pr.cancel_merge_when_ready", &cancel)] {
             let before = armed();
             let mut as_session = params.clone();

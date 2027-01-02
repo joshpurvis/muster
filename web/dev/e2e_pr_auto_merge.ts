@@ -189,12 +189,35 @@ try {
   await arm("Posted again");
   await count(total - 1);
   await dismiss();
-  await rpc("mock.pr_checks", { id: card.id, checks: [2, 2, 0, 0] });
+  // Its checks pass: Muster looks once more before it merges, and a job GitHub lists only now
+  // starts that over. Cancel stays where it is, also in a narrow dock.
+  const rowSays = (words: string) => b.wait(`document.querySelector('${ROW}')?.textContent.includes(${JSON.stringify(words)})`);
+  for (const width of [940, 1440]) {
+    await b.size(width, width === 940 ? 800 : 900);
+    await settle();
+    const still = await b.rect(CANCEL);
+    await rpc("mock.pr_checks", { id: card.id, checks: [2, 2, 0, 0] });
+    await rowSays("2 of 2 checks passed · looking once more");
+    await b.wait("document.querySelector('.a-dock .pm-when').textContent.includes('Every check has passed. Muster looks again in 30 seconds, then merges')");
+    same(still, await b.rect(CANCEL), `${width} wide: Cancel moved when the checks passed`);
+    expect(!await clipped(".a-dock") && !await clipped(ROW), `${width} wide, checks passed, clips: ${await clipped(".a-dock")} ${await clipped(ROW)}`);
+    await shot(`6-looking-again-${width}`);
+    await rpc("mock.pr_checks", { id: card.id, checks: [3, 2, 0, 1] });
+    await rowSays("2 of 3 checks passed · 1 running");
+  }
+  await rpc("mock.pr_checks", { id: card.id, checks: [3, 3, 0, 0] });
+  await rowSays("3 of 3 checks passed · looking once more");
+  // Opening the card reads GitHub at once too, but is no Check again: it still waits.
+  await b.eval(`document.querySelector('${ROW}').scrollIntoView()`);
+  await b.click(`${ROW} .a-start:not(.a-cancel)`);
+  await settle();
+  expect(await b.eval(has(CANCEL)), "Opening the card must not merge it before the second look");
+  await b.eval("[...document.querySelectorAll('.a-dock .pb-dock-h button')].find(x => x.textContent === 'Check again').click()");
   await toast("Merged northwind/docs #77 after checks passed");
   await b.wait("document.querySelector('.a-dock')?.textContent.trim() === 'Merged after its checks passed'");
   await gone(ROW);
   await count(total - 1);
-  await shot("6-merged");
+  await shot("7-merged");
 
   // Only a click in the window: another connection is refused, as for Merge.
   const other = prs.find((p: any) => p.number === 58);
@@ -216,7 +239,17 @@ try {
     peer.close();
   }
   expect(refusals.every((r) => r.startsWith("only a click in Muster's window")), "Another connection: " + refusals.join(" | "));
-  console.log("Passed: new commits, a new post, the merge after its checks passed, and no other way in.");
+
+  // Left alone, the second look that finds the same checks passed merges it.
+  await dismiss();
+  await b.eval(`[...document.querySelectorAll('.a-card')].find(c => c.textContent.includes(${JSON.stringify(other.github.title)})).querySelector('.a-start:last-of-type').click()`);
+  await b.wait(`document.querySelector('${MERGE}')?.textContent === 'Merge when checks complete'`);
+  await arm("Another card");
+  await rpc("mock.pr_checks", { id: other.id, checks: [2, 2, 0, 0] });
+  await rowSays("2 of 2 checks passed · looking once more");
+  await rpc("mock.pr_checks", { id: other.id, checks: [2, 2, 0, 0] });
+  await toast(`Merged ${other.repo} #58 after checks passed`);
+  console.log("Passed: new commits, a new post, the second look, a late job, Check again, and no other way in.");
   const bad = b.console.filter((l) => /^(error|exception)/.test(l));
   expect(!bad.length, "The page logged: " + bad.join("\n"));
 } catch (e) {

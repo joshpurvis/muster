@@ -446,7 +446,13 @@ function CardBody({ c }: { c: Item }) {
             </div>
           )
           : !open
-          ? <span>{d.status.replaceAll("_", " ")} {d.rejected?.reason}</span>
+          ? (
+            <span>
+              {p?.status === "merged" && p.merge?.armed_at != null
+                ? "Merged after its checks passed"
+                : d.status.replaceAll("_", " ")} {d.rejected?.reason}
+            </span>
+          )
           : p
           ? (
             <Dock

@@ -4,6 +4,8 @@
 // Merging, asking for changes and Not now go through `pr.merge`, `pr.ask_changes` and `pr.later`,
 // which the daemon accepts only from a click in this window; `pr.merge` is sent only once that
 // card's 5 second countdown has run out (prs_merges.ts: each card's own, in the background).
+// While a check still runs, `pr.merge_when_ready` hands the merge to Muster itself, which waits for
+// the checks; `pr.cancel_merge_when_ready` takes it back.
 //
 // A card posted (or posted again) after this window's first list is new until the tab shows it:
 // `arrivedPrs`. The tab moves to it or says so in its bar (PrsView.tsx); elsewhere a toast says so
@@ -125,6 +127,23 @@ export type { Seen } from "./prs_merge_queue.ts";
 export async function mergePr(seen: Seen): Promise<Pr> {
   if (!rpc.isOpen) throw new Error("Muster's window isn't connected right now, so nothing was sent");
   const done = await rpc.call<Pr>("pr.merge", { ...seen });
+  applyPr(done);
+  return done;
+}
+
+/** Have Muster merge what the human saw (`seen`) once its checks pass, also with this window closed.
+ * Not sent from a window that isn't connected, as `mergePr`. */
+export async function armMergeWhenReady(seen: Seen): Promise<Pr> {
+  if (!rpc.isOpen) throw new Error("Muster's window isn't connected right now, so nothing was sent");
+  const done = await rpc.call<Pr>("pr.merge_when_ready", { ...seen });
+  applyPr(done);
+  return done;
+}
+
+/** Take that back (refused once the merge has started). */
+export async function cancelMergeWhenReady(p: Pr): Promise<Pr> {
+  if (!rpc.isOpen) throw new Error("Muster's window isn't connected right now, so it isn't cancelled");
+  const done = await rpc.call<Pr>("pr.cancel_merge_when_ready", { id: p.id, post: p.post });
   applyPr(done);
   return done;
 }

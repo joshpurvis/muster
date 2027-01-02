@@ -1997,6 +1997,10 @@ async function handle(method: string, p: any, ws?: WebSocket): Promise<unknown> 
   if (method === "blocked.dismiss" && (!ws || !holding.has(ws) || Object.hasOwn(p, "from_session"))) {
     throw new Error("only a click in Muster's window dismisses blocked work");
   }
+  if (/^pr\.(merge|merge_when_ready|cancel_merge_when_ready|ask_changes|later)$/.test(method) &&
+    (!ws || !holding.has(ws) || Object.hasOwn(p, "from_session"))) {
+    throw new Error("only a click in Muster's window merges a pull request, asks for changes or sets one aside: open the PRs to merge tab there");
+  }
   if (method.startsWith("blocked.") || method.startsWith("mock.blocked_")) return blockedLog.handle(method, p);
   if (method === "mock.rail_seed") return seedRail(p.resume_schedule_id);
   if (method === "mock.action_card") return putAction(p);
@@ -2021,9 +2025,10 @@ async function handle(method: string, p: any, ws?: WebSocket): Promise<unknown> 
   if (method === "card.picture") return {src:checkout(p.index>0)};
   if (/^pr\.(snooze|unsnooze|reject)$/.test(method)) {
     const c=prsMock.handle("pr.get",p) as Pr;
+    if (method==="pr.snooze"&&c.merge_when_ready) throw new Error(`${c.repo} #${c.number} is set to merge when its checks complete: cancel that first`);
     c.updated_at=Math.max(c.updated_at+1,now());
     c.snoozed_until=p.snoozed_until;
-    if (method==="pr.reject"){c.status="rejected";c.rejected={reason:p.reason,at:now()}}
+    if (method==="pr.reject"){delete c.merge_when_ready;delete c.auto_merge_stopped;c.status="rejected";c.rejected={reason:p.reason,at:now()}}
     broadcast("pr_upserted",c);
     return c;
   }

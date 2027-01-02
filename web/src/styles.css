@@ -6971,6 +6971,17 @@ fieldset.sch-then > legend {
   .pm-drain i { transition: width 1s linear; }
 }
 .prs-view .qv-btn.pm-cancel { height: 36px; justify-content: center; font-weight: 600; background: var(--bg-2); border-color: var(--text-faint); }
+/* "Cancel auto-merge" lies over the words of the button it replaces, so it is exactly as wide. */
+.prs-view .qv-btn.pm-disarm { display: inline-grid; align-items: center; justify-items: center; padding: 0 16px 0 12px; min-width: 0; }
+.pm-disarm > span { grid-area: 1 / 1; display: inline-flex; align-items: center; gap: 8px; }
+.pm-disarm svg { width: 15px; height: 15px; flex: none; }
+.pm-quick { display: contents; }
+.pm-armed { display: inline-flex; flex-wrap: wrap; gap: 0 8px; align-items: baseline; color: var(--text-muted); }
+.pm-armed b { font-size: 13px; font-weight: 600; color: var(--text); }
+.pm-armed b::before { content: ""; display: inline-block; width: 7px; height: 7px; margin-right: 7px; border-radius: 50%;
+  background: var(--st-working); vertical-align: 1px; }
+.pm-stopped { grid-column: 1 / -1; margin: 0; font-size: 12.5px; line-height: 1.45; }
+.pm-stopped b { font-weight: 600; }
 .pm-ask { display: flex; flex-direction: column; gap: 6px; }
 .pm-ask label { font-size: 12px; color: var(--text-muted); }
 .pm-ask textarea { min-height: 62px; resize: vertical; font: 13.5px/1.45 var(--font-ui); color: var(--text); background: var(--bg-2);

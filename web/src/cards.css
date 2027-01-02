@@ -153,6 +153,12 @@
 .a-card.first .a-start,.a-card.shown .a-start{background:var(--accent-fill);border-color:transparent;color:#fff}
 .a-card:is(.first,.shown) .a-start:hover{background:var(--accent-fill-hover);color:#fff}
 .a-start:focus-visible,.card-panel-view :is(.btn,.qv-btn):focus-visible{outline-offset:2px}
+/* Waits for its checks, not for the human: quieter than the cards above it. */
+.a-merging{margin-top:6px;border-top:1px solid var(--border)}
+.a-card.merging:not(.shown){background:transparent}
+.a-card.merging h4{font-weight:500;color:var(--text-muted)}
+.a-card.merging .f{justify-content:flex-end;gap:5px;margin-top:6px}
+.a-card.merging .a-start,.a-card.merging.shown .a-start{background:none;border-color:var(--border-strong);color:var(--text-muted)}
 .a-ic{width:24px;height:24px;border-radius:6px;display:inline-flex;align-items:center;justify-content:center;color:var(--text-faint)}
 .a-ic:is(:hover,[aria-expanded=true]){background:var(--hover-strong);color:var(--text)}
 .a-page{padding:16px 24px 20px;max-width:760px;margin:0 auto}
@@ -260,13 +266,14 @@
 .card-panel-view .pb-dock{padding:0;position:relative;border:none;background:transparent}
 .card-panel-view .pb-dock-in{display:flex;flex-direction:column;align-items:stretch;gap:6px}
 .card-panel-view .pb-btns{gap:5px;justify-content:start}
-.card-panel-view .pb-btns .btn:first-of-type,.card-panel-view .pb-btns .pm-ask-btn{margin-right:auto}
+.card-panel-view .pb-btns>.btn:first-of-type,.card-panel-view .pb-btns .pm-ask-btn{margin-right:auto}
 .card-panel-view .pb-btns .pm-merge,.card-panel-view .pb-btns .pm-cancel{order:-1;min-width:0;height:30px;font-size:13px}
 .card-panel-view .pb-btns .pm-merge:not(:disabled){background:var(--mk-good-fill);border-color:transparent}
 .card-panel-view .pb-btns .pm-merge:not(:disabled):hover{background:var(--mk-good-fill);filter:brightness(1.1)}
 .card-panel-view .pb-ticks{display:flex;flex-wrap:wrap;gap:3px 12px;font-size:12px}
-.card-panel-view .pb-dock:not(.counting) .pb-dock-h:not(:has(.pm-warn-text)){display:none}
-.card-panel-view .pb-fine:not(:has(.off)){display:none}
+.card-panel-view .pb-dock:not(.counting,.armed) .pb-dock-h:not(:has(.pm-warn-text)){display:none}
+.card-panel-view .pb-fine:not(:has(.off,.pm-when)){display:none}
+.card-panel-view .pb-dock.armed .pb-dock-h .what{display:none}
 .card-panel-view .pb-dock.counting .pb-fine{display:none}
 .card-panel-view .pb-dock.counting .pb-dock-h{min-height:24px}
 .card-panel-view .answer{display:grid;grid-template-columns:1fr auto;gap:6px;align-items:center}

@@ -939,7 +939,7 @@ async fn a_restart_while_merging_asks_github_what_happened() {
     let merging = |hub: &Hub, sent: bool| hub.store().update_pr(1, |p| {
         p.status = Status::Merging;
         p.merge = Some(MergeTry { at: now_ms(), sha: HEAD.into(), post: 1, base: "trunk".into(), sent_at: sent.then(now_ms),
-            done_at: None, commit: None });
+            done_at: None, commit: None, armed_at: None });
         Ok(())
     }).unwrap();
     // The write was sent and GitHub shows it merged: merged, and the poster is told.
@@ -1095,10 +1095,11 @@ async fn a_slow_read_never_overwrites_a_newer_one() {
     let old = read(CHECKS_PASSED);
     let mut newer = read(&view_with(|v| v["headRefOid"] = json!(OTHER)));
     newer.at = 10;
-    apply_read(&hub, 1, 1, Ok(newer)).await.unwrap();
+    let gh = FakeGh::new(CHECKS_PASSED);
+    apply_read(&hub, &gh.gh, 1, 1, Ok(newer), false).await.unwrap();
     assert_eq!(hub.store().pr(1).unwrap().unwrap().status, Status::Stale);
     // Started earlier (at 1), arrives later: dropped.
-    apply_read(&hub, 1, 1, Ok(old)).await.unwrap();
+    apply_read(&hub, &gh.gh, 1, 1, Ok(old), false).await.unwrap();
     assert_eq!(hub.store().pr(1).unwrap().unwrap().status, Status::Stale);
 }
 
@@ -1278,11 +1279,11 @@ async fn a_read_of_an_earlier_post_or_a_closed_pr_is_handled() {
     post(&hub, 3, good()).unwrap();
     // A read that started before the card was posted again is dropped.
     post(&hub, 3, with(|v| v["head_sha"] = json!(OTHER))).unwrap();
-    apply_read(&hub, 1, 1, Ok(read(CHECKS_PASSED))).await.unwrap();
+    let gh = FakeGh::new(&merged_view().replace(HEAD, OTHER));
+    apply_read(&hub, &gh.gh, 1, 1, Ok(read(CHECKS_PASSED)), false).await.unwrap();
     let pr = hub.store().pr(1).unwrap().unwrap();
     assert!(pr.github.is_none() && pr.status == Status::Waiting, "{pr:?}");
     // Merged on GitHub by something else (no click on this card): closed, not merged.
-    let gh = FakeGh::new(&merged_view().replace(HEAD, OTHER));
     let v = refresh(&hub, gh.gh.clone(), Some(1), true).await.unwrap();
     assert_eq!(v["status"], "closed", "{v}");
     assert_eq!(v["closed"]["reason"], "merged on GitHub, not from this card");
@@ -1325,7 +1326,7 @@ async fn nothing_but_a_click_in_the_window_merges_a_card() {
     let hub = fixture();
     post(&hub, 3, good()).unwrap();
     let local = crate::devices::Principal::Local;
-    for method in ["pr.merge", "pr.ask_changes", "pr.later"] {
+    for method in ["pr.merge", "pr.merge_when_ready", "pr.cancel_merge_when_ready", "pr.ask_changes", "pr.later"] {
         let Err(e) = crate::rpc::dispatch(&hub, &local, method, json!({"id": 1, "sha": HEAD})).await else { panic!("{method}") };
         assert_eq!(e.0, MERGE_BY_CLICK, "{method}");
         let Err(e) = crate::rpc::dispatch_via(&hub, &local, method, json!({"id": 1, "sha": HEAD}), crate::rpc::Via::Window).await
@@ -1921,11 +1922,423 @@ async fn a_merge_that_finds_the_pull_request_closed_keeps_it_off_the_card_about_
         post(&hub, 3, good()).unwrap();
         hub.store().update_pr(1, |p| {
             p.status = Status::Merging;
-            p.merge = Some(MergeTry { at: now_ms(), sha: HEAD.into(), post: 1, base: "trunk".into(), sent_at: sent.then(now_ms), done_at: None, commit: None });
+            p.merge = Some(MergeTry { at: now_ms(), sha: HEAD.into(), post: 1, base: "trunk".into(), sent_at: sent.then(now_ms), done_at: None, commit: None,
+                armed_at: None });
             Ok(())
         }).unwrap();
         resume_one(&hub, &FakeGh::new(view).gh, &unfinished(&hub)[0]).await.unwrap();
         assert_eq!(hub.store().pr(1).unwrap().unwrap().status, status);
         assert_eq!(swept(&hub, "acme/notes-app", 15068).await, None, "{status:?}");
+    }
+}
+
+// ----- "Merge when checks complete" (src/prs/auto_merge.rs) -----
+
+/// `open_checks_passed.json` with one more check, still running.
+fn running_view() -> String {
+    view_with(|v| v["statusCheckRollup"].as_array_mut().unwrap()
+        .push(json!({"__typename": "CheckRun", "name": "integration", "workflowName": "CI", "status": "IN_PROGRESS", "conclusion": ""})))
+}
+
+fn card(hub: &Hub) -> Pr {
+    hub.store().pr(1).unwrap().unwrap()
+}
+
+/// Card 1, posted by the named agent builder-2, read with a check running, and set to merge when
+/// its checks complete.
+async fn armed() -> (Arc<Hub>, FakeGh) {
+    let hub = fixture();
+    agent(&hub, "builder-2", SessionKind::Codex, 3);
+    post(&hub, 3, good()).unwrap();
+    let gh = FakeGh::new(&running_view());
+    gh.set("merged.json", &merged_view());
+    first_read(&hub, &gh, 1).await;
+    let v = arm(&hub, 1, HEAD, "trunk", 1).unwrap();
+    assert_eq!((v["status"].as_str(), v["merge_when_ready"]["sha"].as_str()), (Some("waiting"), Some(HEAD)), "{v}");
+    (hub, gh)
+}
+
+/// As if the click, and the last read of GitHub, were `ms` longer ago.
+fn earlier(hub: &Hub, ms: i64) {
+    hub.store().update_pr(1, |p| {
+        if let Some(a) = p.merge_when_ready.as_mut() { a.at -= ms; }
+        if let Some(r) = p.github.as_mut() { r.at -= ms; }
+        if let Some(e) = p.read_error.as_mut() { e.at -= ms; }
+        Ok(())
+    }).unwrap();
+}
+
+/// Run the watcher until card 1 is `done`.
+async fn watched(hub: &Arc<Hub>, gh: &FakeGh, done: impl Fn(&Pr) -> bool) -> Pr {
+    let watcher = tokio::spawn(auto_merge::watch(hub.clone(), gh.gh.clone()));
+    for _ in 0..1000 {
+        let p = card(hub);
+        if done(&p) {
+            watcher.abort();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            return card(hub);
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("the watcher never got there: {:?}", card(hub));
+}
+
+#[tokio::test]
+async fn only_a_card_with_checks_running_is_set_to_merge_when_they_complete() {
+    let hub = fixture();
+    post(&hub, 3, good()).unwrap();
+    let refused = |hub: &Hub, sha: &str, base: &str, post: u32, why: &str| {
+        let e = arm(hub, 1, sha, base, post).unwrap_err().to_string();
+        assert!(e.contains(why), "{e} (wanted {why:?})");
+        assert!(card(hub).merge_when_ready.is_none());
+    };
+    refused(&hub, HEAD, "trunk", 1, "changed since you looked"); // Not read from GitHub yet.
+    let gh = FakeGh::new(&running_view());
+    first_read(&hub, &gh, 1).await;
+    for (sha, base, post) in [(OTHER, "trunk", 1), (HEAD, "main", 1), (HEAD, "", 1), (HEAD, "trunk", 2)] {
+        refused(&hub, sha, base, post, "changed since you looked");
+    }
+    // Every other state of its rules: passed already, or failing one.
+    let fails = |what: Value| view_with(|v| { v["statusCheckRollup"][0] = what.clone(); });
+    for (view, why) in [
+        (CHECKS_PASSED.to_string(), "you can merge it now"),
+        (fails(json!({"__typename": "StatusContext", "context": "lint", "state": "FAILURE"})), "1 of 3 checks failed"),
+        (running_view().replace("\"MERGEABLE\"", "\"CONFLICTING\""), "it conflicts with trunk"),
+        (running_view().replace("\"isDraft\":false", "\"isDraft\":true"), "still a draft"),
+        (running_view().replace(HEAD, OTHER), "new commits"),
+    ] {
+        gh.set("view.json", &view);
+        age(&hub, 1);
+        first_read(&hub, &gh, 1).await;
+        refused(&hub, HEAD, "trunk", 1, why);
+    }
+    gh.set("view.json", &running_view());
+    age(&hub, 1);
+    first_read(&hub, &gh, 1).await;
+    hub.store().update_pr(1, |p| {
+        p.refused = Some(Refusal { at: 1, reason: "r".into(), github_said: None, unknown: false, not_told: false });
+        Ok(())
+    }).unwrap();
+    refused(&hub, HEAD, "trunk", 1, "Check again first");
+
+    // The click brings back a card that was set aside, and clears why the last one stopped.
+    hub.store().update_pr(1, |p| {
+        p.refused = None;
+        p.later = Some(1);
+        p.extra.snoozed_until = Some(now_ms() + 3_600_000);
+        p.auto_merge_stopped = Some(AutoMergeStopped { at: 1, armed_at: 1, reason: "r".into() });
+        Ok(())
+    }).unwrap();
+    let v = arm(&hub, 1, &HEAD.to_uppercase(), "trunk", 1).unwrap();
+    assert_eq!((&v["merge_when_ready"]["base"], &v["merge_when_ready"]["post"]), (&json!("trunk"), &json!(1)));
+    for gone in ["later", "snoozed_until", "auto_merge_stopped"] { assert!(v.get(gone).is_none(), "{gone}: {v}"); }
+    assert!(arm(&hub, 1, HEAD, "trunk", 1).unwrap_err().to_string().contains("cancel that first"));
+
+    // Cancel, for the post the human saw, until the merge has started.
+    assert!(disarm(&hub, 1, 2).unwrap_err().to_string().contains("posted again"));
+    let v = disarm(&hub, 1, 1).unwrap();
+    assert!(v.get("merge_when_ready").is_none() && v.get("auto_merge_stopped").is_none() && v["status"] == "waiting", "{v}");
+    assert!(disarm(&hub, 1, 1).unwrap_err().to_string().contains("isn't set to merge"));
+    hub.store().update_pr(1, |p| { p.status = Status::Merging; Ok(()) }).unwrap();
+    assert!(disarm(&hub, 1, 1).unwrap_err().to_string().contains("too late to cancel"));
+    assert!(gh.merges().is_empty());
+}
+
+#[tokio::test]
+async fn the_watcher_merges_the_reviewed_commit_once_its_checks_pass() {
+    let (hub, gh) = armed().await;
+    earlier(&hub, 60_000);
+    let reads = gh.calls().len();
+    // Still running: read again, kept.
+    watched(&hub, &gh, |p| p.github.as_ref().unwrap().at > now_ms() - 30_000).await;
+    assert_eq!((gh.calls().len(), card(&hub).merge_when_ready.is_some()), (reads + 1, true));
+    // Passed.
+    gh.set("view.json", CHECKS_PASSED);
+    earlier(&hub, 60_000);
+    let clicked = card(&hub).merge_when_ready.unwrap().at;
+    let p = watched(&hub, &gh, |p| p.status == Status::Merged).await;
+    assert!(p.merge_when_ready.is_none() && p.auto_merge_stopped.is_none() && p.refused.is_none());
+    let m = p.merge.unwrap();
+    assert_eq!((m.armed_at, m.sha.as_str(), m.base.as_str(), m.post, m.commit.as_deref()),
+        (Some(clicked), HEAD, "trunk", 1, Some(MERGE_COMMIT)));
+    assert!(m.at > clicked + 60_000, "`at` is when the merge started: {m:?}");
+    // The one write a click makes, after the merge queue question; never `--auto`.
+    assert_eq!(gh.merges(), vec![format!("pr merge 15068 --repo=acme/notes-app --merge --match-head-commit={HEAD}")]);
+    assert!(gh.calls().iter().any(|c| c.starts_with("api graphql")));
+    // The poster is told once, with how it came about, and what comes after the merge.
+    let n = notes(&hub, 1, NoteKind::Merged);
+    assert_eq!((n.len(), hub.store().pr(1).unwrap().unwrap().outbox.len()), (1, 1));
+    for needle in ["Merge result for acme/notes-app #15068: merged.", "clicked \"Merge when checks complete\"",
+        "once every check had passed", HEAD, MERGE_COMMIT, "I pull and rebuild; then reload the window."]
+    {
+        assert!(n[0].text.contains(needle), "{needle} missing from {}", n[0].text);
+    }
+}
+
+#[tokio::test]
+async fn github_is_asked_only_while_a_card_waits_for_its_checks() {
+    let (hub, gh) = armed().await;
+    disarm(&hub, 1, 1).unwrap();
+    gh.set("view.json", CHECKS_PASSED);
+    earlier(&hub, 24 * 3_600_000);
+    let reads = gh.calls().len();
+    assert_eq!(auto_merge::poll(&hub, &gh.gh), None);
+    // The watcher sleeps until a card is set to merge, and then waits out the grace period.
+    let watcher = tokio::spawn(auto_merge::watch(hub.clone(), gh.gh.clone()));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    hub.store().update_pr(1, |p| { p.verdict = Some(verdict(&read(&running_view()), HEAD)); Ok(()) }).unwrap();
+    arm(&hub, 1, HEAD, "trunk", 1).unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!((gh.calls().len(), card(&hub).status), (reads, Status::Waiting));
+    watcher.abort();
+}
+
+#[tokio::test]
+async fn a_click_can_be_taken_back_for_five_seconds_even_when_the_checks_just_passed() {
+    let (hub, gh) = armed().await;
+    gh.set("view.json", CHECKS_PASSED);
+    // A read no click asked for, two minutes after the last one.
+    hub.store().update_pr(1, |p| { p.github.as_mut().unwrap().at -= 120_000; Ok(()) }).unwrap();
+    refresh_all(&hub, &gh).await;
+    let p = card(&hub);
+    assert!(p.status == Status::Waiting && p.merge_when_ready.is_some() && p.verdict.as_ref().unwrap().ok, "{p:?}");
+    let wait = auto_merge::next_read(&p, p.merge_when_ready.as_ref().unwrap(), now_ms());
+    assert!((1..=auto_merge::GRACE_MS).contains(&wait), "read again as it ends: {wait}");
+    assert!(gh.merges().is_empty());
+    // After it, the watcher's next read merges.
+    earlier(&hub, auto_merge::GRACE_MS);
+    assert_eq!(watched(&hub, &gh, |p| p.status == Status::Merged).await.status, Status::Merged);
+
+    // Check again is the human's own click: it needn't wait. One from before the click must.
+    let (hub, gh) = armed().await;
+    let mut before = read(CHECKS_PASSED);
+    before.at = card(&hub).merge_when_ready.unwrap().at - 1;
+    hub.store().update_pr(1, |p| { p.github.as_mut().unwrap().at -= 120_000; Ok(()) }).unwrap();
+    assert!(apply_read(&hub, &gh.gh, 1, 1, Ok(before), true).await.unwrap());
+    assert_eq!(card(&hub).status, Status::Waiting);
+    gh.set("view.json", CHECKS_PASSED);
+    hub.store().update_pr(1, |p| { p.github.as_mut().unwrap().at -= 120_000; Ok(()) }).unwrap();
+    let v = refresh(&hub, gh.gh.clone(), Some(1), true).await.unwrap();
+    assert!(v["merge"]["armed_at"].is_i64() && v.get("merge_when_ready").is_none(), "{v}");
+    for _ in 0..500 {
+        if card(&hub).status == Status::Merged { return }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("never merged: {:?}", card(&hub));
+}
+
+#[tokio::test]
+async fn anything_but_passing_checks_stops_it_and_says_why() {
+    let set = |k: &'static str, v: Value| view_with(move |view| view[k] = v);
+    let failing = running_view().replacen("\"SUCCESS\"", "\"FAILURE\"", 1);
+    for (view, status, why) in [
+        (failing, Status::Waiting, Some("1 of 4 checks failed")),
+        (set("mergeable", json!("CONFLICTING")), Status::Waiting, Some("it conflicts with trunk")),
+        (set("headRefOid", json!(OTHER)), Status::Stale, Some("it has new commits since it was posted")),
+        (set("isDraft", json!(true)), Status::Waiting, Some("it is still a draft")),
+        (set("autoMergeRequest", json!({"enabledAt": "2027-01-01T00:00:00Z"})), Status::Waiting, Some("auto-merge is on for it on GitHub")),
+        (set("baseRefName", json!("release")), Status::Waiting, Some("its base branch changed to release since you clicked (you saw trunk)")),
+        (set("url", json!("https://github.com/acme/renamed/pull/15068")), Status::Waiting, Some("GitHub knows it by another name now")),
+        (set("mergeable", json!("SOMETHING_NEW")), Status::Waiting, Some("GitHub's reply lacked something")),
+        (set("statusCheckRollup", json!([])), Status::Waiting, Some("no longer lists any checks")),
+        (set("state", json!("CLOSED")), Status::Closed, None),
+        (merged_view(), Status::Closed, None),
+    ] {
+        let (hub, gh) = armed().await;
+        gh.set("view.json", &view);
+        earlier(&hub, 60_000);
+        let clicked = card(&hub).merge_when_ready.unwrap().at;
+        let p = watched(&hub, &gh, |p| p.merge_when_ready.is_none()).await;
+        assert_eq!(p.status, status, "{why:?}");
+        // A closed card says so itself.
+        assert_eq!(p.auto_merge_stopped.is_some(), why.is_some(), "{p:?}");
+        if let (Some(s), Some(why)) = (&p.auto_merge_stopped, why) {
+            assert!(s.reason.contains(why) && s.armed_at == clicked && s.at > clicked, "{s:?} (wanted {why:?})");
+        }
+        // Nobody is woken for it, except by the usual notice about new commits.
+        assert_eq!(p.outbox.len(), usize::from(status == Status::Stale), "{why:?}");
+        assert!(gh.merges().is_empty() && p.merge.is_none() && p.refused.is_none(), "{why:?}");
+        assert_eq!(auto_merge::poll(&hub, &gh.gh), None, "{why:?}");
+    }
+}
+
+#[tokio::test]
+async fn checks_that_never_finish_stop_it_after_24_hours() {
+    const DAY: i64 = auto_merge::TIMEOUT_MS;
+    let stopped = |p: Pr| p.auto_merge_stopped.unwrap().reason;
+    let (hub, gh) = armed().await;
+    earlier(&hub, DAY);
+    assert_eq!(stopped(watched(&hub, &gh, |p| p.merge_when_ready.is_none()).await), "checks didn't finish within 24 hours");
+    // GitHub can't be read then: not a claim about its checks.
+    let (hub, gh) = armed().await;
+    gh.set("view.err", NOT_FOUND);
+    earlier(&hub, DAY);
+    let p = watched(&hub, &gh, |p| p.merge_when_ready.is_none()).await;
+    assert!(p.read_error.is_some() && stopped(p).contains("can't read its checks on GitHub"));
+    // They had passed, while the computer was off say: it merges.
+    let (hub, gh) = armed().await;
+    gh.set("view.json", CHECKS_PASSED);
+    earlier(&hub, DAY);
+    watched(&hub, &gh, |p| p.status == Status::Merged).await;
+}
+
+#[tokio::test]
+async fn a_failed_read_keeps_waiting() {
+    let (hub, gh) = armed().await;
+    gh.set("view.err", "error connecting to api.github.com");
+    earlier(&hub, 60_000);
+    let p = watched(&hub, &gh, |p| p.read_error.is_some()).await;
+    assert!(p.merge_when_ready.is_some() && p.auto_merge_stopped.is_none(), "{p:?}");
+    std::fs::remove_file(gh.dir.join("view.err")).unwrap();
+    gh.set("view.json", CHECKS_PASSED);
+    earlier(&hub, 120_000);
+    let p = watched(&hub, &gh, |p| p.status == Status::Merged).await;
+    assert!(p.read_error.is_none());
+}
+
+#[tokio::test]
+async fn reads_slow_down_as_checks_take_longer_or_github_fails() {
+    const MIN: i64 = 60_000;
+    let (hub, _gh) = armed().await;
+    let p = card(&hub);
+    // Clicked `clicked` ago, GitHub last answered `ok` ago and last failed `no` ago.
+    let wait = |clicked: i64, ok: i64, no: Option<i64>| {
+        let now = 1_000 * MIN * 60;
+        let mut p = p.clone();
+        p.merge_when_ready.as_mut().unwrap().at = now - clicked;
+        p.github.as_mut().unwrap().at = now - ok;
+        p.read_error = no.map(|no| ReadError { at: now - no, text: "e".into() });
+        auto_merge::next_read(&p, p.merge_when_ready.as_ref().unwrap(), now)
+    };
+    for (clicked, ok, no, want) in [
+        // The grace period, whenever it was last read; then at once.
+        (0, 100_000, None, 5_000), (4_000, 0, None, 1_000), (5_000, 3_000, None, 0), (6_000, 7_000, None, 0),
+        // 30 seconds, 1 minute, 5 minutes.
+        (10 * MIN, 10_000, None, 20_000), (10 * MIN, 30_000, None, 0),
+        (15 * MIN, 10_000, None, 50_000), (59 * MIN, 61_000, None, 0),
+        (60 * MIN, 10_000, None, 290_000), (20 * 60 * MIN, 10_000, None, 290_000),
+        // As long again as it has failed for, at most 5 minutes.
+        (10 * MIN, 31_000, Some(1_000), 29_000), (10 * MIN, 2 * MIN, Some(0), 2 * MIN),
+        (14 * MIN, 12 * MIN, Some(0), 5 * MIN), (10 * MIN, 5_000, Some(40_000), 25_000),
+        // The 24 hours end on time.
+        (24 * 60 * MIN - 2_000, 10_000, None, 2_000), (24 * 60 * MIN, 10_000, None, 0), (30 * 60 * MIN, 9 * 60 * MIN, None, 0),
+        // The clock was set back: neither stuck nor without a pause.
+        (-60 * MIN, 1_000, None, 29_000), (-60 * MIN, -MIN, None, 0), (-60 * MIN, -MIN, Some(1_000), 29_000),
+    ] {
+        assert_eq!(wait(clicked, ok, no), want, "clicked {clicked}, read {ok}, failed {no:?}");
+    }
+}
+
+#[tokio::test]
+async fn what_else_happens_to_a_card_set_to_merge() {
+    let off = |hub: &Hub| card(hub).merge_when_ready.is_none() && card(hub).auto_merge_stopped.is_none();
+    // It stays in sight: no snooze, no Not now.
+    let (hub, gh) = armed().await;
+    let wake = json!({"id": 1, "post": 1, "snoozed_until": now_ms() + 3_600_000});
+    assert!(crate::cards::human(&hub, "pr.snooze", wake.clone()).unwrap_err().to_string().contains("cancel that first"));
+    assert!(later(&hub, 1, 1, true).unwrap_err().to_string().contains("cancel that first"));
+    let p = card(&hub);
+    assert!(p.merge_when_ready.is_some() && p.later.is_none() && p.extra.snoozed_until.is_none());
+    // Posted again: the human hasn't seen that one. A read still on its way from before is dropped.
+    post(&hub, 3, good()).unwrap();
+    assert!(off(&hub) && card(&hub).post == 2);
+    assert!(!apply_read(&hub, &gh.gh, 1, 1, Ok(read(CHECKS_PASSED)), true).await.unwrap());
+    assert_eq!(card(&hub).status, Status::Waiting);
+
+    let (hub, _gh) = armed().await;
+    withdraw(&hub, 3, "acme/notes-app", 15068, "not ready after all").unwrap();
+    assert!(off(&hub) && card(&hub).status == Status::Withdrawn);
+    let (hub, _gh) = armed().await;
+    ask_changes(&hub, 1, 1, "Keep the old heading.").await.unwrap();
+    assert!(off(&hub) && card(&hub).status == Status::ChangesAsked);
+    let (hub, _gh) = armed().await;
+    crate::cards::human(&hub, "pr.reject", json!({"id": 1, "post": 1})).unwrap();
+    assert!(off(&hub) && card(&hub).status == Status::Rejected);
+    // Why it stopped goes the same way, and once it is off the card can be snoozed.
+    let (hub, _gh) = armed().await;
+    let stop = |hub: &Hub| hub.store().update_pr(1, |p| {
+        p.merge_when_ready = None;
+        p.auto_merge_stopped = Some(AutoMergeStopped { at: 2, armed_at: 1, reason: "r".into() });
+        Ok(())
+    }).unwrap();
+    stop(&hub);
+    crate::cards::human(&hub, "pr.snooze", wake).unwrap();
+    assert!(card(&hub).auto_merge_stopped.is_some());
+    post(&hub, 3, good()).unwrap();
+    assert!(off(&hub));
+    // A click on Merge takes over.
+    let (hub, gh) = armed().await;
+    gh.set("view.json", CHECKS_PASSED);
+    stop(&hub);
+    let v = click(&hub, &gh, 1, HEAD).await.unwrap();
+    assert!(v["status"] == "merged" && v["merge"].get("armed_at").is_none() && off(&hub), "{v}");
+}
+
+#[tokio::test]
+async fn a_merge_github_refuses_comes_back_like_one_from_a_click() {
+    let (hub, gh) = armed().await;
+    gh.set("view.json", CHECKS_PASSED);
+    gh.set("merge.exit", "1");
+    gh.set("merge.err", "X Pull request acme/notes-app#15068 is not mergeable: the base branch policy prohibits the merge.");
+    earlier(&hub, 60_000);
+    let p = watched(&hub, &gh, |p| p.refused.is_some()).await;
+    assert_eq!((p.status, p.refused.unwrap().reason.as_str()), (Status::Waiting, "GitHub refused the merge"));
+    assert!(p.merge_when_ready.is_none() && p.auto_merge_stopped.is_none());
+    let n = notes(&hub, 1, NoteKind::Refused);
+    assert_eq!(n.len(), 1);
+    assert!(n[0].text.contains("clicked \"Merge when checks complete\"") && n[0].text.contains("not merged: GitHub refused the merge"), "{}", n[0].text);
+    assert_eq!(gh.merges().len(), 1, "tried once");
+    assert_eq!(auto_merge::poll(&hub, &gh.gh), None);
+}
+
+#[tokio::test]
+async fn a_restart_keeps_waiting_for_the_checks() {
+    let dir = temp_dir("armed");
+    let db = dir.join("muster.db");
+    let gh = FakeGh::new(&running_view());
+    gh.set("merged.json", &merged_view());
+    let hub = fixture_on(crate::store::Store::open(&db).unwrap());
+    post(&hub, 3, good()).unwrap();
+    first_read(&hub, &gh, 1).await;
+    arm(&hub, 1, HEAD, "trunk", 1).unwrap();
+    let clicked = card(&hub).merge_when_ready.unwrap();
+    drop(hub);
+    gh.set("view.json", CHECKS_PASSED);
+    let hub = fixture_on(crate::store::Store::open(&db).unwrap());
+    assert_eq!(card(&hub).merge_when_ready, Some(clicked));
+    assert!(unfinished(&hub).is_empty(), "the watcher has it, not `resume`");
+    earlier(&hub, 60_000);
+    let p = watched(&hub, &gh, |p| p.status == Status::Merged).await;
+    assert!(p.merge.unwrap().armed_at.is_some());
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // The restart came after Muster started the merge. Before the write, it goes by what GitHub
+    // says now; after it, GitHub knows, as for a click.
+    let fails = view_with(|v| v["statusCheckRollup"][0] = json!({"__typename": "StatusContext", "context": "lint", "state": "FAILURE"}));
+    for (sent, view) in [(false, CHECKS_PASSED), (false, &fails), (false, &running_view()), (false, ""), (true, CHECKS_PASSED)] {
+        let (hub, gh) = armed().await;
+        earlier(&hub, 60_000);
+        if view.is_empty() { gh.set("view.err", NOT_FOUND) } else { gh.set("view.json", view) }
+        hub.store().update_pr(1, |p| {
+            let a = p.merge_when_ready.take().unwrap();
+            p.status = Status::Merging;
+            p.merge = Some(MergeTry { at: now_ms(), sha: a.sha, post: a.post, base: a.base, sent_at: sent.then(now_ms), done_at: None,
+                commit: None, armed_at: Some(a.at) });
+            Ok(())
+        }).unwrap();
+        resume_one(&hub, &gh.gh, &unfinished(&hub)[0]).await.unwrap();
+        let p = card(&hub);
+        if sent {
+            assert!(p.refused.as_ref().is_some_and(|f| f.unknown) && p.merge_when_ready.is_none(), "{p:?}");
+            assert!(notes(&hub, 1, NoteKind::Refused)[0].text.contains("Merge when checks complete"));
+        } else if view == CHECKS_PASSED {
+            watched(&hub, &gh, |p| p.status == Status::Merged).await;
+            assert_eq!(gh.merges().len(), 1);
+        } else if view == fails {
+            assert!(p.auto_merge_stopped.is_some_and(|s| s.reason == "1 of 3 checks failed") && p.refused.is_none());
+        } else {
+            assert!(p.merge_when_ready.is_some() && p.merge.is_none() && p.refused.is_none(), "{p:?}");
+            assert_eq!(p.read_error.is_some(), view.is_empty());
+        }
     }
 }

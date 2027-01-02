@@ -719,18 +719,23 @@ screen.
 resets…"; backends with `prefs.auto_reset` only): one switch, "Start idle agents with long
 conversations in a new one", off by default, under a line saying why (an agent with a very long
 conversation re-reads all of it with its next message, which uses a lot of the plan; a new one
-keeps its memory/ notes and reads them first; the switch's description) and three short lines on
-when: named Claude agents at rest, 100k tokens once their cache has expired or 200k after 15
-minutes idle; left alone while they work, have messages waiting or you are typing, and for a day
-after you prompt them; the agent is put to sleep and its next start is the new conversation, each
-reset shown in the sidebar's Messages with why. Save sends it only when it changed; only a
+keeps its memory/ notes and reads them first; the switch's description) and four short lines on
+when: named Claude agents at rest and Antigravity agents asleep, 100k tokens once their cache has
+expired or 200k after 15 minutes idle; a running Antigravity agent may have a task Muster can't see,
+so Sleep when idle (Edit agent) is what includes it, and one that works in a repository is always left
+alone (docs/PROTOCOL.md says why); left alone while they work, have messages
+waiting or you are typing, and for a day after you prompt them; a running agent is put to sleep and
+its next start is the new conversation, with a notice saying why each time and, for a Claude agent,
+a message in the Agents panel. A backend that resets Claude agents only (no `auto_reset_kinds` in
+`hello`) gets the three lines about those. Save sends it only when it changed; only a
 click in Muster's window changes it (the backend refuses it from the command line, a script or an
 agent, docs/PROTOCOL.md "Idle agent resets"). Its body scrolls in a short window. Each reset
-leaves the agent a quiet message from `muster` in the sidebar's message log ("Muster started
+leaves a Claude agent a quiet message from `muster` in the sidebar's message log ("Muster started
 you in a new conversation while you were idle, because the old one was cold and large, about 182k
 tokens and idle 10 h. Read your memory/ notes first, before anything else.", with its `waits for
 a turn` chip, then `shown`), and a notice in the window ("Idle agent reset: alpha is asleep, and
-its next start is a new conversation, because …"). Its asleep bar then reads "… wakes it into a
+its next start is a new conversation, because …"). An Antigravity agent takes no quiet messages, so
+it gets the notice and the line in its tab's timeline only. The agent's asleep bar then reads "… wakes it into a
 new conversation, which reads its memory/ notes first." (no cold tint: nothing is re-read), and
 Wake's tooltip "Start it in a new conversation now"; the phone's composer line, which can't tell,
 says only "Sending a message wakes it."
@@ -1045,7 +1050,7 @@ sends only what changed (`schedule.settings.set`). The dialog scrolls in a short
   pills: Model, Effort, the Claude profile and Usage (Claude only), Working repository (and its
   checkout once a repository is chosen) and Permissions; then "Takes messages started by" as
   three check chips; then **More options** (Provider, Autostart, Sleep when idle, and for an existing
-  Claude agent Can start itself fresh), whose closed
+  Claude or Antigravity agent Can start itself fresh), whose closed
   line summarises them.
 - New only: a template picker (Blank, Orchestrator, Researcher, Reviewer, PR reviewer, Background worker, from
   `agent.templates`) with the chosen template's one-line description under it (every template's
@@ -1116,9 +1121,9 @@ sends only what changed (`schedule.settings.set`). The dialog scrolls in a short
   subscription, including for agents in Then steps. Selecting the original
   CLI restores its saved choices. The switch keeps the tab, memory/, schedules, reminders, accepted
   origins, waiting messages and lead role. Muster backs up the previous persona file before
-  rewriting it, including when both CLIs use AGENTS.md. Leaving Claude clears its profile and
-  self handoff, and a switch to Codex clears tools up front. Choose a destination Claude account
-  or grant those options in a separate edit. **At its next start** begins a new conversation on the next
+  rewriting it, including when both CLIs use AGENTS.md. Leaving Claude clears its profile. Self
+  handoff and tools up front stay between Claude and Antigravity and are cleared by a switch to
+  Codex. Choose a destination Claude account or grant options the old CLI doesn't have in a separate edit. **At its next start** begins a new conversation on the next
   launch. **Now** restarts an idle agent immediately. The toast reports the result. Restart from
   the tab menu also names the pending CLI and asks before starting a fresh conversation.
   Only the owner's click (or terminal) switches. Then persona (monospace textarea, written to `CLAUDE.md` / `AGENTS.md`), accepted origins (Human, Schedule, Webhook (triggered) checkboxes,
@@ -1162,11 +1167,12 @@ sends only what changed (`schedule.settings.set`). The dialog scrolls in a short
   waits for it). The hint says a wake re-reads the
   whole conversation, at full cost once the prompt cache has expired, so sleeping after about the
   cache's lifetime costs nothing extra.
-- **Can start itself fresh** (Edit only, Claude agents, off by default; under Sleep when idle, in More
+- **Can start itself fresh** (Edit only, Claude and Antigravity agents, off by default; under Sleep when idle, in More
   options): lets the agent clear its own conversation from a handoff file it wrote (MCP
   `start_fresh`, docs/MCP.md "Self handoff"). The hint says how it works, that it happens at most
   once every 30 minutes, and that only the owner can turn it on; the closed More options line says
-  "Can start itself fresh" when on. Saving it from the window is the owner's click; the backend
+  "Can start itself fresh" when on. For an Antigravity agent it also says so while Automated messages
+  to Antigravity is off, which it needs. Saving it from the window is the owner's click; the backend
   refuses to turn it on from anywhere an agent could reach.
 - **Load message tools up front** (Edit only, Claude and Antigravity agents, off by default; after
   Can start itself fresh): its sessions get Muster's seven message tools in the prompt from the

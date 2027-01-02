@@ -942,6 +942,7 @@ function agentJson(a: MockAgent) {
     ...a, state: s?.state ?? null, detail: s?.state_detail ?? null,
     can_lead: true,
     tools_up_front_kinds: ["claude", "antigravity"],
+    self_handoff_kinds: ["claude", "antigravity"],
     switch_kinds: ["claude", "antigravity", "codex"],
   };
 }
@@ -1529,11 +1530,11 @@ async function agentMethod(method: string, p: any): Promise<unknown> {
       if (p.account_profile !== undefined && (switching || a.kind !== "claude")) {
         throw new Error("Change a Claude account in a separate edit");
       }
-      if (p.self_handoff && (switching || kind !== "claude")) {
-        throw new Error("Grant Claude options in a separate edit");
-      }
       if (p.tools_up_front && (a.kind === "codex" || kind === "codex")) {
         throw new Error("Loading message tools up front is for Claude and Antigravity agents only");
+      }
+      if (p.self_handoff && (a.kind === "codex" || kind === "codex")) {
+        throw new Error("only Claude and Antigravity agents support self handoff");
       }
       const provider = p.provider ?? (switching ? "subscription" : a.provider);
       const model = "model" in p ? String(p.model).trim() || null : switching ? null : a.model;
@@ -1542,10 +1543,7 @@ async function agentMethod(method: string, p: any): Promise<unknown> {
       for (const k of ["model", "effort"] as const) if (k in p) a[k] = String(p[k]).trim() || null;
       if ("persona" in p) a.persona = p.persona;
       if ("autostart" in p) a.autostart = !!p.autostart;
-      if ("self_handoff" in p) {
-        if (p.self_handoff && a.kind !== "claude") throw new Error("only Claude agents support self handoff");
-        a.self_handoff = !!p.self_handoff;
-      }
+      if ("self_handoff" in p) a.self_handoff = !!p.self_handoff;
       if ("tools_up_front" in p) a.tools_up_front = !!p.tools_up_front;
       let ks: Record<string, unknown> | undefined;
       if (switching) {
@@ -1560,9 +1558,11 @@ async function agentMethod(method: string, p: any): Promise<unknown> {
         if (!("effort" in p)) a.effort = null;
         if (a.kind !== "claude") {
           a.account_profile_id = null;
+        }
+        if (a.kind === "codex") {
+          a.tools_up_front = false;
           a.self_handoff = false;
         }
-        if (a.kind === "codex") a.tools_up_front = false;
       }
       if (switching || pending) {
         const from = switching ? original.kind : s!.kind;
@@ -2186,7 +2186,7 @@ async function handle(method: string, p: any, ws?: WebSocket): Promise<unknown> 
       return {
         ui_protocol: 2,
         cards: true,
-        capabilities: { cards: true, window_takeover: true },
+        capabilities: { cards: true, window_takeover: true, auto_reset_kinds: ["claude", "antigravity"] },
         version: "0.0.0-mock",
         workspaces,
         channels: channels.filter((c) => !c.archived),

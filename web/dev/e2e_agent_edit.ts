@@ -41,7 +41,7 @@ async function clears(to: string): Promise<string> {
   await b.eval(`document.querySelector('.kind-row [data-kind="${to}"]').click()`);
   await b.wait(`!!document.querySelector(".kind-panel .move-explain")`);
   const text: string = await b.eval(`document.querySelector(".kind-panel .move-explain").textContent`);
-  return text.match(/[^.]* are cleared\./)?.[0].trim() ?? "";
+  return text.match(/[^.]* (?:is|are) cleared\./)?.[0].trim() ?? "";
 }
 
 try {
@@ -51,12 +51,12 @@ try {
 
   const claude: string = await b.eval(`${M}.agents.value.find((a) => a.kind === "claude").name`);
   await edit(claude);
-  check(await clears("antigravity") === "The Claude profile and self handoff are cleared.", "Claude to Antigravity keeps tools up front");
+  check(await clears("antigravity") === "The Claude profile is cleared.", "Claude to Antigravity keeps self handoff and tools up front");
   check(await clears("codex") === "The Claude profile, self handoff and tools up front are cleared.", "Claude to Codex clears them");
   await close();
   await edit("demo-gemini");
   check(await clears("claude") === "", "Antigravity to Claude clears nothing");
-  check(await clears("codex") === "Tools up front are cleared.", "Antigravity to Codex clears tools up front");
+  check(await clears("codex") === "Self handoff and tools up front are cleared.", "Antigravity to Codex clears self handoff and tools up front");
   await close();
 
   // Open with the setting on, turn it off elsewhere, then save another field.

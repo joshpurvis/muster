@@ -368,7 +368,7 @@ pub fn tool_definitions() -> Vec<Value> {
         tool(
             "start_fresh",
             "Start a new conversation",
-            "Named agents the human allowed to start themselves fresh only (anyone else is refused, with how the human allows it). First write everything you need to carry on into a handoff file in your home folder or working directory (open threads, decisions, next steps); then call this with its path and end your turn. Once you are idle, Muster clears your conversation (/clear: your process and background tasks keep running) and sends you one prompt that names the file and says you asked for it. Use it between tasks when your conversation has grown long, never mid-task. At most once every 30 minutes; Claude agents only.",
+            "Named agents the human allowed to start themselves fresh only (anyone else is refused, with how the human allows it). First write everything you need to carry on into a handoff file in your home folder or working directory (open threads, decisions, next steps); then call this with its path and end your turn. Once you are idle, Muster clears your conversation (/clear: your process and background tasks keep running) and sends you one prompt that names the file and says you asked for it. Use it between tasks when your conversation has grown long, never mid-task. At most once every 30 minutes; Claude and Antigravity agents only (an Antigravity agent also needs the antigravity-messaging setting on).",
             json!({
                 "type": "object",
                 "properties": {

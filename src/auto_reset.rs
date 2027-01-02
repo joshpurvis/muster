@@ -1,20 +1,26 @@
 //! Idle agent resets (docs/PROTOCOL.md "Idle agent resets"): with the setting on
 //! (`UiPrefs::auto_reset`, off by default, changed only by a click in Muster's window), Muster
-//! gives a resting named Claude agent whose conversation is very large a new conversation by
-//! itself. Its memory/ notes stay; the new conversation reads them.
+//! gives a resting named Claude or Antigravity agent whose conversation is very large a new
+//! conversation by itself. Its memory/ notes stay; the new conversation reads them.
 //!
 //! - The rule is the one answers to questions follow (src/relay.rs `rule_verdict`, `Rule::Sweep`,
 //!   read from the hub by `fresh_facts`), so both give the same reasons: resting (idle or asleep,
 //!   nothing in a turn, starting, waiting on the human, queued or on its way, nobody typing), its
 //!   next start not a new conversation already, no prompt of the human's own taken in by it in the
-//!   last 24 hours, its size known (Claude's status line), and either cold (past its cache
-//!   lifetime) and at least `cache::FRESH_ANSWER_MIN_TOKENS`, or (resets only) warm, resting
-//!   `cache::FRESH_WARM_AFTER_MS` and at least `cache::FRESH_WARM_MIN_TOKENS`. Codex agents,
+//!   last 24 hours, its size known (Claude's status line, Antigravity's usage report), and either
+//!   cold (past its cache lifetime) and at least `cache::FRESH_ANSWER_MIN_TOKENS`, or (resets
+//!   only) warm, resting `cache::FRESH_WARM_AFTER_MS` and at least `cache::FRESH_WARM_MIN_TOKENS`. Codex agents,
 //!   agents of unknown size and plain sessions (no memory/ to come back to): never.
+//! - An Antigravity agent only while it is asleep: it reports no background tasks, so a running one
+//!   may have a command under way that stopping it would end. Its own sleep setting
+//!   (`Agent::sleep_after_min`) or the owner's Sleep decides when that is fine; the sweep then resets
+//!   it where it lies. The `antigravity-messaging` switch plays no part: nothing is typed or sent.
+//!   Never one that works in a repository: started there, agy gets its memory/ folder but not its
+//!   home's AGENTS.md, which tells a new conversation to read it, and a reset leaves it no note.
 //! - `sweep` looks every `SWEEP_EVERY`. Each agent is decided under the cold-answer rule's
 //!   per-agent lock and the start lock, the order the answer path takes them, so an answer and a
 //!   reset never both act on it, and nothing starts it in between.
-//! - A running agent is put to sleep first, the way a sleep stops it (src/sleep.rs): its last
+//! - A running (Claude) agent is put to sleep first, the way a sleep stops it (src/sleep.rs): its last
 //!   check and the stop are one step against keys typed, messages and prompts on their way, and a
 //!   restart in between finishes or undoes the stop. Then, asleep (whether it just fell asleep or
 //!   already was), the rule is checked again and its conversation forgotten, while the setting is
@@ -29,7 +35,9 @@
 //!   origin): why, and to read memory/ first. It never wakes the agent, arrives as context when
 //!   its next turn starts, and shows in the sidebar's message log. The agent's accepted
 //!   origins, daily message cap and waiting quiet messages are checked before anything stops: an
-//!   agent that couldn't take the note keeps its conversation.
+//!   agent that couldn't take the note keeps its conversation. Antigravity takes no quiet messages
+//!   (`quiet::takes`), so a reset there leaves no note and checks none of these: the agent's
+//!   AGENTS.md tells every new conversation to read its memory/ notes.
 //! - Each reset is also a `system` event in the agent's tab (`auto_reset`) and a notice in the
 //!   window, saying why.
 
@@ -42,6 +50,9 @@ use crate::agents::{self, Agent, Origin, Route};
 use crate::hub::Hub;
 use crate::model::*;
 use crate::relay::{self, Rule, Verdict};
+
+/// The kinds of agent it resets (`capabilities.auto_reset_kinds` in `hello`).
+pub const KINDS: [SessionKind; 2] = [SessionKind::Claude, SessionKind::Antigravity];
 
 /// How often resting agents are looked at.
 pub const SWEEP_EVERY: Duration = Duration::from_secs(5 * 60);
@@ -71,7 +82,7 @@ pub struct Reset {
     pub why: String,
     /// It was running, and was put to sleep for it.
     pub stopped: bool,
-    /// The note it left (None: refused, see the log).
+    /// The note it left (None: an Antigravity agent, which takes none, or refused, see the log).
     pub note: Option<i64>,
 }
 
@@ -99,7 +110,7 @@ pub async fn sweep(hub: &Arc<Hub>, now: i64) -> Vec<Reset> {
     }
     for a in hub.agents().list() {
         // A look without the locks first: most agents are kept, and a lock would wait on a start.
-        if a.kind != SessionKind::Claude || !matches!(verdict(hub, &a, now), Verdict::Fresh { .. }) {
+        if !KINDS.contains(&a.kind) || !matches!(verdict(hub, &a, now), Verdict::Fresh { .. }) {
             continue;
         }
         if let Some(r) = reset_one(hub, a.id, a.created_at, now).await {
@@ -148,7 +159,7 @@ async fn reset_one(hub: &Arc<Hub>, id: i64, created_at: i64, now: i64) -> Option
     }
     let Verdict::Fresh { why, size_k } = verdict(hub, &a, at()) else { return None };
     let (sid, replaces) = (a.session_id?, a.resume_id.clone()?);
-    if let Err(no) = note_allowed(hub, &a, at()) {
+    if crate::quiet::takes(a.kind) && let Err(no) = note_allowed(hub, &a, at()) {
         tracing::debug!(agent = a.name, "not reset: it couldn't take the note: {no}");
         return None;
     }
@@ -204,7 +215,7 @@ pub fn log_text(name: &str, why: &str) -> String {
              Whatever wakes it starts the new one; its memory/ notes are kept.")
 }
 
-/// Leave the note, then say so in the agent's tab and the window.
+/// Leave the note (to an agent that takes one), then say so in the agent's tab and the window.
 async fn record(hub: &Arc<Hub>, a: &Agent, why: &str, size_k: Option<u64>, stopped: bool) -> Reset {
     let out = agents::Outgoing {
         agent: a.name.clone(),
@@ -214,17 +225,19 @@ async fn record(hub: &Arc<Hub>, a: &Agent, why: &str, size_k: Option<u64>, stopp
         from_session: None,
         route: Route { origin: Origin::Human, hop: 0, reply_to: None },
     };
-    let note = match agents::quiet(hub, out).await {
-        Ok(q) => Some(q.msg_id),
-        Err(e) => {
-            tracing::warn!(agent = a.name, "an idle agent reset couldn't leave its note: {e:#}");
-            None
+    let mut text = log_text(&a.name, why);
+    let note = if !crate::quiet::takes(a.kind) {
+        None
+    } else {
+        match agents::quiet(hub, out).await {
+            Ok(q) => Some(q.msg_id),
+            Err(e) => {
+                tracing::warn!(agent = a.name, "an idle agent reset couldn't leave its note: {e:#}");
+                text.push_str(" Muster couldn't leave it a note saying so.");
+                None
+            }
         }
     };
-    let mut text = log_text(&a.name, why);
-    if note.is_none() {
-        text.push_str(" Muster couldn't leave it a note saying so.");
-    }
     tracing::info!(agent = a.name, "{text}");
     let channel = a.session_id.and_then(|s| hub.session(s)).map(|s| s.channel_id).or(a.channel_id);
     hub.log_event(channel, a.session_id, EventKind::System, json!({

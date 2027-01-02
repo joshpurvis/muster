@@ -9,6 +9,7 @@ import type {
   AgentSwitch,
   AgentMessage,
   AgentState,
+  HelloResult,
   LateAnswer,
   QuietState,
   ModelCatalog,
@@ -626,16 +627,65 @@ export function toolsUpFrontPatch(opened: boolean | undefined, on: boolean): { t
   return opened !== undefined && on !== opened ? { tools_up_front: on } : {};
 }
 
+/** The kinds this agent's backend lets start themselves fresh. Older backends send no list, and
+ * `self_handoff: false` for every agent, but took it for Claude only. */
+function freshKinds(agent: Agent): Agent["kind"][] {
+  return agent.self_handoff_kinds ?? ["claude"];
+}
+
+/** Edit agent offers "Can start itself fresh": a backend that knows it, for the agent's kind both
+ * now and after the switch chosen in the dialog (`to`). */
+export function canSelfHandoff(agent: Agent | undefined, to: Agent["kind"]): boolean {
+  return !!agent && agent.self_handoff !== undefined && [agent.kind, to].every((k) => freshKinds(agent).includes(k));
+}
+
+/** "Can start itself fresh" as Save sends it: only when it was changed in the dialog, against the
+ * value it opened with (`opened`). The agent's record may have moved on: the human may have taken
+ * the right back elsewhere, and saving another field must never restore it. */
+export function selfHandoffPatch(opened: boolean | undefined, on: boolean): { self_handoff?: boolean } {
+  return opened !== undefined && on !== opened ? { self_handoff: on } : {};
+}
+
 /** What switching the agent to `to` clears (src/agents.rs `switch_kind`), for the switch panel. Empty:
  * nothing to say. */
 export function switchClears(agent: Agent, to: Agent["kind"]): string {
   const gone = [
-    ...(agent.kind === "claude" && to !== "claude" ? ["the Claude profile", "self handoff"] : []),
+    ...(agent.kind === "claude" && to !== "claude" ? ["the Claude profile"] : []),
+    ...(canSelfHandoff(agent, agent.kind) && !canSelfHandoff(agent, to) ? ["self handoff"] : []),
     ...(canToolsUpFront(agent, agent.kind) && !canToolsUpFront(agent, to) ? ["tools up front"] : []),
   ];
   if (!gone.length) return "";
   const list = gone.length > 1 ? `${gone.slice(0, -1).join(", ")} and ${gone.at(-1)}` : gone[0];
-  return `${list[0].toUpperCase()}${list.slice(1)} are cleared.`;
+  const verb = gone.length === 1 && gone[0] !== "tools up front" ? "is" : "are";
+  return `${list[0].toUpperCase()}${list.slice(1)} ${verb} cleared.`;
+}
+
+/** The agents this backend's idle agent resets cover, from its `hello`. Older backends don't say:
+ * Claude only. */
+export function resetKinds(capabilities: HelloResult["capabilities"]): Agent["kind"][] {
+  return capabilities?.auto_reset_kinds ?? ["claude"];
+}
+
+/** When an idle agent reset happens, for the dialog's list. `kinds`: the agents this backend resets
+ * (older backends: Claude only). */
+export function autoResetRules(kinds: Agent["kind"][]): string[] {
+  const agy = kinds.includes("antigravity");
+  const size = "100k tokens once their cache has expired, or 200k after 15 minutes idle.";
+  return [
+    `Named Claude agents at rest${agy ? " and Antigravity agents asleep" : ""}: ${size}`,
+    ...(agy
+      ? [
+        "Awake, an Antigravity agent may be running a task Muster can't see. Turn on Sleep when idle in Edit agent to " +
+        "include it. One that works in a repository is always left alone.",
+      ]
+      : []),
+    "Left alone while they work, have messages waiting, or you are typing, and for a day after you prompt them.",
+    agy
+      ? "A running agent is put to sleep, and its next start is the new conversation. A notice says why each time. " +
+        "Claude agents also get a message in the Agents panel."
+      : "The agent is put to sleep, and its next start is the new conversation. Each reset shows in the Agents panel's " +
+        "messages, with why.",
+  ];
 }
 
 /** Preview the destination mode from `agents::switch_permissions` when changing an agent's kind. */

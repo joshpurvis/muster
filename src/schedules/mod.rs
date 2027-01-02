@@ -2390,6 +2390,16 @@ pub fn run_now(hub: &Arc<Hub>, id: i64) -> anyhow::Result<Value> {
 /// must still hold now (`plan::still_ok`), as when it was taken up. Allowed: the time is kept
 /// for the 15-minute floor. Any other prompt: `None`.
 pub fn submit_gate(hub: &Hub, source: &crate::agents::Source, commit: bool) -> Option<plan::Action> {
+    gate(hub, source, commit, false)
+}
+
+/// `submit_gate` before another Enter on the same prompt: its own first Enter, already recorded for
+/// the 15-minute floor, doesn't count against it.
+pub fn resubmit_gate(hub: &Hub, source: &crate::agents::Source) -> Option<plan::Action> {
+    gate(hub, source, false, true)
+}
+
+fn gate(hub: &Hub, source: &crate::agents::Source, commit: bool, again: bool) -> Option<plan::Action> {
     let crate::agents::Source::Chain(p) = source else { return None };
     let msg = p.msg_id?;
     if p.origin == Origin::Human {
@@ -2419,7 +2429,7 @@ pub fn submit_gate(hub: &Hub, source: &crate::agents::Source, commit: bool) -> O
         } else {
             (
                 run::runs_on_day(hub, &s, r.slot, Some(msg)).unwrap_or(0),
-                s.last_sent.map(|t| now_ms() - t),
+                s.last_sent.filter(|_| !again).map(|t| now_ms() - t),
             )
         };
         if let Some(a) = plan::still_ok(&s, hub.schedules.now(), &settings, &quiet_of(&settings), &facts_for(hub, &agent, &s), r.slot, today, since) {

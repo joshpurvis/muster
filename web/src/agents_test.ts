@@ -42,7 +42,11 @@ import {
   upsertMessage,
   vendorGroups,
   agentEditOptions,
+  autoResetRules,
+  canSelfHandoff,
   canToolsUpFront,
+  resetKinds,
+  selfHandoffPatch,
   leadDisclosure,
   leadPatch,
   switchClears,
@@ -50,7 +54,7 @@ import {
   kindSwitchMessage,
   switchPermissions,
 } from "./agents.ts";
-import type { Agent, AgentMessage, AntigravityMode, ClaudeMode, LateAnswer, ModelCatalog, OpenRouterModel, SessionInfo } from "./types.ts";
+import type { Agent, AgentMessage, AntigravityMode, ClaudeMode, HelloResult, LateAnswer, ModelCatalog, OpenRouterModel, SessionInfo } from "./types.ts";
 
 function check(cond: boolean, msg: string) {
   if (!cond) throw new Error(msg);
@@ -665,15 +669,16 @@ Deno.test("all agent kinds can switch when advertised, independently of lead", (
 });
 
 const ALL_KINDS = ["claude", "antigravity", "codex"] as const;
+const BOTH_KINDS: Agent["kind"][] = ["claude", "antigravity"];
 
 Deno.test("message tools load up front for Claude and Antigravity, never Codex", () => {
   for (const tools_up_front of [false, true]) {
     for (const from of ["claude", "antigravity"] as const) {
-      const a = agent({ kind: from, tools_up_front, tools_up_front_kinds: ["claude", "antigravity"] });
+      const a = agent({ kind: from, tools_up_front, tools_up_front_kinds: BOTH_KINDS });
       assertEquals(ALL_KINDS.map((to) => canToolsUpFront(a, to)), [true, true, false]);
     }
     // Leaving Codex: turned on in a later edit, as the backend requires.
-    const codex = agent({ kind: "codex", tools_up_front, tools_up_front_kinds: ["claude", "antigravity"] });
+    const codex = agent({ kind: "codex", tools_up_front, tools_up_front_kinds: BOTH_KINDS });
     assertEquals(ALL_KINDS.map((to) => canToolsUpFront(codex, to)), [false, false, false]);
   }
   assertEquals(canToolsUpFront(undefined, "claude"), false, "a new agent");
@@ -700,17 +705,102 @@ Deno.test("a stale dialog never turns tools up front back on", () => {
 
 Deno.test("the switch panel says what the backend clears", () => {
   const says = (from: Agent["kind"], to: Agent["kind"], kinds?: Agent["kind"][]) =>
-    switchClears(agent({ kind: from, tools_up_front: false, tools_up_front_kinds: kinds }), to);
-  const now: Agent["kind"][] = ["claude", "antigravity"];
-  assertEquals(says("claude", "antigravity", now), "The Claude profile and self handoff are cleared.");
-  assertEquals(says("claude", "codex", now), "The Claude profile, self handoff and tools up front are cleared.");
-  assertEquals(says("antigravity", "codex", now), "Tools up front are cleared.");
+    switchClears(
+      agent({
+        kind: from,
+        self_handoff: false,
+        tools_up_front: false,
+        self_handoff_kinds: kinds,
+        tools_up_front_kinds: kinds,
+      }),
+      to,
+    );
+  assertEquals(says("claude", "antigravity", BOTH_KINDS), "The Claude profile is cleared.");
+  assertEquals(says("claude", "codex", BOTH_KINDS), "The Claude profile, self handoff and tools up front are cleared.");
+  assertEquals(says("antigravity", "codex", BOTH_KINDS), "Self handoff and tools up front are cleared.");
   for (const [from, to] of [["antigravity", "claude"], ["codex", "claude"], ["codex", "antigravity"]] as const) {
-    assertEquals(says(from, to, now), "");
+    assertEquals(says(from, to, BOTH_KINDS), "");
   }
+  // Mixed-era backends: only one capability works on Antigravity.
+  assertEquals(
+    switchClears(agent({ kind: "claude", self_handoff: false, tools_up_front: false, tools_up_front_kinds: BOTH_KINDS }), "antigravity"),
+    "The Claude profile and self handoff are cleared.",
+  );
+  assertEquals(
+    switchClears(agent({ kind: "claude", self_handoff: false, tools_up_front: false, self_handoff_kinds: BOTH_KINDS }), "antigravity"),
+    "The Claude profile and tools up front are cleared.",
+  );
+  assertEquals(
+    switchClears(agent({ kind: "antigravity", tools_up_front: false, tools_up_front_kinds: BOTH_KINDS }), "codex"),
+    "Tools up front are cleared.",
+  );
+  assertEquals(
+    switchClears(agent({ kind: "antigravity", self_handoff: false, self_handoff_kinds: BOTH_KINDS }), "codex"),
+    "Self handoff is cleared.",
+  );
   // An earlier backend clears them on any switch off Claude, and has none to clear elsewhere.
   assertEquals(says("claude", "antigravity"), "The Claude profile, self handoff and tools up front are cleared.");
   assertEquals(says("antigravity", "codex"), "");
+});
+
+/** `agent.create`'s answer from the last backend before Antigravity self handoff (master 9b4abe8,
+ * read from a running one): `self_handoff: false` for every kind, and no list of kinds. Asked to turn
+ * it on for the Antigravity one it said "only Claude agents support self handoff". */
+function previousBackendAgent(kind: Agent["kind"]): Agent {
+  return {
+    accepts_origins: ["human"], account_profile_id: null, asleep: false, asleep_at: null, autostart: false, can_lead: true,
+    channel_id: null, created_at: 1798870929842, detail: null, effort: null, handoff: null,
+    home_dir: `/home/demo/agents/demo-${kind}`, id: 2, kind, lead: false, merge_pr: false, model: null, name: `demo-${kind}`,
+    permissions: { antigravity_mode: "auto", claude_mode: "auto", codex_sandbox: "workspace_write" }, persona: "",
+    provider: "subscription", reset_on_next_start: false, resumable: false, self_handoff: false, self_handoff_at: null,
+    session_id: null, sleep_after_min: null, spawn_workspaces: [], state: null,
+    switch_kinds: ["claude", "antigravity", "codex"], tools_up_front: false, working_directory: null,
+    working_location: { mode: "home" },
+  } as Agent;
+}
+/** `hello`'s `capabilities` from the same backend. */
+const PREVIOUS_CAPABILITIES: HelloResult["capabilities"] = { cards: true, window_takeover: true } as HelloResult["capabilities"];
+
+Deno.test("self handoff is offered to Claude and Antigravity agents and kept between them", () => {
+  const now = (over: Partial<Agent>) => agent({ self_handoff: false, self_handoff_kinds: BOTH_KINDS, ...over });
+  const offered = ALL_KINDS.map((from) => ALL_KINDS.map((to) => canSelfHandoff(now({ kind: from }), to)));
+  assertEquals(offered, [[true, true, false], [true, true, false], [false, false, false]]);
+  // A backend without it, and a new agent.
+  assertEquals(canSelfHandoff(agent({ kind: "claude" }), "claude"), false);
+  assertEquals(canSelfHandoff(undefined, "claude"), false);
+  const claude = now({ kind: "claude", self_handoff: true });
+  check(!switchClears(claude, "antigravity").includes("self handoff"), "kept on Antigravity");
+  check(switchClears(claude, "codex").includes("self handoff"), "cleared on Codex");
+  const agy = now({ kind: "antigravity", self_handoff: true });
+  assertEquals([switchClears(agy, "claude"), switchClears(agy, "codex")], ["", "Self handoff is cleared."]);
+});
+
+Deno.test("the previous backend's Antigravity agents are not offered self handoff", () => {
+  const offered = ALL_KINDS.map((from) => ALL_KINDS.map((to) => canSelfHandoff(previousBackendAgent(from), to)));
+  assertEquals(offered, [[true, false, false], [false, false, false], [false, false, false]]);
+  // It clears the right when Claude switches to Antigravity, and the dialog says so.
+  const claude = { ...previousBackendAgent("claude"), self_handoff: true };
+  check(switchClears(claude, "antigravity").includes("self handoff"), "cleared on Antigravity");
+});
+
+Deno.test("a right taken back while Edit agent is open stays taken back", () => {
+  // Opened with it on; the human turned it off elsewhere; Save of another field sends nothing of it.
+  const opened = agent({ kind: "antigravity", self_handoff: true, self_handoff_kinds: BOTH_KINDS });
+  const live = { ...opened, self_handoff: false };
+  const shown = !!opened.self_handoff;
+  assertEquals(selfHandoffPatch(opened.self_handoff, shown), {});
+  check(shown !== live.self_handoff, "compared with the record as it is now, it would be granted again");
+  // A change made in the dialog goes, either way.
+  assertEquals(selfHandoffPatch(true, false), { self_handoff: false });
+  assertEquals(selfHandoffPatch(false, true), { self_handoff: true });
+  assertEquals(selfHandoffPatch(undefined, true), {});
+});
+
+Deno.test("the reset dialog describes only the agents its backend resets", () => {
+  const before = autoResetRules(resetKinds(PREVIOUS_CAPABILITIES));
+  check(before.length === 3 && !before.join(" ").includes("Antigravity"), before.join("\n"));
+  const now = autoResetRules(resetKinds({ window_takeover: true, auto_reset_kinds: BOTH_KINDS }));
+  check(now[0].includes("Antigravity agents asleep") && now[1].includes("works in a repository"), now.join("\n"));
 });
 
 Deno.test("kind switch maps defaults and explicit modes as the backend does", () => {

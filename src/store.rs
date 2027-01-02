@@ -2530,8 +2530,8 @@ impl Store {
         Ok(())
     }
 
-    /// Agent `id` cleared its conversation itself at `at` (src/self_handoff.rs, the rate limit).
-    pub fn set_agent_self_handoff_at(&self, id: i64, at: i64) -> anyhow::Result<()> {
+    /// Agent `id` last cleared its conversation itself at `at` (src/self_handoff.rs, the rate limit).
+    pub fn set_agent_self_handoff_at(&self, id: i64, at: Option<i64>) -> anyhow::Result<()> {
         self.conn.lock().execute("UPDATE agents SET self_handoff_at = ?2 WHERE id = ?1", params![id, at])?;
         Ok(())
     }

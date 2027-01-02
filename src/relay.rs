@@ -534,7 +534,7 @@ const HUMAN_TYPING_MS: u128 = 120_000;
 #[derive(Debug, Clone, Default)]
 pub struct FreshFacts {
     pub claude: bool,
-    /// An Antigravity agent: answers and card results follow the rule, idle agent resets don't.
+    /// An Antigravity agent: the rule covers it only while it is asleep (`rule_verdict`).
     pub antigravity: bool,
     /// Running and resting: idle, nothing queued.
     pub idle: bool,
@@ -559,6 +559,9 @@ pub struct FreshFacts {
     /// Its next start is a new conversation already (a reset or a move the owner chose), or it
     /// asked to start itself fresh (src/self_handoff.rs) and that waits for it to rest.
     pub reset_due: bool,
+    /// It works in a repository (`agents::WorkingLocation`), not in its home folder: an Antigravity
+    /// start there gets its memory/ folder but not the home's AGENTS.md, which says to read it.
+    pub in_repository: bool,
     pub now: i64,
 }
 
@@ -613,9 +616,6 @@ pub fn rule_verdict(f: &FreshFacts, rule: Rule) -> Verdict {
     if rule == Rule::Asked {
         return Verdict::Fresh { why: "the human asked for a fresh start".into(), size_k: None };
     }
-    if f.antigravity && rule == Rule::Sweep {
-        return Keep("idle agent resets cover Claude agents only");
-    }
     if !f.claude && !f.antigravity {
         return Keep("only Claude and Antigravity agents report their conversation's size");
     }
@@ -623,6 +623,10 @@ pub fn rule_verdict(f: &FreshFacts, rule: Rule) -> Verdict {
     // and a restart would kill it. Asleep, nothing runs.
     if f.antigravity && !f.asleep {
         return Keep("a running Antigravity agent may have a task under way that Muster can't see");
+    }
+    // An answer's words tell the new conversation to read its notes; a reset leaves Antigravity no note.
+    if rule == Rule::Sweep && f.antigravity && f.in_repository {
+        return Keep("an Antigravity agent that works in a repository starts without its home folder's instructions");
     }
     let Some(tokens) = f.tokens else { return Keep("its conversation's size is unknown") };
     match f.cold_for {
@@ -676,6 +680,7 @@ pub fn fresh_facts(hub: &Hub, a: &Agent, session: Option<&SessionInfo>, now: i64
     FreshFacts {
         claude: a.kind == SessionKind::Claude,
         antigravity: a.kind == SessionKind::Antigravity,
+        in_repository: a.working_location != agents::WorkingLocation::Home,
         idle,
         working: live && (info.subagents > 0 || info.background > 0 || f.active_at.is_some_and(|at| at >= info.state_since)),
         asleep: !live && a.asleep_at.is_some(),
@@ -685,10 +690,11 @@ pub fn fresh_facts(hub: &Hub, a: &Agent, session: Option<&SessionInfo>, now: i64
         // asleep, since its last turn (stopping the process isn't activity).
         idle_for: info.last_turn_at.map(|t| (now - if live { crate::sleep::idle_since(info, None) } else { t }).max(0)),
         tokens: hub.agents().context_reading(a, hub.session_run(info.id))
-            // Antigravity's reading is bound to the run, not the conversation: one from well before
-            // the last turn may be an earlier conversation's (a report lost since), so it is unknown.
+            // An Antigravity reading from well before the last turn is out of date (a report lost
+            // since), and one that names no conversation may be an earlier one's (a `/clear` changes
+            // neither the session nor its run): unknown.
             .filter(|c| a.kind != SessionKind::Antigravity
-                || c.observed_at.zip(info.last_turn_at).is_some_and(|(seen, turn)| seen + AGY_SIZE_SLACK_MS >= turn))
+                || !c.conversation.is_empty() && c.observed_at.zip(info.last_turn_at).is_some_and(|(seen, turn)| seen + AGY_SIZE_SLACK_MS >= turn))
             .map(|c| c.tokens),
         others_waiting: !f.queue_idle || f.deliveries > 0 || f.waking,
         typing: keys || (idle && f.draft),
@@ -1113,7 +1119,7 @@ mod tests {
     fn cold_large() -> FreshFacts {
         FreshFacts {
             claude: true, antigravity: false, idle: true, working: false, asleep: false, cold_for: Some(3 * HOUR), idle_for: Some(3 * HOUR),
-            tokens: Some(216_003), others_waiting: false, typing: false, human_prompt_at: None, reset_due: false, now: NOW,
+            tokens: Some(216_003), others_waiting: false, typing: false, human_prompt_at: None, reset_due: false, in_repository: false, now: NOW,
         }
     }
 
@@ -1200,11 +1206,28 @@ mod tests {
         // A Codex agent: never.
         assert_eq!(sweep_keep(&FreshFacts { claude: false, ..warm(250_000, grace) }),
             "only Claude and Antigravity agents report their conversation's size");
-        // An Antigravity agent: answers and card results only, cold or warm.
-        assert_eq!(sweep_keep(&FreshFacts { claude: false, antigravity: true, ..warm(250_000, grace) }),
-            "idle agent resets cover Claude agents only");
-        assert_eq!(sweep_keep(&FreshFacts { claude: false, antigravity: true, ..cold_large() }),
-            "idle agent resets cover Claude agents only");
+        // An Antigravity agent: the same lines, once it is asleep.
+        let agy = |f: FreshFacts| FreshFacts { claude: false, antigravity: true, idle: false, asleep: true, ..f };
+        assert_eq!(rule_verdict(&agy(cold(100_000)), Rule::Sweep), rule_verdict(&cold(100_000), Rule::Sweep));
+        assert_eq!(rule_verdict(&agy(warm(200_000, 20 * MIN)), Rule::Sweep), rule_verdict(&warm(200_000, 20 * MIN), Rule::Sweep));
+        // Not one that works in a repository: its start wouldn't say to read its notes. An answer's
+        // words do, and a Claude agent's persona goes with it everywhere.
+        let away = |f: FreshFacts| FreshFacts { in_repository: true, ..f };
+        assert_eq!(sweep_keep(&away(agy(cold(100_000)))),
+            "an Antigravity agent that works in a repository starts without its home folder's instructions");
+        assert!(matches!(rule_verdict(&away(agy(cold(100_000))), Rule::Answer), Verdict::Fresh { .. }));
+        assert!(matches!(rule_verdict(&away(cold(100_000)), Rule::Sweep), Verdict::Fresh { .. }));
+        assert_eq!(sweep_keep(&agy(cold(99_999))), "its conversation is small");
+        assert_eq!(sweep_keep(&agy(warm(199_999, 20 * MIN))), "its prompt cache is still warm");
+        assert_eq!(sweep_keep(&agy(warm(250_000, grace - 1))), "its last turn ended a few minutes ago");
+        assert_eq!(sweep_keep(&agy(FreshFacts { tokens: None, ..cold_large() })), "its conversation's size is unknown");
+        assert_eq!(sweep_keep(&agy(FreshFacts { human_prompt_at: Some(NOW - 23 * HOUR), ..cold_large() })),
+            "the human worked in this conversation in the last 24 hours");
+        // Running and idle, cold or warm: a command it started may still be going.
+        for f in [warm(250_000, grace), cold_large()] {
+            assert_eq!(sweep_keep(&FreshFacts { claude: false, antigravity: true, ..f }),
+                "a running Antigravity agent may have a task under way that Muster can't see");
+        }
         // Mid-turn, queued, typing, a reset or move already due: never.
         let w = || warm(250_000, grace);
         assert_eq!(sweep_keep(&FreshFacts { idle: false, ..w() }), "it is in a turn, starting, or not running");

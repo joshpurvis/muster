@@ -143,14 +143,37 @@ fn existing(path: &Path) -> Option<Found> {
     })
 }
 
+/// Worktree folders an agent makes below its own folder. Its printed paths are often relative
+/// to one of them while its process stays in the folder above.
+const WORKTREE_DIRS: [&str; 2] = [".worktrees", ".claude/worktrees"];
+const MAX_WORKTREES: usize = 64;
+
+fn worktrees(dirs: &[&Path]) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for dir in dirs {
+        for name in WORKTREE_DIRS {
+            let Ok(entries) = dir.join(name).read_dir() else { continue };
+            for entry in entries.flatten() {
+                if out.len() == MAX_WORKTREES { return out; }
+                let path = entry.path();
+                if path.is_dir() && !out.contains(&path) { out.push(path); }
+            }
+        }
+    }
+    out
+}
+
 /// Preserve input order, including misses. Look up the repository at most once
-/// per batch, and only if the session and channel folders have no match.
+/// per batch, and only if the session and channel folders have no match. Last come the
+/// worktrees below those folders (listed at most once per batch): a path is found there only
+/// when exactly one worktree has it, never a guess between two copies of the same file.
 pub fn resolve(paths: &[String], live: Option<&str>, start: &str, channel: &str) -> Vec<Option<Found>> {
     let mut dirs = Vec::new();
     for dir in live.into_iter().chain([start, channel]).map(Path::new) {
         if dir.is_absolute() && !dirs.contains(&dir) { dirs.push(dir); }
     }
     let mut repo = None;
+    let mut trees: Option<Vec<PathBuf>> = None;
     paths.iter().map(|s| {
         if s.is_empty() || s.len() > 8192 || s.starts_with('-') || s.chars().any(unsafe_char) {
             return None;
@@ -163,6 +186,15 @@ pub fn resolve(paths: &[String], live: Option<&str>, start: &str, channel: &str)
             let root = repo.get_or_insert_with(|| Path::new(channel).ancestors()
                 .find(|dir| dir.is_absolute() && dir.join(".git").exists()));
             root.filter(|dir| !dirs.contains(dir)).and_then(|dir| existing(&dir.join(path)))
+        }).or_else(|| {
+            let trees = trees.get_or_insert_with(|| {
+                let root = *repo.get_or_insert_with(|| Path::new(channel).ancestors()
+                    .find(|dir| dir.is_absolute() && dir.join(".git").exists()));
+                worktrees(&dirs.iter().copied().chain(root).collect::<Vec<_>>())
+            });
+            let mut hits = trees.iter().filter_map(|tree| existing(&tree.join(path)));
+            let hit = hits.next()?;
+            hits.next().is_none().then_some(hit)
         })
     }).collect()
 }
@@ -221,6 +253,29 @@ mod tests {
         assert!(found[2].as_ref().unwrap().is_dir);
         assert!(found[4].is_none() && found[6].is_none());
         assert_eq!(Path::new(&found[5].as_ref().unwrap().resolved), crate::paths::home_dir());
+    }
+
+    #[test]
+    fn a_worktree_path_resolves_only_when_one_worktree_has_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("agent");
+        let a = home.join(".worktrees/reel");
+        let b = home.join(".claude/worktrees/other");
+        for dir in [&a.join(".muster-shots"), &b.join("src"), &a.join("src")] { fs::create_dir_all(dir).unwrap(); }
+        fs::write(a.join(".muster-shots/5.0.png"), "").unwrap();
+        for tree in [&a, &b] { fs::write(tree.join("src/main.rs"), "").unwrap(); }
+        fs::write(b.join("only.md"), "").unwrap();
+        fs::write(home.join("here.md"), "").unwrap();
+        fs::write(a.join("here.md"), "").unwrap();
+        let paths = [".muster-shots/5.0.png", "./only.md", "src/main.rs", "here.md", "src", "missing.png"].map(String::from);
+        // The process sits above the agent's folder, as a spawned builder's does.
+        let found = resolve(&paths, tmp.path().to_str(), home.to_str().unwrap(), home.to_str().unwrap());
+        let resolved = |i: usize| found[i].as_ref().map(|f| f.resolved.clone());
+        assert_eq!(resolved(0).unwrap(), a.join(".muster-shots/5.0.png").to_str().unwrap());
+        assert_eq!(resolved(1).unwrap(), b.join("only.md").to_str().unwrap());
+        assert!(resolved(2).is_none(), "two worktrees have src/main.rs");
+        assert_eq!(resolved(3).unwrap(), home.join("here.md").to_str().unwrap(), "the tab's own folder wins");
+        assert!(resolved(4).is_none() && resolved(5).is_none());
     }
 
     #[test]

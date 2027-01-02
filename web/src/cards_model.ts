@@ -20,6 +20,15 @@ export function completionLabel(label: string | undefined, resume: boolean) {
   return resume ? `${label ?? "Mark done"} & resume schedule` : label ?? "Mark as done";
 }
 
+/** Which option column a narrow (or 5+-option) question comparison table shows. */
+export function shownQuestionOption(q: Question, picked: string[], preview?: string): string {
+  const letters = q.options.map((o) => o.letter);
+  for (const candidate of [preview, picked[0], q.pick[0], letters[0]]) {
+    if (candidate && letters.includes(candidate)) return candidate;
+  }
+  return "a";
+}
+
 /** Cards Muster posts itself (src/cards.rs `FOLLOW_THROUGH` and `WATCHDOG`). */
 const MUSTERS_OWN = new Set(["muster:follow_through", "muster:watchdog"]);
 export function item(data: Item["data"]): Item {

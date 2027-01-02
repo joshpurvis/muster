@@ -1,6 +1,6 @@
-import { item } from "./cards_model.ts";
+import { item, shownQuestionOption } from "./cards_model.ts";
 import { githubTitle, titleOf } from "./prs_model.ts";
-import type { Pr } from "./types.ts";
+import type { Pr, Question } from "./types.ts";
 
 function equal(a: unknown, b: unknown) {
   if (JSON.stringify(a) !== JSON.stringify(b)) throw new Error(`Expected ${JSON.stringify(b)}, got ${JSON.stringify(a)}`);
@@ -29,4 +29,18 @@ Deno.test("GitHub's title goes to Details only when the card's own title replace
   equal(githubTitle(pr({ title: github!.title, github })), undefined);
   equal(githubTitle(pr({ title: "The cake menu opens faster" })), undefined);
   equal(githubTitle(pr({ github })), undefined);
+});
+
+Deno.test("narrow question comparison follows the picked option, preview, or recommended pick", () => {
+  const q = {
+    options: [{ letter: "a", text: "One" }, { letter: "b", text: "Two" }, { letter: "c", text: "Three" }],
+    pick: ["a"],
+  } as Question;
+  equal(shownQuestionOption(q, []), "a");
+  equal(shownQuestionOption(q, ["b"]), "b");
+  equal(shownQuestionOption(q, ["c", "a"]), "c");
+  equal(shownQuestionOption(q, ["b"], "c"), "c");
+  // Unknown preview or pick falls back cleanly.
+  equal(shownQuestionOption(q, ["b"], "z"), "b");
+  equal(shownQuestionOption({ ...q, pick: ["c"] } as Question, []), "c");
 });

@@ -210,6 +210,8 @@
 .card-panel-view .pbar .ok{flex:none}
 .card-panel-view .chip{white-space:normal;min-height:22px;height:auto}
 .card-panel-view .comparison{overflow:auto}
+.card-panel-view .mx-switch{display:flex;flex-wrap:wrap;gap:6px;padding:8px 11px;border-bottom:1px solid var(--mk-line);background:var(--mk-sunken)}
+.card-panel-view .mx-switch .btn.on{background:var(--mk-accent-soft);border-color:var(--mk-accent);color:var(--mk-accent)}
 .card-panel-view .mx-heading .mx-why,.card-panel-view .mx-option-head small{display:none}
 .card-panel-view .mx-table{margin:0;background:transparent;table-layout:auto;font-size:13px;line-height:1.4;border:0;width:100%;border-collapse:collapse}
 .card-panel-view .mx-table :is(th,td){border:0;border-bottom:1px solid var(--mk-line);padding:7px 11px;color:var(--mk-text-2);text-align:left;vertical-align:top;background:transparent;min-width:96px}

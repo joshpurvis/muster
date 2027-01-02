@@ -1,10 +1,10 @@
 import { useContext, useEffect, useId, useLayoutEffect, useRef, useState } from "preact/hooks";
 import { allItems, clock, fetchItem, withCardWriter } from "../cards.ts";
-import { completionLabel, deadline, type Item, projectColor, span } from "../cards_model.ts";
+import { completionLabel, deadline, type Item, projectColor, shownQuestionOption, span } from "../cards_model.ts";
 import { parseCardTab } from "../layout/tree.ts";
 import { rpc } from "../rpc.ts";
 import { checkPrAgain, githubTitle, REFRESH_EVERY_MS, refreshPrs, resultIssues, stillWaits } from "../prs.ts";
-import { draftFor, notDelivered } from "../questions.ts";
+import { draftFor, drafts, notDelivered } from "../questions.ts";
 import { canResumeFromCard } from "../schedules.ts";
 import { schedules, toast } from "../state.ts";
 import { startCard } from "../actions.ts";
@@ -144,7 +144,11 @@ function Comparison({ c }: { c: Item }) {
   const subject = q?.subject || c.pr?.subject || "What changes";
   const boxRef = useRef<HTMLDivElement>(null);
   const [narrow, setNarrow] = useState(false);
+  const [preview, setPreview] = useState<string>();
   const exampleId = useId();
+  const picked = q ? (q.answer?.picked ?? (q.status === "open" ? draftFor(q, drafts.value).pick : [])) : [];
+  const pickedKey = picked.join(",");
+  useEffect(() => setPreview(undefined), [q?.id, pickedKey]);
   const show = !!(rows?.length || q?.changes?.length || example || q?.worked_example);
   useLayoutEffect(() => {
     const el = boxRef.current;
@@ -156,12 +160,29 @@ function Comparison({ c }: { c: Item }) {
     return () => ro.disconnect();
   }, [show]);
   if (!show) return null;
+  const shown = q ? shownQuestionOption(q, picked, preview) : "a";
+  const showSwitcher = !!q && q.options.length > 1 && (narrow || q.options.length > 4);
   return (
     <section class="a-sect">
       <h2 class="h2">{subject}</h2>
       <div class="mk-card comparison" ref={boxRef}>
+        {showSwitcher && (
+          <div class="mx-switch" role="group" aria-label="Compare option">
+            {q.options.map((o) => (
+              <button
+                key={o.letter}
+                type="button"
+                class={"btn sm" + (shown === o.letter ? " on" : "")}
+                aria-pressed={shown === o.letter}
+                onClick={() => setPreview(o.letter)}
+              >
+                Show {o.letter}
+              </button>
+            ))}
+          </div>
+        )}
         {q
-          ? <QuestionMatrix q={q} narrow={narrow} picked={q.answer?.picked ?? (q.status === "open" ? draftFor(q).pick : [])} shown="a" />
+          ? <QuestionMatrix q={q} narrow={narrow} picked={picked} shown={shown} />
           : (
             <MatrixTable columns={columns} small={narrow} subject={subject}>
               {rows?.map((r, i) => (

@@ -1126,9 +1126,9 @@ sends only what changed (`schedule.settings.set`). The dialog scrolls in a short
   subscription, including for agents in Then steps. Selecting the original
   CLI restores its saved choices. The switch keeps the tab, memory/, schedules, reminders, accepted
   origins, waiting messages and lead role. Muster backs up the previous persona file before
-  rewriting it, including when both CLIs use AGENTS.md. Leaving Claude clears its profile and
-  tools up front. Self handoff stays between Claude and Antigravity and is cleared by a switch to
-  Codex. Choose a destination Claude account or turn on tools up front in a separate edit. **At its next start** begins a new conversation on the next
+  rewriting it, including when both CLIs use AGENTS.md. Leaving Claude clears its profile. Self
+  handoff and tools up front stay between Claude and Antigravity and are cleared by a switch to
+  Codex. Choose a destination Claude account or grant options the old CLI doesn't have in a separate edit. **At its next start** begins a new conversation on the next
   launch. **Now** restarts an idle agent immediately. The toast reports the result. Restart from
   the tab menu also names the pending CLI and asks before starting a fresh conversation.
   Only the owner's click (or terminal) switches. Then persona (monospace textarea, written to `CLAUDE.md` / `AGENTS.md`), accepted origins (Human, Schedule, Webhook (triggered) checkboxes,
@@ -1179,14 +1179,19 @@ sends only what changed (`schedule.settings.set`). The dialog scrolls in a short
   "Can start itself fresh" when on. For an Antigravity agent it also says so while Automated messages
   to Antigravity is off, which it needs. Saving it from the window is the owner's click; the backend
   refuses to turn it on from anywhere an agent could reach.
-- **Load message tools up front** (Edit only, Claude agents, off by default; after Can start
-  itself fresh): its sessions get Muster's seven message tools in the prompt from the start
-  instead of through Claude Code's tool search (`tools_up_front`, docs/MCP.md "Message tools up
-  front"). The hint leads with the effect, then the cost and when it applies: "Puts Muster's
-  message tools (ask_agent, tell_agent, reply and four more) in its prompt from the start, so it
-  doesn't look each one up first. About 2,200 more tokens on every request, mostly cached.
-  Applies from its next start." The closed More options line says "Message tools up front" when
-  on. Only the owner's click turns it on (as for Can start itself fresh).
+- **Load message tools up front** (Edit only, Claude and Antigravity agents, off by default; after
+  Can start itself fresh): its sessions get Muster's seven message tools in the prompt from the
+  start instead of looking each one up (`tools_up_front`, docs/MCP.md "Message tools up front").
+  The hint leads with the effect, then the cost and when it applies: "Puts Muster's message tools
+  (ask_agent, tell_agent, reply and four more) in its prompt from the start, so it doesn't look
+  each one up first. About 2,200 more tokens on every request, mostly cached. Applies from its next
+  start." (2,700 for an Antigravity agent.) With Lead agent ticked on an Antigravity agent it adds
+  "As a lead agent, it also gets the tools that start, watch and close its workers' sessions." and
+  says about 6,000. The closed More options line says "Message tools up front" ("Message and lead tools up front" for that lead)
+  when on. Only the owner's click turns it on (as for Can start itself fresh). The toggle shows
+  while the picked CLI is Claude or Antigravity, and not for an agent on Codex (the kinds come from
+  `tools_up_front_kinds`; a backend that doesn't send it has the setting for Claude alone). Save sends
+  it only when it was changed in this dialog, so a stale one never turns it back on.
 - **Lead agent** (Edit only, Claude, Codex and Antigravity agents, off by default). In a turn
   a reminder or a schedule started, what it sends and the sessions it starts go as
   origin `lead`, which agents take like the owner's (`lead`, docs/MCP.md "Lead agents").

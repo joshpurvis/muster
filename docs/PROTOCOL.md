@@ -195,7 +195,7 @@ All ids are numbers. Types (`Workspace`, `Channel`, `SessionInfo`, `Event`) are 
 | `session.wait` | `{id, until?: string[], timeout_ms? = 600000, after_ms?}` | `{session: SessionInfo, matched: bool, timed_out: bool}`. Returns as soon as the state is in `until` (default `["idle","needs_approval","asking_question","error","stuck","exited"]`). `until` may also contain `needs_human` (any `needs_human()` state) and `done` (= `idle`); unknown names are an error. Returns immediately when already matching. If the session exits while waiting for other states: `matched: false, timed_out: false`. Max timeout 1 h. `after_ms` (unix ms, e.g. taken just before a `session.send`) applies MCP `wait_for_state`'s staleness rules (docs/MCP.md): a state entered before it doesn't count, and an `idle` from before it only counts once no state change showed up for 15 s. |
 | `session.input` | `{id, data, keys? = false, from_session?}` | `{}` raw bytes (UTF-8 string, escapes already applied) written to the PTY, like a keyboard `0x02` frame. Without `from_session` (and from a shell with no provenance) it counts as the human's input for provenance; from an agent session (`muster keys` passes `$MUSTER_SESSION_ID`) it doesn't, and is refused for Claude or any Lead agent on a non-human chain (including `lead`). For keys to a Lead the connection must belong to the named sender’s process tree. Local calls without a sender require owner proof. With `keys: true`, unmodified cursor keys (`CSI A`–`D`, `CSI H`, `CSI F`) are sent as `SS3` while the terminal is in application cursor mode, as a keyboard would. Refused while the session's input is interrupted (see `0x02`). |
 | `agent.create` | `{name, kind? = "claude", provider? = "subscription", model?, effort?, persona?, accepts?: ("human"\|"schedule"\|"webhook")[], permissions?: Permissions, autostart? = false, sleep_after_min?}` | `Agent` (below). Names: 1-40 letters, digits, `-`, `_`, unique case-insensitively. Creates `<data>/agents/<lowercase name>/` (0700) with `memory/` and `CLAUDE.md` / `AGENTS.md` from the persona; a symbolic link at any of those paths is refused and the persona file is opened with `O_NOFOLLOW`. `model`/`effort` must be one plain word (no leading `-`) and go through the agent-argument allowlist. Default `accepts`: `["human"]` for claude and antigravity, all three for codex. `permissions` (see Channel permissions): the profile its tab gets (default: the defaults). `provider: "openrouter"` runs it on OpenRouter (see "OpenRouter"): available for Claude and Codex with a backend key, and Codex requires a `model`. Emits `agent_upserted`. |
-| `agent.update` | `{name, kind?, provider?, model?, effort?, persona?, accepts?, autostart?, permissions?, sleep_after_min?, overwrite_hand_edits?, account_profile?, now?, save_notes?, handoff_reason?, self_handoff?, tools_up_front?, lead?, merge_pr?, spawn_workspaces?, from_session?}` | `Agent`, plus `switch` after a move to another account (see "Moving a named agent to another account" under Claude profiles), and `kind_switch` after a kind switch (`{from, to, now, running, kept_aside, outcome: next_start\|restarted\|busy\|replaced\|failed, why?, error?}`; see "Switching an agent's kind" below). `sleep_after_min`: sleep after this many idle minutes, 5 to 10080; `0` turns sleeping off (see "Sleep and wake"). `self_handoff`: let a Claude or Antigravity agent start itself fresh from a handoff file (see "Self handoff"); `true` only from the human: a click in Muster's window, or `/api/rpc` with the client token, no `from_session` (`muster agent edit --self-handoff` passes `$MUSTER_SESSION_ID`), on a connection whose program descends from no session's process and runs in no session's own control group (`rpc::owner_terminal`; the check `schedule.approve` makes of a window, which now also looks at control groups); refused for Codex agents. `false` works from anywhere. `tools_up_front`: a Claude agent's sessions get Muster's seven message tools in the prompt from the start instead of through Claude Code's tool search (docs/MCP.md "Message tools up front"); from its next start. `true` only from the human, as for `self_handoff` (`muster agent edit --tools-up-front` passes `$MUSTER_SESSION_ID`), and refused for Codex agents; `false` works from anywhere. `lead` (off by default) makes a Claude, Codex or Antigravity agent a lead agent, whose messages and spawns in a turn a reminder or schedule started go as origin `lead`, taken like the human's (docs/MCP.md "Lead agents"); at once. `true` only from the human, as for `self_handoff` (`muster agent edit --lead` passes `$MUSTER_SESSION_ID`). If the resulting `accepts` includes `schedule` or `webhook`, turning it on requires a click in Muster's window. `false` works from anywhere. `merge_pr` separately grants direct GitHub merges without a click on active human-origin turns. It requires `lead` and the same owner and window checks to enable. It defaults to false for new and existing agents. Disabling the role or switching to an unsupported kind clears the grant. Persona rewrites compare the recorded `## Persona` text and preserve unrecognised headings or extra instructions. Muster regenerates its own Memory, Links, Messages, Schedules, Starting fresh, Lead agent and Merge plumbing PRs sections from the current template. A hand edit produces a short diff. `overwrite_hand_edits: true` preserves the old file as `<file>.before-edit-<ms>` before rewriting it. Revocation alone preserves a hand-edited file. The optional `persona_note` reports the saved copy or skipped rewrite. `spawn_workspaces`: the whole list of workspace ids, besides its own, the agent may start sessions in (docs/MCP.md "Starting sessions in another workspace"); adding an id only from a click in Muster's window (the CLI is refused, even from the owner's terminal), and it must exist; the same list or a shorter one works from anywhere; at once. `kind`: switch among `claude`, `antigravity` and `codex`, only from the human, as for `self_handoff` (`muster agent edit --kind` passes `$MUSTER_SESSION_ID`); see "Switching an agent's kind". Absent fields stay; an empty `model`/`effort` clears it; unknown fields are refused, and `name` can't change. A new persona rewrites the persona file (memory/ untouched); a new profile is also set on the agent's tab. Provider, model, effort and permissions apply from its next start. Switching to `openrouter` needs the key (editing an agent already there doesn't); a Codex agent there keeps needing a model. From outside Muster's window, widening its unattended work is refused ("Held" under Schedules). Emits `agent_upserted`. |
+| `agent.update` | `{name, kind?, provider?, model?, effort?, persona?, accepts?, autostart?, permissions?, sleep_after_min?, overwrite_hand_edits?, account_profile?, now?, save_notes?, handoff_reason?, self_handoff?, tools_up_front?, lead?, merge_pr?, spawn_workspaces?, from_session?}` | `Agent`, plus `switch` after a move to another account (see "Moving a named agent to another account" under Claude profiles), and `kind_switch` after a kind switch (`{from, to, now, running, kept_aside, outcome: next_start\|restarted\|busy\|replaced\|failed, why?, error?}`; see "Switching an agent's kind" below). `sleep_after_min`: sleep after this many idle minutes, 5 to 10080; `0` turns sleeping off (see "Sleep and wake"). `self_handoff`: let a Claude or Antigravity agent start itself fresh from a handoff file (see "Self handoff"); `true` only from the human: a click in Muster's window, or `/api/rpc` with the client token, no `from_session` (`muster agent edit --self-handoff` passes `$MUSTER_SESSION_ID`), on a connection whose program descends from no session's process and runs in no session's own control group (`rpc::owner_terminal`; the check `schedule.approve` makes of a window, which now also looks at control groups); refused for Codex agents. `false` works from anywhere. `tools_up_front`: a Claude or Antigravity agent's sessions get Muster's seven message tools in the prompt from the start instead of looking each one up, and an Antigravity lead's also the tools that run its workers (docs/MCP.md "Message tools up front"); from its next start. `true` only from the human, as for `self_handoff` (`muster agent edit --tools-up-front` passes `$MUSTER_SESSION_ID`), and refused for Codex agents; `false` works from anywhere. `lead` (off by default) makes a Claude, Codex or Antigravity agent a lead agent, whose messages and spawns in a turn a reminder or schedule started go as origin `lead`, taken like the human's (docs/MCP.md "Lead agents"); at once. `true` only from the human, as for `self_handoff` (`muster agent edit --lead` passes `$MUSTER_SESSION_ID`). If the resulting `accepts` includes `schedule` or `webhook`, turning it on requires a click in Muster's window. `false` works from anywhere. `merge_pr` separately grants direct GitHub merges without a click on active human-origin turns. It requires `lead` and the same owner and window checks to enable. It defaults to false for new and existing agents. Disabling the role or switching to an unsupported kind clears the grant. Persona rewrites compare the recorded `## Persona` text and preserve unrecognised headings or extra instructions. Muster regenerates its own Memory, Links, Messages, Schedules, Starting fresh, Lead agent and Merge plumbing PRs sections from the current template. A hand edit produces a short diff. `overwrite_hand_edits: true` preserves the old file as `<file>.before-edit-<ms>` before rewriting it. Revocation alone preserves a hand-edited file. The optional `persona_note` reports the saved copy or skipped rewrite. `spawn_workspaces`: the whole list of workspace ids, besides its own, the agent may start sessions in (docs/MCP.md "Starting sessions in another workspace"); adding an id only from a click in Muster's window (the CLI is refused, even from the owner's terminal), and it must exist; the same list or a shorter one works from anywhere; at once. `kind`: switch among `claude`, `antigravity` and `codex`, only from the human, as for `self_handoff` (`muster agent edit --kind` passes `$MUSTER_SESSION_ID`); see "Switching an agent's kind". Absent fields stay; an empty `model`/`effort` clears it; unknown fields are refused, and `name` can't change. A new persona rewrites the persona file (memory/ untouched); a new profile is also set on the agent's tab. Provider, model, effort and permissions apply from its next start. Switching to `openrouter` needs the key (editing an agent already there doesn't); a Codex agent there keeps needing a model. From outside Muster's window, widening its unattended work is refused ("Held" under Schedules). Emits `agent_upserted`. |
 | `agent.templates` | `{}` | `Template[]` (below): Blank, Orchestrator, Researcher, Reviewer, PR reviewer, Background worker, for the New agent dialog. |
 | `agent.models` | `{}` | `{claude: KindModels, codex: KindModels, antigravity: KindModels}` (below): the models and effort levels the agent dialog offers per CLI. A curated list in `src/agents.rs` (`model_catalog`), not read from the CLIs; any other one-word value is still accepted by `agent.create` / `agent.update`. |
 | `openrouter.models` | `{}` | `{key_present, models: OpenRouterModel[], fetched_at, stale, error}`: OpenRouter's models a coding agent can use, for the agent dialog (see "OpenRouter"). No device scope. |
@@ -226,7 +226,8 @@ type Agent = { id: number; name: string; kind: "claude" | "codex" | "antigravity
              self_handoff: boolean /* may start itself fresh ("Self handoff") */;
              self_handoff_at: number | null /* unix ms: when it last did (the rate limit) */;
              self_handoff_kinds: ("claude" | "antigravity")[] /* the kinds this backend lets do it. If absent: Claude only */;
-             tools_up_front: boolean /* message tools in the prompt from the start (docs/MCP.md) */,
+             tools_up_front: boolean /* message tools in the prompt from the start; Claude and Antigravity (docs/MCP.md) */,
+             tools_up_front_kinds: ("claude" | "antigravity")[] /* the kinds tools_up_front works with. If absent, Claude alone. */,
              can_lead: boolean /* this backend supports lead for this kind. If absent, Codex cannot lead. */,
              switch_kinds: ("claude" | "antigravity" | "codex")[] /* all three for every named agent */,
              lead: boolean /* sends scheduled work as origin lead (docs/MCP.md "Lead agents") */,
@@ -301,9 +302,9 @@ both CLIs use `provider: "subscription"`. Changing a Claude agent's provider ret
   pending account move. When the stopped tab changes CLI, it drops the previous launch arguments
   and Codex thread. Model and effort use the new CLI's defaults and the provider resets to
   `subscription` unless supplied in the edit. Codex on OpenRouter requires a model. Leaving
-  Claude clears the account profile and tools up front. Self handoff stays on a switch between
-  Claude and Antigravity; a switch to Codex clears it. Choose the destination Claude account and
-  grant Claude-only options in a separate edit.
+  Claude clears the account profile. Self handoff and tools up front stay on a switch between
+  Claude and Antigravity; a switch to Codex clears both. Choose the destination Claude account and
+  grant options the old CLI doesn't have in a separate edit.
 - The agent and its tab each map their own source permissions. For an archived tab or changed
   location requiring a new tab, delivery checks use the saved agent permissions for that new tab.
   The edit can override individual fields after mapping. Claude and Antigravity keep Plan,
@@ -1626,13 +1627,18 @@ Muster supplies its bearer-authenticated MCP server through a private
 guards below, which live in it). A named
 agent working in a project also gets its `memory/` directory as an added directory.
 
-agy 1.5.13 loads MCP tools lazily: the model gets each server's tool names, a schema file per
+agy loads MCP tools lazily (1.5.13 and 1.6.4): the model gets each server's tool names, a schema file per
 tool that it reads without a prompt, and one generic `call_mcp_tool` (ServerName, ToolName,
-Arguments), not a tool per MCP tool; plan mode keeps it. agy reads rules from an added
-directory, so the same private workspace holds `.agents/AGENTS.md`: Muster's tools are on
-server `muster`, called with `call_mcp_tool`, and a muster message is answered with `reply`
-(agy's callbacks carry no final message). An Antigravity agent's generated persona says the
-same; one written before this is updated once at its next start.
+Arguments), not a tool per MCP tool; plan mode keeps it. The exception is a tool that `tools/list`
+marks `_meta["antigravity/alwaysLoad"]: true` (for an agent with `tools_up_front`; docs/MCP.md
+"Message tools up front"): the model gets it as a tool of its own, `mcp_muster_<tool>`. agy reads
+rules from an added directory, so the same private workspace holds `.agents/AGENTS.md`: Muster's
+tools are on server `muster`, called directly when loaded up front and with `call_mcp_tool`
+otherwise; which of them to use instead of agy's built-in `invoke_subagent`, `run_workflow`,
+`swarm`, `ask_question`, `schedule` and `send_message`; and a muster message is answered with
+`reply` (agy's callbacks carry no final message). An Antigravity agent's generated persona says the
+same (`reply` directly as `mcp_muster_reply` if it has that, else through `call_mcp_tool`); one
+written before this is updated once at its next start.
 
 Muster also appends the owner's `~/.claude/CLAUDE.md` after the tools note in
 `.agents/AGENTS.md`, for every model: a Gemini agent gets the same rules as a Claude one
@@ -1641,13 +1647,16 @@ added directory holds the file.
 
 Set `MUSTER_ANTIGRAVITY_RULES` on the daemon to select another UTF-8 file, or set it
 to `off` to omit the copy. Muster reads it once per launch. A missing file is optional.
-A symlink, special file, text that isn't UTF-8, or a file too large for agy's 24,000-byte
-limit including the tools note refuses the launch: the session doesn't start, so it never runs
-on a cut copy. The error shows in the tab ("restart failed"), the spawn answer, the schedule
-run, or for an autostart in a warning notice and the daemon log. It names the file and the way
-out, pointing `MUSTER_ANTIGRAVITY_RULES` at another file or `off`; for a too-large file also its
-size, the limit and "trim the file". Muster copies the Markdown literally, without expanding Claude Code
-`@path` imports.
+The rules and the tools note share agy's 24,000-byte limit for one file, so near it Muster writes a
+shorter note: rules of up to 23,174 bytes always fit. With MCP disabled there is no note and they have
+all 24,000, and rules agy already has from `~/.gemini/AGENTS.md` aren't copied, so only agy's own
+limit holds for them.
+A symlink, special file, text that isn't UTF-8, or a file too large for that refuses the launch: the
+session doesn't start, so it never runs on a cut copy. The error shows in the tab ("restart
+failed"), the spawn answer, the schedule run, or for an autostart in a warning notice and the daemon
+log. It names the file and the way out, pointing `MUSTER_ANTIGRAVITY_RULES` at another file or
+`off`; for a too-large file also its size, the limit and "trim the file". Muster copies the Markdown
+literally, without expanding Claude Code `@path` imports.
 
 agy loads MCP servers only when a turn starts or `/mcp` opens, and a conversation opened
 before they loaded never gets their tools (the one it opens at startup never has them; one
@@ -1686,9 +1695,11 @@ folder, to `<session>/antigravity-guards.json` (outside the agent's workspace), 
 file `antigravity-workspace/.agents/hooks.json` (agy 1.5.13 loads it from an added directory, at
 the start of the session) that runs `muster hook antigravity guard <that file>` before agy's
 `run_command`, `call_mcp_tool`, `read_url_content`, `search_web`, `write_to_file`,
-`replace_file_content`, `multi_replace_file_content` and `ask_question`. The command maps the
+`replace_file_content`, `multi_replace_file_content`, `ask_question` and every `mcp_muster_*`
+(a Muster tool loaded up front, which agy calls without `call_mcp_tool`). The command maps the
 call to Claude Code's tool and arguments (`Bash` `{command}`, `mcp__<server>__<tool>` with the
-call's `Arguments`, `WebFetch`, `WebSearch`, `Write`, `Edit`, `MultiEdit`, `AskUserQuestion`),
+call's `Arguments`, or for `mcp_muster_<tool>` its own arguments without agy's `toolSummary`,
+`WebFetch`, `WebSearch`, `Write`, `Edit`, `MultiEdit`, `AskUserQuestion`),
 runs each guard whose matcher names that tool (`|` or `,` lists, `.*`; any other regular
 expression, grouping too, runs the guard, which checks the tool itself), unchanged and in parallel, with Claude Code's
 `PreToolUse` input on stdin, in the tab's folder with `CLAUDE_PROJECT_DIR` set to it, and reads

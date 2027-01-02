@@ -55,6 +55,8 @@ struct Data {
     refused: Vec<(i64, String)>,
     /// `antigravity-messaging` is off (on in the mock unless a test turns it off).
     agy_off: bool,
+    /// Antigravity sessions started with guard hooks that miss Muster's tools called directly.
+    old_guard_hooks: HashSet<SessionId>,
     /// Sessions `close_session` removed, in order.
     closed: Vec<SessionId>,
 }
@@ -168,6 +170,7 @@ impl Backend for Arc<Mock> {
     fn session(&self, id: SessionId) -> Option<SessionInfo> {
         self.d.lock().sessions.get(&id).cloned()
     }
+    fn guards_see_direct_calls(&self, id: SessionId) -> bool { !self.d.lock().old_guard_hooks.contains(&id) }
     fn sessions(&self) -> Vec<SessionInfo> {
         self.d.lock().sessions.values().cloned().collect()
     }
@@ -2959,10 +2962,77 @@ async fn up_front_tools_are_marked_only_for_agents_that_load_them() {
     // A Codex agent never gets Claude Code's mark, even with the setting on (an older record).
     m.d.lock().agents.iter_mut().find(|a| a.name == "cody").unwrap().tools_up_front = true;
     assert!(marked(4).is_empty());
+    assert!(!json!(crate::mcp::tools::tool_list(&st, 4)).to_string().contains("alwaysLoad"));
     // The rest of each definition is unchanged (the UI visibility meta stays).
     let defs = crate::mcp::tools::tool_list(&st, 3);
     let ask = defs.iter().find(|d| d["name"] == "ask_agent").unwrap();
     assert_eq!(ask["_meta"]["ui"]["visibility"], json!(["model"]));
+}
+
+/// An Antigravity agent's own mark (agy 1.6.4 loads a tool up front for it): the message tools, a
+/// lead's orchestration tools too, and never the big card schemas.
+#[tokio::test]
+async fn antigravity_agents_load_message_tools_and_leads_their_orchestration_tools() {
+    use crate::mcp::tools::{UP_FRONT, UP_FRONT_LEAD, tool_list};
+    let (m, st) = state();
+    with_antigravity(&m);
+    let marked = |caller: SessionId, cli: &str| -> Vec<String> {
+        let mut names: Vec<String> = tool_list(&st, caller).iter()
+            .filter(|d| d["_meta"][format!("{cli}/alwaysLoad")] == true)
+            .map(|d| d["name"].as_str().unwrap().to_string()).collect();
+        names.sort();
+        names
+    };
+    let want = |lists: &[&[&str]]| {
+        let mut names: Vec<String> = lists.concat().iter().map(|s| s.to_string()).collect();
+        names.sort();
+        names
+    };
+    let set = |f: &dyn Fn(&mut crate::agents::Agent)| f(m.d.lock().agents.iter_mut().find(|a| a.name == "agy").unwrap());
+    // Off: a lead's grants alone load nothing.
+    set(&|a| (a.lead, a.merge_pr) = (true, true));
+    assert!(marked(5, "antigravity").is_empty());
+    set(&|a| (a.tools_up_front, a.lead, a.merge_pr) = (true, false, false));
+    assert_eq!(marked(5, "antigravity"), want(&[&UP_FRONT]));
+    assert!(marked(5, "anthropic").is_empty(), "never Claude Code's mark");
+    assert!(marked(6, "antigravity").is_empty(), "a session that is no agent's");
+    // The grants count only for a lead.
+    set(&|a| (a.merge_pr, a.self_handoff) = (true, true));
+    assert_eq!(marked(5, "antigravity"), want(&[&UP_FRONT]));
+    set(&|a| (a.lead, a.merge_pr, a.self_handoff) = (true, false, false));
+    assert_eq!(marked(5, "antigravity"), want(&[&UP_FRONT, &UP_FRONT_LEAD]));
+    set(&|a| a.merge_pr = true);
+    assert_eq!(marked(5, "antigravity"), want(&[&UP_FRONT, &UP_FRONT_LEAD, &["merge_pr"]]));
+    set(&|a| (a.merge_pr, a.self_handoff) = (false, true));
+    assert_eq!(marked(5, "antigravity"), want(&[&UP_FRONT, &UP_FRONT_LEAD, &["start_fresh"]]));
+    set(&|a| a.merge_pr = true);
+    let all = marked(5, "antigravity");
+    for card in ["post_question", "post_card", "update_card", "post_pr"] {
+        assert!(!all.iter().any(|n| n == card), "{card} stays lazy");
+    }
+    // Every name is a tool, and the most a lead loads stays well inside the 20,000 tokens agy has
+    // for MCP tools, skills and the like (4 bytes a token).
+    let defs = tool_list(&st, 5);
+    let bytes: usize = defs.iter().filter(|d| all.iter().any(|n| d["name"] == n.as_str()))
+        .map(|d| d["name"].to_string().len() + d["description"].to_string().len() + d["inputSchema"].to_string().len()).sum();
+    assert_eq!(all.len(), UP_FRONT.len() + UP_FRONT_LEAD.len() + 2);
+    assert!(bytes < 28_000, "{bytes}");
+    assert_eq!(defs.iter().find(|d| d["name"] == "whoami").unwrap()["_meta"]["ui"]["visibility"], json!(["model"]));
+    // Started with guard hooks that wouldn't see a direct call: lazy until its next start.
+    m.d.lock().old_guard_hooks.insert(5);
+    assert!(marked(5, "antigravity").is_empty());
+    m.d.lock().old_guard_hooks.clear();
+    // Its tab still runs Claude Code after a switch: nothing until the next start.
+    m.d.lock().sessions.get_mut(&5).unwrap().kind = SessionKind::Claude;
+    assert!(marked(5, "antigravity").is_empty() && marked(5, "anthropic").is_empty());
+    // A Claude lead keeps the seven message tools.
+    {
+        let mut d = m.d.lock();
+        let ada = d.agents.iter_mut().find(|a| a.name == "ada").unwrap();
+        (ada.tools_up_front, ada.lead, ada.merge_pr, ada.self_handoff) = (true, true, true, true);
+    }
+    assert_eq!(marked(3, "anthropic"), want(&[&UP_FRONT]));
+    assert!(marked(3, "antigravity").is_empty());
 }
 
 #[tokio::test]

@@ -611,6 +611,22 @@ export function agentEditOptions(agent: Agent | undefined) {
   };
 }
 
+/** The CLIs "Load message tools up front" works with on this backend. One that doesn't say has it for
+ * Claude alone: it sends `tools_up_front: false` for every agent, and refuses to turn it on. */
+const upFrontKinds = (agent: Agent): Agent["kind"][] => agent.tools_up_front_kinds ?? ["claude"];
+
+/** Edit agent offers "Load message tools up front": the agent's CLI has it, and so does `to`, the one
+ * picked in the form. */
+export function canToolsUpFront(agent: Agent | undefined, to: Agent["kind"]): boolean {
+  return agent?.tools_up_front !== undefined && [agent.kind, to].every((k) => upFrontKinds(agent).includes(k));
+}
+
+/** As `leadPatch`: `opened` is the setting when the dialog opened, so a dialog that still shows it on
+ * never turns it back on after it was turned off elsewhere. */
+export function toolsUpFrontPatch(opened: boolean | undefined, on: boolean): { tools_up_front?: boolean } {
+  return opened !== undefined && on !== opened ? { tools_up_front: on } : {};
+}
+
 /** The kinds this agent's backend lets start themselves fresh. Older backends send no list, and
  * `self_handoff: false` for every agent, but took it for Claude only. */
 function freshKinds(agent: Agent): Agent["kind"][] {
@@ -630,14 +646,18 @@ export function selfHandoffPatch(opened: boolean | undefined, on: boolean): { se
   return opened !== undefined && on !== opened ? { self_handoff: on } : {};
 }
 
-/** What a switch from `agent`'s kind to `to` clears, for the dialog's explanation. */
-export function clearedBySwitch(agent: Agent, to: Agent["kind"]): string {
-  if (agent.kind === "claude") {
-    return freshKinds(agent).includes(to)
-      ? "The Claude profile and tools up front are cleared."
-      : "The Claude profile, tools up front and self handoff are cleared.";
-  }
-  return agent.self_handoff && !freshKinds(agent).includes(to) ? "Self handoff is cleared." : "";
+/** What switching the agent to `to` clears (src/agents.rs `switch_kind`), for the switch panel. Empty:
+ * nothing to say. */
+export function switchClears(agent: Agent, to: Agent["kind"]): string {
+  const gone = [
+    ...(agent.kind === "claude" && to !== "claude" ? ["the Claude profile"] : []),
+    ...(canSelfHandoff(agent, agent.kind) && !canSelfHandoff(agent, to) ? ["self handoff"] : []),
+    ...(canToolsUpFront(agent, agent.kind) && !canToolsUpFront(agent, to) ? ["tools up front"] : []),
+  ];
+  if (!gone.length) return "";
+  const list = gone.length > 1 ? `${gone.slice(0, -1).join(", ")} and ${gone.at(-1)}` : gone[0];
+  const verb = gone.length === 1 && gone[0] !== "tools up front" ? "is" : "are";
+  return `${list[0].toUpperCase()}${list.slice(1)} ${verb} cleared.`;
 }
 
 /** The agents this backend's idle agent resets cover, from its `hello`. Older backends don't say:

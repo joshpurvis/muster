@@ -228,9 +228,10 @@ pub struct Agent {
     pub self_handoff: bool,
     /// When it last cleared its own conversation that way (Unix ms): the rate limit.
     pub self_handoff_at: Option<i64>,
-    /// Its sessions load Muster's message tools up front instead of through tool search
-    /// (`mcp::tools::UP_FRONT`). Claude agents only, off by default, turned on only by the human;
-    /// applies from its next start.
+    /// Its sessions load Muster's message tools up front instead of looking each one up
+    /// (`mcp::tools::UP_FRONT`; an Antigravity lead's also `UP_FRONT_LEAD`). Claude and Antigravity
+    /// agents only (`can_load_up_front`), off by default, turned on only by the human; applies from
+    /// its next start.
     pub tools_up_front: bool,
     /// A lead agent: what it sends and spawns from scheduled work goes as `Origin::Lead`, taken
     /// like the human's by accept lists (`sending_prov`). Off by default for every kind.
@@ -445,22 +446,28 @@ const OLD_ANSWER_FINAL_MESSAGE: &str = "Answer it in your reply: your final mess
 sender. If the answer needs longer (a long job), say so in that reply, and once you have it answer with the muster \
 MCP tool `reply` (`msg_id` from the header): one reply per message, delivered to the sender.";
 
-/// Antigravity's callbacks carry no final message, so only the `reply` tool answers, and agy
-/// 1.5.13 reaches Muster's tools through its generic `call_mcp_tool` (src/adapters/antigravity.rs).
-pub(crate) const ANSWER_ANTIGRAVITY: &str = "Answer with the muster tool `reply` and the header's `msg_id`, using \
+/// Antigravity's callbacks carry no final message, so only the `reply` tool answers. agy has it as a
+/// tool of its own when the agent loads message tools up front, and otherwise behind its generic
+/// `call_mcp_tool` (src/adapters/antigravity.rs).
+pub(crate) const ANSWER_ANTIGRAVITY: &str = "Answer with the muster tool `reply` and the header's `msg_id`: call \
+`mcp_muster_reply` directly if you have it, else use `call_mcp_tool` with ServerName `muster`. Each message takes one \
+tool reply. Antigravity's callbacks omit your final text. When you send a waking tell or your ask stops waiting, read \
+the other agent's final answer in the message log.";
+
+/// What an Antigravity agent's generated persona said there before (`update_answer_sentence`), newest
+/// first: `call_mcp_tool` as the only way, twice, and before Muster's tools worked there at all.
+const OLD_ANSWERS_ANTIGRAVITY: [&str; 3] = [
+    "Answer with the muster tool `reply` and the header's `msg_id`, using \
 `call_mcp_tool` with ServerName `muster`. Each message takes one tool reply. Antigravity's callbacks omit your final text. \
-When you send a waking tell or your ask stops waiting, read the other agent's final answer in the message log.";
-
-const PREVIOUS_ANSWER_ANTIGRAVITY: &str = "Antigravity doesn't pass your final message back, so answer it \
+When you send a waking tell or your ask stops waiting, read the other agent's final answer in the message log.",
+    "Antigravity doesn't pass your final message back, so answer it \
 with the muster tool `reply` (`msg_id` from the header), called through `call_mcp_tool` with ServerName `muster`, \
-once you have the answer: one reply per message, delivered to the sender.";
-
-/// What an Antigravity agent's generated persona said before Muster's tools worked there
-/// (`update_answer_sentence`).
-const OLD_ANSWER_ANTIGRAVITY: &str = "Answer it in your reply: If the muster MCP tools are available to you, \
+once you have the answer: one reply per message, delivered to the sender.",
+    "Answer it in your reply: If the muster MCP tools are available to you, \
 answer such a prompt with the muster tool `reply`. If the answer needs longer (a long job), say so in that reply, \
 and once you have it answer with the muster MCP tool `reply` (`msg_id` from the header): one reply per message, \
-delivered to the sender.";
+delivered to the sender.",
+];
 
 /// The generated "## Memory" section: memory folders grow large, so an agent reads at start only
 /// the files its persona names (when it names none, the start of `memory/now.md`, or else only what
@@ -731,7 +738,7 @@ fn add_quiet_sentence(text: &str) -> String {
 /// only inside Muster's Messages section, preserving the owner's persona and hand edits.
 fn update_answer_sentence(text: &str, kind: SessionKind) -> String {
     let (previous, new): (&[&str], _) = if kind == SessionKind::Antigravity {
-        (&[OLD_ANSWER_ANTIGRAVITY, PREVIOUS_ANSWER_ANTIGRAVITY], ANSWER_ANTIGRAVITY)
+        (&OLD_ANSWERS_ANTIGRAVITY, ANSWER_ANTIGRAVITY)
     } else {
         (&[OLD_ANSWER_FINAL_MESSAGE], ANSWER_FINAL_MESSAGE)
     };
@@ -2285,8 +2292,8 @@ pub struct AgentUpdate {
     /// Turning it on needs `by_owner`; turning it off works from anywhere.
     #[serde(default)]
     pub self_handoff: Option<bool>,
-    /// Load Muster's message tools up front in its sessions (`Agent::tools_up_front`). Claude
-    /// agents only; turning it on needs `by_owner`, turning it off works from anywhere.
+    /// Load Muster's message tools up front in its sessions (`Agent::tools_up_front`). Claude and
+    /// Antigravity agents only; turning it on needs `by_owner`, turning it off works from anywhere.
     #[serde(default)]
     pub tools_up_front: Option<bool>,
     /// Turning lead on needs `by_owner` and a window click if the agent will take
@@ -2351,14 +2358,19 @@ pub fn update(hub: &Hub, req: AgentUpdate, outside: bool) -> anyhow::Result<Agen
     update_switch(hub, req, outside).map(|(a, _)| a)
 }
 
-/// May this `agent.update` turn "Load message tools up front" on for `a`? Only for a Claude agent
-/// (the tools' `_meta` is Claude Code's), and, like a self handoff grant, only by the human
+/// The CLIs that load a tool up front when `tools/list` marks it (`mcp::tools::tool_list`).
+fn can_load_up_front(kind: SessionKind) -> bool {
+    matches!(kind, SessionKind::Claude | SessionKind::Antigravity)
+}
+
+/// May this `agent.update` turn "Load message tools up front" on for `a`? Only for a Claude or
+/// Antigravity agent (`can_load_up_front`), and, like a self handoff grant, only by the human
 /// (`by_owner`: a click in Muster's window, or the CLI from a terminal outside every session): it
-/// adds about 2,200 tokens to every request the agent makes. Turning it off works from anywhere.
+/// adds thousands of tokens to every request the agent makes. Turning it off works from anywhere.
 fn check_tools_up_front(a: &Agent, by_owner: bool) -> anyhow::Result<()> {
     anyhow::ensure!(
-        a.kind == SessionKind::Claude,
-        "loading message tools up front is for Claude agents only: {} uses {}, whose tools load as they always do",
+        can_load_up_front(a.kind),
+        "loading message tools up front is for Claude and Antigravity agents only: {} uses {}, whose tools load as they always do",
         a.name, a.kind.label()
     );
     anyhow::ensure!(
@@ -2512,11 +2524,13 @@ fn switch_kind(next: &mut Agent, to: SessionKind) {
     next.permissions = switch_permissions(next.permissions, from, to);
     if to != SessionKind::Claude {
         next.account_profile_id = None;
-        next.tools_up_front = false;
     }
     // The human's grant is the agent's: it stays where the new CLI can use it.
     if !crate::self_handoff::supported(to) {
         next.self_handoff = false;
+    }
+    if !can_load_up_front(to) {
+        next.tools_up_front = false;
     }
 }
 
@@ -2583,7 +2597,7 @@ fn historical_section(heading: &str, body: &str, current: &str, kind: SessionKin
             // Migrations replaced the answer sentence independently of the quiet-message suffix.
             let core = current.strip_suffix(QUIET_INSTRUCTION).unwrap_or(current).trim_end();
             if kind == SessionKind::Antigravity {
-                return [PREVIOUS_ANSWER_ANTIGRAVITY, OLD_ANSWER_ANTIGRAVITY].iter()
+                return OLD_ANSWERS_ANTIGRAVITY.iter()
                     .any(|old| body == core.replace(ANSWER_ANTIGRAVITY, old));
             }
             let first = core.replace(ANSWER_FINAL_MESSAGE, "Answer it in your reply: your final message for that turn goes back to the sender.");
@@ -2911,10 +2925,8 @@ pub fn update_full(hub: &Hub, req: AgentUpdate, outside: bool) -> anyhow::Result
     }
     // Checked against the kind it has after this edit: a switch can't keep or grant what the new
     // CLI doesn't have.
-    if next.kind != SessionKind::Claude {
-        anyhow::ensure!(!next.tools_up_front, "loading message tools up front is for Claude agents only: {} uses {}",
-            next.name, next.kind.label());
-    }
+    anyhow::ensure!(!next.tools_up_front || can_load_up_front(next.kind),
+        "loading message tools up front is for Claude and Antigravity agents only: {} uses {}", next.name, next.kind.label());
     anyhow::ensure!(!next.self_handoff || crate::self_handoff::supported(next.kind), "{}: {} uses {}",
         crate::self_handoff::UNSUPPORTED, next.name, next.kind.label());
     if outside && let Some(why) = widens_unattended(hub, &cur, &next) {
@@ -4801,6 +4813,10 @@ pub fn agent_json(b: &Agent, session: Option<&SessionInfo>) -> Value {
         // The kinds that can be given it; absent from older backends, which knew Claude only.
         "self_handoff_kinds": crate::self_handoff::KINDS,
         "tools_up_front": b.tools_up_front,
+        // The kinds it works with. Earlier backends send the setting for every kind, and turn it on
+        // for Claude alone.
+        "tools_up_front_kinds": ([SessionKind::Claude, SessionKind::Antigravity, SessionKind::Codex]
+            .into_iter().filter(|k| can_load_up_front(*k)).collect::<Vec<_>>()),
         "lead": b.lead,
         "merge_pr": b.merge_pr,
         "can_lead": can_lead(b.kind),
@@ -6493,11 +6509,20 @@ mod tests {
         assert!(codex.contains(ANSWER_FINAL_MESSAGE) && !codex.contains("call_mcp_tool"), "{codex}");
         let dir = scratch("agy-answer");
         let p = dir.join("AGENTS.md");
-        let previous = now.replace(ANSWER_ANTIGRAVITY, PREVIOUS_ANSWER_ANTIGRAVITY);
-        std::fs::write(&p, &previous).unwrap();
-        upgrade_file(&p, |t| update_answer_sentence(t, SessionKind::Antigravity)).unwrap();
-        assert_eq!(std::fs::read_to_string(&p).unwrap(), now);
-        let old = now.replace(ANSWER_ANTIGRAVITY, OLD_ANSWER_ANTIGRAVITY);
+        // Both ways to reach `reply`, whatever the agent loads up front.
+        assert!(ANSWER_ANTIGRAVITY.contains("`mcp_muster_reply` directly if you have it, else use `call_mcp_tool`"));
+        for earlier in OLD_ANSWERS_ANTIGRAVITY {
+            let previous = now.replace(ANSWER_ANTIGRAVITY, earlier);
+            assert_ne!(previous, now);
+            // Still Muster's own text, so a rewrite (a new persona, a kind switch) is no hand edit.
+            assert!(only_generated_changes(&previous, &now, "Writes.", SessionKind::Antigravity), "{earlier}");
+            std::fs::write(&p, &previous).unwrap();
+            upgrade_file(&p, |t| update_answer_sentence(t, SessionKind::Antigravity)).unwrap();
+            assert_eq!(std::fs::read_to_string(&p).unwrap(), now);
+        }
+        let edited = now.replace(ANSWER_ANTIGRAVITY, "Answer with `reply`, please.");
+        assert!(!only_generated_changes(&edited, &now, "Writes.", SessionKind::Antigravity));
+        let old = now.replace(ANSWER_ANTIGRAVITY, OLD_ANSWERS_ANTIGRAVITY[2]);
         assert_ne!(old, now);
         std::fs::write(&p, &old).unwrap();
         upgrade_file(&p, |t| update_answer_sentence(t, SessionKind::Antigravity)).unwrap();
@@ -6506,12 +6531,13 @@ mod tests {
         upgrade_file(&p, |t| update_answer_sentence(t, SessionKind::Antigravity)).unwrap();
         assert_eq!(std::fs::read_to_string(&p).unwrap(), once, "only once");
         // The old sentence quoted in the human's persona, or a hand-written file, is left alone.
-        let quoted = old.replace("## Persona\n\nWrites.", &format!("## Persona\n\nWrites. Quote: {OLD_ANSWER_ANTIGRAVITY}"));
+        let old_answer = OLD_ANSWERS_ANTIGRAVITY[2];
+        let quoted = old.replace("## Persona\n\nWrites.", &format!("## Persona\n\nWrites. Quote: {old_answer}"));
         std::fs::write(&p, &quoted).unwrap();
         upgrade_file(&p, |t| update_answer_sentence(t, SessionKind::Antigravity)).unwrap();
         let got = std::fs::read_to_string(&p).unwrap();
-        assert!(got.contains(&format!("Quote: {OLD_ANSWER_ANTIGRAVITY}")) && got.contains(ANSWER_ANTIGRAVITY), "{got}");
-        let hand = format!("# Mine\n\n## Messages\n\n{OLD_ANSWER_ANTIGRAVITY}\n");
+        assert!(got.contains(&format!("Quote: {old_answer}")) && got.contains(ANSWER_ANTIGRAVITY), "{got}");
+        let hand = format!("# Mine\n\n## Messages\n\n{old_answer}\n");
         std::fs::write(&p, &hand).unwrap();
         upgrade_file(&p, |t| update_answer_sentence(t, SessionKind::Antigravity)).unwrap();
         assert_eq!(std::fs::read_to_string(&p).unwrap(), hand);

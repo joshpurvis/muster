@@ -26,6 +26,8 @@ export function resultNotDelivered(p: Pr): boolean {
 export function prBadgeCount(ps: Iterable<Pr>): number {
   let count = 0;
   for (const p of ps) {
+    // One that merges by itself when its checks complete asks nothing of the human.
+    if (cardState(p) === "armed") continue;
     if (p.status === "waiting" || p.status === "merging" || p.status === "stale" || resultNotDelivered(p)) count++;
   }
   return count;
@@ -35,6 +37,7 @@ export type CardState =
   | "ready" // every rule passes: Merge is on
   | "reading" // not read from GitHub yet
   | "running" // a check is still running
+  | "armed" // the human clicked "Merge when checks complete": Muster merges it once they pass
   | "blocked" // a rule fails (a failed check, a conflict, a draft)
   | "stale" // new commits since it was posted
   | "refused" // the human's last Merge didn't merge
@@ -51,6 +54,7 @@ export function cardState(p: Pr): CardState {
     case "closed": return "closed";
     case "rejected": case "writing": case "withdrawn": case "changes_asked": return "gone";
   }
+  if (p.merge_when_ready) return "armed";
   if (p.refused) return "refused";
   if (!p.verdict) return "reading";
   if (p.verdict.ok) return "ready";
@@ -61,6 +65,22 @@ export function cardState(p: Pr): CardState {
 /** Merge is on: the card waits, its last read passes every rule, and no refusal stands. */
 export function canMerge(p: Pr): boolean {
   return cardState(p) === "ready";
+}
+
+/** "Merge when checks complete" is on: only its running checks keep the card from merging. */
+export function canArmMerge(p: Pr): boolean {
+  return cardState(p) === "running";
+}
+
+/** How far a card's checks are: "1 of 2 checks passed · 1 running", or "2 of 2 checks passed ·
+ * looking once more" before Muster merges it. One that GitHub no longer lists hasn't passed. */
+export function checksText(p: Pr): string {
+  if (p.read_error) return "Couldn't read GitHub, trying again";
+  const c = p.github?.checks;
+  if (!c?.total) return "Reading GitHub…";
+  if (p.merge_when_ready?.passed?.missing) return "A check is missing · looking once more";
+  return `${c.passed} of ${c.total} ${c.total === 1 ? "check" : "checks"} passed${
+    c.running ? ` · ${c.running} running` : p.merge_when_ready?.passed ? " · looking once more" : ""}`;
 }
 
 export const shortSha = (sha: string | undefined) => (sha ?? "").slice(0, 7);
@@ -114,7 +134,7 @@ export function dotClass(p: Pr): "" | "none" | "run" | "warn" | "bad" {
   if (p.later != null && s !== "stale" && s !== "refused" && s !== "blocked") return "none";
   switch (s) {
     case "ready": return p.github && p.github.checks.total === 0 ? "none" : "";
-    case "running": case "merging": return "run";
+    case "running": case "armed": case "merging": return "run";
     case "stale": return "warn";
     case "refused": case "blocked": return "bad";
     default: return "none";
@@ -129,6 +149,7 @@ export function tagText(p: Pr): { text: string; tone: "" | "ok" | "warn" | "bad"
     case "ready": return { text: p.github && p.github.checks.total === 0 ? "no checks" : "checks passed", tone: "" };
     case "reading": return { text: "reading GitHub", tone: "" };
     case "running": return { text: "checks running", tone: "" };
+    case "armed": return { text: "merges after checks", tone: "" };
     case "merging": return { text: "merging", tone: "" };
     case "stale": return { text: "new commits", tone: "warn" };
     case "closed": return { text: "closed", tone: "" };
@@ -178,6 +199,7 @@ export function offReason(p: Pr): string | null {
   switch (cardState(p)) {
     case "ready": case "merged": case "closed": case "gone": return null;
     case "reading": return "Muster hasn't read it from GitHub yet";
+    case "armed": return "it merges when its checks complete";
     case "merging": return "it is being merged";
     case "stale": return "new commits since it was posted";
     case "running": return "a check is still running";
@@ -190,14 +212,35 @@ export function offReason(p: Pr): string | null {
 }
 
 export interface Banner {
-  tone: "stale" | "refused" | "wait" | "closed";
+  tone: "stale" | "refused" | "wait" | "stopped" | "closed";
   head: string;
   body: string;
+}
+
+/** Why "Merge when checks complete" stopped, on a card that waits for the human again (null: it
+ * didn't, or another state says more). */
+export function stoppedText(p: Pr, clock: (at: number) => string): { head: string; when: string } | null {
+  const a = p.auto_merge_stopped;
+  const s = cardState(p);
+  if (!a || (p.status !== "waiting" && p.status !== "stale") || s === "armed" || s === "refused") return null;
+  return { head: `Auto-merge stopped: ${a.reason}`, when: clock(a.at) };
 }
 
 /** The banner under the title, when the card's state has one. */
 export function banner(p: Pr, clock: (at: number) => string): Banner | null {
   const who = p.poster.label;
+  const stopped = stoppedText(p, clock);
+  if (stopped) {
+    const next = {
+      stale: `Merge is off until ${who} posts it again.${p.stale_told ? ` Muster told ${who}.` : ""}`,
+      ready: "Every rule passes now, so you can merge it.",
+      running: "Its checks are running again, so you can set it again below.",
+    }[cardState(p) as string] ?? "The rule that fails is marked below.";
+    return {
+      tone: "stopped", head: stopped.head,
+      body: `You clicked “Merge when checks complete” at ${clock(p.auto_merge_stopped!.armed_at)}; it stopped at ${stopped.when}, before merging. ${next}`,
+    };
+  }
   switch (cardState(p)) {
     case "stale":
       return {
@@ -212,18 +255,23 @@ export function banner(p: Pr, clock: (at: number) => string): Banner | null {
       return f.unknown
         ? {
           tone: "refused", head: `Not known yet: ${f.reason}`,
-          body: `You clicked Merge at ${clock(p.merge?.at ?? f.at)}. Muster asked GitHub to merge it but couldn't confirm the ` +
+          body: `${clickText(p, clock)}. Muster asked GitHub to merge it but couldn't confirm the ` +
             `result, so it may still merge.${said} Check again shows whether it did. ${told}`,
         }
         : {
           tone: "refused", head: `Not merged: ${f.reason}`,
-          body: `You clicked Merge at ${clock(p.merge?.at ?? f.at)}.${said} Nothing was merged. ${told}`,
+          body: `${clickText(p, clock)}.${said} Nothing was merged. ${told}`,
         };
     }
     case "running":
       return {
         tone: "wait", head: "Can't merge yet: a check is still running",
-        body: "Muster looks again every 2 minutes while this tab is open, and Merge comes on once every check has passed.",
+        body: "“Merge when checks complete” merges it for you once every check has passed. Muster looks again every 2 minutes while this tab is open.",
+      };
+    case "armed":
+      return {
+        tone: "wait", head: "Will merge when its checks complete",
+        body: `You clicked at ${clock(p.merge_when_ready!.at)}. You can move on: if a check fails or the pull request changes, Muster stops and brings this card back.`,
       };
     case "blocked":
       return { tone: "refused", head: `Can't merge: ${p.verdict?.reason ?? "a rule fails"}`, body: "The rule that fails is marked below. Nothing was merged." };
@@ -232,6 +280,74 @@ export function banner(p: Pr, clock: (at: number) => string): Banner | null {
     default:
       return null;
   }
+}
+
+/** The click behind the card's last merge, and when Muster acted on it if it waited for checks. */
+function clickText(p: Pr, clock: (at: number) => string): string {
+  const at = clock(p.merge?.at ?? p.refused!.at);
+  return p.merge?.armed_at == null ? `You clicked Merge at ${at}`
+    : `You clicked “Merge when checks complete” at ${clock(p.merge.armed_at)}, and its checks passed at ${at}`;
+}
+
+/** A toast about a card: `show` offers Show, which opens it. */
+export interface CardToast { level: "success" | "warn" | "error"; text: string; show: boolean }
+
+/** What came of a card this window saw set to merge when its checks complete, for a toast: undefined
+ * while it is still on its way, null when the human ended it (Cancel, Ask for changes, Reject) or it
+ * was posted again. `armedAt`, `post`: what was set. With `unsure`, it hasn't ended: GitHub was asked
+ * to merge it (the time of that refusal), and a later read still tells whether it did. */
+export function autoMergeEnd(p: Pr, armedAt: number, post: number): CardToast & { unsure?: number } | null | undefined {
+  if (p.post !== post) return null;
+  const mine = p.merge?.armed_at === armedAt;
+  const stopped = (reason: string, level: "warn" | "error" = "warn", show = true) =>
+    ({ level, text: `Auto-merge stopped on ${target(p)}: ${reason}`, show });
+  if (p.status === "merging" && mine) return undefined;
+  if (p.status === "merged" && mine) return { level: "success", text: `Merged ${target(p)} after checks passed`, show: false };
+  if (p.status === "closed") return stopped(p.closed?.reason ?? "closed on GitHub");
+  if (p.status === "withdrawn") return stopped(`${p.poster.label} withdrew it`, "warn", false);
+  if (p.status !== "waiting" && p.status !== "stale") return null;
+  if (p.merge_when_ready) return undefined;
+  // (`sent_at` goes once GitHub is known not to have merged it.)
+  if (mine && p.merge!.sent_at != null) {
+    return p.refused?.unknown
+      ? { level: "warn", text: `Muster asked GitHub to merge ${target(p)} but couldn't confirm it. Check again shows whether it merged`,
+        show: true, unsure: p.refused.at }
+      : undefined;
+  }
+  if (p.refused && mine) return stopped(p.refused.reason, "error");
+  return p.auto_merge_stopped?.armed_at === armedAt ? stopped(p.auto_merge_stopped.reason) : null;
+}
+
+/** A click on "Merge when checks complete" (`set`) or on its Cancel whose answer was lost on the way:
+ * the post and commit it was for, and when the auto-merge that had stopped before it was set. */
+export interface LostClick { kind: "set" | "cancel"; post: number; sha: string; stopped?: number }
+
+/** What the card says about it until that is settled. */
+export function lostClickText(was: LostClick): string {
+  return `Muster's answer was lost, so ${was.kind === "set" ? "it may be set to merge" : "its auto-merge may still be on"}. Reconnecting shows which.`;
+}
+
+/** What card `p` shows came of that click, for a toast: undefined while it doesn't tell, null when
+ * nothing needs saying. `loaded`: a list of the cards came after the click. */
+export function lostClickEnd(p: Pr | undefined, was: LostClick, loaded: boolean): CardToast | null | undefined {
+  if (!p) return loaded ? null : undefined;
+  // Posted again, or no longer for the human: the card itself says more.
+  if (p.post !== was.post || p.head_sha !== was.sha) return null;
+  const open = p.status === "waiting" || p.status === "stale";
+  const say = (level: CardToast["level"], text: string, show = true) => ({ level, text, show });
+  const a = p.auto_merge_stopped;
+  if (was.kind === "cancel") {
+    // (How it ended by itself, `autoMergeEnd` says.)
+    if (!open || (a && a.armed_at !== was.stopped)) return null;
+    if (!p.merge_when_ready) return say("success", `Auto-merge of ${target(p)} is cancelled`, false);
+    return loaded ? say("warn", `${target(p)} is still set to merge: Muster didn't get your Cancel`) : undefined;
+  }
+  if (open && p.merge_when_ready) return say("success", `${target(p)} is set: it merges when its checks complete`, false);
+  if (open && a && a.armed_at !== was.stopped) return say("warn", `Auto-merge stopped on ${target(p)}: ${a.reason}`);
+  if (p.merge?.armed_at != null && p.status === "merging") return undefined;
+  if (p.merge?.armed_at != null && p.status === "merged") return say("success", `Merged ${target(p)} after checks passed`, false);
+  if (!open) return null;
+  return loaded ? say("warn", `${target(p)} isn't set to merge: Muster didn't get your click`) : undefined;
 }
 
 /** The first line of GitHub's words, without gh's suggestions of other flags. */

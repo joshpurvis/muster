@@ -1,7 +1,7 @@
 import { computed, effect, signal } from "@preact/signals";
 import { rpc } from "./rpc.ts";
 import { applyQuestion, notDelivered, questions } from "./questions.ts";
-import { applyPr, prs, resultNotDelivered, stillWaits } from "./prs.ts";
+import { applyPr, cardState, prs, resultNotDelivered, stillWaits } from "./prs.ts";
 import { type Item, readyItems, type Sort } from "./cards_model.ts";
 import type { ActionCard, Pr, Question } from "./types.ts";
 import { type CardKind, parseCardTab } from "./layout/tree.ts";
@@ -33,7 +33,9 @@ export const openItems = computed(() =>
   )
 );
 export const snoozed = (c: Item, now = clock.value) => (c.data.snoozed_until ?? 0) > now;
-export const actionItems = computed(() => openItems.value.filter((c) => !snoozed(c)));
+/** Muster merges it when its checks complete: the human has decided, so it isn't counted. */
+export const merging = (c: Item) => !!c.pr && cardState(c.pr) === "armed";
+export const actionItems = computed(() => openItems.value.filter((c) => !snoozed(c) && !merging(c)));
 effect(() => {
   const now = clock.value;
   const wake = openItems.value.reduce(

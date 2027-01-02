@@ -4,6 +4,8 @@
 // Merging, asking for changes and Not now go through `pr.merge`, `pr.ask_changes` and `pr.later`,
 // which the daemon accepts only from a click in this window; `pr.merge` is sent only once that
 // card's 5 second countdown has run out (prs_merges.ts: each card's own, in the background).
+// While a check still runs, `pr.merge_when_ready` hands the merge to Muster itself, which waits for
+// the checks; `pr.cancel_merge_when_ready` takes it back.
 //
 // A card posted (or posted again) after this window's first list is new until the tab shows it:
 // `arrivedPrs`. The tab moves to it or says so in its bar (PrsView.tsx); elsewhere a toast says so
@@ -32,6 +34,8 @@ export const mergedPrs = computed(() => sortMerged(prs.value.values()));
 /** The count on the tab: cards waiting for the human. */
 export const prTabCount = computed(() => prsSupported.value ? prBadgeCount(prs.value.values()) : 0);
 
+/** How many lists of cards this window has had: one more means every card is as Muster has it now. */
+export const prsLoads = signal(0);
 let changedDuringLoad: Map<number, Pr> | null = null;
 
 /** Posts met after the first list, not shown in the tab yet (oldest first). */
@@ -95,6 +99,7 @@ export async function loadPrs() {
     }
     prs.value = loaded;
     prsSupported.value = true;
+    prsLoads.value++;
     // Cards posted while the window was away (a reconnect) are new; on the first list none are.
     for (const p of [...loaded.values()].sort((a, b) => a.id - b.id)) noteArrival(p);
     listed = true;
@@ -105,8 +110,8 @@ export async function loadPrs() {
   }
 }
 
-/** Read GitHub again: every waiting card (at most once a minute each), or card `id` now (Check
- * again: at most every 3 seconds; `force` false: at most once a minute, as for every card). */
+/** Read GitHub again: every waiting card (at most once a minute each), or card `id` now (at most
+ * every 3 seconds; `force` false: at most once a minute, as for every card). */
 export async function refreshPrs(id?: number, force = true): Promise<void> {
   if (!prsSupported.peek()) return;
   if (id === undefined) {
@@ -117,6 +122,17 @@ export async function refreshPrs(id?: number, force = true): Promise<void> {
   }
 }
 
+/** The human's click on Check again on card `p`, as shown: reads it now. When it shows it is set to
+ * merge when its checks complete, that read merges it if every check has passed, without looking
+ * once more: only for that very decision (Muster compares it), and never queued for a later
+ * connection, when the human has moved on. */
+export async function checkPrAgain(p: Pr): Promise<void> {
+  const a = p.merge_when_ready;
+  if (!a) return await refreshPrs(p.id);
+  if (!rpc.isOpen) throw new Error("Muster's window isn't connected right now");
+  applyPr(await rpc.call<Pr>("pr.refresh", { id: p.id, force: true, again: { post: a.post, sha: a.sha, base: a.base, armed_at: a.at } }));
+}
+
 export type { Seen } from "./prs_merge_queue.ts";
 
 /** Merge what the human saw (`seen`), once the countdown has run out. Returns the card, merging:
@@ -125,6 +141,23 @@ export type { Seen } from "./prs_merge_queue.ts";
 export async function mergePr(seen: Seen): Promise<Pr> {
   if (!rpc.isOpen) throw new Error("Muster's window isn't connected right now, so nothing was sent");
   const done = await rpc.call<Pr>("pr.merge", { ...seen });
+  applyPr(done);
+  return done;
+}
+
+/** Have Muster merge what the human saw (`seen`) once its checks pass, also with this window closed.
+ * Not sent from a window that isn't connected, as `mergePr`. */
+export async function armMergeWhenReady(seen: Seen): Promise<Pr> {
+  if (!rpc.isOpen) throw new Error("Muster's window isn't connected right now, so nothing was sent");
+  const done = await rpc.call<Pr>("pr.merge_when_ready", { ...seen });
+  applyPr(done);
+  return done;
+}
+
+/** Take that back (refused once the merge has started). */
+export async function cancelMergeWhenReady(p: Pr): Promise<Pr> {
+  if (!rpc.isOpen) throw new Error("Muster's window isn't connected right now, so it isn't cancelled");
+  const done = await rpc.call<Pr>("pr.cancel_merge_when_ready", { id: p.id, post: p.post });
   applyPr(done);
   return done;
 }

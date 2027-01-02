@@ -955,7 +955,15 @@ export interface Pr extends CardRewrite, CardExtra {
   /** The last Merge that didn't merge. `unknown`: Muster asked GitHub but couldn't confirm the
    * result (it may still merge); `not_told`: a restart cut it off, so the poster wasn't told. */
   refused?: { at: number; reason: string; github_said?: string; unknown?: boolean; not_told?: boolean };
-  merge?: { at: number; sha: string; post?: number; base?: string; sent_at?: number; done_at?: number; commit?: string };
+  merge?: { at: number; sha: string; post?: number; base?: string; sent_at?: number; done_at?: number; commit?: string;
+    /** Muster started it once the checks passed: when the human clicked "Merge when checks complete". */
+    armed_at?: number };
+  /** "Merge when checks complete": merge that commit once its checks pass (only a waiting card).
+   * `passed`: all that GitHub lists had at the last read; Muster reads once more before it merges, or
+   * stops if checks it listed before (`missing`: "CI / integration and 2 more") are still gone. */
+  merge_when_ready?: { at: number; sha: string; post: number; base: string; passed?: { at: number; total: number; missing?: string } };
+  /** Why that stopped before it merged; the card waits for the human again. */
+  auto_merge_stopped?: { at: number; armed_at: number; reason: string };
   changes?: { at: number; words: string };
   stale_told?: boolean;
   withdrawn?: { at: number; reason: string };

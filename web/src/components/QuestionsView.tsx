@@ -429,12 +429,12 @@ export function MatrixTable({ columns, subject, small = false, children }: {
   );
 }
 
-export function MatrixBand({ count, label }: { count: number; label: string }) {
-  return <tr><th class="mx-band" colSpan={count + (useContext(MatrixContext).small ? 0 : 1)}><LinkedText text={label} /></th></tr>;
+export function MatrixBand({ count, label, id }: { count: number; label: string; id?: string }) {
+  return <tr><th id={id} class="mx-band" colSpan={count + (useContext(MatrixContext).small ? 0 : 1)}><LinkedText text={label} /></th></tr>;
 }
 
-export function MatrixRow({ label, columns, values }: {
-  label: string; columns: MatrixColumn[]; values: (ComparisonCell | string | undefined)[];
+export function MatrixRow({ label, columns, values, bandId }: {
+  label: string; columns: MatrixColumn[]; values: (ComparisonCell | string | undefined)[]; bandId?: string;
 }) {
   const { small, id } = useContext(MatrixContext);
   const labelId = useId();
@@ -442,7 +442,7 @@ export function MatrixRow({ label, columns, values }: {
     {small && <tr class="mx-mobile-label"><th id={labelId} colSpan={columns.length}><LinkedText text={label} /></th></tr>}
     <tr>
       {!small && <th id={labelId} scope="row" class="mx-gutter"><LinkedText text={label} /></th>}
-      {columns.map((c, i) => <td key={c.key} headers={`${id}-${c.key} ${labelId}`} data-column={c.key} class={cx(c.chosen && "mx-chosen")}>
+      {columns.map((c, i) => <td key={c.key} headers={[`${id}-${c.key}`, bandId, labelId].filter(Boolean).join(" ")} data-column={c.key} class={cx(c.chosen && "mx-chosen")}>
         <MatrixValue value={values[i]} />
       </td>)}
     </tr>
@@ -536,16 +536,17 @@ export function QuestionMatrix({ q, narrow, shown, picked }: { q: Question; narr
     </div> : "After",
   }))];
   const example = q.worked_example;
+  const exampleId = useId();
   const row = (label: string, today: string | ComparisonCell | undefined,
-    after: (letter: string, o?: QuestionChoice) => string | ComparisonCell | undefined) => (
-    <MatrixRow label={label} columns={columns} values={[
+    after: (letter: string, o?: QuestionChoice) => string | ComparisonCell | undefined, bandId?: string) => (
+    <MatrixRow label={label} columns={columns} bandId={bandId} values={[
       today, ...choices.map((o) => after(o?.letter ?? "after", o)),
     ]} />
   );
   return <MatrixTable small={narrow} columns={columns} subject={q.subject ?? "What changes"}>
     {q.changes?.map((r) => row(r.what, r.today, (l) => r.after[l]))}
-    {example && <><MatrixBand count={columns.length} label={`Example · ${example.case}`} />
-      {row("In that case", example.today, (l) => example.after[l])}</>}
+    {example && <><MatrixBand id={exampleId} count={columns.length} label={`Example · ${example.case}`} />
+      {row("In that case", example.today, (l) => example.after[l], exampleId)}</>}
     {q.options.some(o => o.costs) && <><MatrixBand count={columns.length} label="What it costs" />
       {costSlots.map((k) => row(k[0].toUpperCase() + k.slice(1), "—", (_, o) => o?.costs?.[k]))}</>}
     {q.options.some((o) => o.needs_you) && row("Needs from you", "—", (_, o) => o?.needs_you)}

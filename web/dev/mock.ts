@@ -9,8 +9,9 @@ import { iconNames } from "../src/panels/kit/icons.ts";
 //
 // mock.matrix_seed adds invented comparison and original-format cards on demand.
 // MOCK_CARDS may name a local JSON file (relative paths start at the repository root):
-// {questions: [mock.question_post arguments], prs: [{n, title, repo, summary, changes,
-// worked_example, costs, pictures, ...}]}. PR pictures may carry an embedded data URI in src.
+// {questions: [mock.question_post arguments], prs: [{n, title, headline, repo, summary, changes,
+// worked_example, costs, pictures, ...}]}. A PR's `title` is GitHub's, `headline` the post_pr title.
+// PR pictures may carry an embedded data URI in src.
 // Not part of the production bundle.
 
 import { DEFAULT_CACHE_TTL, ttlFor } from "../src/cache.ts";
@@ -1044,21 +1045,37 @@ const samplePrs = [
     summary: "Printed notes include the notebook title so the team can return them to the right shelf.",
     pictures: [{ side: "before", caption: "Morning shift overview", src: notebookPrintout(false) },
       { side: "after", caption: "Full notebook printout", src: notebookPrintout(true) }] },
+  // A plain headline over a technical GitHub title, and every kind of comparison row.
+  { n: 53, title: "perf(menu): lazy-decode thumbs, stream first page", repo: "bakery/order-form",
+    headline: "The cake menu opens without waiting for every photo",
+    summary: "Customers see the first cakes right away. The other photos load as they scroll.",
+    who_notices: "Anyone opening the cake menu, most of all on a slow connection.", subject: "Opening the cake menu",
+    changes: [{ what: "Until the first cakes show", before: { number: "2,400 ms", text: "Every photo loads before the menu shows." },
+      after: { number: "250 ms", text: "The first eight photos load, then the rest." } },
+      { what: "Photos loaded at the start", before: { number: "48", text: "the whole menu" }, after: { number: "8", text: "one screen" } },
+      { what: "Scrolling down", before: { text: "All photos are there." }, after: { text: "Each photo appears just before its cake does." } }],
+    worked_example: { case: "A customer opens the menu on a train with a weak signal.",
+      before: "The page stays blank until all 48 photos are in, so they give up.",
+      after: "They see the first eight cakes and can order one while the rest load." },
+    costs: { time: "none", money: "none", usage: "none", risk: "A photo can appear late on a very slow connection" },
+    tests: "All 12 menu tests passed. Opened the menu on a slowed-down connection.", undo: "Revert the merge commit.",
+    after_merge: "Nothing: the next release picks it up.", details: "Files: src/menu/photos.ts, src/menu/list.tsx.",
+    technical: "Thumbnails decode off the main thread, and the first page streams.", pictures: [] },
 ];
 
 type MockPrCard = Partial<Pick<Pr, "repo" | "card" | "summary" | "who_notices" | "tests" | "undo" | "after_merge" | "details" |
   "technical" | "subject" | "worked_example" | "costs" | "github" | "verdict" | "head_sha">> & {
-    n: number; title: string; changes?: Pr["comparison_rows"]; agent?: string;
+    n: number; title: string; headline?: string; changes?: Pr["comparison_rows"]; agent?: string;
     pictures?: { caption: string; side: string; focus?: { x: number; y: number }; src?: string }[];
   };
 const fixtureImages = new Map<string, string>();
 function addCards(cards: { questions?: Parameters<typeof questionsMock.post>[0][]; prs?: MockPrCard[] }) {
   const questions = (cards.questions ?? []).map((q) => questionsMock.post(q));
-  const prs = (cards.prs ?? []).map(({ n, title, agent, changes, pictures, ...fields }) => {
+  const prs = (cards.prs ?? []).map(({ n, title, headline, agent, changes, pictures, ...fields }) => {
     const p = prsMock.handle("mock.pr_post", { n, title, agent, ...fields }) as Pr;
     // Consume the mock's pending first read before applying a fixture's own GitHub read.
     prsMock.handle("pr.refresh", { id: p.id });
-    Object.assign(p, fields, { comparison_rows: changes });
+    Object.assign(p, fields, { title: headline, comparison_rows: changes });
     if (pictures) p.pictures = pictures.map((pic, i) => {
       if (pic.src) fixtureImages.set(`${p.id}:${p.post}:${i}`, pic.src);
       return { path: `/sample/${i}`, file: `${p.post}/${i}`, caption: pic.caption,

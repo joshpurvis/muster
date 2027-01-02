@@ -402,6 +402,7 @@ fn apply_question(q: &mut questions::Question, c: &questions::Checked) {
 }
 
 fn apply_pr(p: &mut prs::Pr, c: &prs::Checked, captions: &[String]) {
+    p.title.clone_from(&c.title);
     p.summary.clone_from(&c.summary);
     p.who_notices.clone_from(&c.who_notices);
     p.tests.clone_from(&c.tests);
@@ -847,7 +848,8 @@ fn checked(card: &Card, mut patch: Value, config: &guards::Config) -> Result<Wor
 }
 
 /// The question and PR fields whose numbers must come from the facts.
-const NUMBERED: [&str; 10] = [
+const NUMBERED: [&str; 11] = [
+    "title",
     "question",
     "context",
     "example",
@@ -1345,6 +1347,55 @@ mod tests {
 
     fn missing(pack: Value, summary: &str) -> Vec<String> {
         missing_numbers(&pack, &json!({ "summary": summary }), &NUMBERED)
+    }
+
+    /// A PR card in writing, as `prs::post` stores it with these extra `post_pr` arguments.
+    fn pr_in_writing(extra: Value) -> Card {
+        let mut facts = json!({"repo": "bakery/notebook", "number": 12, "head_sha": "a".repeat(40),
+            "summary": "The bakery adds rye to the order form.", "who_notices": "Households placing a bread order.",
+            "tests": "Placed 3 rye orders in the mock.", "undo": "Revert the commit.", "after_merge": "Reload the order form."});
+        merge_fields(&mut facts, &extra);
+        let mut card = facts.clone();
+        merge_fields(&mut card, &json!({"status": "writing", "created_at": 1, "updated_at": 1, "post": 1, "origin": "human", "hop": 0,
+            "poster": {"label": "planner", "session_id": 2, "kind": "claude"},
+            "writing": {"writer": "card-writer", "facts": facts, "retry": [], "resumed": false, "since": 1}}));
+        Card::Pr(serde_json::from_value(card).unwrap())
+    }
+
+    /// The title the card would show after this reply, or why the reply is refused.
+    fn titled(card: &Card, patch: Value) -> Result<Option<String>, Vec<String>> {
+        let Card::Pr(before) = card else { unreachable!() };
+        let Words::Pr(c, captions) = checked(card, patch, &guards::Config::default())? else { unreachable!() };
+        let mut p = before.clone();
+        apply_pr(&mut p, &c, &captions);
+        Ok(p.title)
+    }
+
+    #[test]
+    fn a_pr_title_can_be_kept_rewritten_or_added() {
+        let posted = pr_in_writing(json!({"title": "Add rye to the order form"}));
+        let none = pr_in_writing(json!({}));
+        let summary = json!({"summary": "Families can now order rye bread online."});
+        assert_eq!(titled(&posted, summary.clone()).unwrap().as_deref(), Some("Add rye to the order form"));
+        assert_eq!(titled(&none, summary).unwrap(), None);
+        for card in [&posted, &none] {
+            let written = titled(card, json!({"title": " Order rye bread online "})).unwrap();
+            assert_eq!(written.as_deref(), Some("Order rye bread online"));
+        }
+    }
+
+    #[test]
+    fn a_pr_title_is_checked_like_the_posters_and_against_the_facts() {
+        let card = pr_in_writing(json!({"title": "Add rye to the order form"}));
+        // The facts have the 3 from the tests and the pull request's own number.
+        assert!(titled(&card, json!({"title": "Rye passed 3 orders (#12)"})).is_ok());
+        for (title, why) in [("Rye in 45 seconds", "number 45 is missing from the fact pack"),
+            ("Order rye at https://bakery.example/rye", "link https://bakery.example/rye is missing from the fact pack"),
+            ("Order rye\nonline", "title must be one line"), ("", "title is missing"), (&"x".repeat(161), "title is too long")]
+        {
+            let e = titled(&card, json!({"title": title})).unwrap_err();
+            assert!(e.len() == 1 && e[0].contains(why), "{title:?}: {e:?}");
+        }
     }
 
     #[test]

@@ -45,7 +45,7 @@ export function item(data: Item["data"]): Item {
       kind: "pr",
       type: "PR to merge",
       number: "#" + data.number,
-      title: data.github?.title || data.subject || data.repo + " #" + data.number,
+      title: data.title || data.github?.title || data.subject || data.repo + " #" + data.number,
       summary: data.summary,
       project: data.project || data.repo.split("/").pop()!,
       who: data.poster.label,

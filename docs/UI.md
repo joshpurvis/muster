@@ -469,6 +469,8 @@ Sending clears it. **Back**, **Cancel**, Esc and closing the card's tab drop the
 changes** and the reason; an answer stays until you send it. Reloading the window drops all three.
 
 A card can include a comparison, screenshots, video, ready-to-copy text and technical details.
+In a comparison table, a cell's number stands on its own line above its words. A worked example
+comes after the rows, under a band that names the case (**Example · …**).
 Click a picture to zoom. Video uses the desktop’s native controls and installed codecs.
 **Copy** shows **Copied** on success. Text can also be selected directly. A sandboxed panel
 can ask the host to copy plain text using `mk.copy(text)` from a click in its focused frame.
@@ -494,6 +496,9 @@ whether you can still take it back. An undelivered answer stays visible until re
 dismissed. See [question delivery](MCP.md#questions-for-the-human).
 
 ### PRs to merge
+
+The headline is the plain title the agent gave the card, else the pull request's title on GitHub.
+When they differ, **Details** has the **GitHub title**.
 
 Opening a PR card reads GitHub again. The dock checks that the request is open and ready
 for review, the latest commit matches the posted one, it merges cleanly into its base and

@@ -926,6 +926,8 @@ export interface ActionCard extends CardRewrite, CardExtra {
 }
 
 export interface Pr extends CardRewrite, CardExtra {
+  /** The card's headline in plain words. Without one the window shows GitHub's title. */
+  title?: string;
   comparison_rows?: { what: string; before: ComparisonCell; after: ComparisonCell }[];
   subject?: string;
   worked_example?: { case: string; before: string; after: string };

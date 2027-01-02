@@ -610,6 +610,12 @@ export function agentEditOptions(agent: Agent | undefined) {
   };
 }
 
+/** "Load message tools up front" goes with the CLIs that can (src/agents.rs `can_load_up_front`), on a
+ * backend that knows it. `to`: the kind picked in the form. A switch to Codex clears it. */
+export function canToolsUpFront(agent: Agent | undefined, to: Agent["kind"]): boolean {
+  return agent?.tools_up_front !== undefined && agent.kind !== "codex" && to !== "codex";
+}
+
 /** Preview the destination mode from `agents::switch_permissions` when changing an agent's kind. */
 export function switchPermissions(p: Permissions, from: Agent["kind"], to: Agent["kind"]): Permissions {
   if (from === "codex" && to === "claude") {

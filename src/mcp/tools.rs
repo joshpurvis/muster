@@ -95,27 +95,54 @@ fn empty_schema() -> Value {
     json!({"type": "object", "properties": {}, "additionalProperties": false})
 }
 
-/// The tools a Claude agent with "Load message tools up front" (`Agent::tools_up_front`) gets in
-/// its prompt from the start, instead of through Claude Code's tool search: marked with
-/// `_meta["anthropic/alwaysLoad"]` (honoured per tool by Claude Code 2.1.325). About 2,200 tokens.
+/// The tools a Claude or Antigravity agent with "Load message tools up front"
+/// (`Agent::tools_up_front`) gets in its prompt from the start, instead of looking each one up:
+/// marked with `_meta["anthropic/alwaysLoad"]` (honoured per tool by Claude Code 2.1.325) or
+/// `_meta["antigravity/alwaysLoad"]` (agy 1.6.4, src/adapters/antigravity.rs). About 2,200 tokens
+/// in Claude Code, 2,700 in agy.
 pub const UP_FRONT: [&str; 7] = ["ask_agent", "tell_agent", "reply", "send_message", "whoami", "note_read", "note_append"];
 
-/// `tools/list` for `caller`: `tool_definitions`, with `UP_FRONT` marked for a Claude agent's
-/// Claude session when the agent loads them up front (the mark is Claude Code's; Codex never
-/// gets it).
+/// What an Antigravity lead agent gets up front besides `UP_FRONT`, to run its workers: agy has
+/// built-in tools for the same jobs, whose schemas it always loads. About 3,100 tokens more, and
+/// 300 for `merge_pr`. The card tools (`post_question`, `post_card`, `update_card`, `post_pr`) stay
+/// lazy: their schemas are the largest by far and seldom needed.
+pub const UP_FRONT_LEAD: [&str; 7] =
+    ["spawn_session", "wait_for_state", "get_recent_output", "close_session", "list_agents", "list_sessions", "set_reminder"];
+
+/// `tools/list` for `caller`: `tool_definitions`, with the tools its agent loads up front marked
+/// for the CLI that reads the list.
 pub fn tool_list<B: Backend>(st: &McpState<B>, caller: SessionId) -> Vec<Value> {
     let mut defs = tool_definitions();
-    let claude = st.backend.session(caller).is_some_and(|s| s.kind == SessionKind::Claude);
-    let up_front = claude && st.backend.agents().iter()
-        .any(|a| a.session_id == Some(caller) && a.kind == SessionKind::Claude && a.tools_up_front);
-    if up_front {
+    if let Some((mark, names)) = up_front(st, caller) {
         for d in &mut defs {
-            if d["name"].as_str().is_some_and(|n| UP_FRONT.contains(&n)) {
-                d["_meta"]["anthropic/alwaysLoad"] = json!(true);
+            if d["name"].as_str().is_some_and(|n| names.contains(&n)) {
+                d["_meta"][mark] = json!(true);
             }
         }
     }
     defs
+}
+
+/// The `_meta` key that loads a tool up front in `caller`'s CLI, and the tools to mark. None: its
+/// agent doesn't load any, its CLI has no such key (Codex), the tab still runs the CLI from before
+/// a kind switch, or the owner's guards wouldn't see the calls (`Backend::guards_see_direct_calls`).
+fn up_front<B: Backend>(st: &McpState<B>, caller: SessionId) -> Option<(&'static str, Vec<&'static str>)> {
+    let kind = st.backend.session(caller)?.kind;
+    let a = st.backend.agents().into_iter()
+        .find(|a| a.session_id == Some(caller) && a.kind == kind && a.tools_up_front)?;
+    let mut names = UP_FRONT.to_vec();
+    match kind {
+        SessionKind::Claude => Some(("anthropic/alwaysLoad", names)),
+        SessionKind::Antigravity if st.backend.guards_see_direct_calls(caller) => {
+            if crate::agents::is_lead(&a) {
+                names.extend(UP_FRONT_LEAD);
+                names.extend(a.merge_pr.then_some("merge_pr"));
+                names.extend(a.self_handoff.then_some("start_fresh"));
+            }
+            Some(("antigravity/alwaysLoad", names))
+        }
+        _ => None,
+    }
 }
 
 pub fn tool_definitions() -> Vec<Value> {

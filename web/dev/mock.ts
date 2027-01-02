@@ -1527,8 +1527,11 @@ async function agentMethod(method: string, p: any): Promise<unknown> {
       if (p.account_profile !== undefined && (switching || a.kind !== "claude")) {
         throw new Error("Change a Claude account in a separate edit");
       }
-      if ((p.self_handoff || p.tools_up_front) && (switching || kind !== "claude")) {
+      if (p.self_handoff && (switching || kind !== "claude")) {
         throw new Error("Grant Claude options in a separate edit");
+      }
+      if (p.tools_up_front && (a.kind === "codex" || kind === "codex")) {
+        throw new Error("Loading message tools up front is for Claude and Antigravity agents only");
       }
       const provider = p.provider ?? (switching ? "subscription" : a.provider);
       const model = "model" in p ? String(p.model).trim() || null : switching ? null : a.model;
@@ -1555,9 +1558,9 @@ async function agentMethod(method: string, p: any): Promise<unknown> {
         if (!("effort" in p)) a.effort = null;
         if (a.kind !== "claude") {
           a.account_profile_id = null;
-          a.tools_up_front = false;
           a.self_handoff = false;
         }
+        if (a.kind === "codex") a.tools_up_front = false;
       }
       if (switching || pending) {
         const from = switching ? original.kind : s!.kind;

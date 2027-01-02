@@ -680,11 +680,12 @@ enum AgentCmd {
         #[arg(long, value_name = "on|off", value_parser = ["on", "off"])]
         self_handoff: Option<String>,
         /// Load Muster's message tools (ask_agent, tell_agent, reply, send_message, whoami,
-        /// note_read, note_append) up front in this Claude agent's sessions instead of through
-        /// tool search: about 2,200 more tokens on every request, mostly cached, one model call
-        /// less each time one of them would be searched for. Off by default; applies from its
-        /// next start. Only the human turns it on (refused inside a Muster tab); anyone may turn
-        /// it off. Claude agents only.
+        /// note_read, note_append) up front in this agent's sessions instead of looking each one
+        /// up: about 2,200 more tokens on every request (2,700 on Antigravity), mostly cached, one
+        /// model call less each time one of them would be looked up. An Antigravity lead agent also
+        /// gets the tools that start and watch its workers (about 6,000 tokens in all). Off by
+        /// default; applies from its next start. Only the human turns it on (refused inside a
+        /// Muster tab); anyone may turn it off. Claude and Antigravity agents only.
         #[arg(long, value_name = "on|off", value_parser = ["on", "off"])]
         tools_up_front: Option<String>,
         /// Make this Claude, Codex or Antigravity agent a lead agent. In a turn a reminder or schedule

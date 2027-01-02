@@ -101,7 +101,7 @@ session only, never in the user's global config. Every session has `MUSTER_URL` 
   `-c 'mcp_servers.muster.tool_timeout_sec=1900'`.
   Raise `tool_timeout_sec`, because Codex's default tool timeout (about 60 s) would cut off
   `wait_for_state`.
-- **Antigravity CLI.** Muster adds a private workspace (`--add-dir`) containing `.agents/mcp_config.json` and an `.agents/AGENTS.md` that tells the model to call Muster's tools through agy's `call_mcp_tool` (server `muster`), and allows `mcp(muster/*)` in the session's private settings, beside the user's own allow rules. Every session, whatever its model, also receives the owner's Claude rules in `.agents/AGENTS.md` (`MUSTER_ANTIGRAVITY_RULES` selects a file or `off`; a missing file gives none); a rules file agy can't take (too big, a symbolic link, not UTF-8) refuses the launch with an error naming the file and the fix. With the MCP workspace enabled, Claude Code tool guards and advisory Stop guards run from the session's snapshot of the owner's hook settings. See PROTOCOL.md, “Antigravity”.
+- **Antigravity CLI.** Muster adds a private workspace (`--add-dir`) containing `.agents/mcp_config.json` and an `.agents/AGENTS.md` that tells the model how to call Muster's tools (directly as `mcp_muster_<tool>` when loaded up front, else through agy's `call_mcp_tool` with server `muster`) and to use them instead of agy's built-in ones for the same jobs, and allows `mcp(muster/*)` in the session's private settings, beside the user's own allow rules. Every session, whatever its model, also receives the owner's Claude rules in `.agents/AGENTS.md` (`MUSTER_ANTIGRAVITY_RULES` selects a file or `off`; a missing file gives none); a rules file agy can't take (too big, a symbolic link, not UTF-8) refuses the launch with an error naming the file and the fix. With the MCP workspace enabled, Claude Code tool guards and advisory Stop guards run from the session's snapshot of the owner's hook settings. See PROTOCOL.md, “Antigravity”.
 - **Anything else:** POST JSON-RPC with the bearer header, as below.
 
 ```sh
@@ -845,7 +845,7 @@ without `$MUSTER_SESSION_ID`) and paired devices are refused; turning it off wor
 ### Agents
 
 An Antigravity agent answers an `ask_agent` message with the `reply` tool and the
-message ID, called through agy's `call_mcp_tool`. Its status callback carries no final message. An ask without an explicit
+message ID, called directly or through agy's `call_mcp_tool` ("Message tools up front"). Its status callback carries no final message. An ask without an explicit
 reply can return the terminal tail as `unattributed_output`. A schedule's run takes such a `reply` as its reply the same
 way (docs/PROTOCOL.md, schedules).
 
@@ -911,7 +911,7 @@ lifted, and what isn't:
 - what reaches a lead is unchanged: its accepted origins decide what it takes.
 
 An Antigravity lead works the same way: it calls these tools through `call_mcp_tool` (its persona
-says how), and its lead section is the same text. A lead keeps its role when the human switches it among Claude,
+says how), or directly with "Message tools up front" on, and its lead section is the same text. A lead keeps its role when the human switches it among Claude,
 Antigravity and Codex (see “Switching an agent's kind” in docs/PROTOCOL.md).
 No MCP tool grants the role. Anyone may
 turn it off, which is saved even when the persona file can't be rewritten. A lead's persona file
@@ -1149,17 +1149,38 @@ for what can wait. Code: `src/quiet.rs`.
   `tell_agent` for reports and `reply` with `wake: false` after a long job, and to leave wake on
   for Codex receivers (a Codex agent's `AGENTS.md` doesn't mention quiet messages).
 
-**Message tools up front.** Claude Code defers MCP tools: a session sees only their names until
-it looks one up with its tool search, which costs a step each time. An agent with "Load message
+**Message tools up front.** Claude Code and Antigravity defer MCP tools: a session sees only their
+names until it looks one up (Claude Code with its tool search, Antigravity by reading a schema
+file), which costs a step each time. A Claude or Antigravity agent with "Load message
 tools up front" (`tools_up_front`, off by default; Edit agent > More options, or `muster agent
 edit NAME --tools-up-front on`) gets seven tools in its prompt from the start: `ask_agent`,
 `tell_agent`, `reply`, `send_message`, `whoami`, `note_read`, `note_append`. Muster marks them
 with `_meta["anthropic/alwaysLoad"]` in that agent's Claude sessions' `tools/list` (Claude Code
-2.1.325 honours it per tool); a Codex agent can't have it (refused) and never gets the mark.
+2.1.325 honours it per tool) and with `_meta["antigravity/alwaysLoad"]` in its Antigravity
+sessions'; a Codex agent can't have it (refused) and never gets a mark. The setting stays when the
+human switches the agent between Claude and Antigravity, and a switch to Codex clears it.
 Like a self handoff grant, only the human turns it on (a click in Muster's window, or the CLI in
 a terminal outside Muster; refused from inside any Muster session); `off` works anywhere. Measured on Claude Code 2.1.325 against Muster's server: about
 2,200 more prompt tokens on every model call, mostly cache reads; all of Muster's tools would be
 about 14,500. Applies from the agent's next start (Claude Code reads the list when it connects).
+
+An Antigravity *lead* agent also gets `spawn_session`, `wait_for_state`, `get_recent_output`,
+`close_session`, `list_agents`, `list_sessions` and `set_reminder`, plus `merge_pr` with the merge
+grant (and `start_fresh` with a self handoff grant, which only Claude agents can have today): agy
+always has its own tools for those jobs (`invoke_subagent`, `schedule`) in the prompt. The card
+tools (`post_question`, `post_pr`, `post_card`, `update_card`) stay deferred for everyone: their
+schemas are by far the largest and seldom needed. A Claude lead gets the seven message tools only.
+Checked with agy 1.6.4 against Muster's server:
+
+- A marked tool is a tool of its own, `mcp_muster_<tool>`, with its description and schema in the
+  prompt. The others stay behind `call_mcp_tool`, which also still takes a marked one.
+- The `mcp(muster/*)` rule covers it: no approval prompt. Without the rule it asks, as
+  `muster/<tool>`.
+- Measured cost: about 2,700 more prompt tokens on every model call, 5,800 for a lead, or 6,100
+  for a lead with the merge grant. agy has 20,000 tokens for MCP tools, skills and the like.
+- agy's `PreToolUse` hooks see `mcp_muster_<tool>`, not `call_mcp_tool`, so the hook that runs the
+  owner's guards matches both (docs/PROTOCOL.md, "The owner's guards"). A session started before
+  Muster's hook did keeps its tools deferred until its next start.
 
 **Hop limit.** A message from the human, a schedule or a trigger is hop 0, and each message sent
 while handling a hop-N message is hop N+1. How deep a chain can go depends on where the work started

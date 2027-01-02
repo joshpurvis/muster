@@ -5403,8 +5403,10 @@ mod tests {
         assert!(window(from).await.unwrap_err().contains("only the human"));
         let e = window(json!({"name": "rpc-kai", "kind": "codex", "from_session": 2})).await.unwrap_err();
         assert!(e.contains("only the human"), "{e}");
-        // A switch can't keep what only Claude has.
-        let e = window(json!({"name": "rpc-kai", "kind": "antigravity", "tools_up_front": true})).await.unwrap_err();
+        // A switch can't keep what the new CLI doesn't have.
+        let e = window(json!({"name": "rpc-kai", "kind": "codex", "tools_up_front": true})).await.unwrap_err();
+        assert!(e.contains("Claude and Antigravity agents only"), "{e}");
+        let e = window(json!({"name": "rpc-kai", "kind": "antigravity", "self_handoff": true})).await.unwrap_err();
         assert!(e.contains("Claude agents only"), "{e}");
         assert_eq!(hub.agents().get("rpc-kai").unwrap().kind, SessionKind::Claude, "nothing changed");
         let r = window(to).await.unwrap();
@@ -5414,7 +5416,7 @@ mod tests {
         let kept = r["kind_switch"]["kept_aside"][0].as_str().unwrap();
         assert!(kept.strip_prefix("CLAUDE.md.before-edit-").unwrap().parse::<i64>().is_ok());
         let a = hub.agents().get("rpc-kai").unwrap();
-        assert_eq!((a.id, a.session_id, a.tools_up_front, a.reset_on_next_start), (kai.id, Some(2), false, true));
+        assert_eq!((a.id, a.session_id, a.tools_up_front, a.reset_on_next_start), (kai.id, Some(2), true, true), "tools up front stays");
         assert_eq!(a.permissions.antigravity_mode, crate::model::AntigravityMode::FullAccess, "bypass is full access");
         assert_eq!(hub.store().load_agents().unwrap()[0].kind, SessionKind::Antigravity, "saved");
         // Persona: the new CLI's file from the record; the hand-edited one kept, none left to mislead.
@@ -5433,8 +5435,15 @@ mod tests {
         // And back: the Antigravity file is kept aside in its turn.
         let r = window(json!({"name": "rpc-kai", "kind": "claude"})).await.unwrap();
         assert_eq!((r["kind"].as_str(), r["model"].as_str()), (Some("claude"), None));
+        assert_eq!(r["tools_up_front"], true, "and back");
         assert_eq!(hub.agents().get("rpc-kai").unwrap().permissions.claude_mode, crate::model::ClaudeMode::Bypass);
         assert!(home.join("CLAUDE.md").exists() && home.join("AGENTS.md.before-antigravity").exists() && !home.join("AGENTS.md").exists());
+        // Codex can't load tools up front: that switch turns it off, and it stays off afterwards.
+        window(json!({"name": "rpc-kai", "kind": "antigravity"})).await.unwrap();
+        let r = window(json!({"name": "rpc-kai", "kind": "codex"})).await.unwrap();
+        assert_eq!(r["tools_up_front"], false);
+        let r = window(json!({"name": "rpc-kai", "kind": "antigravity"})).await.unwrap();
+        assert_eq!(r["tools_up_front"], false);
     }
 
     /// `start_fresh` (MCP; `muster start-fresh` calls it): refused, and recorded, unless the agent

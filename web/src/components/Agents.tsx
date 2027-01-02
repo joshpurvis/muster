@@ -48,6 +48,7 @@ import {
   pendingMove,
   saveNotesBlocked,
   agentEditOptions,
+  canToolsUpFront,
   leadDisclosure,
   leadPatch,
   scheduleNamesAgent,
@@ -847,8 +848,9 @@ export function AgentDialog(
     : null;
   /** Self handoff: an existing Claude agent (staying Claude) on a backend that knows it. */
   const canSelfHandoff = !!agent && agent.kind === "claude" && d.kind === "claude" && agent.self_handoff !== undefined;
-  /** Message tools up front: an existing Claude agent (staying Claude) on a backend that knows it. */
-  const canToolsUpFront = !!agent && agent.kind === "claude" && d.kind === "claude" && agent.tools_up_front !== undefined;
+  const toolsUpFrontShown = canToolsUpFront(agent, d.kind);
+  /** An Antigravity lead also loads the tools that run its workers (src/mcp/tools.rs `UP_FRONT_LEAD`). */
+  const leadToolsUpFront = d.kind === "antigravity" && canLead && d.lead;
   /** May start sessions in: an existing agent on a backend that knows it, offered every workspace
    * but the one its own tab is in (there it needs no leave). */
   const ownWorkspace = agent?.channel_id != null ? channels.value.find((c) => c.id === agent.channel_id)?.workspace_id : undefined;
@@ -864,7 +866,7 @@ export function AgentDialog(
     d.autostart ? "Autostart on" : "No autostart",
     d.sleep ? (sleepMin ? `Sleeps after ${sleepMin} min idle` : "Sleep time needs fixing") : "Never sleeps",
     canSelfHandoff && d.selfHandoff && "Can start itself fresh",
-    canToolsUpFront && d.toolsUpFront && "Message tools up front",
+    toolsUpFrontShown && d.toolsUpFront && (leadToolsUpFront ? "Message and lead tools up front" : "Message tools up front"),
     startInPicked.length > 0 && `May start in ${startInPicked.length === 1 ? startIn.find((w) => w.id === startInPicked[0])?.name : `${startInPicked.length} workspaces`}`,
   ].filter(Boolean).join(" · ");
   const keyHint = or && !or.key_present && (
@@ -923,7 +925,7 @@ export function AgentDialog(
       if (d.autostart !== before.autostart) patch.autostart = d.autostart;
       if ((agent.sleep_after_min ?? 0) !== sleepMin) patch.sleep_after_min = sleepMin;
       if (canSelfHandoff && d.selfHandoff !== before.selfHandoff) patch.self_handoff = d.selfHandoff;
-      if (canToolsUpFront && d.toolsUpFront !== before.toolsUpFront) patch.tools_up_front = d.toolsUpFront;
+      if (toolsUpFrontShown && d.toolsUpFront !== before.toolsUpFront) patch.tools_up_front = d.toolsUpFront;
       if (canLead) Object.assign(patch, leadPatch(openedRights.current, d.lead, d.mergePr));
       if (agent.spawn_workspaces !== undefined) {
         const opened = openedStartIn.current;
@@ -1594,7 +1596,7 @@ export function AgentDialog(
                 </span>
               </div>
             )}
-            {canToolsUpFront && (
+            {toolsUpFrontShown && (
               <div class="sleep-field">
                 <label class="toggle">
                   <input
@@ -1608,13 +1610,15 @@ export function AgentDialog(
                     <span class="toggle-thumb" />
                   </span>
                   <span>
-                    Load message tools up front <span class="muted">(skip the tool search for them)</span>
+                    Load message tools up front <span class="muted">(no need to look them up first)</span>
                   </span>
                 </label>
                 <span id="tools-up-front-hint" class="field-hint sleep-after">
                   Puts Muster's message tools (ask_agent, tell_agent, reply and four more) in its prompt from the
-                  start, so it doesn't look each one up first. About 2,200 more tokens on every request, mostly
-                  cached. Applies from its next start.
+                  start, so it doesn't look each one up first.{" "}
+                  {leadToolsUpFront && "As a lead agent, it also gets the tools that start, watch and close its workers' sessions. "}
+                  About {leadToolsUpFront ? "6,000" : d.kind === "antigravity" ? "2,700" : "2,200"} more tokens on
+                  every request, mostly cached. Applies from its next start.
                 </span>
               </div>
             )}

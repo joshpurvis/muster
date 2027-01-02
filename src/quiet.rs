@@ -1716,7 +1716,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn tools_up_front_is_for_claude_agents_and_only_the_human_turns_it_on() {
+    async fn tools_up_front_is_for_claude_and_antigravity_agents_and_only_the_human_turns_it_on() {
         let (hub, ..) = hub();
         let upd = |name: &str, on: bool, owner: bool| {
             let mut u: agents::AgentUpdate = serde_json::from_value(json!({"name": name, "tools_up_front": on})).unwrap();
@@ -1724,13 +1724,16 @@ mod tests {
             agents::update_switch(&hub, u, false)
         };
         let e = upd("gamma", true, true).unwrap_err().to_string();
-        assert!(e.contains("Claude agents only") && e.contains("gamma uses Codex"), "{e}");
-        let e = upd("beta", true, false).unwrap_err().to_string();
-        assert!(e.contains("only the human") && e.contains("--tools-up-front on"), "{e}");
-        assert!(!hub.agents().get("beta").unwrap().tools_up_front);
-        assert!(upd("beta", true, true).unwrap().0.tools_up_front);
-        // Off works from anywhere.
-        assert!(!upd("beta", false, false).unwrap().0.tools_up_front);
+        assert!(e.contains("Claude and Antigravity agents only") && e.contains("gamma uses Codex"), "{e}");
+        new_agent(&hub, "delta", SessionKind::Antigravity);
+        for name in ["beta", "delta"] {
+            let e = upd(name, true, false).unwrap_err().to_string();
+            assert!(e.contains("only the human") && e.contains("--tools-up-front on"), "{e}");
+            assert!(!hub.agents().get(name).unwrap().tools_up_front);
+            assert!(upd(name, true, true).unwrap().0.tools_up_front);
+            // Off works from anywhere.
+            assert!(!upd(name, false, false).unwrap().0.tools_up_front);
+        }
     }
 
     #[test]

@@ -42,6 +42,7 @@ import {
   upsertMessage,
   vendorGroups,
   agentEditOptions,
+  canToolsUpFront,
   leadDisclosure,
   leadPatch,
   kindSwitchMessage,
@@ -659,6 +660,20 @@ Deno.test("all agent kinds can switch when advertised, independently of lead", (
   assertEquals(agentEditOptions({ ...legacy, can_lead: true, lead: undefined }), { canLead: false, canSwitchKind: false });
   assertEquals(agentEditOptions(undefined), { canLead: false, canSwitchKind: false });
   assertEquals(agentEditOptions(agent({ kind: "codex" })), { canLead: false, canSwitchKind: false });
+});
+
+Deno.test("message tools load up front for Claude and Antigravity, never Codex", () => {
+  for (const tools_up_front of [false, true]) {
+    for (const from of ["claude", "antigravity"] as const) {
+      const a = agent({ kind: from, tools_up_front });
+      assertEquals((["claude", "antigravity", "codex"] as const).map((to) => canToolsUpFront(a, to)), [true, true, false]);
+    }
+    // Leaving Codex: turned on in a later edit, as the backend requires.
+    const codex = agent({ kind: "codex", tools_up_front });
+    assertEquals((["claude", "antigravity", "codex"] as const).map((to) => canToolsUpFront(codex, to)), [false, false, false]);
+  }
+  assertEquals(canToolsUpFront(agent({ kind: "claude", tools_up_front: undefined }), "claude"), false, "older backend");
+  assertEquals(canToolsUpFront(undefined, "claude"), false, "a new agent");
 });
 
 Deno.test("kind switch maps defaults and explicit modes as the backend does", () => {

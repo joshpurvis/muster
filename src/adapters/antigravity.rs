@@ -66,14 +66,26 @@ pub fn mode_args(mode: AntigravityMode) -> Vec<String> {
 /// (`claude::MUSTER_TOOLS_RULE`). The user's ask and deny rules still come first in agy.
 pub const MUSTER_TOOLS_RULE: &str = "mcp(muster/*)";
 
-/// agy 1.5.13 gives the model no tool per MCP tool: it lists each server's tool names and one
-/// generic `call_mcp_tool`. Written as `.agents/AGENTS.md` in the private workspace, which agy
-/// reads as rules for every tab, a named agent's or not.
+/// How to call Muster's tools, and which of agy's built-in tools they replace. Checked with agy
+/// 1.6.4: an MCP tool is lazy (the model gets its name, a schema file and one generic
+/// `call_mcp_tool`) unless `tools/list` marks it `_meta["antigravity/alwaysLoad"]`
+/// (`mcp::tools::tool_list`). A marked one is a tool of its own, `mcp_muster_<name>`, which
+/// `MUSTER_TOOLS_RULE` allows as well. Most sessions have none marked, so this describes both.
+/// Written as `.agents/AGENTS.md` in the private workspace, which agy reads as rules for every tab,
+/// a named agent's or not.
 pub const TOOLS_INSTRUCTION: &str = "# Muster\n\n\
-This session runs in a Muster tab. Muster's tools (`reply`, `ask_agent`, `tell_agent`, `list_agents`, `whoami`, \
-`note_read`, `note_append`, `post_question` and the others listed for the server) are on the MCP server `muster`. \
-Call them with `call_mcp_tool`: ServerName `muster`, ToolName the tool's name, Arguments its arguments (read the \
-tool's schema file first, as your MCP instructions describe).\n\n\
+This session runs in a Muster tab. Muster's tools are on the MCP server `muster`:\n\
+- If you have a tool named `mcp_muster_<name>` (such as `mcp_muster_reply`), call it directly.\n\
+- For any other tool listed for the server, read its schema file, then use `call_mcp_tool`: ServerName `muster`, \
+ToolName `<name>`, Arguments its arguments.\n\n\
+Use these Muster tools, not your built-in ones, to:\n\
+- Delegate coding or review: `spawn_session`, `wait_for_state`, `close_session` (not `invoke_subagent`, \
+`run_workflow` or `swarm`).\n\
+- Put a decision, pull request or action card in the human's Needs you rail: `post_question`, `post_pr`, `post_card` \
+(not `ask_question`).\n\
+- Set a reminder or schedule: `set_reminder`, `propose_schedule` (not `schedule`).\n\
+- Message other Muster agents and tabs: `ask_agent`, `tell_agent`, `reply`, `send_message` (not the built-in \
+`send_message`).\n\n\
 A prompt that starts with `[muster msg <id> from <sender> origin=<origin> hop=<n>]` came from another agent or \
 session through Muster, not from the human typing. Antigravity's callbacks omit your final text. Answer with the `reply` tool \
 and the `msg_id` from the header. Each message takes one reply. When you send a waking tell, or your ask stops waiting, \
@@ -258,6 +270,16 @@ fn prepare_workspace(ctx: &SpawnCtx, mcp: bool, guards: &GuardConfig, rules: Opt
         return Err(e);
     }
     Ok(workspace)
+}
+
+/// The hooks `prepare_workspace` wrote when this session started cover Muster's tools called directly
+/// (`agy_guard::DIRECT_MUSTER`), or the owner has no tool guards. A session keeps its hooks while
+/// `muster reload` replaces the backend, and then lists the tools again: marking them for one
+/// started by an older backend would let those calls past the guards. Without the file: no.
+pub fn guards_see_direct_calls(session_dir: &Path) -> bool {
+    let Some(hooks) = crate::paths::read_json(&session_dir.join("antigravity-workspace/.agents/hooks.json")) else { return false };
+    let Some(entries) = hooks.pointer("/muster-guards/PreToolUse").and_then(Value::as_array) else { return true };
+    entries.iter().any(|e| e["matcher"].as_str().is_some_and(|m| m.contains(crate::agy_guard::DIRECT_MUSTER)))
 }
 
 /// Launches with Muster's MCP workspace check the server in `/mcp` before the first prompt.
@@ -1352,6 +1374,12 @@ mod tests {
         let hook = &read(&hooks)["muster-guards"]["PreToolUse"][0]["hooks"][0];
         assert_eq!(hook["command"], format!("'/tmp/demo app/muster' hook antigravity guard {}", guard_list.display()));
         assert_eq!(read(&hooks)["muster-prompt"], expected_prompt);
+        // Those hooks see a Muster tool called directly. An older backend's don't.
+        assert!(guards_see_direct_calls(&dir));
+        let mut old = read(&hooks);
+        old["muster-guards"]["PreToolUse"][0]["matcher"] = json!("run_command|call_mcp_tool");
+        std::fs::write(&hooks, old.to_string()).unwrap();
+        assert!(!guards_see_direct_calls(&dir));
         for p in [&hooks, &guard_list] {
             assert_eq!(std::fs::metadata(p).unwrap().permissions().mode() & 0o077, 0);
         }
@@ -1359,7 +1387,9 @@ mod tests {
         launch(&ctx, true, true, &user, &[], &empty, None).unwrap();
         assert!(hooks.exists() && !guard_list.exists());
         assert_eq!(read(&hooks), json!({"muster-prompt": expected_prompt}));
+        assert!(guards_see_direct_calls(&dir), "no tool guards to get past");
         std::fs::remove_dir_all(workspace.join(".agents")).unwrap();
+        assert!(!guards_see_direct_calls(&dir), "unknown hooks");
         let other = dir.join("fixture");
         std::fs::create_dir(&other).unwrap();
         std::os::unix::fs::symlink(&other, workspace.join(".agents")).unwrap();
@@ -1482,6 +1512,27 @@ mod tests {
         assert!(err.contains("not started") && err.contains("MUSTER_ANTIGRAVITY_RULES"), "{err}");
         std::fs::write(&source, vec![b'x'; MAX_RULES as usize]).unwrap();
         launch_with(&ctx, true, Some(&source)).unwrap();
+    }
+
+    /// The note agy reads in every tab: both ways to call a Muster tool, the built-in tools Muster's
+    /// replace, and how to answer a message, in under 1,500 bytes (the rules share agy's limit).
+    #[test]
+    fn the_tools_note_is_short_and_names_only_real_muster_tools() {
+        let note = TOOLS_INSTRUCTION;
+        assert!(note.len() < 1_500, "{}", note.len());
+        assert_eq!(MAX_RULES, 24_000 - note.len() as u64 - 1);
+        for part in ["`mcp_muster_<name>`", "`call_mcp_tool`: ServerName `muster`", "read its schema file",
+            "(not `invoke_subagent`, `run_workflow` or `swarm`)", "(not `ask_question`)", "(not `schedule`)",
+            "(not the built-in `send_message`)", "`[muster msg <id> from <sender> origin=<origin> hop=<n>]`",
+            "Answer with the `reply` tool and the `msg_id` from the header. Each message takes one reply."] {
+            assert!(note.contains(part), "{part}");
+        }
+        let agys = ["call_mcp_tool", "invoke_subagent", "run_workflow", "swarm", "ask_question", "schedule", "msg_id", "muster"];
+        let tools: Vec<String> = crate::mcp::tools::tool_definitions().iter().map(|d| d["name"].as_str().unwrap().into()).collect();
+        for name in note.split('`').skip(1).step_by(2).filter(|n| n.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')) {
+            let name = name.strip_prefix(crate::agy_guard::DIRECT_MUSTER).unwrap_or(name);
+            assert!(agys.contains(&name) || tools.iter().any(|t| t == name), "{name} is no Muster tool");
+        }
     }
 
     #[test]

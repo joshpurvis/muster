@@ -393,8 +393,8 @@ export interface Agent {
   self_handoff?: boolean;
   /** When it last did (Unix ms). */
   self_handoff_at?: number | null;
-  /** Its sessions get Muster's message tools in the prompt from the start, instead of through
-   * Claude Code's tool search (src/mcp/tools.rs `UP_FRONT`). Older daemons: absent. */
+  /** Its sessions get Muster's message tools in the prompt from the start, instead of looking each
+   * one up (src/mcp/tools.rs `UP_FRONT`). Claude and Antigravity. Older daemons: absent. */
   tools_up_front?: boolean;
   /** A lead agent (Claude, Codex or Antigravity): what it sends from scheduled work goes as origin "lead", taken like the human's (docs/MCP.md "Lead agents"). Absent from an older backend. */
   lead?: boolean;

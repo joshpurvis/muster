@@ -228,9 +228,10 @@ pub struct Agent {
     pub self_handoff: bool,
     /// When it last cleared its own conversation that way (Unix ms): the rate limit.
     pub self_handoff_at: Option<i64>,
-    /// Its sessions load Muster's message tools up front instead of through tool search
-    /// (`mcp::tools::UP_FRONT`). Claude agents only, off by default, turned on only by the human;
-    /// applies from its next start.
+    /// Its sessions load Muster's message tools up front instead of looking each one up
+    /// (`mcp::tools::UP_FRONT`; an Antigravity lead's also `UP_FRONT_LEAD`). Claude and Antigravity
+    /// agents only (`can_load_up_front`), off by default, turned on only by the human; applies from
+    /// its next start.
     pub tools_up_front: bool,
     /// A lead agent: what it sends and spawns from scheduled work goes as `Origin::Lead`, taken
     /// like the human's by accept lists (`sending_prov`). Off by default for every kind.
@@ -2267,8 +2268,8 @@ pub struct AgentUpdate {
     /// Turning it on needs `by_owner`; turning it off works from anywhere.
     #[serde(default)]
     pub self_handoff: Option<bool>,
-    /// Load Muster's message tools up front in its sessions (`Agent::tools_up_front`). Claude
-    /// agents only; turning it on needs `by_owner`, turning it off works from anywhere.
+    /// Load Muster's message tools up front in its sessions (`Agent::tools_up_front`). Claude and
+    /// Antigravity agents only; turning it on needs `by_owner`, turning it off works from anywhere.
     #[serde(default)]
     pub tools_up_front: Option<bool>,
     /// Turning lead on needs `by_owner` and a window click if the agent will take
@@ -2333,14 +2334,19 @@ pub fn update(hub: &Hub, req: AgentUpdate, outside: bool) -> anyhow::Result<Agen
     update_switch(hub, req, outside).map(|(a, _)| a)
 }
 
-/// May this `agent.update` turn "Load message tools up front" on for `a`? Only for a Claude agent
-/// (the tools' `_meta` is Claude Code's), and, like a self handoff grant, only by the human
+/// The CLIs that load a tool up front when `tools/list` marks it (`mcp::tools::tool_list`).
+fn can_load_up_front(kind: SessionKind) -> bool {
+    matches!(kind, SessionKind::Claude | SessionKind::Antigravity)
+}
+
+/// May this `agent.update` turn "Load message tools up front" on for `a`? Only for a Claude or
+/// Antigravity agent (`can_load_up_front`), and, like a self handoff grant, only by the human
 /// (`by_owner`: a click in Muster's window, or the CLI from a terminal outside every session): it
-/// adds about 2,200 tokens to every request the agent makes. Turning it off works from anywhere.
+/// adds thousands of tokens to every request the agent makes. Turning it off works from anywhere.
 fn check_tools_up_front(a: &Agent, by_owner: bool) -> anyhow::Result<()> {
     anyhow::ensure!(
-        a.kind == SessionKind::Claude,
-        "loading message tools up front is for Claude agents only: {} uses {}, whose tools load as they always do",
+        can_load_up_front(a.kind),
+        "loading message tools up front is for Claude and Antigravity agents only: {} uses {}, whose tools load as they always do",
         a.name, a.kind.label()
     );
     anyhow::ensure!(
@@ -2494,8 +2500,10 @@ fn switch_kind(next: &mut Agent, to: SessionKind) {
     next.permissions = switch_permissions(next.permissions, from, to);
     if to != SessionKind::Claude {
         next.account_profile_id = None;
-        next.tools_up_front = false;
         next.self_handoff = false;
+    }
+    if !can_load_up_front(to) {
+        next.tools_up_front = false;
     }
 }
 
@@ -2888,14 +2896,12 @@ pub fn update_full(hub: &Hub, req: AgentUpdate, outside: bool) -> anyhow::Result
     if let Some(list) = req.spawn_workspaces {
         next.spawn_workspaces = check_spawn_workspaces(hub, &cur, list, req.by_owner && !outside)?;
     }
-    // Checked against the kind it has after this edit: a switch away from Claude can't keep or
-    // grant what only Claude has.
-    if next.kind != SessionKind::Claude {
-        anyhow::ensure!(!next.tools_up_front, "loading message tools up front is for Claude agents only: {} uses {}",
-            next.name, next.kind.label());
-        anyhow::ensure!(!next.self_handoff, "starting itself fresh is for Claude agents only: {} uses {}",
-            next.name, next.kind.label());
-    }
+    // Checked against the kind it has after this edit: a switch can't keep or grant what the new
+    // CLI doesn't have.
+    anyhow::ensure!(!next.tools_up_front || can_load_up_front(next.kind),
+        "loading message tools up front is for Claude and Antigravity agents only: {} uses {}", next.name, next.kind.label());
+    anyhow::ensure!(!next.self_handoff || next.kind == SessionKind::Claude,
+        "starting itself fresh is for Claude agents only: {} uses {}", next.name, next.kind.label());
     if outside && let Some(why) = widens_unattended(hub, &cur, &next) {
         anyhow::bail!("{why}");
     }

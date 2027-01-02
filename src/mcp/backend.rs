@@ -48,6 +48,9 @@ pub trait Backend: Send + Sync + 'static {
     /// agents and sessions may go.
     fn antigravity_messaging(&self) -> bool;
     fn session(&self, id: SessionId) -> Option<SessionInfo>;
+    /// The guard hooks Antigravity session `id` started with also see a Muster tool that agy calls
+    /// directly (`adapters::antigravity::guards_see_direct_calls`).
+    fn guards_see_direct_calls(&self, _id: SessionId) -> bool { true }
     fn sessions(&self) -> Vec<SessionInfo>;
     /// Why session `id`'s queued prompts wait, when they do (src/inject.rs `wait_reason`).
     fn queue_waits(&self, _id: SessionId) -> Option<String> { None }
@@ -187,6 +190,9 @@ impl Backend for HubBackend {
     }
     fn session(&self, id: SessionId) -> Option<SessionInfo> {
         self.0.session(id)
+    }
+    fn guards_see_direct_calls(&self, id: SessionId) -> bool {
+        crate::adapters::antigravity::guards_see_direct_calls(&crate::paths::session_dir(id))
     }
     fn sessions(&self) -> Vec<SessionInfo> {
         self.0.sessions()

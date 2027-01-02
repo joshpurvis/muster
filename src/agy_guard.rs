@@ -40,9 +40,13 @@ use std::time::Duration;
 
 /// The session's guard list, in its session directory (outside the agent's workspace).
 pub const CONFIG: &str = "antigravity-guards.json";
-/// agy's tools that [`claude_call`] maps: the hook runs for these only.
+/// agy's tools that [`claude_call`] maps: the hook runs for these only. The last is every Muster
+/// tool loaded up front, each a tool of its own to agy ([`DIRECT_MUSTER`]).
 pub const AGY_MATCHER: &str =
-    "run_command|call_mcp_tool|read_url_content|search_web|write_to_file|replace_file_content|multi_replace_file_content|ask_question";
+    "run_command|call_mcp_tool|read_url_content|search_web|write_to_file|replace_file_content|multi_replace_file_content|ask_question|mcp_muster_.*";
+/// agy 1.6.4 names an MCP tool marked `antigravity/alwaysLoad` `mcp_<server>_<tool>` and calls it
+/// without `call_mcp_tool`, so a matcher for that one alone never sees it.
+pub const DIRECT_MUSTER: &str = "mcp_muster_";
 /// The agy hook file that sends the mapped tools' calls through `muster hook antigravity guard`.
 pub fn hooks_json(bin: &Path, config_file: &Path, config: &Config) -> Value {
     let q = |p: &Path| crate::adapters::claude::sh_quote(&p.to_string_lossy());
@@ -105,6 +109,15 @@ pub fn claude_call(name: &str, args: &Value) -> Result<Option<(String, Value)>, 
                 None => json!({}),
             };
             (format!("mcp__{server}__{tool}"), input)
+        }
+        // The arguments are the tool's own, beside agy's caption for its screen, which agy drops
+        // before the call too.
+        _ if name.starts_with(DIRECT_MUSTER) => {
+            let mut input = args.clone();
+            if let Some(input) = input.as_object_mut() {
+                input.remove("toolSummary");
+            }
+            (format!("mcp__muster__{}", &name[DIRECT_MUSTER.len()..]), input)
         }
         _ => return Ok(None),
     }))

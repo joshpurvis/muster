@@ -39,7 +39,12 @@ fn agy_calls_map_to_claude_codes_tools() {
         ("mcp__muster__post_pr".into(), card.clone()));
     assert_eq!(call("call_mcp_tool", json!({"ServerName": "muster", "ToolName": "post_pr", "Arguments": card.to_string()})).1, card);
     assert!(claude_call("call_mcp_tool", &json!({"Arguments": {}})).is_err());
+    // A Muster tool loaded up front (payload as agy 1.6.4 sends it): named as Claude Code names it,
+    // its own arguments without agy's caption.
+    assert_eq!(call("mcp_muster_note_read", json!({"id": 7, "toolSummary": "Read note 7"})), ("mcp__muster__note_read".into(), json!({"id": 7})));
+    assert_eq!(call("mcp_muster_whoami", json!({})), ("mcp__muster__whoami".into(), json!({})));
     assert_eq!(claude_call("view_file", &json!({"AbsolutePath": "/a"})).unwrap(), None);
+    assert!(AGY_MATCHER.split('|').any(|m| m.strip_suffix(".*") == Some(DIRECT_MUSTER)), "agy runs the hook for them");
 }
 
 #[test]
@@ -97,6 +102,8 @@ fn guards_run_unchanged_on_claude_codes_input() {
     // The same guard on an MCP call's arguments.
     let mcp = payload("call_mcp_tool", json!({"ServerName": "other", "ToolName": "send", "Arguments": {"text": "zq-test-ident"}}));
     assert_eq!(decide(&mcp, Some(config.clone())).0["decision"], "deny");
+    let direct = payload("mcp_muster_send_message", json!({"session_id": 2, "text": "zq-test-ident", "toolSummary": "Send"}));
+    assert_eq!(decide(&direct, Some(config.clone())).0["decision"], "deny");
     // A tool no guard covers is allowed without running any.
     std::fs::remove_file(dir.join("input.json")).unwrap();
     assert_eq!(decide(&payload("view_file", json!({"AbsolutePath": "/a"})), Some(config)).0, json!({"decision": "allow"}));

@@ -38,7 +38,7 @@ Deno.test("narrow question comparison follows the picked option, preview, or rec
   } as Question;
   equal(shownQuestionOption(q, []), "a");
   equal(shownQuestionOption(q, ["b"]), "b");
-  equal(shownQuestionOption(q, ["a", "c"]), "c");
+  equal(shownQuestionOption(q, ["c", "a"]), "c");
   equal(shownQuestionOption(q, ["b"], "c"), "c");
   // Unknown preview or pick falls back cleanly.
   equal(shownQuestionOption(q, ["b"], "z"), "b");

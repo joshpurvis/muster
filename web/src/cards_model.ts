@@ -23,7 +23,7 @@ export function completionLabel(label: string | undefined, resume: boolean) {
 /** Which option column a narrow (or 5+-option) question comparison table shows. */
 export function shownQuestionOption(q: Question, picked: string[], preview?: string): string {
   const letters = q.options.map((o) => o.letter);
-  for (const candidate of [preview, picked.at(-1), q.pick[0], letters[0]]) {
+  for (const candidate of [preview, picked[0], q.pick[0], letters[0]]) {
     if (candidate && letters.includes(candidate)) return candidate;
   }
   return "a";

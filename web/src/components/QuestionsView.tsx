@@ -630,7 +630,9 @@ export function Candidates({ q }: { q: Question }) {
   </>;
 }
 
-export function Answering({ q, now, compact=false }: { q: Question; now: number; compact?:boolean }) {
+export function Answering({ q, now, compact=false, onPick }: {
+  q: Question; now: number; compact?: boolean; onPick?: (letter: string, selected: boolean) => boolean;
+}) {
   const d = draftFor(q, drafts.value);
   const [busy, setBusy] = useState(false);
   const { agent, gone, session } = askerSession(q);
@@ -689,7 +691,7 @@ export function Answering({ q, now, compact=false }: { q: Question; now: number;
               return (
                 <button key={o.letter} type="button" class={cx("qv-opt", on && "on")} role={many ? "checkbox" : undefined}
                   aria-checked={many ? on : undefined} aria-pressed={many ? undefined : on}
-                  onClick={() => update(choose(q, d, o.letter))}>
+                  onClick={() => { if (onPick?.(o.letter, on)) return; update(choose(q, d, o.letter)); }}>
                   <span class="qv-letter" aria-hidden="true">{o.letter}</span>
                   {many && <span class="qv-box" aria-hidden="true">{on ? "✓" : ""}</span>}
                   <span class="qv-txt">

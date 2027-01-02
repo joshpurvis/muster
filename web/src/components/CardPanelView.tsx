@@ -136,7 +136,9 @@ function Steps({ c, steps, open }: { c: Item; steps: ActionStep[]; open: boolean
   );
 }
 
-function Comparison({ c }: { c: Item }) {
+function Comparison({ c, preview, onPreview }: {
+  c: Item; preview?: string; onPreview?: (letter: string | undefined) => void;
+}) {
   const q = c.question;
   const rows = c.pr?.comparison_rows ?? c.action?.changes;
   const example = c.pr?.worked_example ?? c.action?.worked_example;
@@ -144,11 +146,8 @@ function Comparison({ c }: { c: Item }) {
   const subject = q?.subject || c.pr?.subject || "What changes";
   const boxRef = useRef<HTMLDivElement>(null);
   const [narrow, setNarrow] = useState(false);
-  const [preview, setPreview] = useState<string>();
   const exampleId = useId();
   const picked = q ? (q.answer?.picked ?? (q.status === "open" ? draftFor(q, drafts.value).pick : [])) : [];
-  const pickedKey = picked.join(",");
-  useEffect(() => setPreview(undefined), [q?.id, pickedKey]);
   const show = !!(rows?.length || q?.changes?.length || example || q?.worked_example);
   useLayoutEffect(() => {
     const el = boxRef.current;
@@ -174,7 +173,7 @@ function Comparison({ c }: { c: Item }) {
                 type="button"
                 class={"btn sm" + (shown === o.letter ? " on" : "")}
                 aria-pressed={shown === o.letter}
-                onClick={() => setPreview(o.letter)}
+                onClick={() => onPreview?.(o.letter)}
               >
                 Show {o.letter}
               </button>
@@ -316,6 +315,9 @@ function Media({ c }: { c: Item }) {
 }
 function CardBody({ c }: { c: Item }) {
   const { tab, question: q, pr: p, action: a, data: d } = c;
+  const [preview, setPreview] = useState<string>();
+  const pickedKey = q ? (q.answer?.picked ?? (q.status === "open" ? draftFor(q, drafts.value).pick : [])).join(",") : "";
+  useEffect(() => setPreview(undefined), [q?.id, q?.status, pickedKey]);
   const now = clock.value, read = p?.github?.at;
   const age = now - (read ?? d.updated_at);
   const context = { tab, card: c.number };
@@ -422,7 +424,7 @@ function CardBody({ c }: { c: Item }) {
               <LinkedText text={q.example} />
             </p>
           )}
-          <Comparison c={c} />
+          <Comparison c={c} preview={preview} onPreview={setPreview} />
           <Media key={q?.id ?? a?.media_version ?? p?.post ?? 0} c={c} />
           {q && <Candidates q={q} />}
           {!!a?.steps?.length && <Steps c={c} steps={a.steps} open={open} />}
@@ -516,7 +518,18 @@ function CardBody({ c }: { c: Item }) {
             <>
               {q?.status === "open" && (
                 <div class="answer">
-                  <Answering q={q} now={now} compact />
+                  <Answering
+                    q={q}
+                    now={now}
+                    compact
+                    onPick={(letter, selected) => {
+                      if (selected && preview && preview !== letter) {
+                        setPreview(undefined);
+                        return true;
+                      }
+                      return false;
+                    }}
+                  />
                 </div>
               )}
               {resume && (

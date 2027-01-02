@@ -5082,6 +5082,7 @@ mod tests {
         let initial = crate::agents::agent_json(&a, None);
         assert_eq!(initial["switch_kinds"], json!(["claude", "antigravity", "codex"]));
         assert_eq!(initial["can_lead"], true);
+        assert_eq!(initial["tools_up_front_kinds"], json!(["claude", "antigravity"]), "the window offers it for these");
         hub.agents().link_session(hub.store(), a.id, Some(3)).unwrap();
         let file = hub.agents().home_dir_for(&a.name).join("AGENTS.md");
         let base = std::fs::read_to_string(&file).unwrap();

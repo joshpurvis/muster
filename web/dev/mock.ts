@@ -940,6 +940,7 @@ function agentJson(a: MockAgent) {
   return {
     ...a, state: s?.state ?? null, detail: s?.state_detail ?? null,
     can_lead: true,
+    tools_up_front_kinds: ["claude", "antigravity"],
     switch_kinds: ["claude", "antigravity", "codex"],
   };
 }

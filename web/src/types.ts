@@ -396,6 +396,8 @@ export interface Agent {
   /** Its sessions get Muster's message tools in the prompt from the start, instead of looking each
    * one up (src/mcp/tools.rs `UP_FRONT`). Claude and Antigravity. Older daemons: absent. */
   tools_up_front?: boolean;
+  /** The kinds `tools_up_front` works with. Absent from a backend that has it for Claude alone. */
+  tools_up_front_kinds?: Agent["kind"][];
   /** A lead agent (Claude, Codex or Antigravity): what it sends from scheduled work goes as origin "lead", taken like the human's (docs/MCP.md "Lead agents"). Absent from an older backend. */
   lead?: boolean;
   /** Owner grant for direct plumbing merges. Absent on older backends. */

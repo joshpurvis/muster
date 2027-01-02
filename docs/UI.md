@@ -1148,7 +1148,9 @@ sends only what changed (`schedule.settings.set`). The dialog scrolls in a short
   "As a lead agent, it also gets the tools that start, watch and close its workers' sessions." and
   says about 6,000. The closed More options line says "Message tools up front" ("Message and lead tools up front" for that lead)
   when on. Only the owner's click turns it on (as for Can start itself fresh). The toggle shows
-  while the picked CLI is Claude or Antigravity, and not for an agent on Codex.
+  while the picked CLI is Claude or Antigravity, and not for an agent on Codex (the kinds come from
+  `tools_up_front_kinds`; a backend that doesn't send it has the setting for Claude alone). Save sends
+  it only when it was changed in this dialog, so a stale one never turns it back on.
 - **Lead agent** (Edit only, Claude, Codex and Antigravity agents, off by default). In a turn
   a reminder or a schedule started, what it sends and the sessions it starts go as
   origin `lead`, which agents take like the owner's (`lead`, docs/MCP.md "Lead agents").

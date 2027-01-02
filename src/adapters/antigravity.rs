@@ -66,6 +66,16 @@ pub fn mode_args(mode: AntigravityMode) -> Vec<String> {
 /// (`claude::MUSTER_TOOLS_RULE`). The user's ask and deny rules still come first in agy.
 pub const MUSTER_TOOLS_RULE: &str = "mcp(muster/*)";
 
+/// How to answer a Muster message: the end of both tools notes.
+macro_rules! answer_note {
+    () => {
+        "A prompt that starts with `[muster msg <id> from <sender> origin=<origin> hop=<n>]` came from another agent or \
+session through Muster, not from the human typing. Antigravity's callbacks omit your final text. Answer with the `reply` tool \
+and the `msg_id` from the header. Each message takes one reply. When you send a waking tell, or your ask stops waiting, \
+read the other agent's final answer in the message log.\n"
+    };
+}
+
 /// How to call Muster's tools, and which of agy's built-in tools they replace. Checked with agy
 /// 1.6.4: an MCP tool is lazy (the model gets its name, a schema file and one generic
 /// `call_mcp_tool`) unless `tools/list` marks it `_meta["antigravity/alwaysLoad"]`
@@ -73,7 +83,7 @@ pub const MUSTER_TOOLS_RULE: &str = "mcp(muster/*)";
 /// `MUSTER_TOOLS_RULE` allows as well. Most sessions have none marked, so this describes both.
 /// Written as `.agents/AGENTS.md` in the private workspace, which agy reads as rules for every tab,
 /// a named agent's or not.
-pub const TOOLS_INSTRUCTION: &str = "# Muster\n\n\
+pub const TOOLS_INSTRUCTION: &str = concat!("# Muster\n\n\
 This session runs in a Muster tab. Muster's tools are on the MCP server `muster`:\n\
 - If you have a tool named `mcp_muster_<name>` (such as `mcp_muster_reply`), call it directly.\n\
 - For any other tool listed for the server, read its schema file, then use `call_mcp_tool`: ServerName `muster`, \
@@ -85,11 +95,14 @@ Use these Muster tools, not your built-in ones, to:\n\
 (not `ask_question`).\n\
 - Set a reminder or schedule: `set_reminder`, `propose_schedule` (not `schedule`).\n\
 - Message other Muster agents and tabs: `ask_agent`, `tell_agent`, `reply`, `send_message` (not the built-in \
-`send_message`).\n\n\
-A prompt that starts with `[muster msg <id> from <sender> origin=<origin> hop=<n>]` came from another agent or \
-session through Muster, not from the human typing. Antigravity's callbacks omit your final text. Answer with the `reply` tool \
-and the `msg_id` from the header. Each message takes one reply. When you send a waking tell, or your ask stops waiting, \
-read the other agent's final answer in the message log.\n";
+`send_message`).\n\n", answer_note!());
+
+/// The note for a rules file that leaves no room for `TOOLS_INSTRUCTION` beside it: no longer than the
+/// 825 bytes the note had when that one was written, so every rules file that fitted then still does.
+pub const SHORT_TOOLS_INSTRUCTION: &str = concat!("# Muster\n\n\
+This session runs in a Muster tab. Muster's tools are on the MCP server `muster`. Call `mcp_muster_<name>` directly \
+if you have it, else read the tool's schema file and use `call_mcp_tool` (ServerName `muster`, ToolName `<name>`, \
+Arguments). Prefer them to your built-in tools.\n\n", answer_note!());
 
 /// agy's own settings file, whose `permissions.allow` rules a session keeps.
 pub fn user_settings_file() -> std::path::PathBuf {
@@ -152,32 +165,56 @@ fn on(var: &str) -> bool {
     )
 }
 
-/// agy already loads ~/.gemini/AGENTS.md as user_global. Only omit a default
-/// snapshot when we can safely read an exact match. Explicit paths always win.
-fn workspace_rules(home: &Path, setting: Option<&std::ffi::OsStr>) -> anyhow::Result<Option<String>> {
-    match setting {
+/// The rules the session gets beside the tools note (with `mcp`) or alone. agy already loads
+/// ~/.gemini/AGENTS.md as user_global. Only omit a default snapshot when we can safely read an
+/// exact match. Explicit paths always win. The room for them is checked last: a snapshot that is
+/// omitted needs none.
+fn workspace_rules(home: &Path, setting: Option<&std::ffi::OsStr>, mcp: bool) -> anyhow::Result<Option<String>> {
+    let path = match setting {
         Some(v) if v == "off" => return Ok(None),
-        Some(v) => return read_rules_file(Path::new(v)),
-        None => {}
-    }
-    let Some(rules) = read_rules_file(&home.join(".claude/CLAUDE.md"))? else {
+        Some(v) => v.into(),
+        None => home.join(".claude/CLAUDE.md"),
+    };
+    let room = if mcp { MAX_RULES } else { RULES_FILE };
+    let Some(rules) = read_rules_file(&path, room)? else {
         return Ok(None);
     };
-    if matches!(read_rules_file(&home.join(".gemini/AGENTS.md")), Ok(Some(global)) if global == rules) {
+    if setting.is_none() && matches!(read_rules_file(&home.join(".gemini/AGENTS.md"), room), Ok(Some(global)) if global == rules) {
         return Ok(None);
     }
+    anyhow::ensure!(rules.len() as u64 <= room, too_large(&path, rules.len() as u64, room));
     Ok(Some(rules))
 }
 
-// agy 1.5.13 truncates a rules file at 24,000 bytes. Reserve room for the tools note.
-const MAX_RULES: u64 = 24_000 - TOOLS_INSTRUCTION.len() as u64 - 1;
+/// agy 1.5.13 truncates a rules file at this many bytes.
+const RULES_FILE: u64 = 24_000;
+/// The most the owner's rules can have beside a tools note, which a newline ends.
+const MAX_RULES: u64 = RULES_FILE - SHORT_TOOLS_INSTRUCTION.len() as u64 - 1;
+const _: () = assert!(MAX_RULES >= 23_174, "a rules file that fitted before must still fit");
 
-/// A missing file is optional. Reject unsafe or truncated copies.
-fn read_rules_file(path: &Path) -> anyhow::Result<Option<String>> {
+/// The tools note that fits in one file with `rules` (`workspace_rules` made sure the short one does).
+fn tools_note(rules: Option<&str>) -> &'static str {
+    let fits = rules.is_none_or(|r| TOOLS_INSTRUCTION.len() + 1 + r.len() <= RULES_FILE as usize);
+    if fits { TOOLS_INSTRUCTION } else { SHORT_TOOLS_INSTRUCTION }
+}
+
+const RULES_FIX: &str = "set MUSTER_ANTIGRAVITY_RULES on the daemon to another file, or to off for none";
+
+fn too_large(path: &Path, len: u64, room: u64) -> String {
+    format!(
+        "Antigravity rules {} are {len} bytes, over the {room} agy has room for, so this agent was not \
+         started (it would run without them): trim the file under {room} bytes, or {RULES_FIX}",
+        path.display()
+    )
+}
+
+/// A missing file is optional. Reject unsafe copies, and one agy would truncate by itself. `room`:
+/// what it may have here, for that error.
+fn read_rules_file(path: &Path, room: u64) -> anyhow::Result<Option<String>> {
     use anyhow::Context;
     use std::io::Read;
     use std::os::unix::fs::OpenOptionsExt;
-    let fix = "set MUSTER_ANTIGRAVITY_RULES on the daemon to another file, or to off for none";
+    let fix = RULES_FIX;
     let file = match std::fs::OpenOptions::new().read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path)
     {
@@ -188,13 +225,8 @@ fn read_rules_file(path: &Path) -> anyhow::Result<Option<String>> {
     let meta = file.metadata()?;
     anyhow::ensure!(meta.is_file(), "Antigravity rules {} must be a regular file: {fix}", path.display());
     let mut bytes = Vec::new();
-    file.take(MAX_RULES + 1).read_to_end(&mut bytes)?;
-    anyhow::ensure!(
-        bytes.len() as u64 <= MAX_RULES,
-        "Antigravity rules {} are {} bytes, over the {MAX_RULES} agy has room for, so this agent was not \
-         started (it would run without them): trim the file under {MAX_RULES} bytes, or {fix}",
-        path.display(), meta.len().max(bytes.len() as u64),
-    );
+    file.take(RULES_FILE + 1).read_to_end(&mut bytes)?;
+    anyhow::ensure!(bytes.len() as u64 <= RULES_FILE, too_large(path, meta.len().max(bytes.len() as u64), room));
     let text = String::from_utf8(bytes)
         .map_err(|_| anyhow::anyhow!("Antigravity rules {} must be UTF-8 text: {fix}", path.display()))?;
     Ok(Some(text))
@@ -243,7 +275,7 @@ fn prepare_workspace(ctx: &SpawnCtx, mcp: bool, guards: &GuardConfig, rules: Opt
                 &stage.join(".agents/mcp_config.json"),
                 &serde_json::to_vec_pretty(&server)?,
             )?;
-            instructions.push_str(TOOLS_INSTRUCTION);
+            instructions.push_str(tools_note(rules));
             if rules.is_some() { instructions.push('\n'); }
         }
         if let Some(text) = rules { instructions.push_str(text); }
@@ -591,11 +623,12 @@ impl Adapter for AntigravityAdapter {
 
     fn command(&self, ctx: &SpawnCtx) -> anyhow::Result<CommandSpec> {
         let setting = std::env::var_os("MUSTER_ANTIGRAVITY_RULES");
-        let rules = workspace_rules(&crate::paths::home_dir(), setting.as_deref())?;
+        let mcp = on("MUSTER_ANTIGRAVITY_MCP");
+        let rules = workspace_rules(&crate::paths::home_dir(), setting.as_deref(), mcp)?;
         launch(
             ctx,
             on("MUSTER_ANTIGRAVITY_SETTINGS"),
-            on("MUSTER_ANTIGRAVITY_MCP"),
+            mcp,
             &user_settings_file(),
             &other_server_files(&ctx.cwd),
             &crate::guards::load(&ctx.cwd),
@@ -1416,7 +1449,7 @@ mod tests {
 
     fn launch_with(ctx: &SpawnCtx, mcp: bool, setting: Option<&Path>) -> anyhow::Result<CommandSpec> {
         let home = &ctx.session_dir;
-        let rules = workspace_rules(home, setting.map(Path::as_os_str))?;
+        let rules = workspace_rules(home, setting.map(Path::as_os_str), mcp)?;
         launch(ctx, false, mcp, &home.join("settings"), &[], &GuardConfig::default(), rules.as_deref())
     }
 
@@ -1514,13 +1547,71 @@ mod tests {
         launch_with(&ctx, true, Some(&source)).unwrap();
     }
 
+    /// A longer tools note takes no room from the owner's rules: near agy's limit the short note
+    /// goes with them, and the limit counts only what ends up in one file.
+    #[test]
+    fn a_rules_file_that_fitted_beside_the_first_tools_note_still_launches() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        let ctx = rules_context(dir);
+        let source = dir.join("rules.md");
+        let file = dir.join("antigravity-workspace/.agents/AGENTS.md");
+        let written = |len: usize| {
+            std::fs::write(&source, vec![b'x'; len]).unwrap();
+            launch_with(&ctx, true, Some(&source)).unwrap();
+            let text = std::fs::read_to_string(&file).unwrap();
+            assert!(text.len() <= 24_000 && text.ends_with(&format!("\n{}", "x".repeat(len))), "{len}: whole, and nothing agy cuts");
+            text
+        };
+        // 23,174 bytes was the limit beside the 825-byte note.
+        assert!(written(23_174).starts_with(SHORT_TOOLS_INSTRUCTION));
+        assert!(written(MAX_RULES as usize).starts_with(SHORT_TOOLS_INSTRUCTION));
+        let with_full = 24_000 - TOOLS_INSTRUCTION.len() - 1;
+        assert!(written(with_full).starts_with(TOOLS_INSTRUCTION));
+        assert!(written(with_full + 1).starts_with(SHORT_TOOLS_INSTRUCTION));
+        std::fs::write(&source, vec![b'x'; MAX_RULES as usize + 1]).unwrap();
+        let err = format!("{:#}", launch_with(&ctx, true, Some(&source)).unwrap_err());
+        assert!(err.contains(&format!("over the {MAX_RULES} ")), "{err}");
+
+        // Without Muster's MCP server there is no note: the rules have the whole file.
+        let alone = dir.join("antigravity-rules/.agents/AGENTS.md");
+        std::fs::write(&source, vec![b'x'; 24_000]).unwrap();
+        launch_with(&ctx, false, Some(&source)).unwrap();
+        assert_eq!(std::fs::metadata(&alone).unwrap().len(), 24_000);
+        std::fs::write(&source, vec![b'x'; 24_001]).unwrap();
+        let err = format!("{:#}", launch_with(&ctx, false, Some(&source)).unwrap_err());
+        assert!(err.contains("are 24001 bytes, over the 24000 "), "{err}");
+    }
+
+    /// Rules agy already has from ~/.gemini/AGENTS.md aren't copied, so they need no room here.
+    #[test]
+    fn rules_that_match_the_user_global_need_no_room_beside_the_note() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path();
+        let ctx = rules_context(home);
+        std::fs::create_dir(home.join(".claude")).unwrap();
+        std::fs::create_dir(home.join(".gemini")).unwrap();
+        let rules = vec![b'x'; 24_000];
+        std::fs::write(home.join(".claude/CLAUDE.md"), &rules).unwrap();
+        std::fs::write(home.join(".gemini/AGENTS.md"), &rules).unwrap();
+        launch_with(&ctx, true, None).unwrap();
+        assert_eq!(std::fs::read_to_string(home.join("antigravity-workspace/.agents/AGENTS.md")).unwrap(), TOOLS_INSTRUCTION);
+        // Not the same: they have to be copied, and there is no room.
+        std::fs::write(home.join(".gemini/AGENTS.md"), "Other.").unwrap();
+        let err = format!("{:#}", launch_with(&ctx, true, None).unwrap_err());
+        assert!(err.contains(&format!("are 24000 bytes, over the {MAX_RULES} ")), "{err}");
+    }
+
     /// The note agy reads in every tab: both ways to call a Muster tool, the built-in tools Muster's
     /// replace, and how to answer a message, in under 1,500 bytes (the rules share agy's limit).
     #[test]
     fn the_tools_note_is_short_and_names_only_real_muster_tools() {
         let note = TOOLS_INSTRUCTION;
         assert!(note.len() < 1_500, "{}", note.len());
-        assert_eq!(MAX_RULES, 24_000 - note.len() as u64 - 1);
+        for part in ["`mcp_muster_<name>` directly", "schema file", "`call_mcp_tool` (ServerName `muster`, ToolName `<name>`, Arguments)",
+            "Prefer them to your built-in tools", answer_note!()] {
+            assert!(SHORT_TOOLS_INSTRUCTION.contains(part), "{part}");
+        }
         for part in ["`mcp_muster_<name>`", "`call_mcp_tool`: ServerName `muster`", "read its schema file",
             "(not `invoke_subagent`, `run_workflow` or `swarm`)", "(not `ask_question`)", "(not `schedule`)",
             "(not the built-in `send_message`)", "`[muster msg <id> from <sender> origin=<origin> hop=<n>]`",

@@ -45,6 +45,8 @@ import {
   canToolsUpFront,
   leadDisclosure,
   leadPatch,
+  switchClears,
+  toolsUpFrontPatch,
   kindSwitchMessage,
   switchPermissions,
 } from "./agents.ts";
@@ -662,18 +664,53 @@ Deno.test("all agent kinds can switch when advertised, independently of lead", (
   assertEquals(agentEditOptions(agent({ kind: "codex" })), { canLead: false, canSwitchKind: false });
 });
 
+const ALL_KINDS = ["claude", "antigravity", "codex"] as const;
+
 Deno.test("message tools load up front for Claude and Antigravity, never Codex", () => {
   for (const tools_up_front of [false, true]) {
     for (const from of ["claude", "antigravity"] as const) {
-      const a = agent({ kind: from, tools_up_front });
-      assertEquals((["claude", "antigravity", "codex"] as const).map((to) => canToolsUpFront(a, to)), [true, true, false]);
+      const a = agent({ kind: from, tools_up_front, tools_up_front_kinds: ["claude", "antigravity"] });
+      assertEquals(ALL_KINDS.map((to) => canToolsUpFront(a, to)), [true, true, false]);
     }
     // Leaving Codex: turned on in a later edit, as the backend requires.
-    const codex = agent({ kind: "codex", tools_up_front });
-    assertEquals((["claude", "antigravity", "codex"] as const).map((to) => canToolsUpFront(codex, to)), [false, false, false]);
+    const codex = agent({ kind: "codex", tools_up_front, tools_up_front_kinds: ["claude", "antigravity"] });
+    assertEquals(ALL_KINDS.map((to) => canToolsUpFront(codex, to)), [false, false, false]);
   }
-  assertEquals(canToolsUpFront(agent({ kind: "claude", tools_up_front: undefined }), "claude"), false, "older backend");
   assertEquals(canToolsUpFront(undefined, "claude"), false, "a new agent");
+});
+
+Deno.test("an earlier backend's setting is offered for Claude alone", () => {
+  // As it answers: the setting for every kind, and no word on which ones can have it on.
+  const agy = JSON.parse(JSON.stringify(agent({ kind: "antigravity", tools_up_front: false })));
+  check(agy.tools_up_front === false && !("tools_up_front_kinds" in agy), "the earlier shape");
+  assertEquals(ALL_KINDS.map((to) => canToolsUpFront(agy, to)), [false, false, false]);
+  const claude = agent({ kind: "claude", tools_up_front: true });
+  assertEquals(ALL_KINDS.map((to) => canToolsUpFront(claude, to)), [true, false, false]);
+  assertEquals(canToolsUpFront(agent({ kind: "claude", tools_up_front: undefined }), "claude"), false, "before the setting");
+});
+
+Deno.test("a stale dialog never turns tools up front back on", () => {
+  // Opened with it on, turned off elsewhere meanwhile, saved for another field: nothing is sent.
+  assertEquals(toolsUpFrontPatch(true, true), {});
+  assertEquals(toolsUpFrontPatch(false, false), {});
+  assertEquals(toolsUpFrontPatch(false, true), { tools_up_front: true });
+  assertEquals(toolsUpFrontPatch(true, false), { tools_up_front: false });
+  assertEquals(toolsUpFrontPatch(undefined, true), {}, "older backend");
+});
+
+Deno.test("the switch panel says what the backend clears", () => {
+  const says = (from: Agent["kind"], to: Agent["kind"], kinds?: Agent["kind"][]) =>
+    switchClears(agent({ kind: from, tools_up_front: false, tools_up_front_kinds: kinds }), to);
+  const now: Agent["kind"][] = ["claude", "antigravity"];
+  assertEquals(says("claude", "antigravity", now), "The Claude profile and self handoff are cleared.");
+  assertEquals(says("claude", "codex", now), "The Claude profile, self handoff and tools up front are cleared.");
+  assertEquals(says("antigravity", "codex", now), "Tools up front are cleared.");
+  for (const [from, to] of [["antigravity", "claude"], ["codex", "claude"], ["codex", "antigravity"]] as const) {
+    assertEquals(says(from, to, now), "");
+  }
+  // An earlier backend clears them on any switch off Claude, and has none to clear elsewhere.
+  assertEquals(says("claude", "antigravity"), "The Claude profile, self handoff and tools up front are cleared.");
+  assertEquals(says("antigravity", "codex"), "");
 });
 
 Deno.test("kind switch maps defaults and explicit modes as the backend does", () => {

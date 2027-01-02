@@ -610,10 +610,32 @@ export function agentEditOptions(agent: Agent | undefined) {
   };
 }
 
-/** "Load message tools up front" goes with the CLIs that can (src/agents.rs `can_load_up_front`), on a
- * backend that knows it. `to`: the kind picked in the form. A switch to Codex clears it. */
+/** The CLIs "Load message tools up front" works with on this backend. One that doesn't say has it for
+ * Claude alone: it sends `tools_up_front: false` for every agent, and refuses to turn it on. */
+const upFrontKinds = (agent: Agent): Agent["kind"][] => agent.tools_up_front_kinds ?? ["claude"];
+
+/** Edit agent offers "Load message tools up front": the agent's CLI has it, and so does `to`, the one
+ * picked in the form. */
 export function canToolsUpFront(agent: Agent | undefined, to: Agent["kind"]): boolean {
-  return agent?.tools_up_front !== undefined && agent.kind !== "codex" && to !== "codex";
+  return agent?.tools_up_front !== undefined && [agent.kind, to].every((k) => upFrontKinds(agent).includes(k));
+}
+
+/** As `leadPatch`: `opened` is the setting when the dialog opened, so a dialog that still shows it on
+ * never turns it back on after it was turned off elsewhere. */
+export function toolsUpFrontPatch(opened: boolean | undefined, on: boolean): { tools_up_front?: boolean } {
+  return opened !== undefined && on !== opened ? { tools_up_front: on } : {};
+}
+
+/** What switching the agent to `to` clears (src/agents.rs `switch_kind`), for the switch panel. Empty:
+ * nothing to say. */
+export function switchClears(agent: Agent, to: Agent["kind"]): string {
+  const gone = [
+    ...(agent.kind === "claude" && to !== "claude" ? ["the Claude profile", "self handoff"] : []),
+    ...(canToolsUpFront(agent, agent.kind) && !canToolsUpFront(agent, to) ? ["tools up front"] : []),
+  ];
+  if (!gone.length) return "";
+  const list = gone.length > 1 ? `${gone.slice(0, -1).join(", ")} and ${gone.at(-1)}` : gone[0];
+  return `${list[0].toUpperCase()}${list.slice(1)} are cleared.`;
 }
 
 /** Preview the destination mode from `agents::switch_permissions` when changing an agent's kind. */

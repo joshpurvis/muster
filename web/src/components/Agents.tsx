@@ -51,6 +51,8 @@ import {
   canToolsUpFront,
   leadDisclosure,
   leadPatch,
+  switchClears,
+  toolsUpFrontPatch,
   scheduleNamesAgent,
   kindSwitchMessage,
   switchMessage,
@@ -664,7 +666,7 @@ export function AgentDialog(
   /** "May start sessions in" as the dialog opened: Save sends only the ticks changed here, applied to
    * the list as it is then, so a workspace taken away meanwhile (another window) doesn't come back. */
   const openedStartIn = useRef(d.spawnWorkspaces);
-  const openedRights = useRef({ lead: agent?.lead, merge_pr: agent?.merge_pr });
+  const openedRights = useRef({ lead: agent?.lead, merge_pr: agent?.merge_pr, tools_up_front: agent?.tools_up_front });
   const openedKind = useRef(agent?.kind);
   const [kindTouched, setKindTouched] = useState(false);
   const [permTouched, setPermTouched] = useState(false);
@@ -925,7 +927,7 @@ export function AgentDialog(
       if (d.autostart !== before.autostart) patch.autostart = d.autostart;
       if ((agent.sleep_after_min ?? 0) !== sleepMin) patch.sleep_after_min = sleepMin;
       if (canSelfHandoff && d.selfHandoff !== before.selfHandoff) patch.self_handoff = d.selfHandoff;
-      if (toolsUpFrontShown && d.toolsUpFront !== before.toolsUpFront) patch.tools_up_front = d.toolsUpFront;
+      if (toolsUpFrontShown) Object.assign(patch, toolsUpFrontPatch(openedRights.current.tools_up_front, d.toolsUpFront));
       if (canLead) Object.assign(patch, leadPatch(openedRights.current, d.lead, d.mergePr));
       if (agent.spawn_workspaces !== undefined) {
         const opened = openedStartIn.current;
@@ -1138,8 +1140,8 @@ export function AgentDialog(
                 schedules, reminders and waiting messages{agent.lead && d.lead ? ", plus its lead role" : ""}.{" "}
                 {agent.kind !== "claude" && d.kind !== "claude"
                   ? "Muster backs up AGENTS.md before updating it for the new CLI."
-                  : `Muster backs up ${agent.kind === "claude" ? "CLAUDE.md" : "AGENTS.md"} and writes the persona to ${d.kind === "claude" ? "CLAUDE.md" : "AGENTS.md"}.`}
-                {agent.kind === "claude" && " The Claude profile, tools up front and self handoff are cleared."}
+                  : `Muster backs up ${agent.kind === "claude" ? "CLAUDE.md" : "AGENTS.md"} and writes the persona to ${d.kind === "claude" ? "CLAUDE.md" : "AGENTS.md"}.`}{" "}
+                {switchClears(agent, d.kind)}
               </span>
               <span class="field-hint">
                 Permissions: {kindSummary(d.permissions, d.kind)}

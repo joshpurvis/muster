@@ -226,6 +226,7 @@ type Agent = { id: number; name: string; kind: "claude" | "codex" | "antigravity
              self_handoff: boolean /* may start itself fresh ("Self handoff") */;
              self_handoff_at: number | null /* unix ms: when it last did (the rate limit) */;
              tools_up_front: boolean /* message tools in the prompt from the start; Claude and Antigravity (docs/MCP.md) */,
+             tools_up_front_kinds: ("claude" | "antigravity")[] /* the kinds tools_up_front works with. If absent, Claude alone. */,
              can_lead: boolean /* this backend supports lead for this kind. If absent, Codex cannot lead. */,
              switch_kinds: ("claude" | "antigravity" | "codex")[] /* all three for every named agent */,
              lead: boolean /* sends scheduled work as origin lead (docs/MCP.md "Lead agents") */,
@@ -1587,7 +1588,8 @@ tools are on server `muster`, called directly when loaded up front and with `cal
 otherwise; which of them to use instead of agy's built-in `invoke_subagent`, `run_workflow`,
 `swarm`, `ask_question`, `schedule` and `send_message`; and a muster message is answered with
 `reply` (agy's callbacks carry no final message). An Antigravity agent's generated persona says the
-same; one written before this is updated once at its next start.
+same (`reply` directly as `mcp_muster_reply` if it has that, else through `call_mcp_tool`); one
+written before this is updated once at its next start.
 
 Muster also appends the owner's `~/.claude/CLAUDE.md` after the tools note in
 `.agents/AGENTS.md`, for every model: a Gemini agent gets the same rules as a Claude one
@@ -1596,13 +1598,16 @@ added directory holds the file.
 
 Set `MUSTER_ANTIGRAVITY_RULES` on the daemon to select another UTF-8 file, or set it
 to `off` to omit the copy. Muster reads it once per launch. A missing file is optional.
-A symlink, special file, text that isn't UTF-8, or a file too large for agy's 24,000-byte
-limit including the tools note refuses the launch: the session doesn't start, so it never runs
-on a cut copy. The error shows in the tab ("restart failed"), the spawn answer, the schedule
-run, or for an autostart in a warning notice and the daemon log. It names the file and the way
-out, pointing `MUSTER_ANTIGRAVITY_RULES` at another file or `off`; for a too-large file also its
-size, the limit and "trim the file". Muster copies the Markdown literally, without expanding Claude Code
-`@path` imports.
+The rules and the tools note share agy's 24,000-byte limit for one file, so near it Muster writes a
+shorter note: rules of up to 23,174 bytes always fit. With MCP disabled there is no note and they have
+all 24,000, and rules agy already has from `~/.gemini/AGENTS.md` aren't copied, so only agy's own
+limit holds for them.
+A symlink, special file, text that isn't UTF-8, or a file too large for that refuses the launch: the
+session doesn't start, so it never runs on a cut copy. The error shows in the tab ("restart
+failed"), the spawn answer, the schedule run, or for an autostart in a warning notice and the daemon
+log. It names the file and the way out, pointing `MUSTER_ANTIGRAVITY_RULES` at another file or
+`off`; for a too-large file also its size, the limit and "trim the file". Muster copies the Markdown
+literally, without expanding Claude Code `@path` imports.
 
 agy loads MCP servers only when a turn starts or `/mcp` opens, and a conversation opened
 before they loaded never gets their tools (the one it opens at startup never has them; one

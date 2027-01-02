@@ -4,7 +4,7 @@
 // `mock.pr_seed` puts in the sample cards (every state the tab shows), `mock.pr_seed_tall` two
 // cards with a full-page phone picture (too tall to read: one posted after post_pr left such pictures
 // out, one stored before), `mock.pr_post` one new ready card ({n, repo, title}) or posts open card `again`
-// again (both unread, as the daemon posts them: `pr.refresh` gives their read), `mock.pr_withdraw` withdraws card `id`, `mock.pr_checks` changes what "GitHub" says of card `id`
+// again (both unread, as the daemon posts them: `pr.refresh` gives their read), `mock.pr_withdraw` withdraws card `id`, `mock.pr_unconfirmed` leaves the next merge of card `id` unconfirmed, `mock.pr_checks` changes what "GitHub" says of card `id`
 // (see `checks`), as the daemon's next read of it would; dev/mock.ts routes `pr.*` and `mock.pr_*` here. Every repo, name, commit and picture is invented: this repo is public.
 
 import type { Pr, PrRead, PrVerdict } from "../src/types.ts";
@@ -324,7 +324,11 @@ export function prMock(d: PrDeps) {
   }
 
   function finish(c: Pr) {
-    if (c.verdict?.ok && !c.refused) {
+    if (unconfirmed.delete(c.id)) {
+      c.status = "waiting";
+      c.merge = { ...c.merge!, sent_at: d.now(), done_at: d.now() };
+      c.refused = { at: d.now(), reason: "Muster couldn't read the result back from GitHub", unknown: true };
+    } else if (c.verdict?.ok && !c.refused) {
       c.status = "merged";
       c.merge = { ...c.merge!, sent_at: d.now(), done_at: d.now(), commit: sha("abc1234") };
       if (c.github) c.github = { ...c.github, state: "MERGED", merge_commit: sha("abc1234") };
@@ -338,6 +342,10 @@ export function prMock(d: PrDeps) {
     touch(c);
     publish(c);
   }
+
+  /** Cards whose next merge GitHub doesn't confirm (`mock.pr_unconfirmed`), until `mock.pr_checks`
+   * with `merged` finds it. */
+  const unconfirmed = new Set<number>();
 
   /** Start the merge of card `c`; the result comes as an event (as the daemon does). */
   function startMerge(c: Pr, base: string, armedAt?: number) {
@@ -361,11 +369,19 @@ export function prMock(d: PrDeps) {
   }
 
   /** A new read of card `id`: `checks` [total, passed, failed, running], `head` (a short commit id:
-   * new commits), `base`, `draft`, `error` (the read failed). A card set to merge when its checks
+   * new commits), `base`, `draft`, `error` (the read failed), `missing` (a check it listed before and
+   * doesn't any more), `merged` (GitHub did merge it: this card's own merge, as after an
+   * unconfirmed one). A card set to merge when its checks
    * complete then merges, waits on or stops, as in src/prs/auto_merge.rs, but without the times: not
    * the 5 seconds a click can be taken back in, nor 30 seconds between the two reads that pass. */
-  function checks(p: { id: number; checks?: [number, number, number, number]; head?: string; base?: string; draft?: boolean; error?: string }): Pr {
+  function checks(p: { id: number; checks?: [number, number, number, number]; head?: string; base?: string; draft?: boolean; error?: string;
+    missing?: string; merged?: boolean }): Pr {
     const c = get(p.id);
+    if (p.merged) {
+      delete c.refused;
+      finish(c);
+      return c;
+    }
     if (p.error) {
       c.read_error = { at: d.now(), text: p.error };
       touch(c);
@@ -383,15 +399,16 @@ export function prMock(d: PrDeps) {
     const arm = c.merge_when_ready;
     if (arm) {
       const why = r.base !== arm.base ? `its base branch changed to ${r.base} since you clicked (you saw ${arm.base})`
+        : v.ok && p.missing && arm.passed?.missing ? `GitHub no longer lists the check ${p.missing}`
         : v.ok || (v.reason === "a check is still running") ? undefined : v.reason;
       if (why) {
         delete c.merge_when_ready;
         c.auto_merge_stopped = { at: d.now(), armed_at: arm.at, reason: why };
-      } else if (v.ok && arm.passed?.total === total) {
+      } else if (v.ok && !p.missing && arm.passed?.total === total) {
         startMerge(c, arm.base, arm.at);
         return c;
       } else {
-        c.merge_when_ready = { ...arm, passed: v.ok ? { at: r.at, total } : undefined };
+        c.merge_when_ready = { ...arm, passed: v.ok ? { at: r.at, total, missing: p.missing } : undefined };
       }
     }
     touch(c);
@@ -450,8 +467,10 @@ export function prMock(d: PrDeps) {
               c.verdict = verdictOf(c.github, c.head_sha);
             } else if (!c.github) continue;
             else c.github = { ...c.github, at: d.now() };
-            if (p.again && c.merge_when_ready && c.verdict?.ok) {
-              startMerge(c, c.merge_when_ready.base, c.merge_when_ready.at);
+            const arm = c.merge_when_ready, seen = p.again;
+            if (p.id != null && seen && arm && c.verdict?.ok && !arm.passed?.missing && seen.armed_at === arm.at &&
+              seen.post === arm.post && seen.sha === arm.sha && seen.base === arm.base) {
+              startMerge(c, arm.base, arm.at);
               continue;
             }
             touch(c);
@@ -485,6 +504,9 @@ export function prMock(d: PrDeps) {
           publish(c);
           return c;
         }
+        case "mock.pr_unconfirmed":
+          unconfirmed.add(p.id);
+          return {};
         case "mock.pr_checks":
           return checks(p);
         case "pr.ask_changes": {

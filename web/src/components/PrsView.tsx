@@ -31,11 +31,12 @@ import { RewriteLine, RewriteDetails } from "./CardRewrite.tsx";
 import { signal } from "@preact/signals";
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import {
-  armMergeWhenReady, arrivedPrs, askChanges, banner, baseName, canArmMerge, cancelMergeWhenReady, canMerge, cardState, checksText, CLICK_GUARD_MS, COUNTDOWN_S, GROUPS, groupOf, leftOut, leftOutText, loadPrPicture,
+  arrivedPrs, askChanges, banner, baseName, canArmMerge, canMerge, cardState, checksText, CLICK_GUARD_MS, COUNTDOWN_S, GROUPS, groupOf, leftOut, leftOutText, loadPrPicture, lostClickText,
   makesWay, mergeCommand, mergedPrs, nb, nextReady, offReason, otherSide, pairs, pairText, pictureKey, pillMark, prPictures,
   prs, prsFilter, prsInView, seenPr, stoppedText, checkPrAgain, refreshPrs, REFRESH_EVERY_MS, repoName, type Rule, rules, selectedPr, setLater, shortSha, sizeOf,
   resultIssues, resultNotDelivered, sortWaiting, stepPicture, tagText, target, titleOf, toldText, waitingPrs,
 } from "../prs.ts";
+import { cancelAutoMerge, lostClicks, setAutoMerge } from "../prs_auto.ts";
 import { cancelMerge, clearSettled, failedMerges, mergedHere, queuedMerges, startMerge } from "../prs_merges.ts";
 import { ageText, clockText, retryText } from "../questions_model.ts";
 import type { Pr } from "../types.ts";
@@ -613,6 +614,8 @@ export function Dock({ p, now, order, onPick, compact }: { compact?:import('prea
   // Why this card's last send from here failed (for this post and commit), until Merge is clicked again.
   const tried = failedMerges.value.get(p.id);
   const failed = tried && tried.post === p.post && tried.sha === p.head_sha ? tried : undefined;
+  // Its last click to merge when checks complete, or to cancel that, whose answer was lost.
+  const lost = lostClicks.value.get(p.id);
   // Re-renders the seconds left while it counts down.
   useNow(counting ? 200 : 60_000);
 
@@ -661,34 +664,24 @@ export function Dock({ p, now, order, onPick, compact }: { compact?:import('prea
   const arm = async () => {
     if (busy || !p.github) return;
     setBusy(true);
-    try {
-      await armMergeWhenReady({ id: p.id, sha: p.head_sha, base: p.github.base, post: p.post });
-      setHint("");
-    } catch (e) {
-      toast("error", `Couldn't set ${target(p)} to merge: ${errText(e)}`);
-    } finally {
-      setBusy(false);
-    }
+    setHint("");
+    await setAutoMerge(p, p.github.base);
+    setBusy(false);
   };
   // For the Esc listener, which is set while the click that set it is still being answered (busy).
   disarmNow.current = disarm;
   async function disarm() {
     if (busy) return;
     setBusy(true);
-    try {
-      await cancelMergeWhenReady(p);
-    } catch (e) {
-      toast("error", errText(e));
-    } finally {
-      setBusy(false);
-    }
+    await cancelAutoMerge(p);
+    setBusy(false);
   }
 
   const checkAgain = async () => {
     if (reading) return;
     setReading(true);
     try {
-      await checkPrAgain(p.id);
+      await checkPrAgain(p);
     } catch (e) {
       toast("error", `Couldn't read ${target(p)}: ${errText(e)}`);
     } finally {
@@ -817,6 +810,13 @@ export function Dock({ p, now, order, onPick, compact }: { compact?:import('prea
   // Out of sight and reach, in place: Merge or Cancel never moves when the other buttons go.
   const held = going || armed;
   const whenReady = <><IconMerge />Merge when checks complete</>;
+  const first = p.merge_when_ready?.passed;
+  const instead = lost ? <span class="off pm-lost" role="status">Outcome unknown: {lostClickText(lost)}</span>
+    : first?.missing
+    ? <span>GitHub no longer lists the check {first.missing}. Muster looks again in 30 seconds, and stops if it is still missing.</span>
+    : first
+    ? <span>Every check has passed. Muster looks again in 30 seconds, then merges <span class="mono">{shortSha(p.head_sha)}</span> into {baseName(p)}. Check again merges now.</span>
+    : null;
   return (
     <div class={cx("pb-dock", going && "counting", armed && "armed")} ref={ref}>
       {going && <div class="pm-drain" aria-hidden="true"><i style={{ width: `${(leftMs / (COUNTDOWN_S * 1000)) * 100}%` }} /></div>}
@@ -912,21 +912,21 @@ export function Dock({ p, now, order, onPick, compact }: { compact?:import('prea
           <span class={cx("pm-idle", going && "pm-held")}>
             {hint
               ? <span class="off" role="status">{hint}</span>
+              : lost && !(canArm || armed)
+              ? <span class="off pm-lost" role="status">Outcome unknown: {lostClickText(lost)}</span>
               : failed && can
               ? <span class="off" role="status">{failed.lost ? "Outcome unknown" : "Not merged"}: {failed.text}</span>
               : can
               ? !compact && <span class="pm-fine-text">A merge commit into {baseName(p)}; Muster leaves the branch alone. You get {COUNTDOWN_S} seconds to cancel, and can move on meanwhile.</span>
-              : p.merge_when_ready?.passed
-              // As long as the words it replaces, so Cancel stays where it is.
-              ? (
-                <span class="pm-when">
-                  Every check has passed. Muster looks again in 30 seconds, then merges <span class="mono">{shortSha(p.head_sha)}</span> into {baseName(p)}. Check again merges now.
-                </span>
-              )
               : canArm || armed
               ? (
+                // What it says instead lies over the usual words, which keep their room (hidden): Cancel
+                // stays where it is, however many lines either takes.
                 <span class="pm-when">
-                  Muster watches GitHub and merges commit <span class="mono">{shortSha(p.head_sha)}</span> into {baseName(p)} once every check passes. It stops if anything fails or changes.
+                  <span class={cx(!!instead && "pm-held")} aria-hidden={instead ? "true" : undefined}>
+                    Muster watches GitHub and merges commit <span class="mono">{shortSha(p.head_sha)}</span> into {baseName(p)} once every check passes. It stops if anything fails or changes.
+                  </span>
+                  {instead}
                 </span>
               )
               // Why its auto-merge stopped is said above: not twice.

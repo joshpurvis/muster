@@ -1985,8 +1985,8 @@ GitHub itself refuses if the head moved in between. Then it reads the pull reque
 from Muster's own data directory with the human's GitHub login.
 
 **Merge when checks complete.** While a check still runs, the human can click that instead. Muster then
-watches the checks and, once all have passed in two reads 30 seconds apart, merges the same commit in
-the same way (PROTOCOL.md, `pr.merge_when_ready`). The poster gets the same messages, which say how it was clicked. It isn't told
+watches the checks for up to 24 hours and, once all have passed in two reads 30 seconds apart, merges the
+same commit in the same way (PROTOCOL.md, `pr.merge_when_ready`). The poster gets the same messages, which say how it was clicked. It isn't told
 when Muster stops waiting, for example because a check failed: posting the card again, or
 withdrawing it, ends the wait too.
 

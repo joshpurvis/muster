@@ -73,11 +73,12 @@ export function canArmMerge(p: Pr): boolean {
 }
 
 /** How far a card's checks are: "1 of 2 checks passed · 1 running", or "2 of 2 checks passed ·
- * looking once more" before Muster merges it. */
+ * looking once more" before Muster merges it. One that GitHub no longer lists hasn't passed. */
 export function checksText(p: Pr): string {
   if (p.read_error) return "Couldn't read GitHub, trying again";
   const c = p.github?.checks;
   if (!c?.total) return "Reading GitHub…";
+  if (p.merge_when_ready?.passed?.missing) return "A check is missing · looking once more";
   return `${c.passed} of ${c.total} ${c.total === 1 ? "check" : "checks"} passed${
     c.running ? ` · ${c.running} running` : p.merge_when_ready?.passed ? " · looking once more" : ""}`;
 }
@@ -288,10 +289,14 @@ function clickText(p: Pr, clock: (at: number) => string): string {
     : `You clicked “Merge when checks complete” at ${clock(p.merge.armed_at)}, and its checks passed at ${at}`;
 }
 
+/** A toast about a card: `show` offers Show, which opens it. */
+export interface CardToast { level: "success" | "warn" | "error"; text: string; show: boolean }
+
 /** What came of a card this window saw set to merge when its checks complete, for a toast: undefined
  * while it is still on its way, null when the human ended it (Cancel, Ask for changes, Reject) or it
- * was posted again. `armedAt`, `post`: what was set. */
-export function autoMergeEnd(p: Pr, armedAt: number, post: number): { level: "success" | "warn" | "error"; text: string; show: boolean } | null | undefined {
+ * was posted again. `armedAt`, `post`: what was set. With `unsure`, it hasn't ended: GitHub was asked
+ * to merge it (the time of that refusal), and a later read still tells whether it did. */
+export function autoMergeEnd(p: Pr, armedAt: number, post: number): CardToast & { unsure?: number } | null | undefined {
   if (p.post !== post) return null;
   const mine = p.merge?.armed_at === armedAt;
   const stopped = (reason: string, level: "warn" | "error" = "warn", show = true) =>
@@ -302,8 +307,47 @@ export function autoMergeEnd(p: Pr, armedAt: number, post: number): { level: "su
   if (p.status === "withdrawn") return stopped(`${p.poster.label} withdrew it`, "warn", false);
   if (p.status !== "waiting" && p.status !== "stale") return null;
   if (p.merge_when_ready) return undefined;
+  // (`sent_at` goes once GitHub is known not to have merged it.)
+  if (mine && p.merge!.sent_at != null) {
+    return p.refused?.unknown
+      ? { level: "warn", text: `Muster asked GitHub to merge ${target(p)} but couldn't confirm it. Check again shows whether it merged`,
+        show: true, unsure: p.refused.at }
+      : undefined;
+  }
   if (p.refused && mine) return stopped(p.refused.reason, "error");
   return p.auto_merge_stopped?.armed_at === armedAt ? stopped(p.auto_merge_stopped.reason) : null;
+}
+
+/** A click on "Merge when checks complete" (`set`) or on its Cancel whose answer was lost on the way:
+ * the post and commit it was for, and when the auto-merge that had stopped before it was set. */
+export interface LostClick { kind: "set" | "cancel"; post: number; sha: string; stopped?: number }
+
+/** What the card says about it until that is settled. */
+export function lostClickText(was: LostClick): string {
+  return `Muster's answer was lost, so ${was.kind === "set" ? "it may be set to merge" : "its auto-merge may still be on"}. Reconnecting shows which.`;
+}
+
+/** What card `p` shows came of that click, for a toast: undefined while it doesn't tell, null when
+ * nothing needs saying. `loaded`: a list of the cards came after the click. */
+export function lostClickEnd(p: Pr | undefined, was: LostClick, loaded: boolean): CardToast | null | undefined {
+  if (!p) return loaded ? null : undefined;
+  // Posted again, or no longer for the human: the card itself says more.
+  if (p.post !== was.post || p.head_sha !== was.sha) return null;
+  const open = p.status === "waiting" || p.status === "stale";
+  const say = (level: CardToast["level"], text: string, show = true) => ({ level, text, show });
+  const a = p.auto_merge_stopped;
+  if (was.kind === "cancel") {
+    // (How it ended by itself, `autoMergeEnd` says.)
+    if (!open || (a && a.armed_at !== was.stopped)) return null;
+    if (!p.merge_when_ready) return say("success", `Auto-merge of ${target(p)} is cancelled`, false);
+    return loaded ? say("warn", `${target(p)} is still set to merge: Muster didn't get your Cancel`) : undefined;
+  }
+  if (open && p.merge_when_ready) return say("success", `${target(p)} is set: it merges when its checks complete`, false);
+  if (open && a && a.armed_at !== was.stopped) return say("warn", `Auto-merge stopped on ${target(p)}: ${a.reason}`);
+  if (p.merge?.armed_at != null && p.status === "merging") return undefined;
+  if (p.merge?.armed_at != null && p.status === "merged") return say("success", `Merged ${target(p)} after checks passed`, false);
+  if (!open) return null;
+  return loaded ? say("warn", `${target(p)} isn't set to merge: Muster didn't get your click`) : undefined;
 }
 
 /** The first line of GitHub's words, without gh's suggestions of other flags. */

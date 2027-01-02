@@ -33,7 +33,8 @@ import {
   waitingSince,
 } from "../cards_model.ts";
 import { notDelivered } from "../questions.ts";
-import { cancelMergeWhenReady, checksText, target } from "../prs.ts";
+import { checksText, target } from "../prs.ts";
+import { cancelAutoMerge } from "../prs_auto.ts";
 import { AnswerActions } from "./QuestionsView.tsx";
 import { queuedMerges } from "../prs_merges.ts";
 import type { Pr } from "../types.ts";
@@ -347,7 +348,7 @@ function MergingRow({ c, p }: { c: Item; p: Pr }) {
       <p title={p.read_error?.text}>{checksText(p)}</p>
       <div class="f">
         <button type="button" class="a-start a-cancel" aria-label={`Cancel auto-merge of ${target(p)}`}
-          onClick={() => cancelMergeWhenReady(p).catch((e) => toast("error", e instanceof Error ? e.message : String(e)))}>
+          onClick={() => void cancelAutoMerge(p)}>
           Cancel
         </button>
         <button type="button" class="a-start" onClick={() => startCard(c)}>Open</button>

@@ -407,7 +407,7 @@ function CardBody({ c }: { c: Item }) {
               <button
                 type="button"
                 class="qv-link"
-                onClick={() => checkPrAgain(p.id).catch((e) => toast("error", String(e)))}
+                onClick={() => checkPrAgain(p).catch((e) => toast("error", String(e)))}
               >
                 Check GitHub again
               </button>

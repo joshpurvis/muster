@@ -354,7 +354,7 @@ async fn dispatch_inner(hub: &Arc<Hub>, who: &Principal, method: &str, params: V
         "pr.refresh" => {
             require_local(who, method)?;
             #[derive(Deserialize)] #[serde(deny_unknown_fields)]
-            struct P { #[serde(default)] id: Option<i64>, #[serde(default)] force: bool, #[serde(default)] again: bool }
+            struct P { #[serde(default)] id: Option<i64>, #[serde(default)] force: bool, #[serde(default)] again: Option<crate::prs::Decision> }
             let p: P = parse(params)?;
             Ok(crate::prs::refresh(hub, crate::prs::gh(hub), p.id, refresh_why(p.force, p.again, via)).await?)
         }
@@ -1887,12 +1887,12 @@ fn widening(method: &str) -> bool {
 }
 
 /// `pr.refresh`: only a click on Check again in the window is the human's own.
-fn refresh_why(force: bool, again: bool, via: Via) -> crate::prs::Refresh {
+fn refresh_why(force: bool, again: Option<crate::prs::Decision>, via: Via) -> crate::prs::Refresh {
     use crate::prs::Refresh;
-    match via {
-        Via::Window if again => Refresh::CheckAgain,
-        _ if force || again => Refresh::Forced,
-        _ => Refresh::Routine,
+    match again {
+        Some(seen) if via == Via::Window => Refresh::CheckAgain(seen),
+        None if !force => Refresh::Routine,
+        _ => Refresh::Forced,
     }
 }
 
@@ -1904,7 +1904,7 @@ fn refresh_why(force: bool, again: bool, via: Via) -> crate::prs::Refresh {
 fn by_window(method: &str, params: &Value) -> bool {
     widening(method)
         || matches!(method, "antigravity_messaging.set" | "card_writer.set" | "link.open" | "card.complete")
-        || (method == "pr.refresh" && params["again"] == true)
+        || (method == "pr.refresh" && params.get("again").is_some())
         || (method == "prefs.set" && ["auto_reset", "antigravity_messaging"].iter().any(|k| params.get(*k).is_some()))
 }
 
@@ -4774,7 +4774,7 @@ mod tests {
             p.github = Some(serde_json::from_value(json!({"at": 1, "state": "OPEN", "draft": false, "head_sha": head, "base": "main",
                 "mergeable": "MERGEABLE", "merge_state": "UNSTABLE", "title": "t", "url": "https://github.com/acme/notes-app/pull/7",
                 "author": "a", "additions": 1, "deletions": 1, "files": 1,
-                "checks": {"total": 2, "passed": 1, "failed": 0, "running": 1}}))?);
+                "checks": {"total": 2, "passed": 1, "failed": 0, "running": 1, "all": ["CI / lint", "CI / test"]}}))?);
             p.verdict = p.github.as_ref().map(|r| crate::prs::verdict(r, head));
             Ok(())
         }).unwrap();
@@ -4785,16 +4785,20 @@ mod tests {
         let set = json!({"id": 1, "sha": head, "base": "main", "post": 1});
         let cancel = json!({"id": 1, "post": 1});
         let armed = || hub.store().pr(1).unwrap().unwrap().merge_when_ready.is_some();
-        // Check again is looked at the same way: only the human's own merges on one read.
-        // Opening a card reads it at once too (`force`), which is not that click.
-        assert!(by_window("pr.refresh", &json!({"id": 1, "force": true, "again": true})));
+        // Check again is looked at the same way: only the human's own merges on one read, and only the
+        // decision it names. Opening a card reads it at once too (`force`), which is not that click.
+        use crate::prs::{Decision, Refresh};
+        let again = json!({"post": 1, "sha": head, "base": "main", "armed_at": 5});
+        assert!(by_window("pr.refresh", &json!({"id": 1, "force": true, "again": again})));
         assert!(!by_window("pr.refresh", &json!({"id": 1})) && !by_window("pr.refresh", &json!({"id": 1, "force": true})));
-        use crate::prs::Refresh;
-        for (force, again, via, why) in [(true, true, Via::Window, Refresh::CheckAgain), (true, true, Via::Outside, Refresh::Forced),
+        let seen: Decision = serde_json::from_value(again).unwrap();
+        for (force, again, via, why) in [(true, true, Via::Window, Refresh::CheckAgain(seen.clone())), (true, true, Via::Outside, Refresh::Forced),
             (true, false, Via::Window, Refresh::Forced), (false, true, Via::Outside, Refresh::Forced), (false, false, Via::Window, Refresh::Routine)]
         {
-            assert_eq!(refresh_why(force, again, via), why, "force {force}, again {again}, {via:?}");
+            assert_eq!(refresh_why(force, again.then(|| seen.clone()), via), why, "force {force}, again {again}, {via:?}");
         }
+        // A bare `true` says nothing of what the human saw.
+        assert!(call(&hub, "pr.refresh", json!({"id": 1, "force": true, "again": true})).await.is_err());
         for (method, params) in [("pr.merge_when_ready", &set), ("pr.cancel_merge_when_ready", &cancel)] {
             let before = armed();
             let mut as_session = params.clone();

@@ -6992,6 +6992,9 @@ fieldset.sch-then > legend {
 .prs-view .qv-btn.pm-send:not(:disabled):hover { background: var(--accent-fill-hover); border-color: var(--accent-fill-hover); }
 /* Ask for changes and Not now keep their places while Merge counts down, out of sight and reach. */
 .pm-held { visibility: hidden; }
+/* One line of words over another, as tall as the taller (PrsView.tsx, `instead`). */
+.pm-when { display: grid; min-width: 0; }
+.pm-when > * { grid-area: 1 / 1; }
 
 /* The large view: before and after drawn in the same box, so switching flips them in place; on a
    solid ground, so its words read in both themes and nothing of the tab shows through. */

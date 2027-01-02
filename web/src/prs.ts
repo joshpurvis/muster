@@ -34,6 +34,8 @@ export const mergedPrs = computed(() => sortMerged(prs.value.values()));
 /** The count on the tab: cards waiting for the human. */
 export const prTabCount = computed(() => prsSupported.value ? prBadgeCount(prs.value.values()) : 0);
 
+/** How many lists of cards this window has had: one more means every card is as Muster has it now. */
+export const prsLoads = signal(0);
 let changedDuringLoad: Map<number, Pr> | null = null;
 
 /** Posts met after the first list, not shown in the tab yet (oldest first). */
@@ -97,6 +99,7 @@ export async function loadPrs() {
     }
     prs.value = loaded;
     prsSupported.value = true;
+    prsLoads.value++;
     // Cards posted while the window was away (a reconnect) are new; on the first list none are.
     for (const p of [...loaded.values()].sort((a, b) => a.id - b.id)) noteArrival(p);
     listed = true;
@@ -119,10 +122,15 @@ export async function refreshPrs(id?: number, force = true): Promise<void> {
   }
 }
 
-/** The human's click on Check again: reads card `id` now and, when it is set to merge when its
- * checks complete and every check has passed, merges it without looking once more. */
-export async function checkPrAgain(id: number): Promise<void> {
-  if (prsSupported.peek()) applyPr(await rpc.call<Pr>("pr.refresh", { id, force: true, again: true }));
+/** The human's click on Check again on card `p`, as shown: reads it now. When it shows it is set to
+ * merge when its checks complete, that read merges it if every check has passed, without looking
+ * once more: only for that very decision (Muster compares it), and never queued for a later
+ * connection, when the human has moved on. */
+export async function checkPrAgain(p: Pr): Promise<void> {
+  const a = p.merge_when_ready;
+  if (!a) return await refreshPrs(p.id);
+  if (!rpc.isOpen) throw new Error("Muster's window isn't connected right now");
+  applyPr(await rpc.call<Pr>("pr.refresh", { id: p.id, force: true, again: { post: a.post, sha: a.sha, base: a.base, armed_at: a.at } }));
 }
 
 export type { Seen } from "./prs_merge_queue.ts";

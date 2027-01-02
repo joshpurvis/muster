@@ -196,6 +196,7 @@ const updates = { ui_release: null as string | null, backend: null as string | n
 /** The pretend backend and terminal host (`hello.pid`, `hello.terminal_host`); a restart replaces both. */
 const mockBackend = { pid: 4242, host: "mock-host-1", hostPid: 4243, build: "0000000000a1" };
 /** `mock.restart_delay`: how long `daemon.restart`'s checks pretend to take (ms). */
+let dropAnswer: { method: string; unheard: boolean } | null = null;
 let restartDelay = 0;
 /** Shared window preferences (`prefs.get` / `prefs.set`). */
 const windowPrefs = {
@@ -1879,6 +1880,10 @@ async function handle(method: string, p: any, ws?: WebSocket): Promise<unknown> 
     setTimeout(() => { for (const c of clients) c.close(); }, 150);
     return {};
   }
+  if (method === "mock.drop_answer") {
+    dropAnswer = { method: String(p.method), unheard: p.unheard === true };
+    return {};
+  }
   if (method === "mock.restart_delay") {
     restartDelay = Number(p.ms) || 0;
     return {};
@@ -2781,6 +2786,19 @@ function onSocket(ws: WebSocket, isDevice = false) {
     }
     const msg = JSON.parse(e.data);
     try {
+      // `mock.drop_answer`: the connection goes before the answer to the next such call, or any word of
+      // the change, is out (`unheard`: before the call got here, so nothing is done).
+      if (dropAnswer?.method === msg.method) {
+        const { unheard } = dropAnswer!;
+        dropAnswer = null;
+        clients.delete(ws);
+        try {
+          if (!unheard) await handle(msg.method, msg.params ?? {}, ws);
+        } finally {
+          ws.close();
+        }
+        return;
+      }
       const result: any = await handle(msg.method, msg.params ?? {}, ws);
       if (result && result.__attach !== undefined) {
         const sid = result.__attach;

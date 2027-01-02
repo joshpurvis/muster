@@ -202,17 +202,33 @@ try {
     same(still, await b.rect(CANCEL), `${width} wide: Cancel moved when the checks passed`);
     expect(!await clipped(".a-dock") && !await clipped(ROW), `${width} wide, checks passed, clips: ${await clipped(".a-dock")} ${await clipped(ROW)}`);
     await shot(`6-looking-again-${width}`);
+    // A check GitHub stops listing has not passed, whatever the count says.
+    await rpc("mock.pr_checks", { id: card.id, checks: [2, 2, 0, 0], missing: "CI / integration" });
+    await rowSays("A check is missing · looking once more");
+    await b.wait("document.querySelector('.a-dock .pm-when').textContent.includes('GitHub no longer lists the check CI / integration. Muster looks again in 30 seconds, and stops if it is still missing.')");
+    same(still, await b.rect(CANCEL), `${width} wide: Cancel moved when a check went missing`);
+    expect(!await clipped(".a-dock") && !await clipped(ROW), `${width} wide, a check missing, clips: ${await clipped(".a-dock")} ${await clipped(ROW)}`);
     await rpc("mock.pr_checks", { id: card.id, checks: [3, 2, 0, 1] });
     await rowSays("2 of 3 checks passed · 1 running");
   }
+  // Check again from a window that isn't connected is refused, not kept for the next connection.
   await rpc("mock.pr_checks", { id: card.id, checks: [3, 3, 0, 0] });
   await rowSays("3 of 3 checks passed · looking once more");
+  await dismiss();
+  const again = "[...document.querySelectorAll('.a-dock .pb-dock-h button')].find(x => x.textContent === 'Check again').click()";
+  expect(await b.eval(`(async () => { const r = ${M}.rpc; r.ws.close(); while (r.isOpen) await new Promise((ok) => setTimeout(ok, 5)); ${again};
+    await new Promise((ok) => setTimeout(ok, 20)); return !r.queue.some((q) => q.frame.includes('pr.refresh') && q.frame.includes('again')); })()`),
+    "A click on Check again waits for the next connection");
+  await toast("Couldn't read northwind/docs #77: Muster's window isn't connected right now");
+  await b.wait(`${M}.rpc.isOpen`);
+  await settle();
+  expect(await b.eval(has(CANCEL)), "It merged on a click from before the connection came back");
   // Opening the card reads GitHub at once too, but is no Check again: it still waits.
   await b.eval(`document.querySelector('${ROW}').scrollIntoView()`);
   await b.click(`${ROW} .a-start:not(.a-cancel)`);
   await settle();
   expect(await b.eval(has(CANCEL)), "Opening the card must not merge it before the second look");
-  await b.eval("[...document.querySelectorAll('.a-dock .pb-dock-h button')].find(x => x.textContent === 'Check again').click()");
+  await b.eval(again);
   await toast("Merged northwind/docs #77 after checks passed");
   await b.wait("document.querySelector('.a-dock')?.textContent.trim() === 'Merged after its checks passed'");
   await gone(ROW);
@@ -244,12 +260,42 @@ try {
   await dismiss();
   await b.eval(`[...document.querySelectorAll('.a-card')].find(c => c.textContent.includes(${JSON.stringify(other.github.title)})).querySelector('.a-start:last-of-type').click()`);
   await b.wait(`document.querySelector('${MERGE}')?.textContent === 'Merge when checks complete'`);
+  // An answer lost on the way: unknown, until the next connection shows what Muster did. Each click
+  // twice: carried out, and never got there.
+  await b.eval("globalThis.sawLost = []; new MutationObserver(() => { const t = document.querySelector('.a-dock .pm-lost')?.textContent; if (t && !sawLost.includes(t)) sawLost.push(t); }).observe(document.body, { childList: true, subtree: true })");
+  const name = `${other.repo} #58`;
+  for (const [button, method, unheard, before, after, left] of [
+    [MERGE, "pr.merge_when_ready", true, "it may be set to merge", `${name} isn't set to merge: Muster didn't get your click`, MERGE],
+    [MERGE, "pr.merge_when_ready", false, "it may be set to merge", `${name} is set: it merges when its checks complete`, CANCEL],
+    [CANCEL, "pr.cancel_merge_when_ready", true, "its auto-merge may still be on", `${name} is still set to merge: Muster didn't get your Cancel`, CANCEL],
+    [CANCEL, "pr.cancel_merge_when_ready", false, "its auto-merge may still be on", `Auto-merge of ${name} is cancelled`, MERGE],
+  ] as [string, string, boolean, string, string, string][]) {
+    await dismiss();
+    await settle();
+    await rpc("mock.drop_answer", { method, unheard });
+    await b.eval("sawLost.length = 0");
+    await b.click(button);
+    await toast(`${name}: Muster's answer was lost, so ${before}`);
+    await toast(after);
+    await wait(left);
+    const said = await b.eval<string[]>("sawLost");
+    expect(said.length === 1 && said[0].startsWith("Outcome unknown: ") && said[0].includes(before) && !await b.eval(has(".a-dock .pm-lost")),
+      `${method}: the card said ${JSON.stringify(said)}`);
+    expect(!await b.eval("[...document.querySelectorAll('.toast')].some(t => t.textContent.includes(\"Couldn't set\"))"), `${method}: called refused`);
+  }
+  await dismiss();
   await arm("Another card");
+  // GitHub was asked, and didn't confirm it: not stopped. Once a read finds it merged, that is said too.
+  await rpc("mock.pr_unconfirmed", { id: other.id });
   await rpc("mock.pr_checks", { id: other.id, checks: [2, 2, 0, 0] });
   await rowSays("2 of 2 checks passed · looking once more");
   await rpc("mock.pr_checks", { id: other.id, checks: [2, 2, 0, 0] });
-  await toast(`Merged ${other.repo} #58 after checks passed`);
-  console.log("Passed: new commits, a new post, the second look, a late job, Check again, and no other way in.");
+  await toast(`Muster asked GitHub to merge ${name} but couldn't confirm it. Check again shows whether it merged`);
+  expect(!await b.eval("[...document.querySelectorAll('.toast')].some(t => t.textContent.includes('Auto-merge stopped'))"), "An unconfirmed merge is called stopped");
+  await rpc("mock.pr_checks", { id: other.id, merged: true });
+  await toast(`Merged ${name} after checks passed`);
+  console.log("Passed: new commits, a new post, the second look, a late and a missing job, Check again, and no other way in.");
+  console.log("Passed: answers lost on the way, and a merge GitHub didn't confirm.");
   const bad = b.console.filter((l) => /^(error|exception)/.test(l));
   expect(!bad.length, "The page logged: " + bad.join("\n"));
 } catch (e) {
